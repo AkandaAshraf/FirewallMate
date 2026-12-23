@@ -479,6 +479,7 @@ def test_a_trusted_account_is_trusted_from_where_it_has_been(snap):
     core.save_allowlist({"ips": [], "users": ["Alice"]})
     det = Detector(notify=False)
     snap["netLogons"] = [logon("192.168.50.9", id=1)]
+    threat.remember_sources("Alice", snap)
     assert not kinds(det.analyse(snap), "remote-logon")     # the sign-in the owner was looking at
     snap["netLogons"].append(logon("203.0.113.66", id=2))   # the same password, from somewhere else
     events = kinds(det.analyse(snap), "remote-logon")
@@ -510,6 +511,7 @@ def test_a_new_address_stops_being_shown_after_a_while(snap):
 def test_trusting_an_account_does_not_cover_remote_desktop(snap, analyse):
     core.save_allowlist({"ips": [], "users": ["alice"]})
     snap["netLogons"] = [logon("192.168.50.9", ltype="10"), logon("192.168.50.9", ltype="3")]
+    threat.remember_sources("alice", snap)
     events = kinds(analyse(snap), "remote-logon")
     assert len(events) == 1 and events[0]["severity"] == "critical"
     assert events[0]["title"] == "Remote sign-in SUCCEEDED as alice"
@@ -533,6 +535,7 @@ def test_a_trusted_account_opening_a_share_from_a_new_address_is_reported(snap):
     core.save_allowlist({"ips": [], "users": ["PC\\bob"]})
     det = Detector(notify=False)
     snap["smbSessions"] = [{"clientIp": "192.168.50.9", "clientUser": "PC\\bob"}]
+    threat.remember_sources("PC\\bob", snap)
     assert not kinds(det.analyse(snap), "smb-session")
     snap["smbSessions"].append({"clientIp": "192.168.50.99", "clientUser": "pc\\BOB"})
     events = kinds(det.analyse(snap), "smb-session")
@@ -812,7 +815,6 @@ def test_a_connection_to_a_port_nothing_listens_on_is_a_bind_shell(snap, analyse
 
 def test_what_is_not_a_bind_shell(snap, analyse):
     for row in (conn(ZT_IP, 52044, PEER, rport=22, onZt=True),        # an SSH session this PC opened
-                conn(ZT_IP, 4444, PEER, rport=443, onZt=True),        # a low port to a low port
                 conn(ZT_IP, 0, PEER, rport=51000, onZt=True),
                 conn(ZT_IP, None, PEER, rport=51000, onZt=True)):
         snap["tcp"] = [row]
@@ -864,7 +866,7 @@ def test_connections_are_classed_by_the_address_they_arrived_on(snap):
     assert how(conn("198.51.100.1", 80, PEER), {80}, classes)["via"] == "other"
     assert how(conn("198.51.100.1", 80, PEER, onZt=True), {80}, classes)["via"] == "zt"
     assert how(conn(LAN_IP, 80, PEER), set(), classes) == {
-        "via": "lan", "product": None, "direction": "outbound", "unlistened": False}
+        "via": "lan", "product": None, "direction": "outbound", "unlistened": False, "unsure": False}
 
 
 # ===================================================== I. the port table

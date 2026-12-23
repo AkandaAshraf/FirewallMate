@@ -1421,7 +1421,8 @@
     const btn = e.currentTarget, back = hold(btn);
     btn.disabled = true;
     const res = await post("/api/test-toast");
-    if (res.ok) notice("Sent. It should be in the corner of your screen, or in the notification centre.", true);
+    if (res.ok) notice("Sent. It should be in the corner of your screen. If it is only in the notification centre, "
+      + "Do Not Disturb is on in Windows, and it hides real alerts in the same way.", true);
     btn.disabled = false;
     back();
   });

@@ -179,7 +179,13 @@ def main() -> int:
 
     poller.interval = max(args.interval, 5.0)
     # Only a listener that proves it holds the access key is another copy.
-    if web.already_serving(args.port) == web.OURS:
+    try:
+        ours = web.already_serving(args.port) == web.OURS
+    except OSError as exc:
+        print(f"FirewallMate Active Sessions: the access key ({web.key_path()}) cannot be read: "
+              f"{exc.strerror or exc.__class__.__name__}. Try again.", file=sys.stderr, flush=True)
+        return 1
+    if ours:
         print(f"FirewallMate Active Sessions is already running on 127.0.0.1:{args.port} "
               "- not starting a second collector.")
         return 0

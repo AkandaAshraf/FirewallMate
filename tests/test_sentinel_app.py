@@ -245,6 +245,7 @@ def test_test_notification_and_acknowledge(sentinel, monkeypatch):
 
 
 def test_snapshot_callback_runs_the_detector(snap, monkeypatch):
+    monkeypatch.setattr(sentinel_app, "_notifications_looked_at", float("inf"))
     monkeypatch.setattr(sentinel_app.detector, "notify", False)
     monkeypatch.setattr(sentinel_app.detector, "seen", {})
     snap["tcp"] = [{"local": ZT_IP, "lport": 3389, "state": "Listen"},

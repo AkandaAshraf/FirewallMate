@@ -182,18 +182,33 @@ $doc = '<toast scenario="reminder"><visual><binding template="ToastGeneric"><tex
 $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
 $xml.LoadXml($doc)
 $t = New-Object Windows.UI.Notifications.ToastNotification $xml
-[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($env:ZTS_TOAST_APP).Show($t)
+$n = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($env:ZTS_TOAST_APP)
+# Show() does not fail when notifications are switched off, so ask first. No
+# answer (a name Windows has not shown anything for yet) is not a no.
+$setting = [string]$n.Setting
+if ($setting -and $setting -ne 'Enabled') { $setting; exit 3 }
+if (-not $env:ZTS_TOAST_CHECK) { $n.Show($t) }
 """
+_OFF = {"DisabledForApplication": "notifications are switched off for FirewallMate in Windows Settings",
+        "DisabledForUser": "notifications are switched off for your account in Windows Settings",
+        "DisabledByGroupPolicy": "notifications are switched off by a policy on this PC"}
 
 
-def toast(title: str, message: str) -> bool:
-    """Fire a native Windows toast. Best-effort: never raises."""
+def toast(title: str, message: str, check: bool = False) -> bool:
+    """Fire a native Windows toast. Best-effort: never raises.
+
+    With `check` nothing is shown; Windows is only asked whether it would be."""
     try:
         proc = run_powershell(_TOAST_SCRIPT, {
             "ZTS_TOAST_TITLE": clean_text(title, 120),
             "ZTS_TOAST_BODY": clean_text(message, 400),
             "ZTS_TOAST_APP": _toast_app(),
+            "ZTS_TOAST_CHECK": "1" if check else "",
         }, timeout=20)
+        word = clean_text((proc.stdout or "").strip(), 40)
+        if proc.returncode in (0, 3):
+            _toast_state["off"] = "" if proc.returncode == 0 else _OFF.get(
+                word, f"Windows does not show notifications from FirewallMate ({word})")
         return proc.returncode == 0
     except Exception:
         return False
@@ -201,7 +216,17 @@ def toast(title: str, message: str) -> bool:
 
 # Notifications that could not be raised, in a row. An alert nobody is shown
 # is the worst failure this program can have, so the dashboard says so.
-_toast_state = {"failed": 0}
+_toast_state: dict = {"failed": 0, "off": ""}
+
+
+def notifications_off() -> str:
+    """Why Windows shows no notifications, as it last said; '' if it did not say so."""
+    return _toast_state["off"]
+
+
+def check_notifications() -> None:
+    """Find out before the first alert whether one would be shown."""
+    toast("check", "check", check=True)
 
 
 def _toast_report(title: str, message: str) -> None:
@@ -215,6 +240,8 @@ def _toast_async(title: str, message: str) -> None:
 def toast_problem() -> str | None:
     """Why alerts are not reaching the desktop right now, if they are not."""
     failed = _toast_state["failed"]
+    if notifications_off():
+        return f"{notifications_off()} - alerts are only visible on this page until that is changed"
     if not failed:
         return None
     return (f"the last {failed} Windows notification{'s' if failed != 1 else ''} could not be "
@@ -744,31 +771,72 @@ def dynamic_port_start(snap: dict) -> int:
 
 def classify_connection(conn: dict, listening: set[int], classes: dict[str, dict],
                         dynamic_start: int = DYNAMIC_PORT_START) -> dict:
-    """Which door an established connection used, and who opened it.
+    """Which door a live connection used, and who opened it.
 
     `via` is the class of the local address (see vpn.interface_classes):
     "zt", "vpn", "lan", "virtual" or "other". `direction` is "inbound" when
     the local port is one this PC listens on. `unlistened` marks the one case
     that is inbound without a listener: over ZeroTier or a VPN, a local port
-    below the temporary range facing a remote port inside it. Windows never
-    picks such a local port for a connection it opens, so something here
-    accepted that connection and then stopped listening - what a one-shot
-    bind shell does.
+    below the temporary range. Windows never picks such a local port for a
+    connection it opens, so something here accepted that connection and then
+    stopped listening - what a one-shot bind shell does. The remote port is the
+    other side's to choose, so it decides nothing, with one exception: facing
+    a service port, a program here may have asked for a low port itself. That
+    is `unsure`.
     """
     local = norm_ip(conn.get("local"))
     known = classes.get(local)
     via = known["class"] if known else ("zt" if conn.get("onZt") else "other")
+    if via == "virtual" and _is_public(norm_ip(conn.get("remote"))):
+        via = "lan"                     # the owner's own virtual machines are not on the internet
     lport, rport = conn.get("lport"), conn.get("rport")
     inbound = lport in listening
-    unlistened = (not inbound and via in ("zt", "vpn")
-                  and isinstance(lport, int) and isinstance(rport, int)
-                  and 0 < lport < dynamic_start <= rport)
+    low = (not inbound and via in ("zt", "vpn")
+           and isinstance(lport, int) and isinstance(rport, int) and 0 < lport < dynamic_start)
+    service = isinstance(rport, int) and (rport < 1024 or rport in SENSITIVE_PORTS)
+    unlistened = low and not service
     return {"via": via, "product": known.get("product") if known else None,
             "direction": "inbound" if (inbound or unlistened) else "outbound",
-            "unlistened": unlistened}
+            "unlistened": unlistened, "unsure": low and service}
+
+
+def _is_public(ip: str) -> bool:
+    try:
+        return ipaddress.ip_address(ip).is_global
+    except ValueError:
+        return False
+
+
+def is_live(conn: dict) -> bool:
+    """Whether a program here can still send or receive over this connection.
+
+    When the other side closes only its sending half, Windows calls the
+    connection CloseWait for as long as the program keeps it open, and data
+    can go on flowing out. Rows no program owns any more are leftovers.
+    """
+    state = conn.get("state")
+    if state == "Established":
+        return True
+    return (state in ("CloseWait", "FinWait1", "FinWait2") and bool(conn.get("pid"))
+            and _is_address(norm_ip(conn.get("remote"))))
 
 
 # ------------------------------------------------- trusted accounts' addresses
+# Held while the file below is read and written again: by a pass, and when the
+# owner trusts an account.
+SOURCES_LOCK = threading.RLock()
+
+
+def remember_sources(account: str, snap: dict) -> None:
+    """The owner has just trusted `account`: where it is signed in from now is known."""
+    ctx = _Context(snap)
+    account = account.lower()
+    ctx.known.accounts.setdefault(account, [])
+    for source in sorted(ctx.present.get(account, set()))[: KnownSources.MAX_PER_ACCOUNT]:
+        ctx.known.learn(account, source)
+    ctx.known.save(ctx.allow_users)
+
+
 class KnownSources:
     """Where each trusted account has signed in from before.
 
@@ -818,21 +886,15 @@ class KnownSources:
                 time.sleep(wait)                # held for a moment by a scanner or a backup, say
         return None
 
-    def known(self, account: str, source: str, current: set[str]) -> bool:
+    def known(self, account: str, source: str) -> bool:
         """Has `account` used `source` before?
 
-        The first time an account is looked up, every address it is signed in
-        from right now is taken as known: those are the sign-ins the owner
-        was looking at when they chose to trust it.
+        An account without an entry has used none that is known of: it was
+        trusted by name before it ever signed in, or the file was lost. Taking
+        the sign-in in front of us as known would let a stolen password in
+        without a word.
         """
-        if (account, source) in self.own:
-            return True
-        if account not in self.accounts:
-            if not self.readable:
-                return False
-            self.accounts[account] = sorted(current)[: self.MAX_PER_ACCOUNT]
-            self._dirty = True
-        return source in self.accounts[account]
+        return (account, source) in self.own or source in self.accounts.get(account, ())
 
     def learn(self, account: str, source: str) -> None:
         sources = self.accounts.setdefault(account, [])
@@ -924,6 +986,26 @@ class Detector:
     # flood, and a flood is recorded as a single line: notes are cheap for a
     # peer to cause, and thousands of them bury the alerts that matter.
     MAX_NOTES_PER_PASS = 5
+    # Warnings and critical findings of these kinds are cheap to cause by the
+    # thousand: a peer needs only many addresses or ports. So many of one kind
+    # and severity are written one by one within the window; the rest are
+    # counted, in one line now and then. Sign-ins, file shares and everything
+    # about this PC itself are always written one by one.
+    FLOOD_KINDS = frozenset({"zt-inbound", "inbound", "unusual", "conn-flood"})
+    FLOOD_LIMIT = 40
+    FLOOD_WINDOW = 3600.0
+    FLOOD_SAYS_AGAIN = 600.0
+    # What the watch rests on: the collector's names for it, how it is called,
+    # and how bad it is not to see it. The first two must work on every PC;
+    # the others may never have been there, and count once they were read.
+    SENSES = (
+        (("securityLog", "failedLogons", "netLogons"), "sign-ins", "critical", True),
+        (("tcp",), "network connections", "critical", True),
+        (("smbSessions",), "file sharing", "warning", False),
+        (("localIps",), "this PC's addresses", "warning", False),
+        (("firewall", "netshFirewall"), "the firewall", "warning", False),
+    )
+    DARK_PASSES = 3
     # A port stays "one we listen on" for this many passes after its listener
     # was last seen, so a service restarting is not mistaken for a bind shell.
     LISTEN_MEMORY_PASSES = 15
@@ -944,6 +1026,11 @@ class Detector:
         self._sources: dict[str, list[str]] = {}        # where trusted accounts were known from, last time
         self.baseline = Baseline()
         self._passes = 0
+        # (kind, severity) -> [window started, written, left out since the last line, when that was, some titles]
+        self._floods: dict[tuple[str, str], list] = {}
+        self._dark: dict[str, int] = {}                 # sense -> passes in a row without it
+        self._saw: set[str] = set()                     # senses that worked at least once
+        self._sign_in_findings: list[dict] = []         # from the last pass that could read them
 
     # -- helpers ----------------------------------------------------------
     def _emit(self, out: list[dict], *, key: str, severity: str, kind: str,
@@ -1033,11 +1120,42 @@ class Detector:
                 "source": None, "meta": {"count": len(notes), "kinds": dict(kinds)},
                 "ts": _now(), "new": True,
             })
-        for event in keep:
+        for event in self._without_floods(keep):
             try:
                 append_event(event)
             except (OSError, ValueError, TypeError):
                 pass  # a full or locked disk must not stop the alert itself
+
+    def _without_floods(self, events: list[dict]) -> list[dict]:
+        """`events` without what is too many of one kind, and a line that counts those."""
+        now = time.time()
+        out = []
+        for event in events:
+            if event["kind"] not in self.FLOOD_KINDS or event["severity"] == "info":
+                out.append(event)
+                continue
+            flood = self._floods.setdefault((event["kind"], event["severity"]), [now, 0, 0, 0.0, []])
+            if not 0 <= now - flood[0] < self.FLOOD_WINDOW:
+                flood[0], flood[1] = now, 0
+            if flood[1] < self.FLOOD_LIMIT:
+                flood[1] += 1
+                out.append(event)
+            else:
+                flood[2] += 1
+                if len(flood[4]) < 3:
+                    flood[4].append(event["title"] + (f" ({event['source']})" if event["source"] else ""))
+        for (kind, severity), flood in self._floods.items():
+            if flood[2] and not 0 <= now - flood[3] < self.FLOOD_SAYS_AGAIN:
+                word = "critical findings" if severity == "critical" else "warnings"
+                out.append({
+                    "key": f"flood:{kind}:{severity}", "severity": severity, "kind": "summary",
+                    "title": f"{flood[2]} more {word} of one kind",
+                    "detail": (f"Too many to keep one by one ({kind}). Among them: {'; '.join(flood[4])}. "
+                               "They are listed on the dashboard while they last."),
+                    "source": None, "meta": {"count": flood[2], "kinds": {kind: flood[2]}},
+                    "ts": _now(), "new": True})
+                flood[2], flood[3], flood[4] = 0, now, []
+        return out
 
     def _notify(self, fresh: list[dict]) -> None:
         """Raise notifications for this pass, most severe first.
@@ -1093,6 +1211,11 @@ class Detector:
                  "meta": {"state": "blind" if change == "blind" else "recovered",
                           "failedPasses": failed, "blindSeconds": seconds},
                  "ts": _now(), "new": True}
+        return self._announce(event, mark)
+
+    def _announce(self, event: dict, mark: str) -> dict:
+        """Write an event down and notify, whatever its severity."""
+        title, detail = event["title"], event["detail"]
         try:
             append_event(event)
         except (OSError, ValueError, TypeError):
@@ -1103,9 +1226,13 @@ class Detector:
 
     # -- main -------------------------------------------------------------
     def analyse(self, snap: dict) -> list[dict]:
-        out: list[dict] = []
         if not snap.get("ok"):
-            return out
+            return []
+        with SOURCES_LOCK:
+            return self._analyse(snap)
+
+    def _analyse(self, snap: dict) -> list[dict]:
+        out: list[dict] = []
         self._fresh = []
         self._passes += 1
         ctx = _Context(snap, self._sources)
@@ -1113,6 +1240,7 @@ class Detector:
         self._connections(out, ctx)
         self._failed_sign_ins(out, ctx)
         self._sign_ins(out, ctx)
+        self._senses(out, ctx)
         self._file_shares(out, ctx)
         self._exposure(out, ctx)
         self._wide_rules(out, ctx)
@@ -1130,6 +1258,53 @@ class Detector:
         out.sort(key=lambda e: -SEVERITY_RANK.get(e["severity"], 0))
         return out
 
+    def _senses(self, out: list[dict], ctx: _Context) -> None:
+        """Say so when one thing the watch rests on cannot be read, pass after pass.
+
+        A pass can succeed with a part missing. The page names the part, but
+        nobody looks at the page all day.
+        """
+        errors = ctx.snap.get("errors") or {}
+        if ctx.snap.get("elevated") is not True:
+            return                      # without administrator rights most of it is expected to be missing
+        for names, what, severity, always in self.SENSES:
+            why = next((str(errors[name]) for name in names if errors.get(name)), None)
+            before = self._dark.get(what, 0)
+            if why is None:
+                self._saw.add(what)
+                self._dark[what] = 0
+                if before >= self.DARK_PASSES:
+                    self._announce({
+                        "key": f"sense:{what}:back", "severity": "info", "kind": "part-blind",
+                        "title": f"FirewallMate can see {what} again", "source": None, "ts": _now(), "new": True,
+                        "detail": f"They could not be read for {before} passes. What happened meanwhile may be missing."
+                                  if what in ("sign-ins", "network connections")
+                                  else f"This could not be read for {before} passes.",
+                        "meta": {"state": "recovered", "failedPasses": before}}, "✅")
+                continue
+            if not always and what not in self._saw:
+                continue
+            self._dark[what] = before + 1
+            if before + 1 < self.DARK_PASSES:
+                continue
+            self._emit(out, key=f"sense:{what}", severity=severity, kind="part-blind",
+                       title=f"FirewallMate cannot see {what}",
+                       detail=(f"This part could not be read for {before + 1} passes in a row "
+                               f"({clean_text(why, 160)}). The rest is still watched. "
+                               + ("What this page says about sign-ins is from before. " if what == "sign-ins" else "")
+                               + "If this does not clear by itself, restart the PC."),
+                       meta={"state": "blind", "failedPasses": before + 1})
+        # An empty list because nothing could be read must not clear the page
+        mine = [e for e in out if e["kind"] in ("failed-logon", "remote-logon")]
+        if self._dark.get("sign-ins"):
+            shown = {e["key"] for e in mine}
+            for event in self._sign_in_findings:
+                if event["key"] not in shown:
+                    out.append(event)
+                    self.seen[event["key"]] = time.time()
+        else:
+            self._sign_in_findings = [{k: v for k, v in e.items() if k != "new"} for e in mine]
+
     # 0. What does not fit this PC -----------------------------------------
     def _unusual(self, out: list[dict], ctx: _Context) -> None:
         """What the baseline has not seen before (see novelty.py)."""
@@ -1138,7 +1313,7 @@ class Detector:
         classes, start = vpn.interface_classes(snap), dynamic_port_start(snap)
         rows = []
         for c in snap.get("tcp") or []:
-            if c.get("state") != "Established" or c.get("lport") in CHATTER_PORTS:
+            if not is_live(c) or c.get("lport") in CHATTER_PORTS:
                 continue
             how = classify_connection(c, listening, classes, start)
             if how["direction"] == "inbound" and how["via"] in ("zt", "vpn", "lan"):
@@ -1179,13 +1354,13 @@ class Detector:
         dynamic_start = dynamic_port_start(snap)
 
         for c in snap.get("tcp") or []:
-            if c.get("state") != "Established":
+            if not is_live(c):
                 continue
             remote = norm_ip(c.get("remote"))
             if not remote or remote in ctx.mine or remote in ctx.allow_ips:
                 continue
             how = classify_connection(c, listening, classes, dynamic_start)
-            if how["direction"] != "inbound" or how["via"] not in ("zt", "vpn", "lan"):
+            if (how["direction"] != "inbound" and not how["unsure"]) or how["via"] not in ("zt", "vpn", "lan"):
                 continue
             lport = c.get("lport")
             if lport in CHATTER_PORTS:
@@ -1219,6 +1394,13 @@ class Detector:
                           f"(process: {proc}), but nothing is listening there now. Windows does "
                           "not use a port that low for connections it opens itself, so a "
                           "program here accepted this one and then stopped listening.")
+            elif how["unsure"]:
+                sev = "info"
+                title = f"A connection between port {lport} here and a service port of {remote}"
+                detail = (f"Local port {lport} on {where} (process: {proc}) is connected to port {c.get('rport')} of "
+                          f"{remote}. Nothing is listening on the port here now, and either side may have opened "
+                          "it: a program here that asked for this port, or somebody who chose theirs to look "
+                          "like a service.")
             self._emit(
                 out,
                 key=f"conn:{remote}:{lport}",
@@ -1524,7 +1706,7 @@ class Detector:
             if trusted and not note:
                 account = user.lower()
                 pair = (account, where)
-                if ctx.known.known(account, where, ctx.present.get(account, set())) \
+                if ctx.known.known(account, where) \
                         and pair not in self._introduced:
                     continue        # a trusted account, from where it has been before
                 ctx.known.learn(account, where)
@@ -1561,7 +1743,7 @@ class Detector:
             new_address = False
             if account in ctx.allow_users:
                 pair = (account, client)
-                if ctx.known.known(account, client, ctx.present.get(account, set())) \
+                if ctx.known.known(account, client) \
                         and pair not in self._introduced:
                     continue
                 ctx.known.learn(account, client)

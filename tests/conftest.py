@@ -57,7 +57,7 @@ def snap():
 def clean_state():
     """Start every test with an empty allowlist and history, no keys on file, and working notifications."""
     from ztmon import firewall, threat, web
-    threat._toast_state["failed"] = 0
+    threat._toast_state.update(failed=0, off="")
     firewall._cache.update(at=0.0, rules=[], off=[], error=None, recordError=None)
     for path in (core.ALLOWLIST, core.EVENTS_LOG, core.ALERTS_LOG,
                  core.DATA / "trusted_sources.json", core.DATA / "baseline.json",
@@ -94,6 +94,7 @@ def sentinel(monkeypatch):
     monkeypatch.setattr(sentinel_app, "responder", sentinel_app.respond.Responder(blocks=PretendBlocks()))
     monkeypatch.setattr(sentinel_app, "proof", sentinel_app.prove.Proof(
         sentinel_app.responder.blocks, sentinel_app._not_for_the_test, sentinel_app._tested))
+    monkeypatch.setattr(sentinel_app, "_notifications_looked_at", float("inf"))
     monkeypatch.setattr(sentinel_app, "trial", None)
     monkeypatch.setattr(sentinel_app, "_blocks", [])
     monkeypatch.setattr(sentinel_app, "_blocks_at", 0.0)

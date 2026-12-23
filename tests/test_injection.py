@@ -44,7 +44,7 @@ def test_toast_text_never_enters_the_script(captured, payload):
     script, values = captured[0]
     assert script == threat._TOAST_SCRIPT           # the script is a constant
     assert "Set-Content" not in script and "calc" not in script
-    assert set(values) == {"ZTS_TOAST_TITLE", "ZTS_TOAST_BODY", "ZTS_TOAST_APP"}
+    assert set(values) == {"ZTS_TOAST_TITLE", "ZTS_TOAST_BODY", "ZTS_TOAST_APP", "ZTS_TOAST_CHECK"}
 
 
 @pytest.mark.parametrize("payload", PAYLOADS)

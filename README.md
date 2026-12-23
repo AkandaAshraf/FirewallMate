@@ -266,8 +266,10 @@ local port and is never reported as an intrusion.
 on: ZeroTier, another VPN, a virtual-machine switch, or the local network.
 Over ZeroTier or a VPN every inbound connection is reported, except on four
 ports Windows uses for its own chatter (7680, 5357, 2869, 5040); from the local
-network only remote-control ports are; virtual switches are the owner's own
-software and are skipped.
+network only remote-control ports are. A virtual switch without a way out is
+your own software and is skipped, except for internet addresses; one that
+carries the PC's own network (a Hyper-V external switch) counts as the local
+network.
 
 **Ours vs someone else's.** The collector reports every address this PC owns,
 and any event whose source is one of them is filed as self-originated. Windows
@@ -305,19 +307,25 @@ alerts again. **Remind me again** clears that memory at once. When several
 findings are new in one pass, critical ones are notified first and are never
 dropped in favour of lesser ones. Alerts are appended to `alerts.jsonl` and
 notes to `events.jsonl` in the state folder (about 10 MB each), so a flood of
-notes cannot push alerts out. Addresses a trusted account has signed in from
+notes cannot push alerts out. Of connection alerts of one kind, 40 an hour are
+written one by one and the rest are counted, so that a flood of those cannot
+push out what came before. Sign-ins and file shares are always written one by
+one. Addresses a trusted account has signed in from
 are kept in `trusted_sources.json`.
 
 **Trust has limits.** It opens nothing in the firewall. A trusted address still warns if it produces a burst of
-failed sign-ins, and a trusted account is quiet only from addresses it has
-used before; trust never covers a Remote Desktop sign-in. The **Trusted** card
+failed sign-ins, and a trusted account is quiet only from the addresses it was
+signed in from when you trusted it, and those reported since; trust never covers a Remote Desktop sign-in. The **Trusted** card
 lists where your trusted accounts signed in from. Press **This is mine** for
 the ones you know: only those are safe from a temporary block. One you do not
 know may be somebody with the password.
 
 If the collector fails three passes in a row FirewallMate says so with a
 notification ("FirewallMate cannot see"), and again when it recovers, instead
-of quietly showing old findings.
+of quietly showing old findings. It does the same when only the sign-ins, the
+connections, the file shares, this PC's addresses or the firewall cannot be
+read. Once an hour it asks Windows whether its notifications are switched off,
+and the page says so. Do Not Disturb hides them too, and that it cannot see.
 
 ### Other VPNs
 
@@ -834,6 +842,12 @@ Please report security problems privately — see [SECURITY.md](SECURITY.md).
   TCP connections found on each pass. A connection that opens and closes
   between two passes raises no alert, though a sign-in it made still shows up
   from the Security log.
+- **A listener that is gone.** Over ZeroTier or a VPN, a connection to a port
+  nothing listens on any more is reported only below the temporary ports
+  (49152 on most PCs). Above that it looks like one your PC opened.
+- **Virtual switches.** A Hyper-V external switch on a second network card,
+  one without a route to the internet, is still taken for a private one: of
+  what arrives there only internet addresses are reported.
 - **What the connections card cannot see:** ping and other ICMP, IGMP, GRE and
   ESP, attempts your firewall turned away, and traffic inside a virtual
   machine that does not pass through Windows. In a flood it lists the first

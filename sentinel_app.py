@@ -132,6 +132,18 @@ _findings_at: float | None = None
 _health_event: dict | None = None
 
 
+_notifications_looked_at = float("-inf")
+NOTIFICATIONS_EVERY = 3600.0
+
+
+def _look_at_notifications() -> None:
+    """Ask Windows now and then whether it would show an alert, before there is one."""
+    global _notifications_looked_at
+    if detector.notify and time.monotonic() - _notifications_looked_at >= NOTIFICATIONS_EVERY:
+        _notifications_looked_at = time.monotonic()
+        threading.Thread(target=threat.check_notifications, name="notifications", daemon=True).start()
+
+
 def _on_snapshot(snap: dict) -> None:
     global _latest_events, _findings_at
     if not snap.get("ok"):
@@ -146,6 +158,7 @@ def _on_snapshot(snap: dict) -> None:
     _listen_again()
     if trial:
         trial.events(_latest_events)
+    _look_at_notifications()
     problem = toast_problem()
     if problem and detector.notify:
         # an alert nobody is shown: say so where the owner will look next
@@ -303,9 +316,9 @@ def _live_connections(snap: dict) -> list[dict]:
     rows = []
     for c in snap.get("tcp") or []:
         # Only live sessions are connections. Windows also reports per-interface
-        # NetBT sockets with a blank state and 0.0.0.0:0 as the "remote", and
-        # half-closed FinWait/Bound rows; none of those is a peer.
-        if c.get("state") != "Established" or norm_ip(c.get("remote")) in mine:
+        # NetBT sockets with a blank state and 0.0.0.0:0 as the "remote"; none
+        # of those is a peer.
+        if not threat.is_live(c) or norm_ip(c.get("remote")) in mine:
             continue
         rows.append(dict(c, **classify_connection(c, listening, classes, dynamic_start)))
     # inbound first: that is what the operator needs to see
@@ -716,7 +729,7 @@ def api_allowlist():
             return jsonify({"ok": False, "error":
                             f"{value} is this PC's own address; it never raises an alert"}), 400
 
-    with _trust_lock:
+    with _trust_lock, threat.SOURCES_LOCK:
         try:
             _state_file(core.ALLOWLIST, "the trusted list")
         except TrustUnknown as exc:
@@ -745,6 +758,9 @@ def api_allowlist():
         except OSError as exc:
             return jsonify({"ok": False, "error":
                             f"the trusted list could not be saved: {exc.strerror or exc.__class__.__name__}"}), 500
+        if bucket == "users" and action == "add":
+            # where it is signed in from now is what the owner is looking at
+            threat.remember_sources(value, poller.snapshot)
     # Allowlisting should take effect immediately, not after the entry ages out.
     # Only for this entry: every other finding on the page was already reported.
     detector.forget(value)
@@ -1221,7 +1237,8 @@ def api_advisor_answer():
 def api_test_toast():
     if toast("🔔 FirewallMate", "Test alert - notifications are working."):
         return jsonify({"ok": True})
-    return jsonify({"ok": False, "error": "Windows did not show the notification, "
+    why = threat.notifications_off()
+    return jsonify({"ok": False, "error": f"Windows did not show the notification{f': {why}' if why else ''}, "
                     "so alerts are only visible on this page"})
 
 
@@ -1242,16 +1259,18 @@ def main() -> None:
 
     detector.notify = not args.no_notify and core.load_settings()["notify"]
     poller.interval = max(args.interval, 5.0)
+    key = _access_key()
     # Only a listener that proves it holds the access key is another copy.
-    if web.already_serving(args.port) == web.OURS:
+    if _another_copy(args.port):
         print(f"FirewallMate is already running on 127.0.0.1:{args.port} "
               "- not starting a second collector.")
         return
 
-    key = web.protect(app, args.port, helper_key=web.load_or_create_key(web.helper_key_path()))
+    web.protect(app, args.port, key=key, helper_key=_helper_key())
     # Watching matters more than the page: the collector and the notifications
     # run whether or not the port can be had.
-    poller.start()
+    if not _watching:
+        poller.start()
     listener.name = f"FirewallMate-connections-{args.port}"
     listener.start()                # says on the page why, if it cannot
     sock = _claim_port(args.port)
@@ -1263,6 +1282,53 @@ def main() -> None:
     # Loopback only, always. These endpoints run elevated; there is no option
     # to serve them to the network.
     web.serve(app, args.port, sock)
+
+
+_watching = False       # started early, because the access key could not be had
+
+
+def _access_key() -> str:
+    """The access key, waiting for as long as its file cannot be read.
+
+    Watching needs no key, so it does not wait: a program that holds the file
+    open must not be able to keep FirewallMate from starting.
+    """
+    global _watching
+    failures = 0
+    while True:
+        try:
+            return web.load_or_create_key()
+        except OSError as exc:
+            failures += 1
+            why = exc.strerror or exc.__class__.__name__
+        if not _watching:
+            _watching = True
+            poller.start()
+        if failures == PORT_STRIKES:
+            _report_no_page("no-key", "FirewallMate cannot show its page",
+                            f"Its access key ({web.key_path()}) cannot be read: {why}. Another program may be "
+                            "holding the file. FirewallMate keeps watching and its alerts still work. It "
+                            f"tries again every {int(PORT_RETRY_SECONDS)} seconds.", {})
+        time.sleep(PORT_RETRY_SECONDS if failures >= PORT_STRIKES else 2.0)
+
+
+def _another_copy(port: int) -> bool:
+    try:
+        return web.already_serving(port) == web.OURS
+    except OSError:             # a key that cannot be read now tells nothing
+        return False
+
+
+def _helper_key() -> str | None:
+    """The AI helper's key. Without it there is no helper, and everything else goes on."""
+    what = "cannot read the AI helper's key, so the AI helper cannot connect until FirewallMate starts again"
+    try:
+        key = web.load_or_create_key(web.helper_key_path())
+    except OSError as exc:
+        core._storage(what, exc)
+        return None
+    core._storage(what, None)
+    return key
 
 
 # How often to try again for a port that another program is holding.
@@ -1282,7 +1348,7 @@ def _claim_port(port: int) -> socket.socket | None:
             return web.listen_socket(port)
         except OSError:
             failures += 1
-        if web.already_serving(port) == web.OURS:
+        if _another_copy(port):
             print(f"FirewallMate is already running on 127.0.0.1:{port} - stopping this copy.")
             return None
         # Two copies started together look like this for a moment, until the
@@ -1299,10 +1365,14 @@ def _report_port_taken(port: int) -> None:
     detail = (f"FirewallMate cannot show its dashboard: another program is listening on "
               f"127.0.0.1:{port} and is not this app. Alerts still work. Close that program; "
               f"the dashboard will take the port back within {int(PORT_RETRY_SECONDS)} seconds.")
+    _report_no_page("port-taken", title, detail, {"port": port})
+
+
+def _report_no_page(kind: str, title: str, detail: str, meta: dict) -> None:
     print(f"FirewallMate: {title}. {detail}", flush=True)
     try:
-        append_event({"key": f"port-taken:{port}", "severity": "warning", "kind": "port-taken",
-                      "title": title, "detail": detail, "source": None, "meta": {"port": port},
+        append_event({"key": ":".join([kind, *map(str, meta.values())]), "severity": "warning", "kind": kind,
+                      "title": title, "detail": detail, "source": None, "meta": meta,
                       "ts": datetime.now(timezone.utc).astimezone().isoformat(), "new": True})
     except OSError:
         pass  # the notification below still says it

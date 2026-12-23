@@ -122,8 +122,12 @@ def helper_key_path() -> Path:
 
 
 def _stored_key(path: Path) -> str | None:
-    """The key on disk; "" if the file holds none, None if there is no file."""
-    for wait in (0.05, 0.1, 0.2, 0.4, 0.0):
+    """The key on disk; "" if the file holds none, None if there is no file.
+
+    Raises OSError if it cannot be read: a file that is only busy may hold a
+    good key, and must not be taken for an empty one and replaced.
+    """
+    for wait in (0.05, 0.1, 0.2, 0.4, None):
         try:
             key = path.read_text(encoding="ascii").strip()
             return key if len(key) >= 32 else ""
@@ -132,8 +136,10 @@ def _stored_key(path: Path) -> str | None:
         except UnicodeError:
             return ""
         except OSError:
+            if wait is None:
+                raise
             time.sleep(wait)        # held for a moment by a scanner or a backup, say
-    return ""
+    raise AssertionError("not reached")
 
 
 def load_or_create_key(path: Path | None = None) -> str:

@@ -450,7 +450,9 @@ class FakeToasts:
         self.shown: list[tuple[str, str]] = []
         self.echo = echo
 
-    def __call__(self, title: str, message: str) -> bool:
+    def __call__(self, title: str, message: str, check: bool = False) -> bool:
+        if check:
+            return True
         self.shown.append((str(title), str(message)))
         del self.shown[:-50]
         if self.echo:

@@ -42,6 +42,20 @@ says what a ClamAV scan of these files gave; one scan cannot prove that a file i
 - A damaged list of switched-off rules is kept and reported, not overwritten.
 - Choosing an AI with a full disk no longer empties its settings.
 
+## It sees more, and says when it does not
+
+- Connections were not reported on a PC whose network card is shared with virtual
+  machines (a Hyper-V external switch), nor once the other side had closed its half,
+  nor to a port nothing listens on any more if the other side chose a low port.
+- An account trusted by typing its name was quiet from any address the first time.
+  Now only the addresses it is signed in from at that moment are known. An account
+  you trusted long ago may be reported once more after the update.
+- Losing sight of the sign-ins, connections, file shares or the firewall alone is now
+  an alert, and earlier sign-in findings stay on the page meanwhile.
+- If Windows has notifications switched off, the page and the test button say so.
+- A flood of connection alerts no longer pushes older alerts out of the history.
+- A key file that another program holds open no longer keeps FirewallMate from watching.
+
 ## Safer
 
 The first rule for this program is that it must not become a way into your PC.

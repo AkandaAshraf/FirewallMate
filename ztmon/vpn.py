@@ -390,7 +390,9 @@ def interface_classes(snap: dict) -> dict[str, dict]:
             sig = UNKNOWN
         if sig is not None:
             add(adapter.get("ips"), "vpn", sig.product)
-        elif _VIRTUAL.search(f"{description} {name}"):
+        elif _VIRTUAL.search(f"{description} {name}") and adapter.get("defaultRoute") is not True:
+            # With a way out it is no private switch: Windows moves the PC's own
+            # network onto such an adapter when Hyper-V shares the network card.
             add(adapter.get("ips"), "virtual", None)
         else:
             add(adapter.get("ips"), "lan", None)

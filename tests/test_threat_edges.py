@@ -215,6 +215,7 @@ def test_successful_sign_ins_that_are_not_remote_or_are_trusted_are_skipped(anal
         {"srcIp": "192.168.50.77", "user": "ANONYMOUS LOGON", "logonType": "3"},
         {"srcIp": "192.168.50.77", "user": "", "logonType": "3", "time": "2026-01-02T03:04:05.1"},
     ]
+    threat.remember_sources("PC\\Trusted", snap)
     hits = kinds(analyse(snap), "remote-logon")
     assert len(hits) == 1
     assert hits[0]["title"].endswith("an unknown account") and hits[0]["severity"] == "warning"
@@ -231,6 +232,7 @@ def test_file_share_sessions_from_this_pc_or_trusted_parties_are_skipped(analyse
         {"clientIp": "192.168.50.77", "clientUser": "PC\\bob", "numOpens": "many"},
         {"clientIp": None, "clientUser": None, "onZt": True},
     ]
+    threat.remember_sources("pc\\trusted", snap)
     hits = kinds(analyse(snap), "smb-session")
     assert sorted(((h["source"] or ""), h["severity"], h["meta"]["numOpens"]) for h in hits) == [
         ("", "critical", 0), ("192.168.50.77", "warning", 0)]
