@@ -66,6 +66,13 @@ administrator, two more tests each make one firewall rule of their own (named
 | `test_first_use.py` | unit | what somebody meets first: what each AI still needs, the Test button (one fixed sentence, once, its result kept), "no AI" as a choice, the fixed questions, hiding a sign-in of one's own until it happens again, notifications on and off, the router and DNS refused as a block, commands that are right for the installer and the zip |
 | `test_clamav_scan.py` | unit | the antivirus scan of a release, with ClamAV made up: a file found, skipped, too large or not read stops the release, and so does a scanner that notices nothing |
 | `test_page_clicks.py` | integration, real browser | a real mouse on the real page (`real_mouse.py`): a second click never lands on the next threat, lifting everything takes two clicks, a page without its program says so and so does every click, nothing is drawn again while nothing changes, nothing is cut off or squeezed on a narrow screen, an address of a trusted account claimed and given back, a test of a block stopped |
+| `test_page_buttons.py` | integration, real browser | what the other browser tests leave out: every button that changes something on either page, what it says when it is refused or fails, a list still being read, a held-down key, the mode in use, a sign-in that has ended |
+| `test_page_signin.py` | integration, real browser | what a signed-in window gives away to a program on another port of this PC: nothing that opens a dashboard |
+| `test_not_seeing.py` | unit | what used to be missed, or seen and not said: shared network cards, half-closed connections, one lost sense, muted notifications, a flood that pushes alerts out |
+| `test_outside_reviews.py`, `ps/harden_choice.ps1` | unit + Windows | faults found by outside reviews: which rules `harden.ps1` picks, short file names, an unsure answer, older history, addresses hidden from the AI |
+| `test_undo_records.py`, `ps/harden_log.ps1` | unit + Windows | what is needed to undo a change is written before the change, and never lost when it is damaged or the disk is full |
+| `test_ai_tools_limits.py` | unit | how the AI programs are started: their own tools off, no keys from the environment, Gemini CLI refused |
+| `test_rights_keys_and_desktop.py` | unit + PowerShell | keys are renewed for another account, and nothing on a desktop an ordinary program controls is deleted or written with administrator rights |
 | `test_demo.py` | unit | the demo server (`demo.py`): its invented data raises the findings it is meant to show, uses only reserved addresses, and its stand-ins keep the dashboards away from the machine |
 | `test_install_steps.py` | unit, some on Windows only | what the installer's own Python does: folder rights, scheduled tasks, taking over from ZeroTier Sentinel, an interrupted copy, removal. Nothing on the machine is changed |
 | `test_installer.py` | unit | what goes into the one-file installer, its fixed downloads, that it starts nothing but its own Python, and the program behind the shortcuts |
@@ -80,7 +87,8 @@ skipped if no such browser is installed.
 
 `tests/ps/` holds small PowerShell helpers. `Import-Functions.ps1` lifts named
 functions out of `setup.ps1`, `launch.ps1` and `restart.ps1` so they can be
-tested without running the installer.
+tested without running the installer. `pretend_blocks.py`, `stand_in.py` and
+`real_mouse.py` are stand-ins and helpers, not tests.
 
 ## Things worth knowing
 

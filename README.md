@@ -43,8 +43,8 @@ optional AI advisor, and even then identities are stripped first.
 > FirewallMate looks at what got past it, and can block single addresses for a
 > while with the help of an AI, if you want that.
 
-Windows 10 and 11 only. This is an independent project and is not affiliated
-with ZeroTier, Inc.
+Made for Windows 11 and 10 (64-bit); it has been tried on 11, not yet on 10.
+This is an independent project and is not affiliated with ZeroTier, Inc.
 
 Private use on your own computer is free under
 [The Robot Shrug License 1.2](LICENSE). Every company, public office or other
@@ -97,7 +97,8 @@ Notifications can be switched off and on at the bottom of the page.
 
 ## Install
 
-You need Windows 10 or 11 (64-bit) and an administrator account. Nothing else:
+You need Windows 11 or 10 (64-bit) and an administrator account. Windows 10 is
+intended to work but has not been tried yet. Nothing else is needed:
 Python comes with it, and setup downloads nothing.
 
 1. Download `FirewallMate-Setup-<version>.exe` from the
@@ -315,7 +316,10 @@ are kept in `trusted_sources.json`.
 
 **Trust has limits.** It opens nothing in the firewall. A trusted address still warns if it produces a burst of
 failed sign-ins, and a trusted account is quiet only from the addresses it was
-signed in from when you trusted it, and those reported since; trust never covers a Remote Desktop sign-in. The **Trusted** card
+signed in from when you trusted it, and those reported since. Trust does not cover a
+Remote Desktop sign-in that Windows records as one (type 10). Going back to a session
+that was only disconnected may be recorded as an unlock instead (type 7), and is then
+treated like any other sign-in of that account. The **Trusted** card
 lists where your trusted accounts signed in from. Press **This is mine** for
 the ones you know: only those are safe from a temporary block. One you do not
 know may be somebody with the password.
@@ -422,6 +426,13 @@ end by themselves.) It refuses
 loopback, multicast and any address this PC owns. Rules are inbound only: an
 outbound block would also cut sessions you opened yourself.
 
+**A block covers one address, not one device.** A device that has both an IPv4
+and an IPv6 address can still come in by the other one. With IPv6, most devices
+change their address by themselves and can pick from a very large range, so a
+block on an IPv6 address from the internet may stop working within a day, or as
+soon as somebody wants it to. To keep a service closed, switch off the firewall
+rule that lets it in.
+
 ### The AI firewall
 
 A second layer behind the firewall you already have. It works in three steps.
@@ -441,7 +452,9 @@ rules above still apply to them.
 another), and sends it what "Ask AI" sends: labels, never addresses. The word
 is all that is used. The AI cannot name an address, choose a time or write a
 rule, and an answer that is not exactly one of the four words is ignored. It is
-asked about one threat at a time, at most 6 an hour and 30 a day.
+asked about one threat at a time, at most 6 an hour and 30 a day. The last 3 of an
+hour and 10 of a day are kept for alerts, so that mere notes cannot use them up. An
+answer that says it is unsure never blocks: you are told instead.
 
 **3. FirewallMate decides**, by the mode you choose on the dashboard:
 
@@ -531,8 +544,10 @@ powershell -ExecutionPolicy Bypass -File harden.ps1 -IncludePing   # also close 
 ```
 
 Nothing is deleted. Rules are disabled and their names logged so `-Undo` can
-restore that exact set. Port-specific and program-specific rules are never
-touched, and outbound is untouched entirely.
+restore that exact set. Rules for a port, a program, one Store app or one user
+are never touched, nor is a rule whose program or port could not be read, and
+outbound is untouched entirely. `-List` also shows from which addresses each rule
+lets traffic in.
 
 ### The Firewall card
 
@@ -853,6 +868,8 @@ Please report security problems privately — see [SECURITY.md](SECURITY.md).
   machine that does not pass through Windows. In a flood it lists the first
   few thousand a second and counts the rest. A program can give itself any
   name, and an answer from the AI is an opinion.
+- **A block is for one address.** The same device can come back by another one,
+  above all with IPv6 (see [Blocking an address](#blocking-an-address)).
 - **It sees arrivals, not actions.** It reports a peer reaching a service; it
   does not inspect what the peer did once connected.
 - **Exposure checks are ZeroTier-scoped.** Listening-port exposure is assessed
@@ -897,7 +914,9 @@ python -m venv .venv
 .venv\Scripts\python.exe sessions_app.py
 ```
 
-Run from a checkout, state goes in `data/` beside the code (ignored by git).
+Run from a checkout, state goes in `data/` beside the code (ignored by git). Keep the
+checkout inside your user profile: elsewhere, other accounts on the PC may be able to
+read the access key in it.
 Without elevation the dashboards run with reduced visibility, and say so.
 
 To see both dashboards with invented data, run
@@ -960,6 +979,7 @@ ztmon/respond.py    the AI firewall: modes, limits, and who is never blocked
 ztmon/etw.py        hears of every TCP and UDP connection from Windows
 ztmon/flows.py      groups the connections and keeps the verdicts on them
 ztmon/wfp.py        temporary blocks through the Windows Filtering Platform
+ztmon/vpn.py        which adapters are a VPN, a virtual switch or the local network
 ztmon/firewall.py   the Firewall card: inbound Allow rules, switching one off or on
 ztmon/fwcheck.py    the Firewall card's full check: who filters, what is open, risky rules
 ztmon/web.py        access control and security headers for the local API
@@ -983,7 +1003,8 @@ ruff.toml, mypy.ini, .coveragerc, pytest.ini    lint, type-check and test settin
 ```
 
 The dashboard window uses Brave, Chrome, Chromium or Edge (first one found)
-with a separate profile in `%LOCALAPPDATA%\FirewallMate\browser`.
+with a separate profile in `%LOCALAPPDATA%\FirewallMate\browser`. If none is
+found, your default browser is used, without a separate profile.
 
 ## Contributing
 

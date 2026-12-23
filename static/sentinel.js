@@ -1201,7 +1201,7 @@
   function renderConnections() {
     const d = cxData;
     if (!d) return;
-    $("cx-live").textContent = d.live ? "live: every TCP and UDP connection" : "snapshots only";
+    $("cx-live").textContent = d.live ? "live: TCP and UDP connections" : "snapshots only";
     $("cx-live").className = "chip " + (d.live ? "c-good" : "c-warn");
     const help = [];
     if (!d.live) help.push(`Short connections and UDP are missing: ${d.problem}.`);

@@ -56,6 +56,13 @@ says what a ClamAV scan of these files gave; one scan cannot prove that a file i
 - A flood of connection alerts no longer pushes older alerts out of the history.
 - A key file that another program holds open no longer keeps FirewallMate from watching.
 
+- `harden.ps1` leaves rules for one Store app or one user alone, and any rule it
+  could not read in full. Its list for `-Undo` is written before a rule goes off.
+- The history also shows what is in the older of its two files.
+- The page shows which mode of the AI firewall is in use, and says when a list of
+  past alerts is cut short.
+- Setup and restart stop with a clear message in 32-bit PowerShell.
+
 ## Safer
 
 The first rule for this program is that it must not become a way into your PC.
@@ -65,6 +72,20 @@ The first rule for this program is that it must not become a way into your PC.
 - AI programs start in an empty folder without your account's name in it. The page
   says what they may still add by themselves.
 - PowerShell gets a small environment built from what Windows says.
+- **An open dashboard cannot be taken over through its cookie.** Browsers send a cookie
+  to every port of this PC, so another program here could receive it. It no longer
+  opens anything alone. Open the dashboard from its shortcut once after the update.
+- Setup no longer deletes or writes shortcuts on a desktop that ordinary programs can
+  change, and makes new keys when another account could have read the old ones.
+- **Gemini CLI is no longer offered**: it has no switch that reliably forbids its
+  tools. If you had chosen it, no question is sent until you choose another AI.
+- Claude Code and Codex start without your connected servers, plugins and settings.
+  No AI program gets the keys kept in your environment variables.
+- An answer from the AI that says it is unsure does not block; you are told instead.
+  Part of the allowance of questions is kept for alerts.
+- Holding a key down no longer counts as the second click.
+- The tools used to build and test a release are locked by hash, and the files are
+  compared with what the building job reported before they are published.
 
 ## Licence
 
@@ -88,6 +109,11 @@ The first rule for this program is that it must not become a way into your PC.
 The installer was tried on Windows Server 2022 and 2025, over 1.5.0, 1.6.0 and 2.0.0.
 It has not been tried on Windows 10 or on a PC with an ARM processor.
 
+**A block covers one address.** A device with both IPv4 and IPv6 can come in by the
+other one, and an IPv6 address from the internet changes easily. Going back to a
+disconnected Remote Desktop session may be recorded by Windows as an unlock, and a
+trusted account or address is then quiet about it.
+
 The firewall check reads settings. It cannot try a port from outside: only
 another device can prove that one is closed. It does not see the rules of
 another firewall product, UDP ports, or Block rules.
@@ -95,7 +121,8 @@ another firewall product, UDP ports, or Block rules.
 Switching a rule was tried on a test rule on the build machines and in the
 demo; the card reads this PC's own rules with administrator rights only, so
 it is empty when a dashboard runs without them. Of the AI choices,
-Codex, Ollama and the Claude API have not been tried for real. Connections
+Codex, Ollama and the Claude API have not been tried for real, nor Claude Code with
+the two limits added in this version. Connections
 shorter than about 20 seconds, and UDP traffic in general, raise no alert; the
 All connections card lists them. There, unasked UDP from port 443 can be shown
 as outgoing. Blocks have not been tried from a phone or another PC by us yet:

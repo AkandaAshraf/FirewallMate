@@ -226,9 +226,11 @@ administrator without a prompt.
 - **The Firewall card's record.** Rules switched off from the dashboard are
   listed in `firewall-off.json` in that folder, written before the rule is
   switched. The card switches a rule back on only if it is in that record and
-  still lets in exactly what it did (same protocol, ports, program,
-  profiles, local and remote addresses, and edge traversal), so a record that
-  named some other rule could not be used to open it. A rule whose name holds
+  has the same protocol, local ports, program, profiles, local and remote
+  addresses and edge traversal as before, so a record that named some other rule
+  could not be used to open it. Not compared: the rule's service, remote ports,
+  ICMP type, kind of network card, Store app and security conditions. A rule
+  widened only in one of those while it was off is switched on as it then is. A rule whose name holds
   a wildcard character, or is shared with another rule, is never switched;
   each switch touches exactly one inbound Allow rule in this PC's own
   settings. Uninstalling never switches a rule on: it lists the recorded
@@ -239,6 +241,10 @@ people who cannot install Python for all users. A per-user Python lives in
 your profile, any program can modify it, and the elevated tasks load it. Setup
 prints a warning and continues. The files you run setup from are trusted as
 you downloaded them: check the release's checksum before installing.
+PowerShell, also when elevated, writes a small start-up cache
+(`StartupProfileData-NonInteractive`) in the account's own folder; no setting
+moves it. FirewallMate reads nothing from there. The shortcuts lie on the desktop
+all accounts share, where only administrators can change them.
 
 ### 5. The AI advisor and its provider
 
@@ -255,8 +261,8 @@ output being trusted.
   titles and details) are never copied in. The one text somebody else can
   choose is the file name of a program on this PC (section 7), and only names
   of a plain shape are passed on;
-- a final check refuses to send if a real address or network id is still
-  present; the `--preview` option of `advisor.py` shows the exact prompt (the
+- a final check refuses to send if an address or network id that was replaced
+  or withheld is still present; the `--preview` option of `advisor.py` shows the exact prompt (the
   README has the command);
 - the reply is stored as bounded plain text and rendered as text. Nothing in
   the program acts on it, except one word for the AI firewall (section 6);
@@ -383,7 +389,7 @@ blocked; or blocks that were never made being believed.
 
 *Residual risk:* a machine that shares an address with somebody hostile
 (behind the same router) is blocked along with them until the block ends. On a
-local network, an attacker can borrow the address of a machine that is not
+local network, or from a virtual machine on this PC, an attacker can borrow the address of a machine that is not
 trusted and get that one blocked. Software running as you can use the access
 key to approve a suggestion or answer in the AI's place, within the same
 limits. To fake the block test it would need a second device on the network
@@ -395,7 +401,8 @@ that plays along.
 receives who, where and which port for each TCP and UDP flow, and no content.
 
 - **A flood.** Packets of a flow already seen are dropped first; past 3,000
-  different flows a second the rest are counted, not kept. Groups, addresses
+  different flows a second the rest are counted, not kept. What Windows itself
+  drops before handing it over is not counted. Groups, addresses
   and open connections all have fixed limits, and a flood cannot push out a
   group seen lately.
 - **Names chosen by an attacker.** A program's file name reaches the AI only if

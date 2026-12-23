@@ -147,7 +147,8 @@ def load_or_create_key(path: Path | None = None) -> str:
 
     It lives in the data folder. Installed, that folder is readable only by
     administrators and the account that ran setup; in a checkout it sits in
-    your user profile. Either way other accounts on the PC cannot read it.
+    that folder, so keep the checkout in your user profile: there, other
+    accounts on the PC cannot read it.
 
     Both dashboards may start at the same moment and find no key. The file
     appears complete or not at all, and only once, so they agree on one: a
