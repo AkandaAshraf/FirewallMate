@@ -435,8 +435,8 @@ this happens with administrator rights, pip is run with `--isolated`,
 places pip looks, `C:\ProgramData\pip`, can be created by any account), no
 `PIP_*` variable and no download cache can redirect it, and it unpacks through
 a temporary folder inside the install folder, not yours. CI installs the
-runtime the same way; the development tools (pytest, ruff, mypy) are pinned by
-version only. The front end loads no third-party script, font or stylesheet.
+runtime the same way, and the development tools (pytest, ruff, mypy) with
+everything they need, from `requirements-dev.txt`. The front end loads no third-party script, font or stylesheet.
 The collector uses only cmdlets that ship with Windows, loaded only from
 Windows' own module folders.
 
@@ -445,7 +445,22 @@ Releases are built by GitHub Actions from the tagged commit
 as their makers published them: `tools/build_installer.py` names each version
 and refuses a file with another SHA-256, and so does the workflow for Inno
 Setup, which makes the installer. The zip holds source files only. The job that
-publishes only uploads what was built and tested. The installer is not signed.
-Each file comes with its SHA-256 and a signed build
-provenance statement (`gh attestation verify`). The actions the workflows use
-are pinned to exact commits.
+publishes only uploads what was built and tested; it compares the files with the
+SHA-256 that the building job itself reported, not only with the list beside
+them. The installer is not signed. The actions the workflows use are pinned to
+exact commits.
+
+Each file comes with its SHA-256 and a signed build provenance statement. The
+`.sha256` file shows a damaged download, nothing more: whoever could replace the
+installer on the release page could replace that file too. The statement is the
+stronger check, and strongest when it also has to name the workflow and the tag:
+
+```powershell
+gh attestation verify FirewallMate-Setup-2.0.1.exe --repo AkandaAshraf/FirewallMate `
+  --signer-workflow AkandaAshraf/FirewallMate/.github/workflows/release.yml `
+  --source-ref refs/tags/v2.0.1
+```
+
+**FirewallMate never looks for updates.** It does not tell you when a newer
+version repairs a fault, because it makes no connection of its own. Look at the
+release page now and then, or let GitHub tell you (*Watch*, *Custom*, *Releases*).

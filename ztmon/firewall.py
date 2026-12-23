@@ -31,6 +31,7 @@ variable, never as script text - see core.run_powershell.
 """
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
 import subprocess
@@ -359,18 +360,28 @@ def load_record() -> list[dict]:
         if row["name"] in seen:
             continue
         seen.add(row["name"])
+        kept = row["fingerprint"]
+        if not kept.startswith(_HASHED):        # written by 2.0.0, which cut it at 2,000 characters
+            kept = kept if len(kept) >= 2000 else _hashed(kept)
         out.append({"name": row["name"],
                     "displayName": clean_text(row.get("displayName") or row["name"], 120),
                     "when": clean_text(row.get("when") or "", 40),
-                    "fingerprint": row["fingerprint"][:2000]})
-    return out[:RECORD_LIMIT]
+                    "fingerprint": kept})
+    return out
+
+
+_HASHED = "sha256:"
+
+
+def _hashed(text: str) -> str:
+    return _HASHED + hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
 
 
 def _save_record(rows: list[dict]) -> None:
     text = json.dumps({
         "note": ("Firewall rules switched off from the FirewallMate dashboard. "
                  "Switch them back on there, or in Windows Defender Firewall."),
-        "off": rows[:RECORD_LIMIT],
+        "off": rows,
     }, indent=2)
     try:
         core._atomic_write(_record_path(), text)
@@ -660,7 +671,7 @@ def _refresh() -> dict:
         if rule is None or rule.get("enabled"):
             continue      # gone, or switched on again elsewhere: nothing to undo
         keep.append(entry)
-        same = fingerprint(rule) == entry["fingerprint"] and entry["name"] not in twins
+        same = _hashed(fingerprint(rule)) == entry["fingerprint"] and entry["name"] not in twins
         off.append({"name": entry["name"], "displayName": entry["displayName"],
                     "when": entry["when"], "canSwitchOn": same,
                     "note": "" if same else ("it has been changed since, so switch it on in "
@@ -744,10 +755,13 @@ def switch_off(name) -> dict:
             raise FirewallError(f"not switched off: {fixed}")
         with _record_lock:
             record = [r for r in load_record() if r["name"] != name]
+            if len(record) >= RECORD_LIMIT:
+                raise FirewallError(f"{RECORD_LIMIT} rules are switched off here already, and no more can be "
+                                    "remembered. Switch this one off in Windows Defender Firewall")
             entry = {"name": name,
                      "displayName": clean_text(row.get("displayName") or name, 120),
                      "when": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-                     "fingerprint": fingerprint(row)}
+                     "fingerprint": _hashed(fingerprint(row))}
             # Written first: a rule must never be off without a record of it.
             _save_record([*record, entry])
             try:
@@ -781,7 +795,7 @@ def switch_on(name) -> dict:
         if name in twins:
             raise FirewallError("another rule has the same name, so this one is not "
                                 "switched from here")
-        if fingerprint(row) != entry["fingerprint"]:
+        if _hashed(fingerprint(row)) != entry["fingerprint"]:
             raise FirewallError("that rule has been changed since it was switched off, so "
                                 "it is not switched on from here - use Windows Defender "
                                 "Firewall if you still want it")

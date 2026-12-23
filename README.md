@@ -892,7 +892,7 @@ Please report security problems privately — see [SECURITY.md](SECURITY.md).
 ```powershell
 python -m venv .venv
 .venv\Scripts\python.exe -m pip install --require-hashes -r requirements.txt
-.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.venv\Scripts\python.exe -m pip install --require-hashes --only-binary :all: -r requirements-dev.txt
 .venv\Scripts\python.exe sentinel_app.py               # prints a one-time sign-in link (valid for a minute)
 .venv\Scripts\python.exe sessions_app.py
 ```

@@ -311,7 +311,8 @@ def norm_ip(value) -> str:
     if not raw:
         return ""
     try:
-        addr = ipaddress.ip_address(raw.split("%")[0])
+        # the file-sharing tools write an IPv6 client as [address]
+        addr = ipaddress.ip_address(raw.strip("[]").split("%")[0])
     except ValueError:
         return raw
     mapped = getattr(addr, "ipv4_mapped", None)
@@ -823,6 +824,12 @@ def _log_for(event: dict) -> Path:
     return ALERTS_LOG if event.get("severity") in _ALERT_SEVERITIES else EVENTS_LOG
 
 
+def _last_byte(path: Path) -> bytes:
+    with path.open("rb") as fh:
+        fh.seek(-1, os.SEEK_END)
+        return fh.read(1)
+
+
 def append_event(event: dict) -> None:
     """Append one line to the history: alerts to their own file, notes to the other.
 
@@ -840,8 +847,12 @@ def append_event(event: dict) -> None:
         except OSError:
             pass
         try:
-            with path.open("a", encoding="utf-8", errors="replace") as fh:
-                fh.write(line)
+            with path.open("ab") as fh:
+                # Half a line, left by a full disk or a power cut, must not
+                # take the next alert with it.
+                if fh.tell() and _last_byte(path) != b"\n":
+                    fh.write(b"\n")
+                fh.write(line.encode("utf-8", "replace"))
         except OSError as exc:
             _storage("cannot write the alert history", exc)
             raise

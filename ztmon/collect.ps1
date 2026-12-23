@@ -834,7 +834,8 @@ $smbOpenFiles = NewList
 $smbShares = NewList
 try {
   foreach ($s in @(Get-SmbSession -EA Stop)) {
-    $ip = ([string]$s.ClientComputerName -split '%')[0]
+    # an IPv6 client is written as [address]
+    $ip = ([string]$s.ClientComputerName -split '%')[0].Trim('[', ']')
     $smbSessions.Add([ordered]@{
       clientIp = $ip; clientUser = [string]$s.ClientUserName
       numOpens = [int]$s.NumOpens; secondsIdle = [int]$s.SecondsIdle
@@ -850,7 +851,7 @@ try {
   foreach ($f in @(Get-SmbOpenFile -EA Stop)) {
     $smbOpenFiles.Add([ordered]@{
       path = [string]$f.Path; clientUser = [string]$f.ClientUserName
-      clientIp = ([string]$f.ClientComputerName -split '%')[0]
+      clientIp = ([string]$f.ClientComputerName -split '%')[0].Trim('[', ']')
     })
   }
 } catch {

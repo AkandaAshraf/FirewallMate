@@ -190,6 +190,111 @@ function Get-UndoRefusal($rule, $program, $localPort) {
     return ''
 }
 
+function Read-UndoLog($path) {
+    # The rules an earlier run switched off. A log that is there but cannot be
+    # understood stops everything: writing over it would lose its rules.
+    if (-not (Test-Path -LiteralPath $path)) { return }
+    try {
+        $log = Get-Content -LiteralPath $path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        if ($null -eq $log -or -not ($log.PSObject.Properties.Name -contains 'disabled')) { throw 'it holds no list of rules' }
+    } catch {
+        throw "The undo log of an earlier run, $path, cannot be read: $($_.Exception.Message) No rule was changed. Move it away once you have looked at it, and run this again."
+    }
+    foreach ($entry in @($log.disabled)) { if ($entry.name) { $entry } }
+}
+
+function Write-UndoLog($path, $entries) {
+    # Complete or not at all: written beside the old one, then put in its place.
+    $new = "$path.new"
+    [ordered]@{
+        ts = (Get-Date).ToString('o')
+        note = 'Written by harden.ps1. Run harden.ps1 -Undo to re-enable these.'
+        disabled = @($entries)
+    } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $new -Encoding UTF8 -ErrorAction Stop
+    if (Test-Path -LiteralPath $path) { [IO.File]::Replace($new, $path, [NullString]::Value) }
+    else { [IO.File]::Move($new, $path) }
+}
+
+function Close-Rules($path, $targets) {
+    # Switches the rules off and returns those that are off now. Written down
+    # first: a rule must never be off without a list that says so.
+    $old = @(Read-UndoLog $path)
+    $todo = @()
+    foreach ($t in $targets) {
+        if ([Management.Automation.WildcardPattern]::ContainsWildcardCharacters([string]$t.name)) {
+            # -Name would take it for a pattern, and close other rules or none
+            Write-Host "  skipped $($t.displayName): its name holds a wildcard character. Switch it off in Windows Defender Firewall." -ForegroundColor Yellow
+        } else { $todo += $t }
+    }
+    $names = @($todo | ForEach-Object { $_.name })
+    $before = @($old | Where-Object { $names -notcontains $_.name })
+    if (-not $todo.Count) { return }
+    Write-UndoLog $path (@($todo) + $before)
+    $done = @()
+    foreach ($t in $todo) {
+        try {
+            Disable-NetFirewallRule -Name $t.name -ErrorAction Stop
+            if (@(Get-NetFirewallRule -Name $t.name -ErrorAction Stop | Where-Object { [string]$_.Enabled -eq 'True' }).Count) {
+                throw 'it is still on'
+            }
+            Write-Host "  closed  $($t.displayName)" -ForegroundColor Green
+            $done += $t
+        } catch {
+            Write-Host "  FAILED  $($t.displayName): $($_.Exception.Message)" -ForegroundColor Red
+        }
+    }
+    if ($done.Count -ne $todo.Count) {
+        $wasOff = @($old | ForEach-Object { $_.name })
+        $closed = @($done | ForEach-Object { $_.name })
+        Write-UndoLog $path (@($todo | Where-Object { $closed -contains $_.name -or $wasOff -contains $_.name }) + $before)
+    }
+    $done
+}
+
+function Restore-Rules($path) {
+    # Switches the logged rules back on. Returns how many; those that failed
+    # stay in the log, so that it can be tried again.
+    $n = 0
+    $left = @()
+    foreach ($entry in @(Read-UndoLog $path)) {
+        $name = [string]$entry.name
+        try {
+            # -Name takes wildcards; a log entry is one rule's exact name or nothing.
+            if ([Management.Automation.WildcardPattern]::ContainsWildcardCharacters($name)) {
+                Write-Host "  skipped     an entry that is not a rule name" -ForegroundColor Yellow
+                continue
+            }
+            $rule = @(Get-NetFirewallRule -Name $name -ErrorAction Stop)[0]
+            $program = ($rule | Get-NetFirewallApplicationFilter -ErrorAction Stop).Program
+            $port    = ($rule | Get-NetFirewallPortFilter -ErrorAction Stop).LocalPort
+            $why = Get-UndoRefusal $rule $program $port
+            if ($why -eq 'already on') {
+                Write-Host "  already on  $($rule.DisplayName)" -ForegroundColor DarkGray
+                continue
+            }
+            if ($why) {
+                Write-Host "  skipped     $($rule.DisplayName) ($why)" -ForegroundColor Yellow
+                continue
+            }
+            Enable-NetFirewallRule -Name $rule.Name -ErrorAction Stop
+            Write-Host "  re-enabled  $($rule.DisplayName)" -ForegroundColor Green
+            $n++
+        } catch {
+            if ($_.CategoryInfo.Category -eq 'ObjectNotFound') {
+                Write-Host "  gone        $name" -ForegroundColor DarkGray
+                continue
+            }
+            Write-Host "  could not re-enable ${name}: $($_.Exception.Message)" -ForegroundColor Red
+            $left += $entry
+        }
+    }
+    if ($left.Count) {
+        Write-UndoLog $path $left
+        Write-Host "`n$($left.Count) rule(s) are still off and still in $path. Run this again later." -ForegroundColor Yellow
+    } else { Remove-Item -LiteralPath $path -Force }
+    $n
+}
+
 function Show-OtherFirewall {
   # An antivirus suite can take over the job of Windows Firewall, which then
   # still says it is on. 2 is NET_FW_RULE_CATEGORY_FIREWALL.
@@ -241,36 +346,7 @@ if ($Undo) {
     Read-Host "`nPress Enter to close"
     return
   }
-  $log = Get-Content -LiteralPath $logPath -Raw | ConvertFrom-Json
-  $n = 0
-  foreach ($entry in @($log.disabled)) {
-    $name = [string]$entry.name
-    try {
-      # -Name takes wildcards; a log entry is one rule's exact name or nothing.
-      if (-not $name -or [Management.Automation.WildcardPattern]::ContainsWildcardCharacters($name)) {
-        Write-Host "  skipped     an entry that is not a rule name" -ForegroundColor Yellow
-        continue
-      }
-      $rule = @(Get-NetFirewallRule -Name $name -ErrorAction Stop)[0]
-      $program = ($rule | Get-NetFirewallApplicationFilter -ErrorAction Stop).Program
-      $port    = ($rule | Get-NetFirewallPortFilter -ErrorAction Stop).LocalPort
-      $why = Get-UndoRefusal $rule $program $port
-      if ($why -eq 'already on') {
-        Write-Host "  already on  $($rule.DisplayName)" -ForegroundColor DarkGray
-        continue
-      }
-      if ($why) {
-        Write-Host "  skipped     $($rule.DisplayName) ($why)" -ForegroundColor Yellow
-        continue
-      }
-      Enable-NetFirewallRule -Name $rule.Name -ErrorAction Stop
-      Write-Host "  re-enabled  $($rule.DisplayName)" -ForegroundColor Green
-      $n++
-    } catch {
-      Write-Host "  could not re-enable ${name}: $($_.Exception.Message)" -ForegroundColor Red
-    }
-  }
-  Remove-Item -LiteralPath $logPath -Force
+  $n = Restore-Rules $logPath
   Write-Host "`nRestored $n rule(s)." -ForegroundColor Cyan
   Show-Posture
   Read-Host "`nPress Enter to close"
@@ -334,32 +410,7 @@ if ($aside) {
   Write-Host "Run setup.ps1 afterwards if FirewallMate is installed." -ForegroundColor Yellow
 }
 
-$disabled = @()
-foreach ($t in $targets) {
-  try {
-    Disable-NetFirewallRule -Name $t.name -ErrorAction Stop
-    Write-Host "  closed  $($t.displayName)" -ForegroundColor Green
-    $disabled += $t
-  } catch {
-    Write-Host "  FAILED  $($t.displayName): $($_.Exception.Message)" -ForegroundColor Red
-  }
-}
-
-# Running it twice must not lose the first run's list, or -Undo could no
-# longer restore those rules.
-if (Test-Path -LiteralPath $logPath) {
-  try {
-    $known = @($disabled | ForEach-Object { $_.name })
-    foreach ($old in @((Get-Content -LiteralPath $logPath -Raw | ConvertFrom-Json).disabled)) {
-      if ($old.name -and $known -notcontains $old.name) { $disabled += $old }
-    }
-  } catch { }
-}
-[ordered]@{
-  ts = (Get-Date).ToString('o')
-  note = 'Written by harden.ps1. Run harden.ps1 -Undo to re-enable these.'
-  disabled = $disabled
-} | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $logPath -Encoding UTF8
+$disabled = @(Close-Rules $logPath $targets)
 
 Write-Host "`nClosed $($disabled.Count) rule(s). Logged to $logPath" -ForegroundColor Cyan
 Write-Host "Connections you open are unaffected - the firewall is stateful, so replies always come back in." -ForegroundColor Gray

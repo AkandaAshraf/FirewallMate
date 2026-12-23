@@ -40,7 +40,7 @@ You need Windows 10 or 11 and Python 3.10 or newer. From a checkout:
 ```powershell
 python -m venv .venv
 .venv\Scripts\python.exe -m pip install --require-hashes -r requirements.txt
-.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.venv\Scripts\python.exe -m pip install --require-hashes --only-binary :all: -r requirements-dev.txt
 ```
 
 Nothing here needs administrator rights, and you do not need to run

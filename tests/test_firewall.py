@@ -253,7 +253,7 @@ def test_switching_off_records_first_then_switches(rules):
     assert res == {"name": "Demo-In", "displayName": "Demo rule"}
     assert rules.switched == [("Demo-In", False)]
     entry = fw.load_record()[0]
-    assert entry["name"] == "Demo-In" and entry["fingerprint"] == fw.fingerprint(rule())
+    assert entry["name"] == "Demo-In" and entry["fingerprint"] == fw._hashed(fw.fingerprint(rule()))
     view = fw.snapshot()
     assert view["rules"] == [] and view["off"][0]["canSwitchOn"]
 

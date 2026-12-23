@@ -172,7 +172,9 @@ class Responder:
         """
         try:
             size = self.path.stat().st_size
-            short = json.dumps({"mode": self.mode, "proven": self.proven}).encode()
+            # without the word that a block was shown to hold: which firewall that
+            # was with does not fit here, and it can be tested again
+            short = json.dumps({"mode": self.mode}).encode()
             if len(short) <= size:
                 with self.path.open("r+b") as fh:
                     fh.write(short.ljust(size))

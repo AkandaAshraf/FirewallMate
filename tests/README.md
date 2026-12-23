@@ -2,7 +2,7 @@
 
 ```powershell
 .venv\Scripts\python.exe -m pip install --require-hashes -r requirements.txt
-.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.venv\Scripts\python.exe -m pip install --require-hashes --only-binary :all: -r requirements-dev.txt
 .venv\Scripts\python.exe -m pytest                          # everything, about two minutes
 .venv\Scripts\python.exe -m pytest -m "not integration"     # the fast ones, about 20 seconds
 .venv\Scripts\python.exe -m pytest --cov                    # with a coverage report

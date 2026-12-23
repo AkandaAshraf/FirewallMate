@@ -2,6 +2,7 @@
 import importlib.util
 import io
 import re
+from importlib import metadata
 from pathlib import Path
 
 import pytest
@@ -50,3 +51,51 @@ def test_the_one_compiled_dependency_is_new_enough_for_python_3_15():
     text = (ROOT / "requirements.txt").read_text(encoding="utf-8")
     found = re.search(r"^MarkupSafe==(\d+)\.(\d+)\.(\d+) ", text, re.MULTILINE)
     assert found and tuple(map(int, found.groups())) >= (3, 0, 4)   # the first with wheels for 3.15
+
+
+# The development tools run in the same release run that keeps the installer.
+def locked() -> dict[str, str]:
+    text = (ROOT / "requirements-dev.txt").read_text(encoding="utf-8").replace("\\\n", " ")
+    lines = [line for line in text.splitlines() if line.strip() and not line.startswith("#")]
+    for line in lines:
+        assert re.match(r"[\w.-]+==[\w.]+( ; [^-]+)?\s+--hash=sha256:[0-9a-f]{64}", line), line[:60]
+    return {re.sub(r"[-_.]+", "-", line.split("==")[0]).lower(): line for line in lines}
+
+
+def test_everything_the_development_tools_need_is_locked():
+    lock = locked()
+    for name in lock:
+        try:
+            needs = metadata.requires(name) or []
+        except metadata.PackageNotFoundError:
+            assert "python_version <" in lock[name] or "sys_platform" in lock[name], name
+            continue
+        for need in needs:
+            wanted = re.match(r"[\w.-]+", need).group()
+            if "extra ==" not in need:
+                assert re.sub(r"[-_.]+", "-", wanted).lower() in lock, f"{name} needs {need}"
+
+
+def test_no_workflow_installs_what_is_not_locked():
+    for path in (ROOT / ".github" / "workflows").glob("*.yml"):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if "pip install" in line:
+                assert "--require-hashes --only-binary :all: -r requirements" in line, line
+
+
+def test_the_published_files_are_compared_with_what_the_building_job_reported():
+    flows = ROOT / ".github" / "workflows"
+    tests, release = ((flows / n).read_text(encoding="utf-8") for n in ("tests.yml", "release.yml"))
+    build = tests[tests.index("  build-installer:"):tests.index("  antivirus-scan:")]
+    assert "requirements-dev" not in build and "built: ${{ steps.built.outputs.sums }}" in build
+    assert build.index("build_installer.py") < build.index("id: built") < build.index("upload-artifact")
+    assert "value: ${{ jobs.build-installer.outputs.built }}" in tests
+    assert "BUILT: ${{ needs.tests.outputs.built }}" in release
+    assert release.index("sha256sum --check --strict -") < release.index("attest-build-provenance")
+
+
+def test_the_script_keeps_the_condition_of_a_line(pins):
+    text = 'tomli==2.5.0 ; python_version < "3.11" \\\n    --hash=sha256:old\nruff==1.0\n'
+    assert pins.rewrite(text, lambda name, version: ["a", "b"]) == (
+        'tomli==2.5.0 ; python_version < "3.11" \\\n    --hash=sha256:a \\\n    --hash=sha256:b\n'
+        'ruff==1.0 \\\n    --hash=sha256:a \\\n    --hash=sha256:b\n')

@@ -47,22 +47,31 @@ ConvertTo-Json -InputObject @($out) -Depth 4 -Compress
 _BLOCK = r"""
 $ErrorActionPreference='Stop'
 $name = $env:ZTS_RULE
-if (Get-NetFirewallRule -DisplayName $name -EA SilentlyContinue) {
-  Set-NetFirewallRule -DisplayName $name -Enabled True
-} else {
-  New-NetFirewallRule -DisplayName $name -Direction Inbound -Action Block `
-    -RemoteAddress $env:ZTS_IP -Profile Any -Enabled True `
-    -Description $env:ZTS_NOTE | Out-Null
+# A rule of this name may have been changed since: into one that blocks only
+# part, or into an Allow rule that is off. So it is never switched on, but
+# replaced. The new one first, so that the address is not let in meanwhile.
+$new = New-NetFirewallRule -DisplayName $name -Direction Inbound -Action Block `
+    -RemoteAddress $env:ZTS_IP -Profile Any -Enabled True -Description $env:ZTS_NOTE
+foreach ($old in @(Get-NetFirewallRule -DisplayName $name -EA Stop)) {
+  if ($old.Name -cne $new.Name) { $old | Remove-NetFirewallRule -Confirm:$false -EA Stop }
+}
+$rule = Get-NetFirewallRule -Name $new.Name -EA Stop
+if ([string]$rule.Enabled -ne 'True' -or [string]$rule.Direction -ne 'Inbound' -or [string]$rule.Action -ne 'Block') {
+  throw 'Windows did not keep the block rule as it was made'
 }
 'ok'
 """
 
 _UNBLOCK = r"""
 $ErrorActionPreference='Stop'
+function Find-Rule($name) {
+  # Only "no such rule" means that there is none; any other error is one.
+  try { Get-NetFirewallRule -DisplayName $name -EA Stop }
+  catch { if ([string]$_.CategoryInfo.Category -ne 'ObjectNotFound') { throw } }
+}
 foreach ($name in $env:ZTS_RULE, $env:ZTS_OLD_RULE) {
-  if (Get-NetFirewallRule -DisplayName $name -EA SilentlyContinue) {
-    Remove-NetFirewallRule -DisplayName $name -Confirm:$false
-  }
+  foreach ($rule in @(Find-Rule $name)) { $rule | Remove-NetFirewallRule -Confirm:$false -EA Stop }
+  if (@(Find-Rule $name).Count) { throw 'the block rule is still there' }
 }
 'ok'
 """

@@ -364,13 +364,17 @@ def test_uninstall_never_switches_a_firewall_rule_on():
 
 def test_undo_checks_the_folder_and_each_rule_before_enabling_anything():
     undo = HARDEN[HARDEN.index("if ($Undo) {"):HARDEN.index("# ---", HARDEN.index("if ($Undo) {"))]
-    enable = undo.index("Enable-NetFirewallRule")
-    assert undo.index("Test-LockedDir $logDir") < undo.index("Get-Content") < enable
-    assert undo.index("ContainsWildcardCharacters") < undo.index("Get-NetFirewallRule") < enable
-    assert undo.index("Get-UndoRefusal") < enable
+    assert undo.index("Test-LockedDir $logDir") < undo.index("Restore-Rules $logPath")
+    assert "Get-Content" not in undo and "NetFirewallRule" not in undo
+    start = HARDEN.index("function Restore-Rules(")
+    restore = HARDEN[start:HARDEN.index("\n}", start)]
+    enable = restore.index("Enable-NetFirewallRule")
+    assert restore.index("ContainsWildcardCharacters") < restore.index("Get-NetFirewallRule") < enable
+    assert restore.index("Get-UndoRefusal") < enable
     assert HARDEN.count("Enable-NetFirewallRule") == 1
     # the undo log's folder is made safe before any rule is switched off
-    assert HARDEN.index("Initialize-StateDir $logDir") < HARDEN.index("Disable-NetFirewallRule")
+    assert HARDEN.index("Initialize-StateDir $logDir") < HARDEN.index("Close-Rules $logPath $targets")
+    assert HARDEN.count("Disable-NetFirewallRule") == 1
 
 
 @windows

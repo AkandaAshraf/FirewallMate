@@ -47,10 +47,14 @@ jobs:
         with:
           name: antivirus-scan
           path: dist
-      - name: The files must match their checksums and the tag, and be the ones that were scanned
+      - name: The files must be the ones that were built and scanned, and match the tag
         shell: bash
+        env:
+          BUILT: ${{ needs.tests.outputs.built }}
         run: |
           cd dist
+          test "$(printf '%s\n' "$BUILT" | wc -l)" -eq "$(ls -- *.exe *.zip | wc -l)"
+          printf '%s\n' "$BUILT" | sha256sum --check --strict -
           sha256sum --check -- *.sha256
           test -f "FirewallMate-Setup-${GITHUB_REF_NAME#v}.exe"
           test -f "FirewallMate-${GITHUB_REF_NAME#v}.zip"
