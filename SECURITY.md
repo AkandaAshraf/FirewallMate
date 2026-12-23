@@ -278,19 +278,24 @@ output being trusted.
   sent;
 - choosing an AI on the dashboard sends the advisor a name, which it accepts
   only if it is one of its own built-in setups (`agy`, `claude`, `claude-api`,
-  `codex`, `gemini`, `ollama`). The command line always comes from the advisor's own
+  `codex`, `ollama`). The command line always comes from the advisor's own
   table, so the dashboard, or anything holding the access key, cannot make it
   run a program of its choosing;
-- the command-line tools it can call (`agy`, `claude`, `codex`, `gemini`) are
+- the command-line tools it can call (`agy`, `claude`, `codex`) are
   agents that can write files and run commands as you. They are started in an
   empty folder that is deleted afterwards. It is made in `C:\ProgramData`, so its
   path does not hold your account's name, and only administrators and your
   account can open it. If it cannot be made, the AI is not asked. This keeps the
   account name out of the working folder only: the tool runs as you, with your
   environment variables, because it needs your profile for its sign-in, so it
-  can still see that name. The `agy`, `claude`
-  and `codex` presets limit their tools (`--sandbox --mode plan`,
-  `--tools ""`, `--sandbox read-only`). In testing, `agy` without plan mode
+  can still see that name. Variables that are a key, token or password by their
+  name are left out, so that a key kept there for other work is neither handed
+  over nor billed. The presets limit the tools (`--sandbox --mode plan` for
+  `agy`; `--tools "" --strict-mcp-config --safe-mode` for `claude`, where
+  `--tools ""` alone would leave your connected MCP servers and your hooks in
+  place; `--sandbox read-only --ignore-user-config` for `codex`, which can
+  still read files). Gemini CLI has no reliable switch of this kind and is not
+  offered. In testing, `agy` without plan mode
   did create a file when asked to, even with `--sandbox`; with plan mode it
   proposed the change and waited.
 
@@ -299,8 +304,7 @@ a tool update could change what they mean. Anything that holds the access key
 can queue questions, and each answer uses your account with that AI's
 provider; the queue is short and the advisor answers one at a time. What keeps this safe either way is
 that the prompt is built here from numbers and labels, so nothing an attacker
-controls can ask the agent to do anything. The `gemini` preset sets no such
-switch. The tools also keep their own local history of prompts and replies, and
+controls can ask the agent to do anything. The tools also keep their own local history of prompts and replies, and
 may add details of their own to what they send: the folder they run in, the
 version of Windows, a file with your personal instructions, your sign-in. We
 cannot see or limit that, also not for a Test. The Claude API and Ollama are

@@ -646,8 +646,8 @@ It is **off by default**:
   other VPNs such as WireGuard, OpenVPN and Tailscale the product's name, whether
   it is connected, and settings like ports and the number of peers, never their
   names, servers, keys or addresses.
-- **The AI's own program may add more.** Antigravity, Claude Code, Codex and
-  Gemini CLI are separate programs that talk to their maker under your account.
+- **The AI's own program may add more.** Antigravity, Claude Code and Codex
+  are separate programs that talk to their maker under your account.
   What they send along with our text is up to them: it can be the folder they
   run in, the version of Windows, or a file with your personal instructions.
   FirewallMate starts them in an empty folder without your account's name in it.
@@ -682,29 +682,41 @@ and in every command below.
 You can choose an AI on the dashboard, or here, and try one review:
 
 ```powershell
-python\python.exe -E -s advisor.py --init agy   # or: claude, claude-api, codex, gemini, ollama
+python\python.exe -E -s advisor.py --init agy   # or: claude, claude-api, codex, ollama
 python\python.exe -E -s advisor.py --once
 ```
 
 | Provider | What it runs | Data goes to |
 |---|---|---|
 | `agy` | Google Antigravity CLI: `agy --sandbox --mode plan -p "<prompt>"` | Google |
-| `claude` | Claude Code CLI: `claude -p --tools ""` (prompt on standard input) | Anthropic |
+| `claude` | Claude Code CLI: `claude -p --tools "" --strict-mcp-config --safe-mode` (prompt on standard input) | Anthropic |
 | `claude-api` | nothing: it calls the Claude API with your own key, and **costs money** (see below) | Anthropic |
-| `codex` | OpenAI Codex CLI: `codex exec --sandbox read-only --skip-git-repo-check -` (prompt on standard input) | OpenAI |
-| `gemini` | Gemini CLI: `gemini -p "<prompt>"` | Google |
+| `codex` | OpenAI Codex CLI: `codex exec --sandbox read-only --ignore-user-config --ephemeral --skip-git-repo-check -` (prompt on standard input) | OpenAI |
 | `ollama` | a model on your own PC at `127.0.0.1:11434` | nowhere |
 
-`agy`, `claude`, `codex` and `gemini` are coding agents, not plain chat
+`agy`, `claude` and `codex` are coding agents, not plain chat
 programs: on their own they can read and write files and run commands under
 your account. The advisor only wants text back, so it starts them in an empty
-folder that is deleted afterwards, and the `agy`, `claude` and `codex` presets also limit their
-tools (plan mode and the sandbox for `agy`, no tools for `claude`, the
-read-only sandbox for `codex`). The `gemini` preset has no such switch set;
-check that tool's own settings before using it. These tools keep their own
-local history of what they were asked. The `codex` preset follows OpenAI's
-documentation. `agy` and `claude` have been tried for real; `codex`, `gemini`,
-`ollama` and `claude-api` only against stand-ins, so test those first.
+folder that is deleted afterwards, and limits them with their own switches:
+plan mode and the sandbox for `agy`; for `claude` none of its built-in tools, and
+none of the connected servers (MCP), hooks and plugins you may have set up; for
+`codex` the read-only sandbox, without your own settings file. The read-only
+sandbox stops it from changing files, not from reading them. These tools keep
+their own local history of what they were asked (`codex` is told not to). `agy`
+and `claude` have been tried for real, `claude` before the last two switches were
+added; `codex`, `ollama` and `claude-api` only against stand-ins, so test those
+first.
+
+They use their own sign-in. Variables of your account that hold a key, token or
+password by their name (such as `ANTHROPIC_API_KEY`) are not passed on, because
+with one of those every question would be billed to that key and not to your
+plan. A key written into the tool's own settings is out of our reach.
+
+Gemini CLI was offered up to version 2.0.0 and no longer is. It has no switch
+that forbids its tools, and in the way FirewallMate has to start it, its plan
+mode [can end by itself and then approves
+everything](https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/plan-mode.md).
+If you had chosen it, no question is sent until you choose another AI.
 
 The tool you choose must already be installed and signed in (`agy` is also
 found in the folder its installer uses, even when that is not on your PATH,

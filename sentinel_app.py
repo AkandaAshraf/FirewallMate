@@ -63,7 +63,7 @@ ROWS_SHOWN = 300
 # wait here until the advisor checks in, asks its AI and posts the answer.
 # This process never runs an AI tool, and the only thing it ever passes the
 # advisor is the name of one of the advisor's own built-in setups.
-ADVISOR_PRESETS = ("agy", "claude", "claude-api", "codex", "gemini", "ollama")
+ADVISOR_PRESETS = ("agy", "claude", "claude-api", "codex", "ollama")
 ADVISOR_OFF = "none"                # as good a choice as the others
 SETUP_STATES = ("ready", "missing", "key", "setup")
 # A Test asks the AI for real, so it is handed out once and never repeated.
@@ -77,7 +77,7 @@ FIXED_QUESTIONS = {"summary": "Everything on this page",
                    "ask:improve": "What should I improve first?",
                    "ask:newest": "Explain the newest finding"}
 # What may stand in for the Claude API. Not "claude": see BACKUPS in advisor.py.
-ADVISOR_BACKUPS = ("none", "agy", "codex", "gemini", "ollama")
+ADVISOR_BACKUPS = ("none", "agy", "codex", "ollama")
 QUESTION_LIMIT = 12
 ADVISOR_FRESH_SECONDS = 30        # checks in every few seconds while it runs
 # Longer than any AI is given to answer: a question still "working" after this

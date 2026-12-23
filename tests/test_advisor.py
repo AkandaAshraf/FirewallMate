@@ -500,7 +500,7 @@ def test_the_page_can_switch_to_a_built_in_setup_by_name_only(monkeypatch, tmp_p
 def test_status_names_the_setup_and_a_missing_tool(monkeypatch):
     monkeypatch.setattr(advisor, "_find_tool", lambda name: None)
     assert advisor.preset_of(dict(advisor.DEFAULTS)) is None
-    assert advisor.preset_of(enabled("gemini")) == "gemini"
+    assert advisor.preset_of(enabled("codex")) == "codex"
     assert advisor.preset_of(enabled("claude", command=["claude", "-p"])) == "custom"
     assert advisor.ready_problem(enabled("codex")) == "'codex' is not installed or not on PATH"
     assert advisor.ready_problem(enabled("ollama")) is None

@@ -174,7 +174,8 @@ def test_agent_tools_run_read_only_in_an_empty_folder(monkeypatch):
     assert os.path.realpath(seen["cwd"]) != os.path.realpath(os.getcwd())
 
     advisor.ask(advisor.PRESETS["claude"], "x")
-    assert seen["args"][1:] == ["-p", "--tools", ""]            # no tools at all
+    # no tools of its own, and none of the owner's servers, hooks and plugins
+    assert seen["args"][1:] == ["-p", "--tools", "", "--strict-mcp-config", "--safe-mode"]
 
 
 def test_tool_is_found_where_its_installer_puts_it(monkeypatch, tmp_path):

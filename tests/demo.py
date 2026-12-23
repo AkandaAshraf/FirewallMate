@@ -602,7 +602,7 @@ def demo_advisor(app_module, stop: threading.Event) -> None:
     preset, backup = "claude", "none"
     tested = int(time.time()) - 86400
     states = {"agy": ("ready", ""), "claude": ("ready", ""), "claude-api": ("key", "no API key is stored"),
-              "codex": ("missing", ""), "gemini": ("missing", ""),
+              "codex": ("missing", ""),
               "ollama": ("setup", "Ollama runs, but does not have the model llama3.2 yet")}
     tests = {"claude": {"ok": True, "at": tested, "error": ""}}
     while not stop.wait(1.5):

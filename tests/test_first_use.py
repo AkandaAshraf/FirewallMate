@@ -51,7 +51,7 @@ def config(monkeypatch, tmp_path):
 def test_an_ai_program_is_here_or_missing(monkeypatch):
     assert advisor.setup_state("codex") == ("missing", "")
     monkeypatch.setattr(advisor, "_find_tool", lambda name: "C:/tools/" + name)
-    assert {advisor.setup_state(n) for n in ("agy", "claude", "codex", "gemini")} == {("ready", "")}
+    assert {advisor.setup_state(n) for n in ("agy", "claude", "codex")} == {("ready", "")}
 
 
 def test_the_claude_api_needs_a_key_and_then_a_record(monkeypatch):

@@ -286,7 +286,7 @@
   /* ---------- the AI helper ---------- */
   // Questions asked on the page, by finding key, as the server last told us.
   let aiQuestions = new Map();
-  const AI_LABEL = { agy: "Antigravity", claude: "Claude Code", "claude-api": "Claude API", codex: "Codex", gemini: "Gemini CLI",
+  const AI_LABEL = { agy: "Antigravity", claude: "Claude Code", "claude-api": "Claude API", codex: "Codex",
                      ollama: "Ollama", custom: "a custom setup" };
   const aiLabel = (p) => AI_LABEL[p] || "the AI";
   const aiBusy = (q) => q && (q.state === "waiting" || q.state === "working");
@@ -966,11 +966,6 @@
       cost: "Comes with paid ChatGPT plans; check OpenAI's page for yours.", where: "OpenAI", untried: true,
       test: PLAN, steps: () => [`Install it, in PowerShell: ${cmd('powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"')}`,
         `Start it once and choose Sign in with ChatGPT: ${cmd("codex")}`, `Come back here and press Test. ${link("https://learn.chatgpt.com/docs/codex/cli", "OpenAI's guide")}`] },
-    { name: "gemini", title: "Gemini CLI", what: "Google's older command-line AI, now for organisations. At home, take Antigravity.",
-      cost: "Needs a Gemini Code Assist licence from your organisation.", where: "Google", untried: true,
-      test: `${TOOL} It uses a little of your organisation's allowance.`,
-      steps: () => [`Install Node.js, then: ${cmd("npm install -g @google/gemini-cli")}`, `Start it once and sign in: ${cmd("gemini")}`,
-        `Come back here and press Test. ${link("https://github.com/google-gemini/gemini-cli", "Google's guide")}`] },
     { name: "ollama", title: "Ollama", what: "A smaller AI that runs on this PC itself. Its answers are simpler, and slow without a good graphics card.",
       cost: "Free. The model is a download of about 2 GB.", where: "nobody: it stays on this PC", untried: true,
       test: "One short fixed sentence. It costs nothing and stays on this PC.",
@@ -978,7 +973,7 @@
         `Get the model, in PowerShell: ${cmd("ollama pull llama3.2")}`, "Come back here and press Test."] },
   ];
   const AI_BACKUPS = [["none", "no other AI"], ["agy", "Antigravity (sends to Google)"], ["codex", "Codex (sends to OpenAI)"],
-                      ["gemini", "Gemini CLI (sends to Google)"], ["ollama", "Ollama (stays on this PC)"]];
+                      ["ollama", "Ollama (stays on this PC)"]];
 
   function aiRowState(adv, row, c) {
     if (!adv.running) return ["", "AI helper not running", ""];

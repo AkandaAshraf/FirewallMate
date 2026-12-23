@@ -81,7 +81,7 @@ another firewall product, UDP ports, or Block rules.
 Switching a rule was tried on a test rule on the build machines and in the
 demo; the card reads this PC's own rules with administrator rights only, so
 it is empty when a dashboard runs without them. Of the AI choices,
-Codex, Gemini CLI, Ollama and the Claude API have not been tried for real. Connections
+Codex, Ollama and the Claude API have not been tried for real. Connections
 shorter than about 20 seconds, and UDP traffic in general, raise no alert; the
 All connections card lists them. There, unasked UDP from port 443 can be shown
 as outgoing. Blocks have not been tried from a phone or another PC by us yet:

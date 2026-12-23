@@ -73,19 +73,26 @@ _NO_WINDOW = 0x08000000 if os.name == "nt" else 0   # Windows: no console window
 # These tools are agents: left to themselves they can read and write files and
 # run commands as you. The advisor only wants an opinion in text, so the
 # presets switch that off where the tool allows it - plan mode and the sandbox
-# for agy (in plan mode it proposes instead of acting), no tools at all for
-# claude, the read-only sandbox for codex - and every command runs in an empty
-# folder made for it (see _workplace).
+# for agy (in plan mode it proposes instead of acting), none of its own tools and
+# none of the owner's connected servers, hooks and plugins for claude, the
+# read-only sandbox without the owner's settings for codex - and every command
+# runs in an empty folder made for it (see _workplace), without the keys and
+# passwords that are in the environment (see _tool_env).
+#
+# Gemini CLI is not here. It has no switch that forbids its tools, and Google's
+# guide says that without a person at the keyboard its plan mode can end by
+# itself and then approves everything.
 PRESETS: dict[str, dict] = {
     "agy":    {"provider": "command",
                "command": ["agy", "--sandbox", "--mode", "plan", "--print-timeout", "150s",
                            "-p", "{prompt}"]},
-    "claude": {"provider": "command", "command": ["claude", "-p", "--tools", ""]},
+    "claude": {"provider": "command", "command": [
+        "claude", "-p", "--tools", "", "--strict-mcp-config", "--safe-mode"]},
     # "-" reads the prompt from standard input; codex refuses to run outside a
     # git repository unless told the (empty, throwaway) folder is fine.
     "codex":  {"provider": "command",
-               "command": ["codex", "exec", "--sandbox", "read-only", "--skip-git-repo-check", "-"]},
-    "gemini": {"provider": "command", "command": ["gemini", "-p", "{prompt}"]},
+               "command": ["codex", "exec", "--sandbox", "read-only", "--ignore-user-config", "--ephemeral",
+                           "--skip-git-repo-check", "-"]},
     "ollama": {"provider": "ollama", "model": "llama3.2",
                "url": "http://127.0.0.1:11434/api/generate"},
     "claude-api": {"provider": "claude-api"},
@@ -93,7 +100,13 @@ PRESETS: dict[str, dict] = {
 # What may stand in while the Claude API cannot answer, if the owner chose one.
 # "claude" is left out: that is the owner's Claude plan, which has limits of its
 # own and must never be used up behind their back.
-BACKUPS = ("agy", "codex", "gemini", "ollama")
+BACKUPS = ("agy", "codex", "ollama")
+# The same setups as versions up to 2.0.0 wrote them: they get the commands above.
+_EARLIER = {("claude", "-p", "--tools", ""): "claude",
+            ("codex", "exec", "--sandbox", "read-only", "--skip-git-repo-check", "-"): "codex"}
+_WITHDRAWN = ["gemini", "-p", "{prompt}"]
+WITHDRAWN = ("Gemini CLI is no longer offered: it has no reliable way to keep it from reading files or running "
+             "commands. Choose another AI on the page.")
 OFF = "none"                        # chosen on the page like a setup: no AI at all
 
 # What a Test sends: this sentence, which says nothing about the PC. What the
@@ -260,6 +273,9 @@ def load_config() -> dict:
             cfg.update({k: v for k, v in loaded.items() if k in DEFAULTS})
     except (OSError, ValueError):
         pass
+    argv = cfg["command"]
+    if isinstance(argv, list) and all(isinstance(a, str) for a in argv) and tuple(argv) in _EARLIER:
+        cfg["command"] = list(PRESETS[_EARLIER[tuple(argv)]]["command"])
     return cfg
 
 
@@ -489,8 +505,29 @@ def _workplace():
             time.sleep(0.1)
 
 
+_SECRET = re.compile(r"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?)S?$", re.IGNORECASE)
+
+
+def _tool_env(argv: list[str]) -> dict[str, str] | None:
+    """The environment for one of the built-in setups: ours, without what is a
+    key or a password by its name.
+
+    Each of these tools has a sign-in of its own. A key left in the environment
+    for other work would be used instead of it, and then every question is
+    billed to that key, past the plan that was chosen and past any limit here.
+    A command the owner wrote gets everything: they may count on it.
+    """
+    if argv not in [preset.get("command") for preset in PRESETS.values()]:
+        return None
+    return {name: value for name, value in os.environ.items()
+            if (argv[0] == "claude" and name.upper() == "CLAUDE_CODE_OAUTH_TOKEN")       # the plan's own
+            or not (_SECRET.search(name) or name.upper().startswith(("ANTHROPIC_", "CLAUDE_CODE_USE_", "OPENAI_")))}
+
+
 def _run_command(cfg: dict, prompt: str) -> str:
     argv = cfg.get("command")
+    if argv == _WITHDRAWN:
+        raise AdvisorError(WITHDRAWN)
     if not (isinstance(argv, list) and argv and all(isinstance(a, str) for a in argv)):
         raise AdvisorError('config "command" must be a list such as ["agy", "-p", "{prompt}"]')
     exe = _find_tool(argv[0])
@@ -509,7 +546,7 @@ def _run_command(cfg: dict, prompt: str) -> str:
     try:
         with _workplace() as work:
             # the time limit also ends what the tool started itself
-            proc = core._run(args, int(cfg.get("timeout_seconds") or 180), None, cwd=work,
+            proc = core._run(args, int(cfg.get("timeout_seconds") or 180), _tool_env(argv), cwd=work,
                              feed=None if inline else prompt)
     except subprocess.TimeoutExpired:
         raise AdvisorError(f"{argv[0]} did not answer in time") from None
@@ -654,6 +691,8 @@ def ready_problem(cfg: dict) -> str | None:
     if cfg.get("provider") != "command":
         return None
     argv = cfg.get("command")
+    if argv == _WITHDRAWN:
+        return WITHDRAWN
     if isinstance(argv, list) and argv and isinstance(argv[0], str) and not _find_tool(argv[0]):
         return f"'{argv[0]}' is not installed or not on PATH"
     return None
