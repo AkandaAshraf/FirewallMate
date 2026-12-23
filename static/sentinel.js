@@ -117,6 +117,11 @@
     }
   }, true);
 
+  // A key held down repeats, and would answer "are you sure?" by itself.
+  document.addEventListener("keydown", (e) => {
+    if (e.repeat && (e.key === "Enter" || e.key === " ") && e.target.closest("button")) e.preventDefault();
+  }, true);
+
   // What came of a click, always in view, wherever the button was.
   let noticeTimer = null;
   function notice(message, good) {
@@ -366,7 +371,7 @@
                  ? (blockProblem ? `<span class="chip c-warn" title="${esc(blockProblem)}">block saved, not known to work</span>`
                                  : `<span class="chip c-good">blocked until you undo it</span>`)
                  : `<button class="btn danger" data-block="${esc(e.source)}"
-                      data-reason="${esc(e.title)}" title="Undo it in the Blocked card"
+                      data-reason="${esc(e.title)}" title="Stops everything that comes in from this address, on every network, until you undo it in the Blocked card. Several people or devices can share one address."
                       >Block ${esc(e.source)} until I undo it</button>`}`
             : `<span class="chip">${esc(sideHint(e))}</span>`}
           ${e.kind === "inbound-rule" && e.meta && e.meta.name
@@ -442,7 +447,7 @@
       (check.listeners.length ? `<details class="fw-ports"${open ? " open" : ""}>
         <summary>Ports programs listen on (${esc(check.listenersTotal)})</summary><ul>${
           check.listeners.map((l) => `<li><span class="chip ${portClass(l)}">${l.limited ? "limited" : FW_PORT[l.status] || "not certain"}</span>
-            ${esc(l.port)}${l.service ? ` ${esc(l.service)}` : ""}${l.proc ? ` · ${esc(l.proc)}` : ""}
+            ${esc(l.port)}${l.service ? ` ${l.proc ? "" : "usually "}${esc(l.service)}` : ""}${l.proc ? ` · ${esc(l.proc)}` : ""}
             <span class="faint">${esc(l.why)}</span></li>`).join("")}</ul></details>` : ""));
     each(host, "[data-fw-show]").forEach((b) => b.addEventListener("click", () => {
       fwOnly = fwOnly === b.dataset.fwShow ? null : b.dataset.fwShow;
@@ -543,7 +548,7 @@
     // the rules are being read for someone else, or their programs are still
     // being looked at: ask again shortly
     clearTimeout(fwAgain);
-    if ((fwData.busy && !fwData.readAt) || fwData.checking) fwAgain = setTimeout(() => fwLoad(false), 3000);
+    if (fwData.busy || fwData.checking) fwAgain = setTimeout(() => fwLoad(false), 3000);
   }
 
   async function fwSwitch(name, action, btn) {
@@ -836,8 +841,8 @@
               data-unblock="${esc(r.ip)}" aria-label="Unblock ${esc(r.ip)}">✕</button>
           </span>`).join("")}</div>`
       : !known ? `<div class="empty" style="padding:12px">The list of blocked addresses has not been read yet.</div>`
-      : `<div class="empty" style="padding:12px">Nothing is blocked. Use Block on an alert to
-         stop an address reaching this PC.</div>`);
+      : `<div class="empty" style="padding:12px">No lasting blocks. Use Block on an alert to
+         stop an address reaching this PC. Temporary blocks are listed under AI firewall.</div>`);
     each(host, "[data-unblock]").forEach((b) =>
       b.addEventListener("click", () => setBlock(b.dataset.unblock, "unblock", "", b)));
   }
@@ -1062,19 +1067,27 @@
   }
 
   /* ---------- what happened ---------- */
+  const PAST_ROWS = 2000;
   async function loadPast() {
     const host = $("past-rows");
     if (!host.innerHTML) host.innerHTML = `<div class="empty">Reading…</div>`;
-    let rows;
+    // Alerts and notes each have their own share: thousands of notes must not
+    // push an alert of the same week out of the list.
+    const lists = [];
     try {
-      const resp = await signedIn.fetch("/api/events?limit=2000", { cache: "no-store" });
-      if (resp.status === 401) { showLocked(); return; }
-      rows = (await resp.json()).events;
+      for (const which of ["critical,warning", "info"]) {
+        const resp = await signedIn.fetch(`/api/events?limit=${PAST_ROWS}&severity=${which}`, { cache: "no-store" });
+        if (resp.status === 401) { showLocked(); return; }
+        if (!resp.ok) throw new Error("no answer");
+        lists.push((await resp.json()).events);
+      }
     } catch {
       host.innerHTML = `<div class="empty">The history could not be read just now.</div>`;
       return;
     }
     const since = Date.now() - 7 * 86400000;
+    const cut = lists.map((l) => (l.length >= PAST_ROWS && new Date(l[l.length - 1].ts) > since ? new Date(l[l.length - 1].ts) : null));
+    const rows = lists.flat().sort((a, b) => new Date(b.ts) - new Date(a.ts));
     const days = new Map();                 // newest first, as they come
     for (const e of rows) {
       const d = new Date(e.ts);
@@ -1086,16 +1099,18 @@
       else seen.set(id, { e, at: d, times: 1 });
     }
     const all = rows.filter((e) => new Date(e.ts) >= since).length;
-    $("past-count").textContent = `${all}${rows.length >= 2000 && all === rows.length ? "+" : ""} entries`;
-    host.innerHTML = [...days].map(([day, seen]) => `<div class="past-day"><h3>${esc(day)}</h3>${[...seen.values()].map((r) =>
+    $("past-count").textContent = `${all}${cut.some(Boolean) ? "+" : ""} entries`;
+    host.innerHTML = ["Alerts", "Notes"].map((what, i) => (cut[i] ? `<div class="ai-help warn">${what} from before
+      ${esc(fmtWhen(cut[i]))} are not listed here: there are too many.</div>` : "")).join("") + ([...days].map(([day, seen]) => `<div class="past-day"><h3>${esc(day)}</h3>${[...seen.values()].map((r) =>
       `<div class="past-row"><span>${esc(r.at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }))}</span>
         <span><span class="chip ${SEV_CHIP[r.e.severity] || ""}">${esc(r.e.severity)}</span></span>
         <span>${esc(r.e.title)}${r.times > 1 ? ` <span class="faint">and ${r.times - 1} more that day</span>` : ""}</span></div>`).join("")}</div>`).join("")
-      || `<div class="empty">Nothing was found in the last 7 days.</div>`;
+      || `<div class="empty">Nothing was found in the last 7 days.</div>`);
   }
 
   /* ---------- the second layer ---------- */
-  let respTouched = false;
+  let respTouched = 0;                      // when another mode was picked, but not put to use
+  const RESP_PICK_MS = 60000;               // after that the list shows again what is in force
   const aiOn = () => Boolean(aiState.running && aiState.enabled);
   const RESP_STATE = { waiting: "waiting for the AI", asking: "the AI is looking", suggested: "your decision",
                        blocked: "blocked", closed: "closed" };
@@ -1112,7 +1127,11 @@
     const first = r.firstLayer || {};
     $("resp-first").textContent = first.ok ? "first firewall: working" : "first firewall: not confirmed";
     $("resp-first").className = "chip " + (first.ok ? "c-good" : "c-warn");
-    if (!respTouched && document.activeElement !== $("resp-mode")) $("resp-mode").value = r.mode;
+    const mode = $("resp-mode");
+    if (Date.now() - respTouched > RESP_PICK_MS && document.activeElement !== mode) mode.value = r.mode;
+    const inUse = mode.querySelector(`option[value="${CSS.escape(r.mode)}"]`);
+    $("resp-now").textContent = `In use now: ${inUse ? inUse.textContent : r.mode}`
+      + (mode.value === r.mode ? "" : ". The list shows another one, which is not in use yet: press Use this mode.");
     $("resp-mode").querySelector('option[value="auto"]').disabled = Boolean(r.autoProblem);
     const help = [first.text];
     if (!first.ok) help.push("FirewallMate does not replace a firewall. Get one working first.");
@@ -1123,15 +1142,18 @@
                 "and one of them must never be blocked.");
     }
     if (r.baseline && r.baseline.learning) {
-      help.push(`Still learning what is normal here, for about ${Math.ceil(r.baseline.secondsLeft / 86400)} more day(s).`);
+      help.push(`Still learning what is normal here, for about ${Math.ceil(r.baseline.secondsLeft / 86400)} more day(s). A quiet page does not prove a clean PC yet, `
+        + "and whoever is inside already is learned as normal.");
     }
     if (r.blockProblem) help.unshift(r.blockProblem);
+    if (r.mode === "auto") help.push("One address can be shared by several people or devices: a block stops them all until it ends.");
     $("resp-help").textContent = help.filter(Boolean).join(" ");
     const t = r.test || {}, running = Boolean(t.url);
     draw($("test-text"), running
       ? `${esc(t.text)} <strong class="ip">${esc(t.url)}</strong>`
-      : esc(t.text || "Find out whether a temporary block really holds here. You need a phone or another computer on " +
-            "one of these networks; it is blocked for ten seconds. Until the test ends, that network can reach a small test page."));
+      : esc(t.text || "Find out whether a temporary block really holds here. You need a phone or another computer, not this PC, on " +
+            "one of these networks. It is blocked for ten seconds, with everybody who shares its address. For up to five " +
+            "minutes, until the test ends, that network can reach a small test page."));
     const pick = $("test-address"), offered = t.addresses || [];
     if ([...pick.options].map((o) => o.value).join() !== offered.join()) {
       pick.replaceChildren(...offered.map((a) => new Option(a, a)));
@@ -1157,7 +1179,7 @@
     each($("resp-blocks"), "[data-lift]").forEach((b) =>
       b.addEventListener("click", () => respondTo({ action: "lift", ip: b.dataset.lift }, b, "/api/respond", `No longer blocked: ${b.dataset.lift}.`)));
     each($("resp-cases"), "[data-approve]").forEach((b) =>
-      b.addEventListener("click", () => respondTo({ action: "approve", id: b.dataset.approve }, b, "/api/respond", "Blocked for a while. It is listed above, with Unblock now.")));
+      b.addEventListener("click", () => respondTo({ action: "approve", id: b.dataset.approve }, b, "/api/respond", "Blocked. It ends by itself, also when FirewallMate stops, and is listed above with Unblock now.")));
     each($("resp-cases"), "[data-dismiss]").forEach((b) =>
       b.addEventListener("click", () => respondTo({ action: "dismiss", id: b.dataset.dismiss }, b, "/api/respond", "Closed. Nothing was blocked.")));
   }
@@ -1199,7 +1221,7 @@
         <td><span class="chip ${g.direction === "in" ? "c-warn" : "c-net"}">${g.direction === "in" ? "in" : "out"}</span></td>
         <td>${esc(g.program)}${g.new ? ` <span class="chip c-info">new</span>` : ""}<div class="faint">${esc(g.folder)}</div></td>
         <td>${esc(g.network)}<div class="faint ip">${g.remotes.slice(0, 2).map(esc).join(", ")}${g.remoteCount > 2 ? ` and ${g.remoteCount - 2}${g.remoteCount >= 50 ? "+" : ""} more` : ""}</div></td>
-        <td>${esc(g.protocol.toUpperCase())} ${esc(g.port || "random")}<div class="faint">${esc(g.service)}</div></td>
+        <td>${esc(g.protocol.toUpperCase())} ${esc(g.port || "random")}<div class="faint">${g.service ? `usually ${esc(g.service)}` : ""}</div></td>
         <td>${esc(cxAgo(g.last))}<div class="faint">${esc(g.times)} seen</div></td>
         <td class="cx-why"><span class="chip ${CX_CHIP[v.verdict] || ""}">${esc(v.verdict === "waiting" && !aiOn() ? "not judged, no AI" : CX_WORD[v.verdict] || v.verdict)}</span> ${esc(v.why)}
           <div class="faint">${esc(by)}</div></td></tr>`;
@@ -1220,7 +1242,7 @@
     if (btn) btn.disabled = true;
     const res = await post(where, body);
     if (res.ok && done) notice(done, true);
-    if (res.ok && where === "/api/respond") respTouched = false;
+    if (where === "/api/respond" && (res.ok || body.action === "mode")) respTouched = 0;
     if (btn) btn.disabled = false;
     await refresh();
     back();
@@ -1294,7 +1316,9 @@
     if (btn) { btn.disabled = true; btn.textContent = action === "block" ? "Blocking…" : "…"; }
     const res = await post("/api/block", { action, ip, reason });
     if (res.ok && res.warning) notice(`Saved, but it may do nothing: ${res.warning}`);
-    else if (res.ok) notice(action === "block" ? `Blocked until you undo it: ${res.ip}.` : `No longer blocked: ${res.ip}.`, true);
+    else if (res.ok) notice(action === "block" ? `Blocked until you undo it: ${res.ip}. Nothing comes in from it any more, on any network.${
+      res.ip.includes(":") ? " A device with such an IPv6 address has others, and may come back with one of those." : ""}`
+      : `No longer blocked: ${res.ip}.`, true);
     await refresh();
     if (btn) { btn.disabled = false; btn.textContent = label; }
     back();
@@ -1386,7 +1410,7 @@
 
   $("cx-which").addEventListener("change", renderConnections);
   $("cx-search").addEventListener("input", renderConnections);
-  $("resp-mode").addEventListener("change", () => { respTouched = true; });
+  $("resp-mode").addEventListener("change", () => { respTouched = Date.now(); });
   $("resp-use").addEventListener("click", (e) => {
     const pick = $("resp-mode");
     respondTo({ action: "mode", mode: pick.value }, e.currentTarget, "/api/respond",

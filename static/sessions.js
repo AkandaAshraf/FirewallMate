@@ -86,14 +86,15 @@
     $("conn-rows").innerHTML = rows.length
       ? rows.map((r) => {
           const isIn = r.direction === "inbound";
+          // read from the port number, not from the program
+          const service = (c) => (c.service ? ` <span class="chip c-warn">usually ${esc(c.service)}</span>` : "");
           return `<tr>
           <td>${scopeCell(r.scope)}</td>
           <td><span class="ip ${isIn ? "hot" : ""}">${esc(r.remote)}</span>
             ${isIn ? `<span class="chip c-warn">inbound</span>` : ""}
             ${r.unlistened ? `<span class="chip c-warn" title="Nothing is listening on this port now">no listener</span>` : ""}</td>
-          <td class="num"><span class="port">${esc(r.rport)}</span>
-            ${r.service ? `<span class="chip c-warn">${esc(r.service)}</span>` : ""}</td>
-          <td class="dim">${esc(r.local)}:${esc(r.lport)}</td>
+          <td class="num"><span class="port">${esc(r.rport)}</span>${isIn ? "" : service(r)}</td>
+          <td class="dim">${esc(r.local)}:${esc(r.lport)}${isIn ? service(r) : ""}</td>
           <td><span class="chip ${r.via === "zt" ? "c-zt" : ""}">${esc(VIA[r.via] || r.via || "?")}</span></td>
           <td>${esc(r.proc)}</td>
           <td class="num faint">${esc(r.pid)}</td>
@@ -109,7 +110,7 @@
       ? rows.map((r) => `<tr>
           <td><span class="addr-dim">${esc(r.local)}</span></td>
           <td class="num"><span class="port">${esc(r.lport)}</span></td>
-          <td>${r.service ? `<span class="chip c-warn">${esc(r.service)}</span>` : `<span class="faint">—</span>`}</td>
+          <td>${r.service ? `<span class="chip c-warn">${r.proc && r.proc !== "?" ? "" : "usually "}${esc(r.service)}</span>` : `<span class="faint">—</span>`}</td>
           <td class="dim">${esc(r.proc)}</td>
           <td>${r.exposed
             ? `<span class="chip c-warn" title="Not only for this PC. Whether the firewall lets anyone in is on the FirewallMate page.">listening</span>`

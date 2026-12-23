@@ -817,7 +817,8 @@ def api_block():
             toast("⚠️ Block added, but it may not be in force", f"{res['ip']}: {warning}")
             return jsonify({"ok": True, "action": action, "ip": res["ip"], "blocked": blocked,
                             "warning": warning})
-        toast("🛡️ Address blocked", f"{res['ip']} can no longer reach this PC.")
+        toast("🛡️ Address blocked", f"Nothing from {res['ip']} gets in any more, on any network, "
+                                      "until you undo it on the dashboard.")
     return jsonify({"ok": True, "action": action, "ip": res["ip"], "blocked": blocked})
 
 

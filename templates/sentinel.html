@@ -105,6 +105,7 @@
         <button class="btn" id="resp-use">Use this mode</button>
         <button class="btn danger" id="resp-stop">Lift all blocks and stop blocking</button>
       </div>
+      <div class="ai-help" id="resp-now"></div>
       <div class="ai-help" id="resp-help"></div>
       <div class="row ai-bar" id="test-bar">
         <span class="ai-help" id="test-text" style="flex:1;margin:0"></span>
@@ -231,7 +232,8 @@
       </div>
       <div class="card-body pad">
         <p class="fw-help">Trust stops alerts from an address or account. It opens nothing in the firewall, and a Remote
-          Desktop sign-in or a burst of wrong passwords is still reported. Undo it with the ✕.</p>
+          Desktop sign-in or a burst of wrong passwords is still reported. It does not prove that somebody is safe.
+          Undo it with the ✕.</p>
         <div class="row" style="margin-bottom:12px">
           <select class="inp" id="allow-bucket" aria-label="What to trust">
             <option value="ips">IP address</option>
@@ -250,8 +252,9 @@
         <span class="chip" id="block-count"></span>
       </div>
       <div class="card-body pad">
-        <p class="fw-help">A block here is a rule in Windows Firewall: that address can no longer connect to this PC, for good,
-          also after a restart. This PC can still connect to it. Undo it with the ✕.</p>
+        <p class="fw-help">A block here is a rule in Windows Firewall. It stops everything that comes in from that
+          address, on every network, for good, also after a restart. This PC can still connect to it. One address can be
+          shared by several people or devices, and one device can have several, above all with IPv6. Undo it with the ✕.</p>
         <div class="ai-help warn" id="block-problem"></div>
         <div class="row" style="margin-bottom:12px">
           <input class="inp" id="block-value" placeholder="10.10.10.50" style="flex:1"

@@ -57,6 +57,13 @@ SENSITIVE_PORTS = {
 SENSITIVE_PORTS.update(dict.fromkeys(range(5901, 5911), "VNC"))
 SENSITIVE_PORTS.update(dict.fromkeys(range(21115, 21120), "RustDesk"))
 
+
+
+def _named(service: str, port: int, proc: str | None) -> str:
+    """The service, or no more than the port's usual one if the program behind it is not known."""
+    return service if proc and proc != "?" else f"port {port} (usually {service})"
+
+
 # Ports worth naming and worth an exposure note, but where a connection is
 # most often a web page somebody opened on purpose. A peer on one of these is
 # reported like a peer on any other port, not like a peer on Remote Desktop.
@@ -1403,8 +1410,8 @@ class Detector:
                 continue
             svc = SENSITIVE_PORTS.get(lport)
             control = lport in CONTROL_PORTS
-            label = svc or f"port {lport}"
             proc = clean_text(c.get("proc") or "?", 48)
+            label = _named(svc, lport, proc) if svc else f"port {lport}"
             local = norm_ip(c.get("local"))
             via = how["via"]
             if via == "zt":
@@ -1821,9 +1828,9 @@ class Detector:
                 continue
             local = norm_ip(c.get("local"))
             lport = c.get("lport")
-            svc = SENSITIVE_PORTS.get(lport)
-            if not svc:
+            if lport not in SENSITIVE_PORTS:
                 continue
+            svc = _named(SENSITIVE_PORTS[lport], lport, c.get("proc"))
             if local not in ctx.zt_ips and local not in ("0.0.0.0", "::"):
                 continue
             # A wildcard bind only reaches ZeroTier if a ZeroTier interface

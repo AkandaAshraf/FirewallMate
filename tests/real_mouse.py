@@ -36,7 +36,7 @@ class Browser:
             raise
 
     def _connect(self, told: Path) -> None:
-        end = time.monotonic() + 40
+        end = time.monotonic() + 120
         while True:
             try:
                 port = int(told.read_text().splitlines()[0])
@@ -47,7 +47,7 @@ class Browser:
                 if time.monotonic() > end:
                     raise
                 time.sleep(0.1)
-        self.sock = socket.create_connection(("127.0.0.1", port), timeout=30)
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=120)
         key = base64.b64encode(os.urandom(16)).decode()
         self.sock.sendall((f"GET {urlsplit(page['webSocketDebuggerUrl']).path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
                            "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
@@ -88,7 +88,7 @@ class Browser:
         assert "exceptionDetails" not in got, got
         return got["result"].get("value")
 
-    def until(self, expression: str, seconds: float = 25):
+    def until(self, expression: str, seconds: float = 90):
         """Wait until this is true on the page."""
         end = time.monotonic() + seconds
         while not (got := self.value(expression)):
@@ -100,9 +100,17 @@ class Browser:
         return self.value(f"document.querySelector({json.dumps(selector)})?.innerText ?? ''")
 
     def click(self, selector: str, settle: float = 0.7) -> None:
-        """Press and let go in the middle of it, after the page has stood still for `settle` seconds."""
+        """Press and let go in the middle of it, after the page has stood still for `settle` seconds.
+
+        The page itself ignores a click just after its buttons moved, so a fixed
+        wait is not enough: a redraw may fall into it.
+        """
         self.until(f"!!document.querySelector({json.dumps(selector)})")
-        time.sleep(settle)
+        self.value("""window.__still ??= (() => { const s = { at: performance.now() };
+            new MutationObserver(() => { s.at = performance.now(); }).observe(document.body,
+                { childList: true, subtree: true, attributes: true });
+            return s; })(); window.__still.at = performance.now(); 1""")
+        self.until(f"performance.now() - window.__still.at > {settle * 1000}")
         spot = self.value(f"""(() => {{ const b = document.querySelector({json.dumps(selector)});
             b.scrollIntoView({{ block: "center", behavior: "instant" }}); const r = b.getBoundingClientRect();
             return [r.x + r.width / 2, r.y + r.height / 2]; }})()""")

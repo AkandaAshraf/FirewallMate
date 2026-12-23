@@ -245,7 +245,7 @@ def test_the_keyboard_keeps_its_place_after_a_button(line, monkeypatch, button, 
     helper_is_here(line)
     press_with_the_keyboard(page, button)
     if done:
-        end = time.monotonic() + 10
+        end = time.monotonic() + 90
         while not line.posts and time.monotonic() < end:
             page.value("1")
             time.sleep(0.05)

@@ -1,0 +1,471 @@
+"""The buttons, boxes and failure states of both pages, in a real browser with a real mouse.
+
+Where a button changes something, the test looks at what was changed, not only
+at what the page says; where it fails, that the page does not say it was done.
+"""
+import json
+import time
+from datetime import datetime, timedelta
+
+import pytest
+from demo import FakeFirewall, FakeRules
+from flask import Flask, Response, render_template, request
+from real_mouse import Browser
+from test_page_clicks import BAD, WORSE, browser_program, finding, line, served, suggest  # noqa: F401
+from test_pages_say_what_they_know import ROOT
+
+import sentinel_app
+import sessions_app
+from ztmon import block, core
+
+# ruff: noqa: F811 - `line` is the fixture from test_page_clicks
+pytestmark = pytest.mark.integration
+NOTICE = "document.getElementById('notice').hidden ? '' : document.getElementById('notice').textContent"
+
+
+def says(page, words):
+    page.until(f"({NOTICE}).includes({json.dumps(words)})")
+
+
+def fill(page, selector, text):
+    page.value(f"(() => {{ const e = document.querySelector({json.dumps(selector)}); e.value = {json.dumps(text)}; "
+               "e.dispatchEvent(new Event('input', { bubbles: true })); "
+               "e.dispatchEvent(new Event('change', { bubbles: true })); })()")
+
+
+def key(page, name="Enter", repeat=False, up=True):
+    page.call("Input.dispatchKeyEvent", type="keyDown", key=name, code=name, windowsVirtualKeyCode=13, text="\r",
+              autoRepeat=repeat)
+    if up:
+        page.call("Input.dispatchKeyEvent", type="keyUp", key=name, code=name, windowsVirtualKeyCode=13)
+
+
+@pytest.fixture
+def walls(line, monkeypatch):
+    """Firewall rules in memory: what the page changes can be looked up here."""
+    fake, rules = FakeFirewall(block.validate, block.rule_name), FakeRules()
+    for name in ("block", "unblock", "list_blocks"):
+        monkeypatch.setattr(sentinel_app.blocker, name, getattr(fake, name))
+    monkeypatch.setattr(sentinel_app.firewall, "_read_rules", rules.read)
+    monkeypatch.setattr(sentinel_app.firewall, "_switch_rule", rules.switch)
+    monkeypatch.setattr(sentinel_app.fwcheck, "not_in_force", lambda snap, **more: "")
+    sentinel_app.firewall._cache["at"] = 0.0        # else the list the page read a moment ago is good enough
+    fake.rules = rules
+    return fake
+
+
+# ------------------------------------------------------------ blocking
+def test_block_from_an_alert_and_undo_it(line, walls):
+    page = line.page
+    page.click(f'[data-block="{BAD}"]')
+    says(page, f"Blocked until you undo it: {BAD}. Nothing comes in from it any more, on any network.")
+    assert [r["ip"] for r in walls.list_blocks()] == [BAD]
+    page.until(f"!!document.querySelector('[data-unblock=\"{BAD}\"]')")
+    assert page.value(f"document.querySelector('[data-block=\"{BAD}\"]')") is None      # not offered twice
+    assert page.value(f"!!document.querySelector('[data-block=\"{WORSE}\"]')")
+    page.click(f'[data-unblock="{BAD}"]')
+    says(page, f"No longer blocked: {BAD}.")
+    assert walls.list_blocks() == []
+
+
+@pytest.mark.parametrize("typed, answer, blocked", [
+    ("198.51.100.9", "Blocked until you undo it: 198.51.100.9.", ["198.51.100.9"]),
+    ("2001:db8::9", "has others, and may come back with one of those", ["2001:db8::9"]),
+    ("10.0.0", "Not done: '10.0.0' is not a valid IP address", []),
+    ("127.0.0.1", "Not done: 127.0.0.1 is loopback", [])])
+def test_the_block_box_with_enter(line, walls, typed, answer, blocked):
+    page = line.page
+    page.click("#block-add")                                    # empty: nothing is sent
+    assert line.posts == []
+    fill(page, "#block-value", typed)
+    page.value("document.getElementById('block-value').focus()")
+    key(page)
+    says(page, answer)
+    assert [r["ip"] for r in walls.list_blocks()] == blocked
+    page.until(f"document.getElementById('block-value').value === {json.dumps('' if blocked else typed)}")
+
+
+def test_a_block_or_unblock_that_fails_is_not_shown_as_done(line, walls, monkeypatch):
+    page = line.page
+
+    def refused(ip, **more):
+        raise block.BlockError("the firewall command timed out")
+    good = sentinel_app.blocker.block
+    monkeypatch.setattr(sentinel_app.blocker, "block", refused)
+    page.click(f'[data-block="{BAD}"]')
+    says(page, "Not done: the firewall command timed out")
+    assert page.value(f"document.querySelector('[data-block=\"{BAD}\"]').disabled") is False
+    assert "blocked until you undo it" not in page.text("#alerts").lower()
+    monkeypatch.setattr(sentinel_app.blocker, "block", good)
+    monkeypatch.setattr(sentinel_app.blocker, "unblock", refused)
+    page.click(f'[data-block="{BAD}"]')
+    says(page, "Blocked until")
+    page.click(f'[data-unblock="{BAD}"]')
+    says(page, "Not done: the firewall command timed out")
+    assert page.value(f"!!document.querySelector('[data-unblock=\"{BAD}\"]')")
+
+
+def test_a_block_that_may_do_nothing_and_one_that_is_off_say_so(line, walls, monkeypatch):
+    page = line.page
+    monkeypatch.setattr(sentinel_app.fwcheck, "not_in_force", lambda snap, **more: "Example Security is in charge")
+    page.click(f'[data-block="{BAD}"]')
+    says(page, "Saved, but it may do nothing: Example Security is in charge")
+    page.until("document.getElementById('block-problem').textContent.includes('may do nothing now')")
+    assert "not known to work" in page.text("#alerts").lower()
+    walls._rules[BAD]["enabled"] = False
+    sentinel_app._blocks_at = 0.0
+    page.until("document.getElementById('block-list').textContent.includes('(rule is off)')")
+    page.until(f"!!document.querySelector('[data-block=\"{BAD}\"]')")       # so blocking is on offer again
+
+
+# ------------------------------------------------------------------- trust
+def test_trust_from_an_alert_from_the_box_and_the_way_back(line):
+    page = line.page
+    page.click(f'[data-trust="{BAD}"]')
+    says(page, f"Trusted: {BAD}.")
+    assert core.load_allowlist()["ips"] == [BAD]
+    page.click(f'[data-untrust-value="{BAD}"]')
+    says(page, f"No longer trusted: {BAD}.")
+    assert core.load_allowlist()["ips"] == []
+    fill(page, "#allow-bucket", "users")
+    fill(page, "#allow-value", "PC\\dana <b>")
+    page.value("document.getElementById('allow-value').focus()")
+    key(page)
+    says(page, "Trusted: PC\\dana <b>.")
+    page.until("document.getElementById('allow-value').value === ''")
+    page.click('[data-untrust-bucket="users"]')
+    says(page, "No longer trusted: PC\\dana <b>.")
+    assert core.load_allowlist()["users"] == []
+    fill(page, "#allow-bucket", "ips")
+    fill(page, "#allow-value", "not an address")
+    page.click("#allow-add")
+    says(page, "Not done:")
+    assert page.value("document.getElementById('allow-value').value") == "not an address"
+
+
+# ------------------------------------------------------------- the AI firewall
+def test_a_suggestion_is_approved_and_lifted(line):
+    page, blocks = line.page, sentinel_app.responder.blocks
+    suggest(BAD, WORSE)
+    page.until("document.querySelectorAll('[data-approve]').length === 2")
+    assert page.text("[data-approve]").lower() == "block for an hour"
+    page.click("[data-approve]")
+    says(page, "It ends by itself, also when FirewallMate stops")
+    assert len(blocks.held) == 1
+    ip = next(iter(blocks.held))
+    page.click(f'[data-lift="{ip}"]')
+    says(page, f"No longer blocked: {ip}.")
+    assert blocks.held == {}
+    blocks.error = "Windows refused"
+    page.click("[data-approve]")
+    says(page, "Not done:")
+    assert blocks.held == {} and page.value("document.querySelectorAll('[data-lift]').length") == 0
+
+
+def test_the_mode_in_use_is_always_said(line, monkeypatch):
+    page, responder = line.page, sentinel_app.responder
+    page.until("document.getElementById('resp-now').textContent === 'In use now: Ask first: I approve each block'")
+    page.value("(() => { const e = document.getElementById('resp-mode'); e.value = 'advise'; "
+               "e.dispatchEvent(new Event('change')); })()")
+    page.until("document.getElementById('resp-now').textContent.includes('not in use yet')")
+    assert responder.mode == "ask"
+    page.click("#resp-use")
+    says(page, "In use: Advice only: never block.")
+    page.until("document.getElementById('resp-now').textContent === 'In use now: Advice only: never block'")
+    assert responder.mode == "advise"
+    # one that is refused is not left standing in the list
+    page.value("(() => { const e = document.getElementById('resp-mode'); e.options[2].disabled = false; "
+               "e.value = 'auto'; e.dispatchEvent(new Event('change')); })()")
+    page.value("document.getElementById('resp-use').click()")
+    says(page, "Not done:")
+    page.until("document.getElementById('resp-mode').value === 'advise'")
+    assert responder.mode == "advise"
+
+
+def test_a_choice_nobody_put_to_use_goes_back_by_itself(line):
+    page = line.page
+    page.until("document.getElementById('resp-now').textContent !== ''")
+    page.value("(() => { const e = document.getElementById('resp-mode'); e.value = 'advise'; "
+               "e.dispatchEvent(new Event('change')); const now = Date.now; Date.now = () => now() + 61000; })()")
+    page.until("document.getElementById('resp-mode').value === 'ask'")
+
+
+def test_a_key_held_down_does_not_confirm_by_itself(line, walls):
+    page = line.page
+    page.click("#fw-reload")
+    page.until("!!document.querySelector('[data-fw-off]')")
+    for button, asks in (("#resp-stop", "Click again"), ("[data-fw-off]", "Click again to switch off")):
+        time.sleep(0.7)
+        page.value(f"document.querySelector('{button}').focus()")
+        key(page, up=False)
+        end = time.monotonic() + 2
+        while time.monotonic() < end:
+            key(page, repeat=True, up=False)
+            time.sleep(0.03)
+        assert asks in page.value(f"document.querySelector('{button}').textContent")
+        page.call("Input.dispatchKeyEvent", type="keyUp", key="Enter", code="Enter", windowsVirtualKeyCode=13)
+    assert line.posts == []
+
+
+def test_the_block_test_is_started_for_the_network_that_was_picked(line, monkeypatch):
+    asked = []
+    monkeypatch.setattr(sentinel_app.proof, "start", lambda address: asked.append(address) or "http://x/")
+    page = line.page
+    page.until("!document.getElementById('test-go').disabled")
+    text = page.text("#test-text")
+    assert "not this PC" in text and "everybody who shares its address" in text and "five minutes" in text
+    wanted = page.value("document.getElementById('test-address').value")
+    page.click("#test-go")
+    end = time.monotonic() + 60
+    while not asked and time.monotonic() < end:
+        page.value("1")
+    assert asked == [wanted]
+
+
+# ---------------------------------------------------------------- firewall rules
+def test_a_firewall_rule_goes_off_with_two_clicks_and_on_with_one(line, walls, monkeypatch):
+    page, rules = line.page, walls.rules._rules
+    page.click("#fw-reload")
+    page.until("!!document.querySelector('[data-fw-off]')")
+    name = page.value("document.querySelector('[data-fw-off]').dataset.fwOff")
+    button = f"[data-fw-off={json.dumps(name)}]"
+    x, y = page.value(f"(() => {{ const b = document.querySelector({json.dumps(button)}); "
+                      "b.scrollIntoView({ block: 'center', behavior: 'instant' }); "
+                      "const r = b.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })()")
+    time.sleep(0.7)
+    page.press(x, y)
+    page.press(x, y)                                            # a double click is one click
+    page.until(f"document.querySelector({json.dumps(button)}).textContent.includes('Click again')")
+    assert rules[name]["enabled"] is True and line.posts == []
+    page.click(button)
+    says(page, "Switched off.")
+    assert rules[name]["enabled"] is False
+    page.click(f"[data-fw-on={json.dumps(name)}]")
+    says(page, "Switched on again.")
+    assert rules[name]["enabled"] is True
+
+    def refused(name, on):
+        raise sentinel_app.firewall.FirewallError("Windows did not switch the rule")
+    monkeypatch.setattr(sentinel_app.firewall, "_switch_rule", refused)
+    page.click(button)
+    page.click(button)
+    says(page, "Not done: Windows did not switch the rule")
+    page.until(f"!!document.querySelector({json.dumps(button)})")   # still listed as on
+    assert rules[name]["enabled"] is True
+
+
+def test_a_finding_leads_to_its_rule_and_the_search_finds_and_misses(line, walls):
+    page = line.page
+    page.click("#fw-reload")
+    page.until("!!document.querySelector('[data-fw-off]')")
+    name, label = page.value("(() => { const b = document.querySelector('[data-fw-off]'); return [b.dataset.fwOff, "
+                             "b.closest('tr').querySelector('.fw-name').firstChild.data.trim()]; })()")
+    sentinel_app._latest_events.append({"key": "fw:x", "severity": "warning", "kind": "inbound-rule", "source": None,
+                                        "title": "Inbound allowed", "detail": "x",
+                                        "meta": {"name": name, "rule": label}})
+    page.click("[data-fw-find]")
+    page.until("document.querySelector('[data-fw-off]').textContent.includes('Click again')")
+    assert page.value("document.getElementById('fw-search').value") == label and line.posts == []
+    fill(page, "#fw-search", "no such rule at all")
+    assert "No rule matches that search" in page.text("#fw-rows")
+    fill(page, "#fw-search", "")
+    few = page.value("document.querySelectorAll('#fw-rows tr').length")
+    page.click("#fw-all")
+    page.until(f"document.querySelectorAll('#fw-rows tr').length > {few}")
+
+
+# --------------------------------------------------- history, hiding, notifications
+def test_a_known_sign_in_is_hidden_and_shown_again(line, monkeypatch):
+    one = dict(finding("192.168.50.9", kind="remote-logon", severity="warning"), title="Sign-in SUCCEEDED")
+    sentinel_app.detector._marks[one["key"]] = [1000.0, 1, time.time()]     # its newest entry in the sign-in log
+    sentinel_app._latest_events.append(one)
+    page = line.page
+    page.until("document.querySelectorAll('.alert').length === 3")
+    page.click("[data-hide]")
+    says(page, "It comes back if it happens again.")
+    page.until("document.querySelectorAll('.alert').length === 2")
+    page.click("[data-show]")
+    page.until("document.querySelectorAll('.alert').length === 3")
+
+
+def events(n, severity, title, start):
+    return [{"ts": (start - timedelta(seconds=i)).astimezone().isoformat(), "kind": "x", "severity": severity,
+             "key": f"{title}{i}", "title": title} for i in range(n)]
+
+
+def test_thousands_of_notes_do_not_push_an_alert_out_of_the_week(line):
+    page, now = line.page, datetime.now()
+    rows = events(2100, "info", "A small note", now)
+    core.EVENTS_LOG.write_text("".join(json.dumps(r) + "\n" for r in reversed(rows)), encoding="utf-8")
+    old = events(1, "critical", "The one that matters <img src=x>", now - timedelta(days=3))
+    core.ALERTS_LOG.write_text(json.dumps(old[0]) + "\n", encoding="utf-8")
+    page.click("#past > summary")
+    page.until("document.getElementById('past-rows').textContent.includes('The one that matters <img src=x>')")
+    text = page.text("#past-rows")
+    assert "Notes from before" in text and "there are too many" in text and "Alerts from before" not in text
+    assert page.text("#past-count").lower() == "2001+ entries"
+
+
+@pytest.mark.parametrize("down", [True, 500])
+def test_a_history_that_cannot_be_read_is_not_an_empty_one(line, down):
+    line.down = down
+    line.page.click("#past > summary")
+    line.page.until("document.getElementById('past-rows').textContent.includes('could not be read just now')")
+    assert "Nothing was found" not in line.page.text("#past-rows")
+    line.down = False
+    line.page.click("#past > summary")
+    line.page.click("#past > summary")
+    line.page.until("document.getElementById('past-rows').textContent.includes('Nothing was found in the last 7 days')")
+
+
+def test_notifications_off_and_on_and_what_goes_wrong(line, monkeypatch):
+    page = line.page
+    pressed = "document.getElementById('btn-notify').getAttribute('aria-pressed')"
+    first = page.value(pressed)
+    page.click("#btn-notify")
+    page.until(f"{pressed} !== {json.dumps(first)}")
+    page.click("#btn-notify")
+    page.until(f"{pressed} === {json.dumps(first)}")
+
+    def full(*a, **k):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(core, "_atomic_write", full)
+    page.click("#btn-notify")
+    says(page, "Not done:")
+    assert page.value(pressed) == first
+    monkeypatch.setattr(sentinel_app, "toast", lambda *a, **k: False)
+    page.click("#btn-toast")
+    says(page, "Not done:")
+    monkeypatch.setattr(sentinel_app, "toast", lambda *a, **k: True)
+    page.click("#btn-toast")
+    says(page, "Sent. It should be in the corner of your screen.")
+    sentinel_app.detector.seen["fail:x"] = time.time()
+    page.click("#btn-ack")
+    says(page, "You will be notified again")
+    assert sentinel_app.detector.seen == {}
+
+
+# ------------------------------------------------------ connections, AI, signed out
+def test_connections_are_filtered_and_searched(line):
+    for flow in (("tcp", "out", 1, "192.168.50.20", 50001, "203.0.113.80", 443),
+                 ("tcp", "in", 5, "192.168.50.20", 8080, "192.168.50.40", 50100)):
+        sentinel_app.connections.add(*flow)
+    page = line.page
+    rows = "document.querySelectorAll('#cx-rows tr td:nth-child(6)').length"
+    page.until(f"{rows} === 2")
+    assert "usually web (encrypted)" in page.text("#cx-rows")             # from the port number, so not as a fact
+    fill(page, "#cx-which", "in")
+    page.until(f"{rows} === 1")
+    assert "8080" in page.text("#cx-rows")
+    fill(page, "#cx-search", "nothing like this")
+    page.until("document.getElementById('cx-rows').textContent.includes('No connection matches that')")
+    fill(page, "#cx-search", "")
+    fill(page, "#cx-which", "all")
+    page.until(f"{rows} === 2")
+
+
+def test_no_ai_is_a_choice(line):
+    rows = [{"name": n, "state": "ready", "why": "", "test": None} for n in sentinel_app.ADVISOR_PRESETS]
+    line.post("/api/advisor/poll", {"enabled": True, "preset": "agy", "ready": True, "choices": rows})
+    page = line.page
+    page.until("!document.querySelector('[data-fixed=\"ask:wrong\"]').disabled")
+    page.click("#ai-setup > summary")
+    page.click('[data-ai-use="none"]')
+    says(page, "No AI from now on.")
+    assert line.posts[-1] == ("advisor/choose", {"preset": "none", "backup": "none"})
+
+
+def test_a_signed_out_page_says_so_and_comes_back(line):
+    page = line.page
+    line.down = 401
+    page.until("document.getElementById('headline').textContent === 'Locked'")
+    assert "out of date" in page.text("#banners") and page.value("document.title").startswith("Signed out")
+    page.value("document.getElementById('block-value').value = '198.51.100.9'")
+    page.click("#block-add")
+    says(page, "This window is signed out")
+    line.down = False
+    page.until("document.getElementById('headline').textContent !== 'Locked'")
+    assert page.value("document.body.dataset.locked") is None
+
+
+def test_the_first_days_of_learning_are_not_an_all_clear(line):
+    line.page.until("document.getElementById('resp-help').textContent.includes('Still learning')")
+    assert "does not prove a clean PC" in line.page.text("#resp-help")
+
+
+# ------------------------------------------------------------- Active Sessions
+@pytest.fixture
+def sessions(tmp_path, monkeypatch):
+    state = {"down": None, "body": {}}
+    app = Flask(__name__, template_folder=str(ROOT / "templates"), static_folder=str(ROOT / "static"))
+    app.add_url_rule("/", "page", lambda: render_template("sessions.html"))
+
+    @app.route("/api/sessions")
+    def answer():
+        assert request.method == "GET"
+        if state["down"]:
+            return Response("no", state["down"])
+        with sessions_app.app.test_request_context():
+            return Response(json.dumps(dict(json.loads(sessions_app.api_sessions().get_data()), **state["body"])),
+                            content_type="application/json")
+    page = Browser(browser_program(monkeypatch), tmp_path / "profile", f"http://127.0.0.1:{served(app)}/")
+    page.state = state
+    try:
+        yield page
+        assert page.errors == []
+    finally:
+        page.close()
+
+
+def test_the_sessions_page_tabs_filter_and_failure_states(sessions, snap, monkeypatch):
+    snap.update(ok=True, tcp=[
+        {"state": "Listen", "local": "0.0.0.0", "lport": 22, "proc": "sshd"},
+        {"state": "Established", "local": "192.168.50.20", "lport": 22, "remote": "192.168.50.77", "rport": 50100,
+         "proc": "sshd"},
+        {"state": "Established", "local": "192.168.50.20", "lport": 50001, "remote": "203.0.113.80", "rport": 3389,
+         "proc": "<b>odd</b>"}])
+    monkeypatch.setattr(sessions_app.poller, "_snapshot", snap)
+    page, state = sessions, sessions.state
+    page.until("document.querySelectorAll('#conn-rows tr').length === 2")
+    for tab in page.value("[...document.querySelectorAll('.tab')].map((t) => t.dataset.panel)"):
+        page.click(f'.tab[data-panel="{tab}"]')
+        assert page.value("[...document.querySelectorAll('[role=tabpanel]')].filter((p) => p.offsetParent)"
+                          ".map((p) => p.id)") == [tab]
+    cells = page.value("[...document.querySelectorAll('#conn-rows tr')].map((r) => [...r.cells].slice(2, 6)"
+                       ".map((c) => c.textContent.replace(/\\s+/g, ' ').trim()))")
+    inbound = next(c for c in cells if "192.168.50.20:22" in c[1])
+    outbound = next(c for c in cells if c is not inbound)
+    assert "usually SSH" in inbound[1] and "usually" not in inbound[0]      # beside the port it speaks of
+    assert "usually RDP" in outbound[0] and outbound[3] == "<b>odd</b>"
+    fill(page, "#conn-filter", "50100")
+    page.until("document.querySelectorAll('#conn-rows tr').length === 1")
+    fill(page, "#conn-filter", "zzz")
+    page.until("document.getElementById('conn-rows').textContent.includes('Nothing matches that filter')")
+    fill(page, "#conn-filter", "")
+    state["body"] = {"stale": True, "ageSeconds": 300, "staleReason": "timed out"}
+    page.until("document.getElementById('banners').textContent.includes('5 minutes old')")
+    assert page.text("#foot-live").lower() == "stale" and "failed" in page.text("#headline")
+    state["body"] = {}
+    state["down"] = 500
+    page.until("document.getElementById('headline').textContent === 'Not connected'")
+    state["down"] = 401
+    page.until("document.getElementById('headline').textContent === 'Locked'")
+    assert "out of date" in page.text("#banners")
+    state["down"] = 500                                                     # still signed out, whatever else fails
+    time.sleep(5)
+    assert page.text("#headline") == "Locked"
+    state["down"] = None
+    page.until("document.getElementById('headline').textContent !== 'Locked' && !document.body.dataset.locked")
+
+
+def test_a_list_that_is_being_read_is_asked_for_again_soon(line, walls, monkeypatch):
+    """It used to come up to a minute later, with the old list on the page meanwhile."""
+    page, busy = line.page, [True]
+    page.until("document.getElementById('fw-status').textContent.includes('Read at')")
+    real = sentinel_app.firewall.snapshot
+    monkeypatch.setattr(sentinel_app.firewall, "snapshot", lambda force=False: (
+        dict(real(force=False), busy=True, rules=[], off=[]) if busy else real(force=True)))
+    page.click("#fw-reload")
+    says(page, "The rules are being read already")
+    busy.clear()
+    page.until("!!document.querySelector('[data-fw-off]')", 30)
