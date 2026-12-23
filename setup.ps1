@@ -41,8 +41,7 @@ param(
     [switch]$AllowUserPython,  # accept a Python that is not admin-only (per-user installs)
     [switch]$NoPause,        # do not wait for Enter at the end (for scripted installs)
     # Filled in automatically when the script relaunches itself elevated.
-    [string]$ForUser,
-    [string]$DesktopDir
+    [string]$ForUser
 )
 
 # Must stay the first statement. Windows PowerShell looks for modules in the
@@ -52,6 +51,10 @@ param(
 # Setting this also drops the folders PowerShell 7 hands down, which Windows
 # PowerShell cannot load its own built-in modules from.
 $env:PSModulePath = $PSHOME + '\Modules;' + [Environment]::GetFolderPath('ProgramFiles') + '\WindowsPowerShell\Modules'
+
+# Where PowerShell keeps its list of modules. By default that is a folder of
+# the account, where a planted link could turn this write onto another file.
+$env:PSModuleAnalysisCachePath = 'nul'
 
 $ErrorActionPreference = 'Stop'
 
@@ -98,11 +101,9 @@ if (-not $isAdmin -or $PSVersionTable.PSVersion.Major -gt 5) {
     # Remember who asked: if another administrator's password is typed at the
     # prompt, the install must still belong to the person who will use it.
     $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-    $desk = [Environment]::GetFolderPath('Desktop')
-    if ($ForUser)    { $me = $ForUser }
-    if ($DesktopDir) { $desk = $DesktopDir }
+    if ($ForUser) { $me = $ForUser }
     $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"",
-                 '-ForUser', "`"$me`"", '-DesktopDir', "`"$desk`"")
+                 '-ForUser', "`"$me`"")
     if ($Uninstall)       { $argList += '-Uninstall' }
     if ($Purge)           { $argList += '-Purge' }
     if ($NoAutoStart)     { $argList += '-NoAutoStart' }
@@ -113,8 +114,11 @@ if (-not $isAdmin -or $PSVersionTable.PSVersion.Major -gt 5) {
     exit 0
 }
 
-if (-not $ForUser)    { $ForUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name }
-if (-not $DesktopDir) { $DesktopDir = [Environment]::GetFolderPath('Desktop') }
+if (-not $ForUser) { $ForUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name }
+# The desktop that all accounts share: only administrators can change it. The
+# desktop of one account is a folder its ordinary programs control, and could
+# point this script's writes and deletes at something else.
+$DesktopDir = [Environment]::GetFolderPath('CommonDesktopDirectory')
 
 $src     = Split-Path -Parent $MyInvocation.MyCommand.Path
 $dest    = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'FirewallMate'
@@ -150,7 +154,6 @@ $advisorTask = 'FirewallMate Advisor'
 $oldDest    = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'ZeroTierSentinel'
 $oldDataDir = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'ZeroTierSentinel'
 $oldTasks   = 'ZeroTier Sentinel', 'Active Sessions Monitor', 'ZeroTier Sentinel Advisor'
-$oldLinks   = @('ZeroTier Sentinel.lnk')      # "Active Sessions.lnk" keeps its name and is replaced
 $oldInUse   = $false      # its tasks are there; a folder it left behind does not count
 $updating   = $false
 $registered = @()         # tasks that this run added
@@ -292,6 +295,11 @@ function Clear-PythonEnvironment {
             [Environment]::SetEnvironmentVariable($name, $null, 'Process')
         }
     }
+    # Windows' own socket code, and programs started from here, find libraries by these.
+    $windows = [Environment]::GetFolderPath('Windows')
+    foreach ($name in 'SystemRoot', 'windir') { [Environment]::SetEnvironmentVariable($name, $windows, 'Process') }
+    [Environment]::SetEnvironmentVariable('SystemDrive', $windows.Substring(0, 2), 'Process')
+    [Environment]::SetEnvironmentVariable('ComSpec', (Join-Path $windows 'System32\cmd.exe'), 'Process')
 }
 
 function Get-PythonCandidates([switch]$IncludeUser) {
@@ -454,6 +462,26 @@ function Initialize-StateDir($path, $user) {
     return $aside
 }
 
+function Test-ReadByOthers($path, $user) {
+    # Whether an account other than $user may read $path, and so may have kept
+    # a copy of an access key in it. $true if that cannot be told.
+    try {
+        $mine = (New-Object Security.Principal.NTAccount $user).Translate([Security.Principal.SecurityIdentifier]).Value
+        $acl = (New-Object IO.DirectoryInfo $path).GetAccessControl('Access')
+        foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+            if ($rule.AccessControlType -eq 'Allow' -and
+                @('S-1-5-18', 'S-1-5-32-544', $mine) -notcontains $rule.IdentityReference.Value) { return $true }
+        }
+        return $false
+    } catch { return $true }
+}
+
+function Remove-Keys($path) {
+    # Another account may have kept a copy: these must open nothing any more.
+    foreach ($name in 'api.key', 'helper.key') { [IO.File]::Delete((Join-Path $path $name)) }
+    Say 'another Windows account could read the access key until now, so a new one is made at the next start' 'Yellow'
+}
+
 function Protect-DataDir {
     # Re-applies the permissions to a folder Initialize-StateDir has accepted
     # or made, and makes everything inside inherit them.
@@ -558,14 +586,11 @@ function Copy-OldState($fromDir, $toDir) {
 }
 
 function Remove-OldProgram {
-    # The old tasks, shortcut and program folder. Its state folder stays.
+    # The old tasks and program folder. Its state folder stays, and its shortcuts
+    # go when launch.ps1 first runs, without administrator rights.
     foreach ($t in @(Get-OldTasks)) {
         try { Unregister-ScheduledTask -TaskName $t -TaskPath '\' -Confirm:$false; Say "removed task      $t" 'DarkGray' }
         catch { Say "NOT removed: the task $t. Delete it in Task Scheduler, or two copies will start." 'Yellow' }
-    }
-    foreach ($link in $oldLinks) {
-        $lnk = Join-Path $DesktopDir $link
-        if (Test-Path -LiteralPath $lnk) { Remove-Item -LiteralPath $lnk -Force; Say "removed shortcut  $link" 'DarkGray' }
     }
     if ([IO.Directory]::Exists($oldDest)) {
         if (Test-AdminOnlyPath $oldDest) {
@@ -660,6 +685,7 @@ function Show-WhatStays {
     Say "  %APPDATA%\FirewallMate  of $ForUser, if there (AI settings)" 'Yellow'
     Say "  %LOCALAPPDATA%\FirewallMate  of $ForUser, if there (the dashboards' browser profile)" 'Yellow'
     Say '  The same two with ZeroTierSentinel instead of FirewallMate, from version 1.6.0 and older.' 'Yellow'
+    Say '  Shortcuts of version 2.0.0 and older on your own desktop, if there.' 'Yellow'
 }
 
 # ---------------------------------------------------------------- uninstall
@@ -890,10 +916,12 @@ if ($oldInUse -and (Test-LockedDir $oldDataDir) -and (Test-LockedDir $dataDir) -
     Say "the state of an earlier FirewallMate was moved to $(Move-Aside $dataDir)" 'Yellow'
 }
 $aside = Initialize-StateDir $dataDir $ForUser
+if (Test-ReadByOthers $dataDir $ForUser) { Remove-Keys $dataDir }
 Protect-DataDir
 if (-not [IO.File]::Exists((Join-Path $dataDir 'api.key'))) {
     $count = Copy-OldState $oldDataDir $dataDir
     if ($count) { Say "carried over $count file(s) from ZeroTier Sentinel: history, trusted list, access key and settings" 'Green' }
+    if ($count -and (Test-ReadByOthers $oldDataDir $ForUser)) { Remove-Keys $dataDir }
 }
 if ($aside) {
     Say "NOTE: $dataDir already existed and was not locked down, so nothing in" 'Yellow'

@@ -10,9 +10,21 @@ of its own: OPENSSL_CONF names a configuration file, and that file can name a
 library to load. An ordinary program can set variables for this account, and
 the dashboards run with administrator rights, so those variables are dropped
 here, before OpenSSL is loaded.
+
+SystemRoot is the other one: Windows' own socket code finds its library by it,
+at the first socket, and so do programs started from here. It and the
+variables that say the same are set to what Windows answers when asked.
 """
+import ctypes
 import os
 
 for _name in list(os.environ):
     if _name.upper().startswith("OPENSSL_") or _name.upper() == "SSLKEYLOGFILE":
         del os.environ[_name]
+
+if os.name == "nt":
+    _text = ctypes.create_unicode_buffer(32768)
+    if 0 < ctypes.windll.kernel32.GetSystemDirectoryW(_text, len(_text)) < len(_text):
+        _system = _text.value
+        os.environ.update(SystemRoot=os.path.dirname(_system), windir=os.path.dirname(_system),
+                          SystemDrive=os.path.splitdrive(_system)[0], ComSpec=os.path.join(_system, "cmd.exe"))

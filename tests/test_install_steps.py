@@ -221,6 +221,7 @@ class PretendPC:
         self.new, self.old = self.programs / install.NAME, self.programs / install.OLD_NAME
         self.state, self.old_state = self.data / install.NAME, self.data / install.OLD_NAME
         self.open_to_all, self.inherited, self.ran = set(), [], []
+        self.others = set()                               # folders another account may read
         self.tasks, self.refuses = {}, set()
         (self.new / "python").mkdir(parents=True)
         (self.new / "python" / "pythonw.exe").write_text("x", encoding="ascii")
@@ -230,7 +231,8 @@ class PretendPC:
             "_folder": folders.__getitem__, "_tool": self.tool, "stop": lambda *a: self.ran.append("stop"),
             "locked": lambda path: path.is_dir() and path not in self.open_to_all,
             "admin_only": lambda path: path not in self.open_to_all,
-            "desktop_account": lambda: ("PC\\sam", SID), "user_desktop": lambda sid: root,
+            "desktop_account": lambda: ("PC\\sam", SID),
+            "read_by_others": lambda path, sid: path in self.others,
             "make_locked": self.make, "set_locked": lambda path, sid: None, "inherit": self.inherited.append,
             "_firewall_rules": lambda: ["v2.31|Name=ZTSentinel Block 203.0.113.8|", "v2.31|Name=Other|"],
         }.items():
@@ -276,15 +278,14 @@ def test_a_first_install(pc, capsys):
     assert capsys.readouterr().out.endswith("installed\n")
 
 
-def test_zerotier_sentinel_is_replaced_and_its_state_kept(pc, tmp_path, capsys):
+def test_zerotier_sentinel_is_replaced_and_its_state_kept(pc, capsys):
     pc.with_old_program()
     pc.tasks["ZeroTier Sentinel Advisor"] = "advisor.py"
-    (tmp_path / "ZeroTier Sentinel.lnk").write_text("x", encoding="ascii")
     install.install(pc.new)
     assert (pc.state / install.KEY).read_text(encoding="ascii") == "old key"
     assert (pc.old_state / install.KEY).is_file()                         # the way back
     assert set(pc.tasks) == {"FirewallMate", "FirewallMate Active Sessions", "FirewallMate Advisor"}
-    assert not pc.old.exists() and not (tmp_path / "ZeroTier Sentinel.lnk").exists()
+    assert not pc.old.exists()
     assert pc.ran.index("stop") < pc.ran.index("/Create FirewallMate") < pc.ran.index("/Delete ZeroTier Sentinel")
     assert "/Run FirewallMate Advisor" in pc.ran and pc.state / install.KEY in pc.inherited
     assert "carried over 2 file(s)" in capsys.readouterr().out
@@ -521,14 +522,6 @@ def test_a_running_copy_is_ended_and_one_that_stays_is_an_error(monkeypatch, tmp
     monkeypatch.setattr(install, "_programs", lambda: [install.Program(0, 0, ours, 1)])   # one that cannot be ended
     with pytest.raises(install.SetupError, match="could not be stopped"):
         install.stop(tmp_path, tmp_path / "old")
-
-
-@windows
-def test_the_desktop_of_an_account_is_looked_up():
-    _, sid = install.desktop_account()
-    found = install.user_desktop(sid)
-    assert found is None or found.is_dir()
-    assert install.user_desktop("S-1-5-21-0-0-0-1") is None
 
 
 @windows

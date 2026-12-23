@@ -33,7 +33,9 @@ def test_the_collector_starts_windows_programs_by_full_path():
 @pytest.mark.parametrize("name", ["APPDOMAIN_MANAGER_ASM", "APPDOMAIN_MANAGER_TYPE", "PSModuleAnalysisCachePath"])
 def test_powershell_is_not_handed_more_variables_that_load_or_write(monkeypatch, name):
     monkeypatch.setenv(name, "planted")
-    assert name.upper() not in {key.upper() for key in core.powershell_env()}
+    given = {key.upper(): value for key, value in core.powershell_env().items()}
+    # the last one has a value of ours: the state folder, see test_rights_keys_and_desktop.py
+    assert "planted" not in given.values() and (name.startswith("PS") or name.upper() not in given)
 
 
 def test_a_folder_does_not_become_windows_by_setting_a_variable(monkeypatch):

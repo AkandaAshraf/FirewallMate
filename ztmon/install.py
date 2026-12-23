@@ -37,6 +37,7 @@ from xml.sax.saxutils import escape
 
 NAME, OLD_NAME = "FirewallMate", "ZeroTierSentinel"
 KEY = "api.key"
+KEYS = (KEY, "helper.key")
 SYSTEM, ADMINS = "SY", "BA"
 TRUSTED_INSTALLER = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
 CODE_OWNERS = {SYSTEM, ADMINS, TRUSTED_INSTALLER}
@@ -66,7 +67,6 @@ APPS = (
 ADVISOR = App("FirewallMate Advisor", "advisor.py", "", "PT2M", False,
               "Optional AI second opinion on FirewallMate findings (runs without admin rights)")
 OLD_TASKS = ("ZeroTier Sentinel", "Active Sessions Monitor", "ZeroTier Sentinel Advisor")
-OLD_LINKS = ("ZeroTier Sentinel.lnk", "Active Sessions.lnk", "FirewallMate.lnk")
 
 
 def say(text: str) -> None:
@@ -177,6 +177,33 @@ def sddl_of(path: Path) -> str:
                 descriptor, 1, _OWNER | _DACL, ctypes.byref(text), None):
             return ""
         return ctypes.wstring_at(text.value or 0)
+    finally:
+        kernel.LocalFree(descriptor)
+        kernel.LocalFree(text)
+
+
+def readers(sddl: str) -> set[str]:
+    """Who may read, besides Windows and administrators. Raises ValueError if that cannot be told."""
+    return {ace.who for ace in parse_sddl(sddl)[2] if ace.allow and ace.who not in STATE_OWNERS}
+
+
+def read_by_others(path: Path, sid: str) -> bool:
+    """May an account other than `sid` read `path`, and so have kept a copy of a key in it?"""
+    try:
+        # by way of Windows, which has short names for some accounts
+        return bool(readers(sddl_of(path)) - readers(_same_words(locked_sddl(sid))))
+    except ValueError:
+        return True
+
+
+def _same_words(sddl: str) -> str:
+    """A permission list the way Windows writes it."""
+    advapi, kernel = _dll("advapi32"), _dll("kernel32")
+    descriptor, text = _descriptor(sddl), ctypes.c_void_p()
+    try:
+        advapi.ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor, 1, _OWNER | _DACL,
+                                                                    ctypes.byref(text), None)
+        return ctypes.wstring_at(text.value or 0) if text.value else ""
     finally:
         kernel.LocalFree(descriptor)
         kernel.LocalFree(text)
@@ -552,10 +579,14 @@ def prepare_state(data: Path, old_data: Path, sid: str, in_use: bool) -> None:
         make_locked(data, sid)
         if not locked(data) or any(data.iterdir()):
             raise SetupError(f"{data} could not be created as a new, empty, locked-down folder")
+    if read_by_others(data, sid):
+        new_keys(data)
     if not (data / KEY).exists():
         count = copy_old_state(old_data, data)
         if count:
             say(f"carried over {count} file(s) from ZeroTier Sentinel: history, trusted list, access key and settings")
+            if read_by_others(old_data, sid):
+                new_keys(data)
     sources = [aside] if aside else []
     if in_use and old_data.is_dir() and not locked(old_data):
         sources.append(old_data)
@@ -577,15 +608,19 @@ def prepare_state(data: Path, old_data: Path, sid: str, in_use: bool) -> None:
                     pass
 
 
-def remove_old_program(old: Path, desktop: Path | None) -> None:
+def new_keys(data: Path) -> None:
+    """Another account may have kept a copy of the keys here: they must open nothing any more."""
+    for name in KEYS:
+        (data / name).unlink(missing_ok=True)
+    say("another Windows account could read the access key until now, so a new one is made at the next start")
+
+
+def remove_old_program(old: Path) -> None:
     for name in old_tasks():
         say(f"removed the task {name}" if delete_task(name) else
             f"NOT removed: the task {name}. Delete it in Task Scheduler, or two copies will start.")
-    # the installer puts its shortcuts on the desktop that all accounts share
-    for link in OLD_LINKS if desktop else ():
-        with contextlib.suppress(OSError):
-            (Path(str(desktop)) / link).unlink()
-            say(f"removed the shortcut {link}")
+    # Its shortcuts are on the desktop of the account, a folder that ordinary
+    # programs control: ztmon/open.py removes them, without administrator rights.
     if old.is_dir():
         if not admin_only(old):
             say(f"NOT removed: ordinary programs can change {old}. Delete it yourself.")
@@ -595,17 +630,6 @@ def remove_old_program(old: Path, desktop: Path | None) -> None:
             say(f"removed {old}")
         except OSError as exc:
             say(f"NOT removed completely: {old} ({exc.strerror}). Delete it yourself.")
-
-
-def user_desktop(sid: str) -> Path | None:
-    import winreg
-    try:
-        with winreg.OpenKey(winreg.HKEY_USERS,
-                            sid + r"\Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders") as key:
-            folder = Path(str(winreg.QueryValueEx(key, "Desktop")[0]))
-    except OSError:
-        return None
-    return folder if folder.is_absolute() and folder.is_dir() else None
 
 
 def install(folder: Path, advisor: bool = False) -> None:
@@ -639,7 +663,7 @@ def install(folder: Path, advisor: bool = False) -> None:
         elif APPS[0].task in before and start(APPS[0].task):
             say("FirewallMate was started again")
         raise
-    remove_old_program(old, user_desktop(sid))
+    remove_old_program(old)
     if (folder / ".venv").is_dir():                       # from an install from the zip
         remove_tree(folder / ".venv")
     if not start(APPS[0].task):

@@ -18,6 +18,10 @@ param(
 
 $env:PSModulePath = $PSHOME + '\Modules;' + [Environment]::GetFolderPath('ProgramFiles') + '\WindowsPowerShell\Modules'
 
+# Where PowerShell keeps its list of modules. By default that is a folder of
+# the account, where a planted link could turn this write onto another file.
+$env:PSModuleAnalysisCachePath = 'nul'
+
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 

@@ -200,12 +200,8 @@ function Test-Replaced($before) {
             $task.Actions[0].Arguments -match '^-E -s ' -and $task.Principal.RunLevel -eq 'Highest')
     }
     Check 'no old copy is running' (@(Get-Ours | Where-Object { $_.CommandLine -match 'ZeroTierSentinel' }).Count -eq 0)
-    Check 'the old shortcut is gone' (-not (Test-Path (Join-Path ([Environment]::GetFolderPath('Desktop')) 'ZeroTier Sentinel.lnk')))
-    $entry = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Active Sessions.lnk'
-    if (Test-Path $entry) {
-        $target = (New-Object -ComObject WScript.Shell).CreateShortcut($entry)
-        Check 'no shortcut on the desktop leads to the old program' ("$($target.Arguments) $($target.WorkingDirectory)" -notmatch 'ZeroTierSentinel')
-    }
+    # With administrator rights nothing is touched there: ztmon.open tidies it up without them.
+    Check "the account's own desktop was left alone" (Test-Path (Join-Path ([Environment]::GetFolderPath('Desktop')) 'ZeroTier Sentinel.lnk'))
     foreach ($name in 'api.key', 'allowlist.json', 'firewall-off.json', 'harden-log.json', 'respond.json') {
         $now = Join-Path $new.State $name
         Check "$name was carried over unchanged" ((Test-Path $now) -and (Get-FileHash $now).Hash -eq $before[$name])

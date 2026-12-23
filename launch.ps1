@@ -186,6 +186,26 @@ if ($state -ne 'ours') {
 
 if ($NoBrowser) { exit 0 }
 
+# The shortcuts of an earlier version on this account's own desktop. Here and
+# not in setup.ps1: that has administrator rights, and any program of the account
+# can say where its desktop is. Only once the ones on the shared desktop are
+# there, and only those that start this script. (ztmon/open.py: tidy_desktop.)
+$isAdmin = (New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole(
+    [Security.Principal.WindowsBuiltInRole]::Administrator)
+$shared = [Environment]::GetFolderPath('CommonDesktopDirectory')
+if (-not $isAdmin -and [IO.File]::Exists((Join-Path $shared 'FirewallMate.lnk'))) {
+    foreach ($name in 'ZeroTier Sentinel.lnk', 'Active Sessions.lnk', 'FirewallMate.lnk') {
+        try {
+            $link = Join-Path ([Environment]::GetFolderPath('Desktop')) $name
+            if ([IO.File]::Exists($link)) {
+                # its text is in two bytes a letter: without the empty ones it reads as plain letters
+                $made = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($link)).Replace("`0", '')
+                if ($made -match 'launch\.ps1') { [IO.File]::Delete($link) }
+            }
+        } catch { }
+    }
+}
+
 # 3. sign the browser in with a ticket. The key itself never leaves this script.
 $url = "http://127.0.0.1:$port/?t=" + (New-Ticket -Port $port -Key $key)
 

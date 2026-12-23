@@ -10,6 +10,7 @@ and the browser is given a ticket that works once, for a minute.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
 import subprocess
 import sys
@@ -80,6 +81,28 @@ def show(url: str) -> None:
                      close_fds=True, cwd=str(browser.parent))       # not in our folder: it could not be deleted
 
 
+# What setup.ps1 and ZeroTier Sentinel put on the desktop of the account, up to 2.0.0
+OLD_LINKS = ("ZeroTier Sentinel.lnk", "Active Sessions.lnk", "FirewallMate.lnk")
+
+
+def tidy_desktop() -> None:
+    """Remove the shortcuts of an earlier version from this account's own desktop.
+
+    Here and not in the installer: any program of the account can say where its
+    desktop is, and must not get to point a delete made with administrator
+    rights. Only once the ones on the shared desktop are there, and only those
+    that start launch.ps1: a shortcut somebody made themselves stays.
+    """
+    mine, shared = core._known_folder("Desktop"), core._known_folder("CommonDesktop")
+    if elevated() or not mine or not shared or not (shared / "FirewallMate.lnk").is_file():
+        return
+    for name in OLD_LINKS:
+        with contextlib.suppress(OSError):
+            made = (mine / name).read_bytes()[:65536].lower()
+            if b"launch.ps1" in made or "launch.ps1".encode("utf-16-le") in made:
+                (mine / name).unlink()
+
+
 def open_board(name: str) -> str:
     """Open it, or return what to tell the owner."""
     port, task = BOARDS[name]
@@ -110,7 +133,9 @@ def open_board(name: str) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Open a FirewallMate dashboard")
     parser.add_argument("board", nargs="?", default="sentinel", choices=sorted(BOARDS))
-    problem = open_board(parser.parse_args().board)
+    board = parser.parse_args().board
+    tidy_desktop()
+    problem = open_board(board)
     if problem:
         tell(problem)
     return 1 if problem else 0

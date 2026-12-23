@@ -46,6 +46,8 @@ _KNOWN_FOLDERS = {
     "Profile": "5e6c858f-0e22-4760-9afe-ea3317b67173",
     "RoamingAppData": "3eb685db-65f9-4cf6-a03a-e3ef65729f3d",
     "CommonFiles": "f7f1ed05-9f6d-47a2-aaae-29d317c6f066",
+    "Desktop": "b4bfcc3a-db2c-424c-b029-7fe99a87c641",
+    "CommonDesktop": "c4aa340d-f20f-4863-afef-f87ef2e6ba25",
 }
 
 
@@ -287,6 +289,10 @@ def powershell_env(values: dict[str, str] | None = None) -> dict[str, str]:
     with PS_MODULE_PATH.
     """
     env = _windows_env()
+    # Its list of modules is written to the state folder, where only
+    # administrators can put a link in the way. Left to itself it would go to a
+    # folder of the account.
+    env["PSModuleAnalysisCachePath"] = str(DATA / "powershell-modules.cache")
     for name, value in (values or {}).items():
         # Environment values cannot hold NUL; other control characters only
         # garble what is shown, so drop them too.

@@ -47,6 +47,10 @@ param(
 # as administrator. Load them only from where administrators alone can write.
 $env:PSModulePath = $PSHOME + '\Modules;' + [Environment]::GetFolderPath('ProgramFiles') + '\WindowsPowerShell\Modules'
 
+# Where PowerShell keeps its list of modules. By default that is a folder of
+# the account, where a planted link could turn this write onto another file.
+$env:PSModuleAnalysisCachePath = 'nul'
+
 $ErrorActionPreference = 'Stop'
 
 # Where Windows keeps its own folders is asked of Windows, not read from
