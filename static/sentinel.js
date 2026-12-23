@@ -9,6 +9,11 @@
     String(s ?? "").replace(/[&<>"']/g, (c) =>
       ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
+  // Until this PC was looked at once, an empty list says nothing, and 0 is no count.
+  let looked = true;
+  const none = (text) => (looked ? text : "Not known yet: this PC has not been looked at.");
+  const count = (n) => (looked ? n : "–");
+
   const SEV_CHIP = { critical: "c-crit", warning: "c-warn", info: "c-info" };
 
   // Only findings that name a real remote party can be allowlisted. Exposure
@@ -154,7 +159,7 @@
     if (!nets.length) {
       draw(host, `<div class="empty">${state.zt.installed === false
         ? "ZeroTier is not on this PC, and does not have to be. The other networks and every connection are watched as usual."
-        : "No ZeroTier networks joined."}</div>`);
+        : none("No ZeroTier networks joined.")}</div>`);
       $("schematic-legend").textContent = "";
       return;
     }
@@ -329,14 +334,16 @@
     }
   }
 
-  function renderAlerts(events, checked, unsure, leftOut) {
+  function renderAlerts(events, checked, unsure, leftOut, starting) {
     const host = $("alerts");
     if (!events.length) {
       draw(host, `<div class="card"><div class="empty">${checked && unsure
         ? "Nothing was found in what could be read. That is not an all-clear: see above for what could not be checked."
         : checked
         ? "Nothing suspicious is reaching into this PC. FirewallMate keeps watching."
-        : "This PC has not been checked yet. The first look can take a minute or two."}</div></div>`);
+        : starting
+        ? "This PC has not been checked yet. The first look can take a minute or two."
+        : "The first look at this PC failed, so nothing is known about it yet. FirewallMate keeps trying."}</div></div>`);
       return;
     }
     draw(host, events.map((e) => `
@@ -598,7 +605,7 @@
             <td class="dim">${esc(c.proc || "?")}</td>
           </tr>`;
         }).join("")
-      : `<tr><td colspan="4"><div class="empty">No peer is connected to this PC right now.</div></td></tr>`);
+      : `<tr><td colspan="4"><div class="empty">${none("No peer is connected to this PC right now.")}</div></td></tr>`);
   }
 
   function renderNets(nets) {
@@ -615,7 +622,7 @@
             <td><span class="chip ${ok ? "c-good" : "c-warn"}">${esc(n.status || n.adapterStatus || "?")}</span></td>
           </tr>`;
         }).join("")
-      : `<tr><td colspan="4"><div class="empty">No networks joined.</div></td></tr>`);
+      : `<tr><td colspan="4"><div class="empty">${none("No networks joined.")}</div></td></tr>`);
   }
 
   function renderPeers(peers, installed) {
@@ -631,7 +638,7 @@
           <td class="num dim">${p.latency >= 0 ? esc(p.latency) + " ms" : "—"}</td>
           <td><span class="chip ${p.pathActive && !p.controllerFor ? "c-good" : ""}">${p.pathActive ? "direct" : "relay"}</span></td>
         </tr>`).join("")
-      : `<tr><td colspan="4"><div class="empty">${installed === false ? "ZeroTier is not on this PC." : "No peers visible. ZeroTier API needs admin rights."}</div></td></tr>`);
+      : `<tr><td colspan="4"><div class="empty">${installed === false ? "ZeroTier is not on this PC." : none("No peers visible. ZeroTier API needs admin rights.")}</div></td></tr>`);
   }
 
   /* ---------- other VPNs ---------- */
@@ -753,7 +760,7 @@
               >${v.expected ? "Expected: undo" : "Mark as expected"}</button></td>
           </tr>${vpnDetails(v)}`;
         }).join("")
-      : `<tr><td colspan="4"><div class="empty">No other VPN detected on this PC.</div></td></tr>`);
+      : `<tr><td colspan="4"><div class="empty">${none("No other VPN detected on this PC.")}</div></td></tr>`);
 
     // A VPN marked as expected that is not here right now would otherwise be
     // invisible, with no way to take the mark back.
@@ -838,7 +845,7 @@
   function renderBanners(state) {
     const out = [];
     if (state.starting) { draw($("banners"), ""); return; }      // nothing has been read yet, so nothing is wrong
-    if (!state.elevated) {
+    if (state.ok && !state.elevated) {
       out.push(`<div class="banner err"><span class="banner-k">Blind spot</span><span>
         Running without admin rights, so the ZeroTier API, sign-in history and file-share sessions
         are all unreadable — FirewallMate can only see raw connections.
@@ -856,7 +863,7 @@
         detected</strong>${age ? ` and the findings below are ${esc(age)} old` : ""}.
         Restart the PC if this does not clear by itself.
       </span></div>`);
-    } else if (state.stale) {
+    } else if (state.ok && state.stale) {
       out.push(`<div class="banner"><span class="banner-k">Stale</span><span>
         Showing the last good reading${age ? `, ${esc(age)} old` : ""} — the most recent look
         did not complete (${esc(state.staleReason || "unknown")}). The next one may recover on
@@ -1326,12 +1333,13 @@
     delete document.body.dataset.offline;
     if (locked) { locked = false; delete document.body.dataset.locked; }
     document.body.dataset.threat = state.threatLevel;
+    looked = Boolean(state.ok);
     $("headline").textContent = state.headline;
     document.body.classList.toggle("zt-off", state.zt.installed === false);
 
     const c = state.counts, missed = (state.unchecked || []).length;
     const note = !state.ok && !state.events.length
-      ? "Waiting for the first look at this PC."
+      ? (state.starting ? "Waiting for the first look at this PC." : "Nothing is known about this PC yet. FirewallMate keeps trying.")
       : state.threatLevel === "clear"
       ? `Watching this PC. Last checked at ${new Date(state.ts || Date.now()).toLocaleTimeString()}.`
       : `${c.critical} critical · ${c.warning} warning · ${c.info} note${c.info === 1 ? "" : "s"}` +
@@ -1340,7 +1348,7 @@
 
     const set = (id, v, cls) => {
       const el = $(id);
-      el.textContent = v;
+      el.textContent = count(v);
       el.className = "readout-v " + (v ? cls : "is-zero");
     };
     set("n-crit", c.critical, "is-crit");
@@ -1349,8 +1357,8 @@
 
     $("mast-sub").textContent = state.zt.address ? `ZeroTier node ${state.zt.address}` : "a second pair of eyes on your firewall";
     $("foot-host").textContent =
-      `${state.host || "?"} · ${state.elevated ? "" : "without administrator rights · "}one look takes ${Number.isFinite(state.pollDurationMs) ? (state.pollDurationMs / 1000).toFixed(1) : "?"} s · ${new Date(state.ts || Date.now()).toLocaleTimeString()}`;
-    $("foot-live").textContent = "live";
+      `${state.host || "?"} · ${state.elevated || !state.ok ? "" : "without administrator rights · "}one look takes ${Number.isFinite(state.pollDurationMs) ? (state.pollDurationMs / 1000).toFixed(1) : "?"} s · ${new Date(state.ts || Date.now()).toLocaleTimeString()}`;
+    $("foot-live").textContent = state.stale || !(state.ok || state.starting) ? "stale" : "live";
 
     $("foot-version").textContent = `FirewallMate ${state.version || ""}`;
     $("btn-notify").textContent = state.notify ? "Notifications: on" : "Notifications: off";
@@ -1364,7 +1372,7 @@
     renderTrial(state.trial);
     trustedIps = new Set((state.allowlist || {}).ips || []);
     renderBlocked(state.blocked || [], state.blockedKnown);
-    renderAlerts(state.events, state.ok, state.stale || (state.unchecked || []).length > 0, state.eventsLeftOut);
+    renderAlerts(state.events, state.ok, state.stale || (state.unchecked || []).length > 0, state.eventsLeftOut, state.starting);
     drawSchematic(state);
     if (Array.isArray(state.sensitivePorts)) SENSITIVE = new Set(state.sensitivePorts);
     renderConns(state.ztConnections || [], state.inboundElsewhere || [], state.connectionsLeftOut);

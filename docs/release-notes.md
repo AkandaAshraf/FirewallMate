@@ -34,7 +34,11 @@ says what a ClamAV scan of these files gave; one scan cannot prove that a file i
 - **Stop holds**, also when the disk is full: a restart no longer goes back to
   Automatic. Temporary blocks also end on time after the PC slept, and one that
   Windows refuses to lift stays listed.
-- Block refuses every address while this PC's router and DNS servers are unknown.
+- Block refuses every address while this PC's router and DNS servers are unknown,
+  or were read before a look that failed. Unblock always works.
+- When the very first look fails, both pages say so. Before, they showed zeros and
+  "no administrator rights", which nobody had checked.
+- A failed test of an AI no longer turns back into *Works* after a restart.
 - A damaged list of switched-off rules is kept and reported, not overwritten.
 - Choosing an AI with a full disk no longer empties its settings.
 

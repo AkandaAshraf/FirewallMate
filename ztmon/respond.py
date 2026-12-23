@@ -60,6 +60,11 @@ class RespondError(Exception):
     """An action was refused; the message is user-facing."""
 
 
+def out_of_date(snap: dict) -> bool:
+    """Is the last look at this PC missing or old, so that its router can be another one by now?"""
+    return not snap.get("ok") or bool(snap.get("stale") or snap.get("blind"))
+
+
 def refusal(ip, snap: dict, trusted: set[str], mine: set[str]) -> str:
     """Why `ip` must not be blocked, or '' if it may be."""
     try:
@@ -69,7 +74,7 @@ def refusal(ip, snap: dict, trusted: set[str], mine: set[str]) -> str:
     if (addr.is_loopback or addr.is_unspecified or addr.is_multicast or addr.is_reserved
             or str(addr) == "255.255.255.255"):
         return "it is not a single remote host"
-    if not snap.get("ok") or snap.get("stale") or snap.get("blind"):
+    if out_of_date(snap):
         return "this PC has not been read lately"
     text = str(addr)
     if text in {norm_ip(m) for m in mine}:

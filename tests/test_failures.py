@@ -100,15 +100,18 @@ def test_stop_with_a_full_disk_is_still_stopped_after_a_restart(monkeypatch):
 def test_stop_deletes_a_file_it_cannot_write_to_and_says_so_when_not_even_that_works(monkeypatch):
     rig = Rig()
     rig.auto()
-    monkeypatch.setattr(core, "_atomic_write", full)
-    monkeypatch.setattr(Path, "open", full)
-    with monkeypatch.context() as locked:
-        locked.setattr(Path, "unlink", full)
-        with pytest.raises(respond.RespondError, match="could be on again after a restart"):
-            rig.r.stop()
-        assert rig.r.mode == "advise"               # done all the same
-    rig.r.stop()                                    # pressed again
-    assert not rig.r.path.exists() and on_disk() == "advise"
+    with monkeypatch.context() as disk:
+        disk.setattr(core, "_atomic_write", full)
+        disk.setattr(Path, "open", full)
+        with monkeypatch.context() as locked:
+            locked.setattr(Path, "unlink", full)
+            with pytest.raises(respond.RespondError, match="could be on again after a restart"):
+                rig.r.stop()
+            assert rig.r.mode == "advise"           # done all the same
+        assert rig.r.path.exists()
+        rig.r.stop()                                # pressed again
+    # everything can be read again from here on, so what counts is what is on the disk
+    assert not rig.r.path.exists() and on_disk() == "ask"       # as on a new PC: nothing without a click
 
 
 def test_what_could_not_be_saved_is_saved_when_there_is_room_again(monkeypatch):
@@ -143,6 +146,60 @@ def test_nothing_is_blocked_for_good_while_the_router_is_unknown(sentinel, snap,
         assert got.status_code == 409 and "router" in got.get_json()["error"] and made == []
     client.post("/api/block", json={"action": "unblock", "ip": "192.168.50.1"}, headers=headers)
     assert made == ["lifted"]                       # a block can always be taken back
+
+
+@pytest.mark.parametrize("old", [{"stale": True}, {"blind": True}])
+def test_nothing_is_blocked_for_good_on_an_old_reading_of_the_router(sentinel, snap, monkeypatch, old):
+    client, headers = sentinel
+    made = []
+    monkeypatch.setattr(app.blocker, "_apply", lambda script, values: made.append(values.get("ZTS_IP", "lifted")))
+    snap.update(lifelines=["192.168.50.1"], lifelinesRead=True, stale=old.get("stale", False))
+    monkeypatch.setattr(app.poller, "_snapshot", snap)
+    monkeypatch.setattr(app.poller, "_blind", old.get("blind", False))
+    new_router = {"action": "block", "ip": "10.20.30.1"}            # this PC moved, and the look after that failed
+    got = client.post("/api/block", json=new_router, headers=headers)
+    assert got.status_code == 409 and "router" in got.get_json()["error"] and made == []
+    client.post("/api/block", json={**new_router, "action": "unblock"}, headers=headers)
+    assert made == ["lifted"]
+
+
+# --------------------------------------------------------------------- the very first look
+def failed_first(monkeypatch, poller, how):
+    def crash(**kwargs):
+        raise RuntimeError("boom")
+    if how == "crash":
+        monkeypatch.setattr(core, "run_collector", crash)
+        monkeypatch.setattr(poller, "_stop", type("Once", (), {
+            "over": False, "is_set": lambda self: self.over, "wait": lambda self, s: setattr(self, "over", True)})())
+        poller._loop()
+    else:
+        monkeypatch.setattr(core, "run_collector",
+                            lambda **kwargs: {"ok": False, "fatal": "collector timed out after 90s", "errors": {}})
+        poller._pass()
+
+
+@pytest.mark.parametrize("how,why", [("fails", "timed out"), ("crash", "boom")])
+def test_a_first_look_that_failed_is_said(sentinel, monkeypatch, how, why):
+    monkeypatch.setattr(app, "poller", core.Poller())
+    failed_first(monkeypatch, app.poller, how)
+    state = look(*sentinel)
+    assert not state["ok"] and not state["starting"] and why in state["fatal"]
+    assert (state["threatLevel"], state["headline"]) == ("warning", app.FIRST_LOOK_FAILED)
+
+
+def test_old_rules_are_not_called_read_after_an_audit_that_failed(monkeypatch, snap):
+    audit, plain = dict(snap, auditPass=True, firewallRulesScanned=True), dict(snap, auditPass=False)
+    plain.pop("firewallRulesScanned")
+    passes = iter([audit, {"ok": False, "fatal": "timed out", "errors": {}}, plain, plain, audit])
+    monkeypatch.setattr(core, "run_collector", lambda **kwargs: json.loads(json.dumps(next(passes))))
+    poller, missing = core.Poller(firewall_rules_every=100), []
+    for turn in range(5):
+        if turn in (1, 4):
+            poller._fw_asked, poller._fw_tries = True, poller.RESCAN_TRIES
+        poller._pass()
+        missing.append(fwcheck.unchecked(poller.snapshot))
+    # the failed look itself keeps showing the one before, marked as old
+    assert missing == [[], [], ["the firewall rules"], ["the firewall rules"], []]
 
 
 # ----------------------------------------------------------------------- temporary blocks
@@ -327,6 +384,27 @@ def test_a_test_without_an_answer_replaces_the_good_result_from_before(sentinel,
     rows[0]["test"] = {"ok": True, "at": int(time.time()) + 5, "error": ""}
     client.post("/api/advisor/poll", json=seen, headers=headers)
     assert shown()["ok"] is True
+
+
+@pytest.mark.parametrize("disk", ["works", "is full"])
+def test_a_test_that_failed_or_never_ended_leaves_no_good_result_on_file(monkeypatch, disk):
+    monkeypatch.setattr(advisor, "_api", lambda *args: {})
+    helper = advisor.Loop(dict(advisor.DEFAULTS, port=5055))
+    monkeypatch.setattr(advisor, "test_setup", lambda name: None)
+    helper._try({"id": 1, "preset": "claude"})
+    assert advisor.past_tests()["claude"]["ok"] is True
+    if disk == "is full":
+        monkeypatch.setattr(core, "_atomic_write", full)
+    during = []
+
+    def ends_badly(name):
+        during.append(advisor.past_tests().get("claude", {}).get("ok"))
+        return "it did not answer"
+    monkeypatch.setattr(advisor, "test_setup", ends_badly)
+    helper._try({"id": 2, "preset": "claude"})
+    shown = next(row for row in helper.choices() if row["name"] == "claude")["test"]
+    assert shown["ok"] is False and shown["error"] == "it did not answer"
+    assert not during[0] and not advisor.past_tests().get("claude", {}).get("ok")       # what a restart finds
 
 
 # ---------------------------------------------------------------- thousands at once

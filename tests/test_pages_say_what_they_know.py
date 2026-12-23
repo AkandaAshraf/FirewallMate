@@ -94,7 +94,7 @@ def test_the_sentinel_page_before_the_first_look(sentinel, tmp_path, monkeypatch
     dom = shown("sentinel.html", {"/api/state": state}, tmp_path, monkeypatch)
     assert "Not checked yet" in dom and "has not been checked yet" in dom
     assert "Nothing suspicious is reaching into this PC" not in dom and "Nothing needs your attention" not in dom
-    assert state["vpns"] == [] and "No other VPN detected on this PC." in dom
+    assert state["vpns"] == [] and "No other VPN detected" not in dom
 
 
 @pytest.mark.integration

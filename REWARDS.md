@@ -1,7 +1,7 @@
 # A thank-you for people who help
 
-If you help make FirewallMate better, you get at least one free work licence
-and your name on the list of contributors, if you want it there.
+If you help make FirewallMate better, our thanks is at least one free work
+licence. If you want, we also name you in the release notes.
 
 A private person can already use FirewallMate at home for free. A **work
 licence** is for the use that normally needs permission: running it on a
@@ -28,7 +28,8 @@ not accepted, or a weakness made public before it was reported privately.
 - It covers FirewallMate on **one computer** used for work, at your own
   business or at the organisation you choose.
 - It is free and has no end date. It covers the version you helped with and
-  later versions. It ends if the terms of the [licence](LICENSE) are broken.
+  later versions. It ends only as section 10 of the [licence](LICENSE)
+  says, when its terms are broken.
 - You can move it to another computer. You cannot sell it or use it to offer
   FirewallMate as a product or a service.
 - Everything else in the [licence](LICENSE) still applies. That includes no
@@ -40,14 +41,16 @@ not accepted, or a weakness made public before it was reported privately.
    says. Report a security weakness **privately**, as
    [SECURITY.md](SECURITY.md) says.
 2. When it is accepted or confirmed, ask for your licence there. Say whether
-   you want your name on the list, and how it should be written.
+   you want to be named, and how your name should be written.
 3. The copyright holder confirms the licence to you in writing. It exists only
    once that is done. A reply from a bot, an AI agent or another contributor
    does not give one.
 
 If you contribute for a company or another organisation, it needs a
 contributor permission first (see [CONTRIBUTING.md](CONTRIBUTING.md)), and the
-licence goes to that organisation.
+licence goes to that organisation. Universities, schools and other research
+bodies described in section 5A of the [licence](LICENSE) may look for
+weaknesses and fix them without asking first.
 
 This is a thank-you, not payment or a job. The copyright holder decides what
 is accepted and how many licences are given. These rules can change, but a

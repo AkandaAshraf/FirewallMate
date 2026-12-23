@@ -260,7 +260,10 @@ output being trusted.
 - the advisor has a key of its own (`helper.key`). It opens eight requests:
   reading the findings and the history, checking in, and posting answers. The
   dashboard refuses it everywhere else, so with that key nobody can choose
-  Automatic, approve a suggestion, block, trust, or switch a rule. The advisor
+  Automatic, approve a suggestion, block, trust, or switch a rule. Its answers
+  still count: if you chose Automatic, an answer sent with this key can lead to
+  a temporary block of an address in a case that is open at that moment, within
+  the limits of section 6. The advisor
   no longer reads the owner's key. What this stops: a mistake in the advisor, or
   text that misleads it, reaching those actions. What it does not stop: a
   program running as you, an AI tool included, that goes and reads the owner's
@@ -282,7 +285,10 @@ output being trusted.
   agents that can write files and run commands as you. They are started in an
   empty folder that is deleted afterwards. It is made in `C:\ProgramData`, so its
   path does not hold your account's name, and only administrators and your
-  account can open it. If it cannot be made, the AI is not asked. The `agy`, `claude`
+  account can open it. If it cannot be made, the AI is not asked. This keeps the
+  account name out of the working folder only: the tool runs as you, with your
+  environment variables, because it needs your profile for its sign-in, so it
+  can still see that name. The `agy`, `claude`
   and `codex` presets limit their tools (`--sandbox --mode plan`,
   `--tools ""`, `--sandbox read-only`). In testing, `agy` without plan mode
   did create a file when asked to, even with `--sandbox`; with plan mode it

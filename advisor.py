@@ -740,11 +740,24 @@ class Loop:
         self.next_look = 0.0
         self._choices: list[dict] = []
         self._choices_at = float("-inf")
+        self._tested: dict[str, dict] = {}      # results of this run, also those that could not be saved
+
+    def _keep(self, name: str, result: dict) -> None:
+        """Remember what a Test said. A good result from before must not come back after it."""
+        self._tested[name] = result
+        path = _tests_path()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            core._atomic_write(path, json.dumps({**past_tests(), **self._tested}))
+        except OSError as exc:
+            print(f"advisor: the result of the test could not be kept: {exc}", file=sys.stderr)
+            with contextlib.suppress(OSError):
+                path.unlink(missing_ok=True)    # a full disk still lets a file go
 
     def choices(self) -> list[dict]:
         """Every built-in setup, whether it is here, and what its last Test said."""
         if time.monotonic() - self._choices_at >= LOOK_AGAIN:
-            tests, rows = past_tests(), []
+            tests, rows = {**past_tests(), **self._tested}, []
             for name in PRESETS:
                 state, why = setup_state(name)
                 rows.append({"name": name, "state": state, "why": why, "test": tests.get(name)})
@@ -754,6 +767,7 @@ class Loop:
     def _try(self, job: dict) -> None:
         """A Test, pressed on the page. It runs once, whatever comes of it."""
         name = job["preset"]
+        self._keep(name, {"ok": False, "at": int(time.time()), "error": "the last test did not finish"})
         try:
             with self._busy():
                 error = test_setup(name)
@@ -761,12 +775,7 @@ class Loop:
             error = "unexpected error - see the advisor's own output"
             print(f"advisor: unexpected error: {exc!r}", file=sys.stderr)
         result = {"ok": error is None, "at": int(time.time()), "error": (error or "")[:300]}
-        path = _tests_path()
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            core._atomic_write(path, json.dumps({**past_tests(), name: result}))
-        except OSError as exc:
-            print(f"advisor: the result of the test could not be kept: {exc}", file=sys.stderr)
+        self._keep(name, result)
         self._choices_at = float("-inf")
         try:
             _api(self.cfg["port"], "/api/advisor/tested", {"id": job["id"], "preset": name, **result})

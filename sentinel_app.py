@@ -189,6 +189,9 @@ def _list(words: list[str], most: int = 3) -> str:
     return " and ".join(filter(None, (", ".join(shown[:-1]), shown[-1])))
 
 
+FIRST_LOOK_FAILED = "The first look at this PC failed"
+
+
 def _threat_level(events: list[dict], unchecked: list[str] | None = None, stale: bool = False) -> tuple[str, str]:
     """The verdict at the top of the page. It is only green when everything was looked at just now."""
     if any(e.get("kind") == "sentinel-blind" and e["severity"] == "critical" for e in events):
@@ -497,9 +500,9 @@ def api_state():
     starting = not snap.get("ok") and not snap.get("pollCount") and not snap.get("blind")
     unchecked = [] if starting else fwcheck.unchecked(snap)
     level, headline = _threat_level(events, unchecked, bool(snap.get("stale")))
-    if not events and starting:
+    if not events and not snap.get("ok"):
         # nothing was found because nothing has been looked at: no all-clear
-        level, headline = "info", "Not checked yet"
+        level, headline = ("info", "Not checked yet") if starting else ("warning", FIRST_LOOK_FAILED)
     allowlist = load_allowlist()
     errors = dict(snap.get("errors") or {})
     if storage_error():
@@ -772,11 +775,16 @@ def api_block():
             blocker.validate(ip)          # a malformed address is refused as such
             if not _own_addresses_known():
                 return jsonify({"ok": False, "error": NOT_READY}), 409
-            if poller.snapshot.get("lifelinesRead") is not True:
+            snap = poller.snapshot
+            if respond.out_of_date(snap):
+                return jsonify({"ok": False, "error": "the last look at this PC failed, so its router may be another "
+                                f"one by now, and {norm_ip(ip)} might be it: without it this PC could lose its "
+                                "network. Nothing was blocked. Try again in a minute."}), 409
+            if snap.get("lifelinesRead") is not True:
                 return jsonify({"ok": False, "error": "this PC's router and DNS servers could not be read, and "
                                 f"{norm_ip(ip)} might be one of them: without it this PC could lose its network. "
                                 "Nothing was blocked. Try again in a minute."}), 409
-            if norm_ip(ip) in {norm_ip(a) for a in poller.snapshot.get("lifelines") or []}:
+            if norm_ip(ip) in {norm_ip(a) for a in snap.get("lifelines") or []}:
                 return jsonify({"ok": False, "error": f"{norm_ip(ip)} is this PC's router, DNS or DHCP server, and "
                                 "without it this PC could lose its network. Nothing was blocked."}), 400
             res = blocker.block(ip, reason=_text(body.get("reason"), 200),

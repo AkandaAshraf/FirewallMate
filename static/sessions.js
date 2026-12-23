@@ -7,6 +7,11 @@
     String(s ?? "").replace(/[&<>"']/g, (c) =>
       ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
+  // Until this PC was looked at once, an empty list says nothing, and 0 is no count.
+  let looked = true;
+  const none = (text) => (looked ? text : "Not known yet: this PC has not been looked at.");
+  const count = (n) => (looked ? n : "–");
+
   let latest = null;
   let filter = "";
 
@@ -49,7 +54,7 @@
             <td class="faint">${esc(s.logonId)}</td>
           </tr>`;
         }).join("")
-      : `<tr><td colspan="4"><div class="empty">No sign-in sessions readable. That needs administrator rights: open this page from its shortcut.</div></td></tr>`;
+      : `<tr><td colspan="4"><div class="empty">${none("No sign-in sessions readable. That needs administrator rights: open this page from its shortcut.")}</div></td></tr>`;
   }
 
   function renderProcs(d) {
@@ -61,7 +66,7 @@
             `<span class="chip ${k === "zerotier" ? "c-zt" : "c-net"}">${esc(k)} ${esc(v)}</span>`).join(" ")}</td>
           <td class="num">${esc(p.count)}</td>
         </tr>`).join("")
-      : `<tr><td colspan="3"><div class="empty">No outbound connections.</div></td></tr>`;
+      : `<tr><td colspan="3"><div class="empty">${none("No outbound connections.")}</div></td></tr>`;
   }
 
   // Which of this PC's interfaces a connection uses: the door it came through.
@@ -77,7 +82,7 @@
           r.unlistened ? "no listener" : ""]
           .some((v) => String(v || "").toLowerCase().includes(f)));
     }
-    $("c-conns").textContent = (d.established || []).length;
+    $("c-conns").textContent = count((d.established || []).length);
     $("conn-rows").innerHTML = rows.length
       ? rows.map((r) => {
           const isIn = r.direction === "inbound";
@@ -94,12 +99,12 @@
           <td class="num faint">${esc(r.pid)}</td>
         </tr>`;
         }).join("")
-      : `<tr><td colspan="7"><div class="empty">${filter ? "Nothing matches that filter." : "No established connections."}</div></td></tr>`;
+      : `<tr><td colspan="7"><div class="empty">${filter ? "Nothing matches that filter." : none("No established connections.")}</div></td></tr>`;
   }
 
   function renderListen(d) {
     const rows = d.listening || [];
-    $("c-listen").textContent = rows.length;
+    $("c-listen").textContent = count(rows.length);
     $("listen-rows").innerHTML = rows.length
       ? rows.map((r) => `<tr>
           <td><span class="addr-dim">${esc(r.local)}</span></td>
@@ -110,12 +115,12 @@
             ? `<span class="chip c-warn" title="Not only for this PC. Whether the firewall lets anyone in is on the FirewallMate page.">listening</span>`
             : `<span class="chip c-good">local only</span>`}</td>
         </tr>`).join("")
-      : `<tr><td colspan="5"><div class="empty">Nothing is listening.</div></td></tr>`;
+      : `<tr><td colspan="5"><div class="empty">${none("Nothing is listening.")}</div></td></tr>`;
   }
 
   function renderShares(d) {
     const s = d.smbSessions || [];
-    $("c-shares").textContent = s.length;
+    $("c-shares").textContent = count(s.length);
     $("smb-rows").innerHTML = s.length
       ? s.map((r) => `<tr>
           <td><span class="ip ${r.onZt ? "hot" : ""}">${esc(r.clientIp)}</span>
@@ -124,7 +129,7 @@
           <td class="num">${esc(r.numOpens)}</td>
           <td class="num dim">${esc(fmtIdle(r.secondsIdle))}</td>
         </tr>`).join("")
-      : `<tr><td colspan="4"><div class="empty">Nobody has a file-share session open.</div></td></tr>`;
+      : `<tr><td colspan="4"><div class="empty">${none("Nobody has a file-share session open.")}</div></td></tr>`;
 
     const f = d.smbOpenFiles || [];
     $("smbfile-rows").innerHTML = f.length
@@ -133,7 +138,7 @@
           <td class="dim">${esc(r.clientUser)}</td>
           <td class="dim">${esc(r.clientIp)}</td>
         </tr>`).join("")
-      : `<tr><td colspan="3"><div class="empty">No files are held open remotely.</div></td></tr>`;
+      : `<tr><td colspan="3"><div class="empty">${none("No files are held open remotely.")}</div></td></tr>`;
 
     const sh = d.smbShares || [];
     $("share-rows").innerHTML = sh.length
@@ -142,32 +147,32 @@
           <td class="dim" style="overflow-wrap:anywhere">${esc(r.path)}</td>
           <td class="faint">${esc(r.type)}</td>
         </tr>`).join("")
-      : `<tr><td colspan="3"><div class="empty">This PC offers no shares (or needs admin to list them).</div></td></tr>`;
+      : `<tr><td colspan="3"><div class="empty">${none("This PC offers no shares (or needs admin to list them).")}</div></td></tr>`;
   }
 
   function renderRdp(d) {
     const rows = d.rdpEvents || [];
-    $("c-remote").textContent = rows.length;
+    $("c-remote").textContent = count(rows.length);
     $("rdp-rows").innerHTML = rows.length
       ? rows.map((r) => `<tr>
           <td class="dim">${esc(fmtTime(r.time))}</td>
           <td><span class="chip ${r.kind === "logon" || r.kind === "reconnect" ? "c-warn" : ""}">${esc(r.kind)}</span></td>
           <td class="dim" style="overflow-wrap:anywhere">${esc(String(r.msg || "").slice(0, 220))}</td>
         </tr>`).join("")
-      : `<tr><td colspan="3"><div class="empty">No remote desktop activity in the last 4 hours.</div></td></tr>`;
+      : `<tr><td colspan="3"><div class="empty">${none("No remote desktop activity in the last 4 hours.")}</div></td></tr>`;
   }
 
   function renderBanners(d) {
     const out = [];
     if (d.starting) { $("banners").innerHTML = ""; return; }     // nothing has been read yet
-    if (!d.elevated) {
+    if (d.ok && !d.elevated) {
       out.push(`<div class="banner err"><span class="banner-k">Blind spot</span><span>
         Without admin rights this view can only show network connections — sign-in sessions,
         file shares and remote desktop history stay hidden.
         Launch from the <strong>Active Sessions</strong> desktop shortcut for the full list.
       </span></div>`);
     }
-    if (d.stale) {
+    if (d.ok && d.stale) {
       const age = Number.isFinite(d.ageSeconds)
         ? (d.ageSeconds < 120 ? `${d.ageSeconds} seconds` : `${Math.round(d.ageSeconds / 60)} minutes`) : null;
       out.push(`<div class="banner err"><span class="banner-k">Stale</span><span>
@@ -219,6 +224,7 @@
       return;
     }
     latest = d;
+    looked = Boolean(d.ok);
     delete document.body.dataset.offline;
     delete document.body.dataset.locked;
 
@@ -230,33 +236,36 @@
     const ztIn = (d.established || []).filter(
       (c) => c.scope === "zerotier" && c.direction === "inbound").length;
 
-    const unread = Boolean((d.errors || {}).tcp || d.stale);
-    document.body.dataset.threat = ztIn > 0 || unread ? "warning" : "clear";
-    $("headline").textContent = unread
+    const unread = Boolean(!d.ok || (d.errors || {}).tcp || d.stale);
+    document.body.dataset.threat = d.starting ? "info" : ztIn > 0 || unread ? "warning" : "clear";
+    $("headline").textContent = d.starting ? "Not checked yet"
+      : !d.ok ? "The first look at this PC failed"
+      : unread
       ? (d.stale ? "The last look at this PC failed" : "Could not read the network connections")
       : ztIn
       ? `${ztIn} ZeroTier peer${ztIn === 1 ? "" : "s"} connected in`
       : zt
         ? `${zt} outbound ZeroTier session${zt === 1 ? "" : "s"}, nothing reaching in`
         : `${d.counts.established} connections, none over ZeroTier`;
-    $("note").textContent =
-      `${logons} sign-in session${logons === 1 ? "" : "s"} · ${d.counts.listening} listening port${d.counts.listening === 1 ? "" : "s"} · ${d.counts.smb} share session${d.counts.smb === 1 ? "" : "s"}`;
+    $("note").textContent = !d.ok
+      ? (d.starting ? "Waiting for the first look at this PC." : "Nothing is known about this PC yet. FirewallMate keeps trying.")
+      : `${logons} sign-in session${logons === 1 ? "" : "s"} · ${d.counts.listening} listening port${d.counts.listening === 1 ? "" : "s"} · ${d.counts.smb} share session${d.counts.smb === 1 ? "" : "s"}`;
 
     const set = (id, v, cls) => {
       const el = $(id);
-      el.textContent = v;
+      el.textContent = count(v);
       el.className = "readout-v " + (v ? cls : "is-zero");
     };
     set("n-zt", zt, "is-good");
     set("n-inet", inet, "is-warn");
     set("n-logon", logons, "is-good");
 
-    $("c-logons").textContent = logons;
+    $("c-logons").textContent = count(logons);
     $("mast-sub").textContent = d.consoleUser || "who is on this PC";
     $("foot-host").textContent =
-      `${d.host || "?"} · ${d.elevated ? "" : "without administrator rights · "}one look takes ${Number.isFinite(d.pollDurationMs) ? (d.pollDurationMs / 1000).toFixed(1) : "?"} s`;
+      `${d.host || "?"} · ${d.elevated || !d.ok ? "" : "without administrator rights · "}one look takes ${Number.isFinite(d.pollDurationMs) ? (d.pollDurationMs / 1000).toFixed(1) : "?"} s`;
     $("foot-user").textContent = d.currentUser ? `running as ${d.currentUser}` : "";
-    $("foot-live").textContent = d.stale ? "stale" : "live";
+    $("foot-live").textContent = d.stale || !(d.ok || d.starting) ? "stale" : "live";
 
     renderBanners(d);
     renderLogons(d);

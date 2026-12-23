@@ -499,6 +499,7 @@ class Poller:
         self._fw_carry: dict = {}
         self._posture_carry: dict = {}
         self._audit_errors: dict = {}
+        self._old_rules: dict = {}      # said until the rules could be read again
         self._fw_rules_seen = False
         self._fw_last_try = -1
         self._fw_asked = False
@@ -541,6 +542,8 @@ class Poller:
                     broken = dict(self._snapshot)
                     broken["stale"] = True
                     broken["staleReason"] = reason
+                    if not broken.get("ok"):
+                        broken["fatal"] = reason        # there is no good reading from before
                     self._snapshot = broken
                     self._poll_count += 1
                 self._health(False, reason)
@@ -570,6 +573,8 @@ class Poller:
             if self._running != running:
                 return                      # it came back a moment ago
             self._snapshot = {**self._snapshot, "stale": True, "staleReason": reason}
+            if not self._snapshot.get("ok"):
+                self._snapshot["fatal"] = reason
             if self._blind:
                 return
             self._blind = True
@@ -637,11 +642,15 @@ class Poller:
         if snap.get("firewallRulesScanned"):
             self._fw_carry = {key: snap[key] for key in self._RULE_KEYS if key in snap}
             self._fw_rules_seen = True
+            self._old_rules = {}
         elif self._fw_rules_seen:
             # Carry the last scan forward, or the findings that depend on it
             # would flap between "closed" and "unknown" every other poll.
             snap.update(self._fw_carry)
             snap["firewallRulesScanned"] = True
+            if scan_fw:
+                self._old_rules = {"firewallRules": "the last try to read the rules failed, so what was changed in "
+                                                    "them since the time before is not known"}
         if snap.get("auditPass"):
             self._posture_carry = {key: snap[key] for key in self._POSTURE_KEYS if key in snap}
             self._audit_errors = {k: v for k, v in (snap.get("errors") or {}).items() if k in self._AUDIT_ERRORS}
@@ -650,6 +659,8 @@ class Poller:
             # port-forwarder list): the last audit's answer stands until the next
             snap.update(self._posture_carry)
             snap["errors"] = {**self._audit_errors, **(snap.get("errors") or {})}
+        if self._old_rules:
+            snap["errors"] = {**self._old_rules, **(snap.get("errors") or {})}
         snap["pollDurationMs"] = int((time.time() - started) * 1000)
         if self.on_snapshot:
             try:

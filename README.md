@@ -650,8 +650,9 @@ It is **off by default**:
   Gemini CLI are separate programs that talk to their maker under your account.
   What they send along with our text is up to them: it can be the folder they
   run in, the version of Windows, or a file with your personal instructions.
-  FirewallMate starts them in an empty folder without your account's name in it,
-  and cannot see or limit the rest. The Claude API and Ollama have no such
+  FirewallMate starts them in an empty folder without your account's name in it.
+  They still run as you, so they can find out that name by themselves, and
+  FirewallMate cannot see or limit what they send. The Claude API and Ollama have no such
   program in between.
 - **What somebody else may write into the prompt is one thing: a program's file
   name.** Account and workstation names in the Security log are picked by
