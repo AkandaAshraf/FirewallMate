@@ -96,6 +96,7 @@ Copy-Item $Setup $exe
 function Invoke-Installer([string[]]$more) {
     # Runs it, and watches its temporary folder and what it starts.
     $log = Join-Path $work 'setup.log'
+    Remove-Item $marker -ErrorAction SilentlyContinue      # what an old version loaded does not count
     Register-CimIndicationEvent -Query 'SELECT * FROM Win32_ProcessStartTrace' -SourceIdentifier fm-start
     $folders = @{}
     try {
@@ -183,6 +184,9 @@ function Install-Old($version) {
     $code = $LASTEXITCODE
     $env:OPENSSL_CONF, $env:PYTHONHOME = $keep
     Check "the old setup $version exits 0" ($code -eq 0)
+    foreach ($link in 'ZeroTier Sentinel.lnk', 'Active Sessions.lnk') {
+        Check "$version put '$link' on the desktop" (Test-Path (Join-Path ([Environment]::GetFolderPath('Desktop')) $link))
+    }
     foreach ($name in $oldTasks) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
     Start-Sleep 2; Stop-Ours
 }
@@ -197,6 +201,11 @@ function Test-Replaced($before) {
     }
     Check 'no old copy is running' (@(Get-Ours | Where-Object { $_.CommandLine -match 'ZeroTierSentinel' }).Count -eq 0)
     Check 'the old shortcut is gone' (-not (Test-Path (Join-Path ([Environment]::GetFolderPath('Desktop')) 'ZeroTier Sentinel.lnk')))
+    $entry = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Active Sessions.lnk'
+    if (Test-Path $entry) {
+        $target = (New-Object -ComObject WScript.Shell).CreateShortcut($entry)
+        Check 'no shortcut on the desktop leads to the old program' ("$($target.Arguments) $($target.WorkingDirectory)" -notmatch 'ZeroTierSentinel')
+    }
     foreach ($name in 'api.key', 'allowlist.json', 'firewall-off.json', 'harden-log.json', 'respond.json') {
         $now = Join-Path $new.State $name
         Check "$name was carried over unchanged" ((Test-Path $now) -and (Get-FileHash $now).Hash -eq $before[$name])
@@ -224,8 +233,10 @@ function Write-OldState {
 Install-Old '1.5.0'
 $before = Write-OldState
 Write-Host '== the installer over 1.5.0, with the old program running'
+$keep = $env:OPENSSL_CONF; $env:OPENSSL_CONF = $null      # 1.5.0 would read it: fixed in 1.6.0
 $running = Start-Process "$($old.Program)\.venv\Scripts\pythonw.exe" -PassThru -WorkingDirectory $old.Program `
     -ArgumentList @('-E', '-s', "`"$($old.Program)\sentinel_app.py`"", '--port', '5055', '--no-notify')
+$env:OPENSSL_CONF = $keep
 Start-Sleep 5
 Check 'the old program is running before the change' (@(Get-Ours).Count -gt 0)
 $code = Invoke-Installer @()
@@ -252,6 +263,20 @@ Check 'the key survived' ((Get-FileHash (Join-Path $new.State 'api.key')).Hash -
 Check 'files of the earlier version are gone' (-not (Test-Path (Join-Path $new.Program 'ztmon\left_over.py')))
 $advisor = Get-ScheduledTask -TaskName 'FirewallMate Advisor' -ErrorAction SilentlyContinue
 Check 'the AI helper runs without administrator rights' ($advisor -and $advisor.Principal.RunLevel -eq 'Limited')
+
+Write-Host '== an update that was cut off, and run again'
+foreach ($name in $tasks) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
+Stop-Ours
+Remove-Item -Recurse -Force (Join-Path $new.Program 'ztmon')
+Remove-Item -Force (Join-Path $new.Program 'python\python314.zip')      # this Python cannot start any more
+Remove-Item -Force (Join-Path $new.State 'api.key')
+Set-Content (Join-Path $new.State 'api.key.copying') 'half'
+$code = Invoke-Installer @()
+Check 'the installer repairs it' ($code -eq 0)
+Check 'the interrupted copy of the state was finished' ((Get-FileHash (Join-Path $new.State 'api.key')).Hash -eq $before['api.key'])
+foreach ($name in $tasks) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
+Stop-Ours
+Test-Running "$($new.Program)\python\python.exe" $new.Program $new.State
 
 Write-Host '== the zip refuses to install over it'
 & $psExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repo 'setup.ps1') -NoPause | ForEach-Object { Write-Host "    | $_" }
@@ -283,6 +308,14 @@ $before = Get-Hashes $old.State
 foreach ($name in 'FirewallMate Block 203.0.113.50', 'ZTSentinel Block 203.0.113.51', 'fm-ci unrelated') {
     New-NetFirewallRule -DisplayName $name -Direction Inbound -Action Block -RemoteAddress 203.0.113.50 | Out-Null
 }
+Write-Host '-- first with a file held open, so that it has to fail'
+$held = [IO.File]::Open((Join-Path $new.State 'api.key'), 'Open', 'Read', 'Read')
+$code = Invoke-Installer @()
+$held.Dispose()
+Check 'a failed install does not exit 0' ($code -ne 0)
+Check 'the old program was started again' ((Get-Content (Join-Path $work 'setup.log') -Raw) -match 'ZeroTier Sentinel was started again')
+Check 'the old program is still there' ((Test-Path "$($old.Program)\sentinel_app.py") -and (Test-Task $oldTasks[0]))
+foreach ($name in $tasks) { Check "no task '$name' was left" (-not (Test-Task $name)) }
 $code = Invoke-Installer @()
 Check 'the installer exits 0' ($code -eq 0)
 foreach ($name in $tasks) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }

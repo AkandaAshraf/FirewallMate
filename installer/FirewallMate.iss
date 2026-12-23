@@ -31,6 +31,8 @@ ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 CloseApplications=no
 RestartApplications=no
+; Half an update would be a program that no longer starts
+AllowCancelDuringInstall=no
 LicenseFile={#Stage}\LICENSE
 SetupIconFile={#Stage}\static\sentinel.ico
 UninstallDisplayIcon={app}\static\sentinel.ico
@@ -113,7 +115,9 @@ begin
   Result := '';
   if CompareText(ExpandConstant('{app}'), ExpandConstant('{commonpf64}\FirewallMate')) <> 0 then
     Result := 'FirewallMate can only be installed in ' + ExpandConstant('{commonpf64}\FirewallMate') + '.'
-  else if FileExists(ExpandConstant('{app}\python\python.exe')) and not Steps('--stop') then
+  // A Python that cannot even start is what a cut-off update left: this run
+  // repairs it. Only a copy that says it is still running is a reason to stop.
+  else if FileExists(ExpandConstant('{app}\python\python.exe')) and not Steps('--stop') and (Pos('stopped: ', Output) > 0) then
     Result := 'The running copy of FirewallMate could not be stopped. Restart the PC and try again.' + #13#10 + Output;
 end;
 
@@ -168,4 +172,6 @@ begin
     SuppressibleMsgBox('FirewallMate could not be removed:' + #13#10#13#10 + Output, mbCriticalError, MB_OK, IDOK);
     Abort;
   end;
+  if (Output <> '') and not UninstallSilent then
+    MsgBox('What stays on this PC:' + #13#10#13#10 + Output, mbInformation, MB_OK);
 end;

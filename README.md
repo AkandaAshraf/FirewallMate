@@ -138,6 +138,8 @@ copy runs. What changes for you:
 - New blocks are Windows Firewall rules called `FirewallMate Block <address>`.
   Older ones keep the name `ZTSentinel Block <address>` and can still be
   removed on the dashboard.
+- If you pinned the old shortcuts to the taskbar or Start, unpin them and pin the
+  new ones: the old ones point to a folder that is gone.
 - The dashboard window has a new browser profile. The old one stays in
   `%LOCALAPPDATA%\ZeroTierSentinel`; you can delete it.
 - The licence changed: every organisation now has to ask, and there is no free

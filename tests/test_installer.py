@@ -93,6 +93,10 @@ def test_the_script_starts_only_the_installed_python():
     started = re.findall(r'(?<!Icon)Filename: "([^"]+)"', code) + re.findall(r"ExpandConstant\('([^']+\.exe)'\)", code)
     assert set(started) <= {r"{app}\python\pythonw.exe", r"{app}\python\python.exe", r"{app}\licenses"}
     assert "PrivilegesRequired=admin" in code and "DisableDirPage=yes" in code
+    assert "AllowCancelDuringInstall=no" in code
+    # what install.py prints when it refuses; a Python that cannot start prints nothing
+    assert "Pos('stopped: ', Output) > 0" in code
+    assert 'say(f"stopped: {exc}")' in (ROOT / "ztmon" / "install.py").read_text(encoding="utf-8")
     # only the notice is unpacked to the temporary folder
     assert re.findall(r"Source: \"([^\"]+)\"; Flags: dontcopy", code) == ["notice.txt"]
 

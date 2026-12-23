@@ -1,4 +1,5 @@
 """What the one-file installer does after copying the files (ztmon/install.py)."""
+import json
 import os
 import re
 import subprocess
@@ -134,6 +135,17 @@ def test_only_pythons_from_our_folders_are_stopped():
     assert not install.is_ours(Path("/Python314/python.exe"), ours)
 
 
+def test_what_our_pythons_started_ends_with_them_and_nothing_else_does():
+    ours = Path("/pf/FirewallMate/python/pythonw.exe")
+    shell = Path("/win/powershell.exe")
+    P = install.Program
+    launcher, dashboard, reader = P(10, 1, ours, 100), P(11, 10, Path("/py/pythonw.exe"), 101), P(12, 11, shell, 150)
+    older, stranger = P(13, 11, shell, 50), P(14, 1, shell, 160)          # 13: its parent had the number 11 before
+    found = install.family([stranger, reader, older, dashboard, launcher], (Path("/pf/FirewallMate"),))
+    assert found == [launcher, dashboard, reader]
+    assert install.family([stranger, older], (Path("/pf/FirewallMate"),)) == []
+
+
 def test_a_failed_change_starts_the_old_program_again(monkeypatch, tmp_path):
     started = []
     folders = {"ProgramFiles": tmp_path / "pf", "ProgramData": tmp_path / "pd", "System": tmp_path}
@@ -161,7 +173,10 @@ def test_a_failed_change_starts_the_old_program_again(monkeypatch, tmp_path):
 def test_no_powershell_and_no_import_that_makes_the_state_folder():
     text = (ROOT / "ztmon" / "install.py").read_text(encoding="utf-8")
     code = text[text.index("from __future__"):]
-    assert "powershell" not in code.lower().replace("no powershell", "")
+    # it may end the PowerShell that a dashboard started; it starts none itself
+    assert "powershell" not in code.lower().replace('"pythonw.exe", "powershell.exe")', "").replace(
+        "python and powershell, except", "").replace("the powershell that reads", "")
+    assert set(re.findall(r'_tool\("([^"]+)"', code)) == {"schtasks.exe", "logman.exe", "netsh.exe"}
     assert not re.search(r"^\s*(from \.|from ztmon|import ztmon)", code, re.MULTILINE)
 
 
@@ -175,7 +190,14 @@ def test_what_windows_answers_is_understood(tmp_path):
     assert install.sddl_of(tmp_path / "missing") == ""
     name, sid = install.desktop_account()
     assert name and re.fullmatch(r"S-1-[\d-]+", sid)
-    assert any(pid == os.getpid() for pid, _ in install._pythons()) or "python" not in sys.executable.lower()
+    child = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+    try:
+        programs = install._programs()
+        mine = next(p for p in programs if p.pid == child.pid)
+        assert mine.parent == os.getpid() and mine.started > 0 and "python" in mine.path.name.lower()
+        assert os.getpid() not in [p.pid for p in programs]
+    finally:
+        child.kill()
     assert install.task_runs("no such task of ours") == ""
     assert all("|" in rule for rule in install._firewall_rules()[:5])
 
@@ -281,6 +303,69 @@ def test_a_task_that_windows_refuses_stops_the_install(pc):
     with pytest.raises(install.SetupError, match="could not register the task FirewallMate: refused"):
         install.install(pc.new)
     assert pc.ran[-1] == "/Run ZeroTier Sentinel" and pc.old.is_dir() and not (pc.new / "task.xml").exists()
+
+
+def test_a_failure_half_way_leaves_only_the_old_programs_tasks(pc, monkeypatch):
+    pc.with_old_program()
+    real = install.register
+
+    def second_fails(app, folder, sid):
+        if app is install.APPS[1]:
+            raise install.SetupError("no")
+        real(app, folder, sid)
+    monkeypatch.setattr(install, "register", second_fails)
+    with pytest.raises(install.SetupError):
+        install.install(pc.new)
+    assert set(pc.tasks) == {"ZeroTier Sentinel", "Active Sessions Monitor"}
+    assert pc.ran[-1] == "/Run ZeroTier Sentinel"
+
+
+def test_a_failed_update_starts_firewallmate_again(pc, monkeypatch):
+    install.install(pc.new)
+    pc.refuses.add("/Create")
+    with pytest.raises(install.SetupError):
+        install.install(pc.new)
+    assert pc.ran[-1] == "/Run FirewallMate" and len(pc.tasks) == 2
+
+
+def test_an_old_folder_left_behind_never_brings_its_state_back(pc, monkeypatch, capsys):
+    pc.with_old_program()
+
+    def in_use(path):
+        raise OSError(13, "in use")
+    with monkeypatch.context() as busy:
+        busy.setattr(install, "remove_tree", in_use)
+        install.install(pc.new)
+    assert "NOT removed completely" in capsys.readouterr().out and "/Run FirewallMate" in pc.ran
+    (pc.state / "allowlist.json").write_text("newer", encoding="ascii")
+    install.install(pc.new)                                               # the next update
+    assert (pc.state / "allowlist.json").read_text(encoding="ascii") == "newer"
+    assert not list(pc.data.glob("*.set-aside-*")) and not pc.old.exists()
+
+
+def test_an_old_task_that_cannot_be_removed_is_named(pc, capsys):
+    pc.with_old_program()
+    pc.refuses.add("/Delete")
+    install.install(pc.new)
+    assert "NOT removed: the task ZeroTier Sentinel" in capsys.readouterr().out
+    with pytest.raises(install.SetupError, match="could not remove the task"):
+        install.uninstall(pc.new, purge=False)
+
+
+def test_uninstall_says_which_firewall_rules_stay_off(pc, capsys):
+    pc.state.mkdir()
+    (pc.data / "FirewallMate.set-aside-1").mkdir()
+    rows = json.dumps({"disabled": [{"name": f"r{n}"} for n in range(16)]})
+    (pc.state / "firewall-off.json").write_text('{"off": [{"displayName": "Demo\\u202e rule"}]}', encoding="ascii")
+    (pc.state / "harden-log.json").write_text("\ufeff" + rows, encoding="utf-8")
+    install.uninstall(pc.new, purge=True)
+    said = capsys.readouterr().out
+    assert "17 firewall rule(s) switched off" in said and "  Demo? rule\n" in said and "and 2 more" in said
+    assert "NOT removed: the firewall rule ZTSentinel Block 203.0.113.8" in said and "set-aside-1" in said
+    (pc.state).mkdir()
+    (pc.state / "firewall-off.json").write_text("[broken", encoding="ascii")
+    (pc.state / "harden-log.json").write_text('{"disabled": null}', encoding="ascii")
+    assert install.switched_off(pc.state) == []
 
 
 def test_a_program_that_cannot_start_now_is_still_installed(pc, capsys):
@@ -423,14 +508,17 @@ def test_a_running_copy_is_ended_and_one_that_stays_is_an_error(monkeypatch, tmp
     ours = tmp_path / "python" / "pythonw.exe"
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
     try:
-        monkeypatch.setattr(install, "_pythons", lambda: [(child.pid, ours)] if child.poll() is None else [])
+        # the first is gone when its task ends; what it started stays behind
+        started = [install.Program(999999, 1, ours, 1), install.Program(child.pid, 999999, Path("powershell.exe"), 2)]
+        monkeypatch.setattr(install, "_programs", lambda: [] if ran else started)
+        monkeypatch.setattr(install, "is_ours", lambda path, folders: path == ours)
         install.stop(tmp_path, tmp_path / "old")
         assert child.wait(5) == 1
     finally:
         child.kill()
     assert ("logman.exe", "stop", "FirewallMate-connections-5055", "-ets") in ran
     assert ("logman.exe", "stop", "ZeroTierSentinel-connections-5055", "-ets") in ran
-    monkeypatch.setattr(install, "_pythons", lambda: [(0, ours)])         # one that cannot be ended
+    monkeypatch.setattr(install, "_programs", lambda: [install.Program(0, 0, ours, 1)])   # one that cannot be ended
     with pytest.raises(install.SetupError, match="could not be stopped"):
         install.stop(tmp_path, tmp_path / "old")
 

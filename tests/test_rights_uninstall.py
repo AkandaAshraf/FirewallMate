@@ -84,3 +84,39 @@ def test_the_state_of_the_old_version_goes_too_unless_that_version_is_still_inst
     program.rmdir()
     purge(tmp_path)
     assert not old.exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows paths")
+def test_setup_also_ends_what_the_dashboards_started(tmp_path):
+    # the PowerShell of an ended dashboard keeps the program's folder in use
+    script = tmp_path / "family.ps1"
+    script.write_text("""
+. (& $env:ZTS_LOADER -ScriptPath $env:ZTS_SETUP -Names 'Get-OurChildren')
+$dest = 'C:\\pf\\FirewallMate'; $oldDest = 'C:\\pf\\ZeroTierSentinel'
+function Get-CimInstance {
+    foreach ($row in @(12, 11, 150, 'C:\\win\\powershell.exe'), @(11, 10, 101, 'C:\\py\\pythonw.exe'),
+                     @(10, 1, 100, 'C:\\pf\\zerotiersentinel\\.venv\\Scripts\\pythonw.exe'),
+                     @(13, 11, 50, 'C:\\win\\powershell.exe'), @(14, 1, 160, 'C:\\win\\powershell.exe'),
+                     @($PID, 11, 200, 'C:\\win\\powershell.exe'), @(15, 1, 1, $null)) {
+        [pscustomobject]@{ ProcessId = $row[0]; ParentProcessId = $row[1]; ExecutablePath = $row[3]
+                           CreationDate = (Get-Date '2026-01-01').AddSeconds($row[2]) }
+    }
+}
+(@(Get-OurChildren) | ForEach-Object { $_.ProcessId }) -join ','
+""", encoding="ascii")
+    env = dict(os.environ, ZTS_LOADER=str(ROOT / "tests" / "ps" / "Import-Functions.ps1"),
+               ZTS_SETUP=str(ROOT / "setup.ps1"))
+    proc = subprocess.run([core.POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+                          env=env, capture_output=True, text=True, timeout=60, check=False)
+    assert proc.stdout.strip() == "10,11,12", proc.stderr
+
+
+def test_a_setup_that_fails_leaves_the_tasks_of_one_program_only():
+    text = (ROOT / "setup.ps1").read_text(encoding="ascii")
+    trap = text[text.index("\ntrap {"):text.index("$sys32 = ")]
+    order = [trap.index(part) for part in ("$script:oldInUse", "Unregister-ScheduledTask", "'ZeroTier Sentinel' -Err")]
+    assert order == sorted(order)
+    assert "elseif ($script:updating)" in trap
+    assert text.count("$registered += ") == 2 and text.count("Register-ScheduledTask @") == 1
+    # the folder alone does not decide which state counts
+    assert "if ($oldInUse -and (Test-LockedDir $oldDataDir) -and (Test-LockedDir $dataDir)" in text

@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import ctypes
+import json
 import os
 import re
 import shutil
@@ -25,7 +26,6 @@ import subprocess
 import sys
 import time
 import uuid
-from collections.abc import Iterator
 from ctypes import wintypes
 from datetime import datetime
 from pathlib import Path
@@ -416,6 +416,11 @@ def register(app: App, folder: Path, sid: str) -> None:
         definition.unlink(missing_ok=True)
 
 
+def delete_task(name: str) -> bool:
+    _tool("schtasks.exe", "/Delete", "/F", "/TN", "\\" + name)
+    return not task_runs(name)
+
+
 def start(name: str) -> bool:
     return _tool("schtasks.exe", "/Run", "/TN", "\\" + name).returncode == 0
 
@@ -428,25 +433,37 @@ class _Process(ctypes.Structure):
                 ("name", wintypes.WCHAR * 260)]
 
 
-def _pythons() -> Iterator[tuple[int, Path]]:
-    """Every running Python: process number and program file."""
+class Program(NamedTuple):
+    pid: int
+    parent: int
+    path: Path
+    started: int
+
+
+def _programs() -> list[Program]:
+    """Every running Python and PowerShell, except this one."""
     kernel = _dll("kernel32")
     kernel.CreateToolhelp32Snapshot.restype = kernel.OpenProcess.restype = wintypes.HANDLE
     snapshot = wintypes.HANDLE(kernel.CreateToolhelp32Snapshot(0x2, 0))
-    row = _Process(size=ctypes.sizeof(_Process))
+    row, found = _Process(size=ctypes.sizeof(_Process)), []
     try:
         more = kernel.Process32FirstW(snapshot, ctypes.byref(row))
         while more:
-            if row.name.lower() in ("python.exe", "pythonw.exe"):
-                handle = wintypes.HANDLE(kernel.OpenProcess(0x1000, False, row.pid))
-                if handle:
-                    buffer, size = ctypes.create_unicode_buffer(32768), wintypes.DWORD(32768)
-                    if kernel.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)):
-                        yield row.pid, Path(buffer.value)
-                    kernel.CloseHandle(handle)
+            handle = None
+            if row.name.lower() in ("python.exe", "pythonw.exe", "powershell.exe") and row.pid != os.getpid():
+                handle = kernel.OpenProcess(0x1000, False, row.pid)
+            if handle:
+                buffer, size = ctypes.create_unicode_buffer(32768), wintypes.DWORD(32768)
+                times = [wintypes.FILETIME() for _ in range(4)]
+                if kernel.QueryFullProcessImageNameW(wintypes.HANDLE(handle), 0, buffer, ctypes.byref(size)) \
+                        and kernel.GetProcessTimes(wintypes.HANDLE(handle), *map(ctypes.byref, times)):
+                    began = times[0].dwHighDateTime << 32 | times[0].dwLowDateTime
+                    found.append(Program(row.pid, row.parent, Path(buffer.value), began))
+                kernel.CloseHandle(wintypes.HANDLE(handle))
             more = kernel.Process32NextW(snapshot, ctypes.byref(row))
     finally:
         kernel.CloseHandle(snapshot)
+    return found
 
 
 def is_ours(program: Path, folders: tuple[Path, ...]) -> bool:
@@ -457,32 +474,58 @@ def is_ours(program: Path, folders: tuple[Path, ...]) -> bool:
                for folder in folders for part in ("python", ".venv"))
 
 
+def family(programs: list[Program], folders: tuple[Path, ...]) -> list[Program]:
+    """Our Pythons and what they started. The PowerShell that reads the
+    firewall outlives a dashboard that is ended, and its current folder, the
+    program's, cannot be deleted until it is gone too. A process number can be
+    used again, so a child must be younger than its parent."""
+    found = [p for p in programs if is_ours(p.path, folders)]
+    for parent in found:                                  # grows while it is walked
+        found += [p for p in programs if p.parent == parent.pid and p.started >= parent.started and p not in found]
+    return found
+
+
 def stop(folder: Path, old: Path) -> None:
-    for name in [app.task for app in (*APPS, ADVISOR)] + old_tasks():
-        _tool("schtasks.exe", "/End", "/TN", "\\" + name)
     kernel = _dll("kernel32")
     kernel.OpenProcess.restype = wintypes.HANDLE
-    for attempt in range(20):
-        running = [pid for pid, program in _pythons() if pid != os.getpid() and is_ours(program, (folder, old))]
-        if not running:
-            break
-        if attempt >= 4:                                  # two seconds to end by themselves
-            for pid in running:
-                handle = wintypes.HANDLE(kernel.OpenProcess(0x1, False, pid))
+    held: dict[int, Any] = {}                             # a handle keeps the number from being used again
+
+    def running() -> bool:
+        refused = False
+        for program in family(_programs(), (folder, old)):
+            if program.pid not in held:
+                handle = kernel.OpenProcess(0x100001, False, program.pid)
                 if handle:
+                    held[program.pid] = wintypes.HANDLE(handle)
+                else:
+                    refused = True
+        return refused or any(kernel.WaitForSingleObject(handle, 0) for handle in held.values())
+    try:
+        running()                                         # who belongs together is known only while they all run
+        for name in [app.task for app in (*APPS, ADVISOR)] + old_tasks():
+            _tool("schtasks.exe", "/End", "/TN", "\\" + name)
+        for attempt in range(20):
+            if not running():
+                break
+            if attempt >= 4:                              # two seconds to end by themselves
+                for handle in held.values():
                     kernel.TerminateProcess(handle, 1)
-                    kernel.CloseHandle(handle)
-        time.sleep(0.5)
-    else:
-        raise SetupError("the running copy could not be stopped; restart the PC and try again")
+            time.sleep(0.5)
+        else:
+            raise SetupError("the running copy could not be stopped; restart the PC and try again")
+    finally:
+        for handle in held.values():
+            kernel.CloseHandle(handle)
     # Windows keeps an event session after the program that opened it has ended.
     for name in (NAME, OLD_NAME):
         _tool("logman.exe", "stop", f"{name}-connections-5055", "-ets")
 
 
 # ------------------------------------------------------------------- install
-def prepare_state(data: Path, old_data: Path, sid: str, replacing: bool) -> None:
-    if replacing and locked(old_data) and locked(data) and (data / KEY).exists():
+def prepare_state(data: Path, old_data: Path, sid: str, in_use: bool) -> None:
+    """`in_use`: the old program is what ran until now. A folder of it that was
+    left behind does not count, or each update would bring its old state back."""
+    if in_use and locked(old_data) and locked(data) and (data / KEY).exists():
         # both have been used, and the old program was the one in use until now
         say(f"the state of an earlier FirewallMate was moved to {move_aside(data)}")
     aside = None
@@ -498,7 +541,7 @@ def prepare_state(data: Path, old_data: Path, sid: str, replacing: bool) -> None
         if count:
             say(f"carried over {count} file(s) from ZeroTier Sentinel: history, trusted list, access key and settings")
     sources = [aside] if aside else []
-    if replacing and old_data.is_dir() and not locked(old_data):
+    if in_use and old_data.is_dir() and not locked(old_data):
         sources.append(old_data)
     for source in sources:
         if copy_history(source, data):
@@ -520,19 +563,22 @@ def prepare_state(data: Path, old_data: Path, sid: str, replacing: bool) -> None
 
 def remove_old_program(old: Path, desktop: Path | None) -> None:
     for name in old_tasks():
-        _tool("schtasks.exe", "/Delete", "/F", "/TN", "\\" + name)
-        say(f"removed the task {name}")
+        say(f"removed the task {name}" if delete_task(name) else
+            f"NOT removed: the task {name}. Delete it in Task Scheduler, or two copies will start.")
     # the installer puts its shortcuts on the desktop that all accounts share
     for link in OLD_LINKS if desktop else ():
         with contextlib.suppress(OSError):
             (Path(str(desktop)) / link).unlink()
             say(f"removed the shortcut {link}")
     if old.is_dir():
-        if admin_only(old):
+        if not admin_only(old):
+            say(f"NOT removed: ordinary programs can change {old}. Delete it yourself.")
+            return
+        try:                                              # FirewallMate is in place: this must not stop it
             remove_tree(old)
             say(f"removed {old}")
-        else:
-            say(f"NOT removed: ordinary programs can change {old}. Delete it yourself.")
+        except OSError as exc:
+            say(f"NOT removed completely: {old} ({exc.strerror}). Delete it yourself.")
 
 
 def user_desktop(sid: str) -> Path | None:
@@ -556,18 +602,26 @@ def install(folder: Path, advisor: bool = False) -> None:
             raise SetupError(f"ordinary programs can change {part}, so it must not run as administrator")
     account, sid = desktop_account()
     say(f"for account {account}")
-    replacing = old.is_dir() or bool(old_tasks())
+    in_use = bool(old_tasks())
+    before = [app.task for app in (*APPS, ADVISOR) if task_runs(app.task)]
     advisor = advisor or bool(task_runs(OLD_TASKS[2]) or task_runs(ADVISOR.task))
     try:
         stop(folder, old)
-        prepare_state(data / NAME, data / OLD_NAME, sid, replacing)
+        prepare_state(data / NAME, data / OLD_NAME, sid, in_use)
         for app in (*APPS, ADVISOR) if advisor else APPS:
             register(app, folder, sid)
             say(f"task {app.task}: {'on demand' if app.delay is None else 'starts at sign-in'}")
     except BaseException:
-        # still installed, so let the old program go on watching
-        if replacing and not task_runs(APPS[0].task) and start(OLD_TASKS[0]):
-            say("ZeroTier Sentinel was started again")
+        # What watched until now goes on watching, and only that: tasks of both
+        # would start two copies at the next sign-in.
+        if in_use:
+            for app in (*APPS, ADVISOR):
+                if app.task not in before and task_runs(app.task):
+                    delete_task(app.task)
+            if start(OLD_TASKS[0]):
+                say("ZeroTier Sentinel was started again")
+        elif APPS[0].task in before and start(APPS[0].task):
+            say("FirewallMate was started again")
         raise
     remove_old_program(old, user_desktop(sid))
     if (folder / ".venv").is_dir():                       # from an install from the zip
@@ -597,13 +651,32 @@ def _firewall_rules() -> list[str]:
         return [str(winreg.EnumValue(key, i)[1]) for i in range(winreg.QueryInfoKey(key)[1])]
 
 
+def switched_off(state: Path) -> list[str]:
+    """What to tell the owner about firewall rules that were switched off with
+    this program. They stay off: nothing is let in here unchecked."""
+    names = []
+    for file, key in (("firewall-off.json", "off"), ("harden-log.json", "disabled")):
+        with contextlib.suppress(OSError, ValueError, AttributeError, TypeError):
+            for row in json.loads((state / file).read_text(encoding="utf-8-sig")).get(key):
+                names.append(re.sub(r"[^\x20-\x7e]", "?", str(row.get("displayName") or row.get("name")))[:100])
+    if not names:
+        return []
+    more = [f"  and {len(names) - 15} more"] if len(names) > 15 else []
+    return [f"{len(names)} firewall rule(s) switched off with FirewallMate stay off:",
+            *(f"  {name}" for name in names[:15]), *more,
+            "Switch them on in Windows Defender Firewall if you want them."]
+
+
 def uninstall(folder: Path, purge: bool) -> None:
-    """Everything except the program's own files, which the uninstaller removes."""
+    """Everything except the program's own files, which the uninstaller removes.
+    What it prints is shown to the owner."""
     old, data = _folder("ProgramFiles") / OLD_NAME, _folder("ProgramData")
     stop(folder, folder)                                  # an old copy is not ours to stop here
     for app in (*APPS, ADVISOR):
-        if task_runs(app.task):
-            _tool("schtasks.exe", "/Delete", "/F", "/TN", "\\" + app.task)
+        if task_runs(app.task) and not delete_task(app.task):
+            raise SetupError(f"could not remove the task {app.task}")
+    for line in switched_off(data / NAME):
+        say(line)
     if not purge:
         return
     for state in (data / NAME, data / OLD_NAME):
@@ -615,6 +688,11 @@ def uninstall(folder: Path, purge: bool) -> None:
             say(f"NOT removed: {state} is not locked down, so what is in it may be links. Delete it yourself.")
     for name in block_rules(_firewall_rules()):
         _tool("netsh.exe", "advfirewall", "firewall", "delete", "rule", f"name={name}")
+    for name in block_rules(_firewall_rules()):
+        say(f"NOT removed: the firewall rule {name}. Delete it in Windows Defender Firewall.")
+    for aside in sorted(data.glob("*.set-aside-*")):
+        if aside.name.startswith((NAME + ".", OLD_NAME + ".")):
+            say(f"NOT removed: {aside}, an earlier state folder. Delete it yourself.")
 
 
 def main() -> int:

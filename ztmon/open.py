@@ -65,7 +65,7 @@ def show(url: str) -> None:
     profile = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "FirewallMate" / "browser"
     subprocess.Popen([str(browser), f"--user-data-dir={profile}", f"--app={url}", "--no-first-run",
                       "--no-default-browser-check", "--disable-background-networking", "--window-size=1500,980"],
-                     close_fds=True)
+                     close_fds=True, cwd=str(browser.parent))       # not in our folder: it could not be deleted
 
 
 def open_board(name: str) -> str:

@@ -61,16 +61,18 @@ trap {
     Write-Host ''
     Write-Host "  Setup stopped: $($_.Exception.Message)" -ForegroundColor Red
     Write-Host '  Fix the problem above and run setup again; it is safe to re-run.'
-    if ($script:replacing) {
-        # The old program was stopped to be replaced. It is still installed, so
-        # let it go on watching - unless the new one got as far as its tasks.
-        try {
-            if (-not (Get-ScheduledTask -TaskName 'FirewallMate' -ErrorAction SilentlyContinue)) {
-                Start-ScheduledTask -TaskName 'ZeroTier Sentinel' -ErrorAction Stop
-                Write-Host '  ZeroTier Sentinel was started again.'
-            }
-        } catch { }
-    }
+    # What watched until now goes on watching, and only that: tasks of both the
+    # old and the new program would start two copies at the next sign-in.
+    try {
+        if ($script:oldInUse) {
+            foreach ($t in $script:registered) { Unregister-ScheduledTask -TaskName $t -TaskPath '\' -Confirm:$false }
+            Start-ScheduledTask -TaskName 'ZeroTier Sentinel' -ErrorAction Stop
+            Write-Host '  ZeroTier Sentinel was started again.'
+        } elseif ($script:updating) {
+            Start-ScheduledTask -TaskName 'FirewallMate' -ErrorAction Stop
+            Write-Host '  FirewallMate was started again.'
+        }
+    } catch { }
     Write-Host ''
     if (-not $NoPause) { try { Read-Host '  Press Enter to close' | Out-Null } catch { } }
     exit 1
@@ -149,7 +151,9 @@ $oldDest    = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'ZeroTier
 $oldDataDir = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'ZeroTierSentinel'
 $oldTasks   = 'ZeroTier Sentinel', 'Active Sessions Monitor', 'ZeroTier Sentinel Advisor'
 $oldLinks   = @('ZeroTier Sentinel.lnk')      # "Active Sessions.lnk" keeps its name and is replaced
-$replacing  = $false
+$oldInUse   = $false      # its tasks are there; a folder it left behind does not count
+$updating   = $false
+$registered = @()         # tasks that this run added
 
 function Say($text, $colour = 'Gray') { Write-Host "  $text" -ForegroundColor $colour }
 
@@ -164,7 +168,29 @@ function Get-OldTasks {
     }
 }
 
+function Get-OurChildren {
+    # The PowerShell and Python started by a Python out of our folders. The one
+    # that reads the firewall outlives a dashboard that is ended, and the
+    # program's folder cannot be deleted while it runs there. A process number
+    # can be used again, so a child must be younger than its parent.
+    $all = @(Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='python.exe' OR Name='powershell.exe'" -ErrorAction SilentlyContinue)
+    $found = New-Object Collections.ArrayList
+    foreach ($p in $all) {
+        foreach ($own in @((Join-Path $dest '.venv\'), (Join-Path $dest 'python\'), (Join-Path $oldDest '.venv\'))) {
+            if (([string]$p.ExecutablePath).StartsWith($own, [StringComparison]::OrdinalIgnoreCase)) { [void]$found.Add($p) }
+        }
+    }
+    for ($i = 0; $i -lt $found.Count; $i++) {
+        foreach ($p in $all) {
+            if ($p.ParentProcessId -eq $found[$i].ProcessId -and $p.CreationDate -ge $found[$i].CreationDate -and
+                $p.ProcessId -ne $PID -and $found -notcontains $p) { [void]$found.Add($p) }
+        }
+    }
+    return $found.ToArray()
+}
+
 function Stop-Dashboards {
+    $family = @(Get-OurChildren)       # known only while they all run
     foreach ($t in @($apps | ForEach-Object { $_.Task }) + $advisorTask + @(Get-OldTasks)) {
         if (Get-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue) {
             Stop-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue
@@ -190,6 +216,10 @@ function Stop-Dashboards {
             if ($cmd.IndexOf($own, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $ours = $true }
         }
         if ($ours) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
+    }
+    foreach ($p in $family) {
+        $now = Get-CimInstance Win32_Process -Filter "ProcessId=$($p.ProcessId)" -ErrorAction SilentlyContinue
+        if ($now -and $now.CreationDate -eq $p.CreationDate) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
     }
     # Windows keeps an event session after the program that opened it was stopped.
     # Most often there is none, and logman says so; either answer is fine.
@@ -530,16 +560,19 @@ function Copy-OldState($fromDir, $toDir) {
 function Remove-OldProgram {
     # The old tasks, shortcut and program folder. Its state folder stays.
     foreach ($t in @(Get-OldTasks)) {
-        Unregister-ScheduledTask -TaskName $t -TaskPath '\' -Confirm:$false
-        Say "removed task      $t" 'DarkGray'
+        try { Unregister-ScheduledTask -TaskName $t -TaskPath '\' -Confirm:$false; Say "removed task      $t" 'DarkGray' }
+        catch { Say "NOT removed: the task $t. Delete it in Task Scheduler, or two copies will start." 'Yellow' }
     }
     foreach ($link in $oldLinks) {
         $lnk = Join-Path $DesktopDir $link
         if (Test-Path -LiteralPath $lnk) { Remove-Item -LiteralPath $lnk -Force; Say "removed shortcut  $link" 'DarkGray' }
     }
     if ([IO.Directory]::Exists($oldDest)) {
-        if (Test-AdminOnlyPath $oldDest) { Remove-Tree $oldDest; Say "removed program   $oldDest" 'DarkGray' }
-        else { Say "NOT removed: ordinary programs can change $oldDest. Delete it yourself." 'Yellow' }
+        if (Test-AdminOnlyPath $oldDest) {
+            # FirewallMate is in place: a folder that is in use must not stop it
+            try { Remove-Tree $oldDest; Say "removed program   $oldDest" 'DarkGray' }
+            catch { Say "NOT removed completely: $oldDest ($($_.Exception.Message)). Delete it yourself." 'Yellow' }
+        } else { Say "NOT removed: ordinary programs can change $oldDest. Delete it yourself." 'Yellow' }
     }
 }
 
@@ -766,7 +799,8 @@ if ($userPython) {
 # --- copy the program -----------------------------------------------------
 $oldInstalled = [IO.Directory]::Exists($oldDest) -or @(Get-OldTasks).Count -gt 0
 if ($oldInstalled) { Say 'ZeroTier Sentinel (the old name) is installed; it is being replaced.' 'Cyan' }
-$replacing = $oldInstalled
+$oldInUse = @(Get-OldTasks).Count -gt 0
+$updating = $null -ne (Get-ScheduledTask -TaskName 'FirewallMate' -TaskPath '\' -ErrorAction SilentlyContinue)
 Stop-Dashboards
 New-Item -ItemType Directory -Force $dest | Out-Null
 # Administrators own the install folder, whichever of them ran this. (Windows
@@ -849,7 +883,7 @@ try {
 Say 'python environment ready' 'Green'
 
 # --- state folder ---------------------------------------------------------
-if ($oldInstalled -and (Test-LockedDir $oldDataDir) -and (Test-LockedDir $dataDir) -and
+if ($oldInUse -and (Test-LockedDir $oldDataDir) -and (Test-LockedDir $dataDir) -and
     [IO.File]::Exists((Join-Path $dataDir 'api.key'))) {
     # Both have been used, and the old program was the one in use until now.
     Say "the state of an earlier FirewallMate was moved to $(Move-Aside $dataDir)" 'Yellow'
@@ -870,7 +904,7 @@ if ($aside) {
 # download folder (an earlier version kept its state there).
 $carryFrom = @()
 if ($aside) { $carryFrom += $aside }
-if ($oldInstalled -and -not (Test-LockedDir $oldDataDir)) { $carryFrom += $oldDataDir }
+if ($oldInUse -and -not (Test-LockedDir $oldDataDir)) { $carryFrom += $oldDataDir }
 $carryFrom += Join-Path $src 'data'
 foreach ($from in $carryFrom) {
     if (Copy-History $from $dataDir) { Say "carried over the alert history from $from" 'DarkGray' }
@@ -902,7 +936,9 @@ foreach ($a in $apps) {
         $trigger.Delay = 'PT30S'      # let the desktop settle before polling starts
         $params.Trigger = $trigger
     }
+    $new = -not (Get-ScheduledTask -TaskName $a.Task -TaskPath '\' -ErrorAction SilentlyContinue)
     Register-ScheduledTask @params | Out-Null
+    if ($new) { $registered += $a.Task }
     $auto = 'on demand'
     if ($params.ContainsKey('Trigger')) { $auto = 'starts at sign-in' }
     Say "task      $($a.Task.PadRight(26)) port $($a.Port)  ($auto)" 'Green'
@@ -929,6 +965,7 @@ if ($Advisor) {
         -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -StartWhenAvailable
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $ForUser
     $trigger.Delay = 'PT2M'
+    if (-not (Get-ScheduledTask -TaskName $advisorTask -TaskPath '\' -ErrorAction SilentlyContinue)) { $registered += $advisorTask }
     Register-ScheduledTask -TaskName $advisorTask -Action $action -Principal $principal `
         -Settings $settings -Trigger $trigger -Force `
         -Description 'Optional AI second opinion on FirewallMate findings (runs without admin rights)' | Out-Null
@@ -940,7 +977,7 @@ if ($Advisor) {
 
 if ($oldInstalled) {
     Remove-OldProgram
-    $replacing = $false
+    $oldInUse = $false
 }
 
 $isAdminAccount = $false
