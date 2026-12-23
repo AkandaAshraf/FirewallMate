@@ -789,9 +789,9 @@ def test_sentinel_page_shows_the_vpn_card(sentinel, tmp_path):
     card = vpn_card(dom)
     assert "VPNs on this PC" in card
     if not before["vpns"] and not after["vpns"]:
-        assert "No VPN detected" in card and "data-vpn=" not in card
+        assert "No other VPN detected" in card and "data-vpn=" not in card
     elif [v["id"] for v in before["vpns"]] == [v["id"] for v in after["vpns"]]:
-        assert "No VPN detected" not in card
+        assert "No other VPN detected" not in card
         assert re.findall(r'data-vpn="([^"]*)"', card) == [v["id"] for v in after["vpns"]]
         assert card.count("Not expected</button>") == len(after["vpns"])
         for row in after["vpns"]:
