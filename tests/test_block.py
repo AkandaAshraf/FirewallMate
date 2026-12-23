@@ -95,7 +95,10 @@ def test_unblock_names_only_this_apps_rule(powershell):
     from ztmon import block
     assert block.unblock(" 203.0.113.9 ") == {"ip": "203.0.113.9", "rule": f"{RULE_PREFIX} 203.0.113.9"}
     script, values, _ = powershell.calls[0]
-    assert script is block._UNBLOCK and values == {"ZTS_RULE": f"{RULE_PREFIX} 203.0.113.9"}
+    assert script is block._UNBLOCK and values == {
+        "ZTS_RULE": f"{RULE_PREFIX} 203.0.113.9",
+        # the name the same rule had up to version 1.6.0
+        "ZTS_OLD_RULE": "ZTSentinel Block 203.0.113.9"}
 
 
 def test_block_refuses_before_touching_the_firewall(powershell):
@@ -149,12 +152,13 @@ def test_listing_tolerates_whatever_powershell_prints(powershell, stdout, expect
     from ztmon import block
     powershell.reply = Result(stdout)
     assert block.list_blocks() == expected
-    assert powershell.calls[0][1] == {"ZTS_PREFIX": RULE_PREFIX}
+    assert powershell.calls[0][1] == {"ZTS_PREFIX": RULE_PREFIX, "ZTS_OLD_PREFIX": "ZTSentinel Block"}
 
 
 def test_firewall_scripts_only_touch_prefixed_inbound_rules():
     from ztmon import block
-    assert "$env:ZTS_PREFIX" in block._LIST and "$env:ZTS_RULE" in block._UNBLOCK
+    assert "$env:ZTS_PREFIX" in block._LIST and "$env:ZTS_OLD_PREFIX" in block._LIST
+    assert "$env:ZTS_RULE" in block._UNBLOCK
     assert "-Direction Inbound" in block._BLOCK and "-Action Block" in block._BLOCK
     assert "Remove-NetFirewallRule -DisplayName $name" in block._UNBLOCK
     for script in (block._LIST, block._BLOCK, block._UNBLOCK):

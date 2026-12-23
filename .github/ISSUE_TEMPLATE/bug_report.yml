@@ -22,9 +22,9 @@ body:
     attributes:
       label: Which part
       options:
-        - ZeroTier Sentinel dashboard
+        - FirewallMate dashboard
         - Active Sessions dashboard
-        - Installing or updating (setup.ps1)
+        - Installing, updating or uninstalling
         - Notifications
         - Blocking or trusting an address
         - harden.ps1

@@ -1,0 +1,52 @@
+name: Ask for permission
+description: For companies, public offices and other organisations, and for any commercial use.
+title: "Permission: "
+labels: ["permission"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Private use on your own computer is free and needs no permission. Everything else in section 5 of the [licence](https://github.com/AkandaAshraf/FirewallMate/blob/main/LICENSE) does.
+
+        **Issues are public.** Do not write anything here that should stay private.
+
+        Permission exists only when the copyright holder personally gives it in writing. It may come with conditions or a fee. No answer is not permission.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What do you ask for
+      options:
+        - A contributor permission (we want to help build it)
+        - Use in or for an organisation
+        - Commercial use
+        - Something else
+    validations:
+      required: true
+  - type: input
+    id: who
+    attributes:
+      label: Who asks
+      description: The organisation, and the person who asks for it.
+    validations:
+      required: true
+  - type: textarea
+    id: people
+    attributes:
+      label: Who will do the work, or use it
+      description: For a contributor permission, the names or GitHub accounts of the people. Otherwise, how many people and computers.
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What you want to do
+      description: For a contributor permission, what you want to change.
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before posting
+      options:
+        - label: I have read the licence. I understand that nobody takes responsibility for this software, with or without a permission (sections 2, 8 and 9).
+          required: true

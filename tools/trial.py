@@ -36,7 +36,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 PORT = 5455
-FOLDER = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "ZeroTierSentinel-trial"
+FOLDER = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "FirewallMate-trial"
 LONGEST = 7 * 86400.0
 _NO_WINDOW = 0x08000000
 

@@ -1,4 +1,4 @@
-"""Active Sessions Monitor - App 2.
+"""FirewallMate Active Sessions - App 2.
 
 An always-on view of every session on this PC: interactive/RDP logons, SMB
 share sessions and the files they hold open, and every live network
@@ -30,9 +30,9 @@ app.config["JSON_SORT_KEYS"] = False
 
 # A collector pass takes several seconds, so a short interval means collecting
 # back-to-back: two elevated PowerShell passes running permanently, slowing
-# each other down. 20s matches the sentinel and leaves the machine idle in
+# each other down. 20s matches FirewallMate and leaves the machine idle in
 # between; sign-ins and open shares do not need better. This dashboard never
-# reads firewall state either, so it skips the rule audit the sentinel needs.
+# reads firewall state either, so it skips the rule audit FirewallMate needs.
 poller = Poller(interval=20.0, lookback_minutes=240, firewall_rules_every=0)
 
 
@@ -170,7 +170,7 @@ def api_sessions():
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Active Sessions Monitor")
+    ap = argparse.ArgumentParser(description="FirewallMate Active Sessions")
     ap.add_argument("--port", type=int, default=5056)
     ap.add_argument("--interval", type=float, default=20.0,
                     help="seconds between collector passes (default 20, minimum 5)")
@@ -179,7 +179,7 @@ def main() -> int:
     poller.interval = max(args.interval, 5.0)
     # Only a listener that proves it holds the access key is another copy.
     if web.already_serving(args.port) == web.OURS:
-        print(f"Active Sessions Monitor is already running on 127.0.0.1:{args.port} "
+        print(f"FirewallMate Active Sessions is already running on 127.0.0.1:{args.port} "
               "- not starting a second collector.")
         return 0
     try:
@@ -187,14 +187,14 @@ def main() -> int:
     except OSError:
         # This dashboard is only a page; without its port there is nothing for
         # it to do. The launcher makes the same check and tells the user.
-        print(f"Active Sessions Monitor: another program is using 127.0.0.1:{args.port} and is "
+        print(f"FirewallMate Active Sessions: another program is using 127.0.0.1:{args.port} and is "
               "not this app. Nothing was started. Close that program and try again.",
               file=sys.stderr, flush=True)
         return 1
 
     key = web.protect(app, args.port)
     # For running by hand. The link signs one browser in, once, within a minute.
-    print(f"Active Sessions Monitor: {web.ticket_url(key, args.port)}", flush=True)
+    print(f"FirewallMate Active Sessions: {web.ticket_url(key, args.port)}", flush=True)
     poller.start()
     # Loopback only, always: this view exposes sign-in history.
     web.serve(app, args.port, sock)

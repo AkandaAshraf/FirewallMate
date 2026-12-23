@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>ZeroTier Sentinel</title>
+  <title>FirewallMate</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><circle cx='8' cy='8' r='6' fill='%233FD3C6'/></svg>">
 </head>
@@ -12,15 +12,15 @@
 
   <header class="mast">
     <div class="mast-id">
-      <h1 class="mast-title">Sentinel</h1>
-      <div class="mast-sub" id="mast-sub">ZeroTier perimeter</div>
+      <h1 class="mast-title">FirewallMate</h1>
+      <div class="mast-sub" id="mast-sub">a second pair of eyes on your firewall</div>
     </div>
 
     <div class="verdict">
       <span class="verdict-lamp" id="lamp"></span>
       <div class="verdict-text">
         <div class="verdict-headline" id="headline">Starting up…</div>
-        <div class="verdict-note" id="note">Collecting the first snapshot of your ZeroTier perimeter.</div>
+        <div class="verdict-note" id="note">Taking the first look at who is reaching into this PC.</div>
       </div>
     </div>
 
@@ -43,10 +43,10 @@
   <div class="ai-help" id="trial-bar" hidden></div>
   <div id="banners"></div>
 
-  <!-- signature: live schematic of this PC's ZeroTier attack surface -->
+  <!-- signature: live schematic of this PC's ZeroTier networks -->
   <section class="schematic">
     <div class="schematic-head">
-      <span class="eyebrow">Perimeter <em>each wire is a joined network; anything reaching in pulses toward you</em></span>
+      <span class="eyebrow">ZeroTier <em>each wire is a joined network; anything reaching in pulses toward you</em></span>
       <span class="eyebrow" id="schematic-legend"></span>
     </div>
     <div id="schematic-canvas"></div>
@@ -87,7 +87,7 @@
     </div>
   </section>
 
-  <!-- the second layer: the AI suggests, Sentinel checks, you decide -->
+  <!-- the second layer: the AI suggests, FirewallMate checks, you decide -->
   <section class="card" id="resp-card" style="margin-bottom:18px">
     <div class="card-head">
       <span class="eyebrow">AI firewall <em>a second layer, behind the firewall you already have</em></span>
@@ -170,7 +170,7 @@
 
     <section class="card">
       <div class="card-head">
-        <span class="eyebrow">Joined networks</span>
+        <span class="eyebrow">ZeroTier networks</span>
         <span class="eyebrow" id="net-count"></span>
       </div>
       <div class="card-body scroll-y">
@@ -185,7 +185,7 @@
 
     <section class="card">
       <div class="card-head">
-        <span class="eyebrow">Reachable peers</span>
+        <span class="eyebrow">ZeroTier peers</span>
         <span class="eyebrow" id="peer-count"></span>
       </div>
       <div class="card-body scroll-y">

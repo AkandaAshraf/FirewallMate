@@ -1,7 +1,28 @@
 # Contributing
 
-Bug reports, false-alarm reports and fixes are welcome. Open an issue or a
-pull request.
+Reviews, bug reports, false-alarm reports and fixes are welcome. Open an issue
+or a pull request.
+
+This is not a finished product, and most of it was written with the help of AI.
+A careful look at the code is worth as much as a fix.
+
+## Companies and other organisations
+
+A private person can contribute in their own name and time without asking. If
+you do it for a company, a public office, a school, a charity, a club or any
+other organisation, the organisation needs a written **contributor permission**
+first (section 5 of the [licence](LICENSE)). Open an issue with the form **Ask
+for permission** and say:
+
+- who you are: the organisation, and the person who asks for it
+- who will do the work, by name or by GitHub account
+- what you want to change
+
+The permission lets the named people copy, change, run and test the program as
+far as needed to prepare that contribution, and nothing else: not to use it for
+the organisation's own work, sell it or share it elsewhere. Only the copyright
+holder can give it, in writing. No answer is not a yes. Issues are public, so
+leave out anything that should not be.
 
 ## Setting up
 
@@ -39,7 +60,7 @@ git config core.hooksPath .githooks
 ```
 
 It looks for more if you list words of your own, one to a line, in
-`%APPDATA%\ZeroTierSentinel\private-words.txt`. CI runs the same check over
+`%APPDATA%\FirewallMate\private-words.txt`. CI runs the same check over
 every commit.
 
 ## Seeing the dashboards without real data
@@ -99,9 +120,10 @@ the checks above first.
 
 ## License
 
-This project is under [The Robot Shrug License 1.0](LICENSE). Contributions
+This project is under [The Robot Shrug License 1.1](LICENSE). Contributions
 are covered by its section 6. By sending a change for inclusion you confirm
-that you have the right to send it, and you give the copyright holder a
+that you have the right to send it (and, if you act for an organisation, that it
+has agreed), and you give the copyright holder a
 permanent, worldwide, free, irrevocable right to use, change, share and
 license it under that license or any other terms. Section 6 also says that
 contributions written with the help of AI agents are welcome and fall under

@@ -72,7 +72,7 @@ SENTINEL_KEY = "k" * 43
 
 @pytest.fixture
 def sentinel(monkeypatch):
-    """The sentinel dashboard's test client and the headers that unlock it.
+    """The FirewallMate dashboard's test client and the headers that unlock it.
 
     Nothing here may touch the real machine: the firewall listings and
     switch, the notification and the background collector are all replaced.

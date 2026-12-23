@@ -1,9 +1,9 @@
 <#
 .SYNOPSIS
-  Install, update or remove ZeroTier Sentinel. Needs administrator rights.
+  Install, update or remove FirewallMate. Needs administrator rights.
 
 .DESCRIPTION
-  Installing copies the program to "C:\Program Files\ZeroTierSentinel", builds
+  Installing copies the program to "C:\Program Files\FirewallMate", builds
   its own Python environment there, registers the dashboards as scheduled
   tasks, and puts two shortcuts on your desktop.
 
@@ -18,10 +18,12 @@
   that, with a warning.
 
   State (alert history, the trusted list, the access key) is kept in
-  "C:\ProgramData\ZeroTierSentinel", readable only by administrators and by
+  "C:\ProgramData\FirewallMate", readable only by administrators and by
   the account that installed it.
 
-  Re-running this script updates the installed copy in place.
+  Re-running this script updates the installed copy in place. It also replaces
+  ZeroTier Sentinel, as this program was called up to version 1.6.0: the alert
+  history, trusted list, access key and settings are carried over.
 
 .EXAMPLE
   .\setup.ps1                 # install or update
@@ -34,7 +36,7 @@
 param(
     [switch]$Uninstall,
     [switch]$Purge,          # with -Uninstall: also delete state and firewall blocks
-    [switch]$NoAutoStart,    # do not start the sentinel at sign-in
+    [switch]$NoAutoStart,    # do not start FirewallMate at sign-in
     [switch]$Advisor,        # register the optional AI advisor task (unelevated)
     [switch]$AllowUserPython,  # accept a Python that is not admin-only (per-user installs)
     [switch]$NoPause,        # do not wait for Enter at the end (for scripted installs)
@@ -59,6 +61,16 @@ trap {
     Write-Host ''
     Write-Host "  Setup stopped: $($_.Exception.Message)" -ForegroundColor Red
     Write-Host '  Fix the problem above and run setup again; it is safe to re-run.'
+    if ($script:replacing) {
+        # The old program was stopped to be replaced. It is still installed, so
+        # let it go on watching - unless the new one got as far as its tasks.
+        try {
+            if (-not (Get-ScheduledTask -TaskName 'FirewallMate' -ErrorAction SilentlyContinue)) {
+                Start-ScheduledTask -TaskName 'ZeroTier Sentinel' -ErrorAction Stop
+                Write-Host '  ZeroTier Sentinel was started again.'
+            }
+        } catch { }
+    }
     Write-Host ''
     if (-not $NoPause) { try { Read-Host '  Press Enter to close' | Out-Null } catch { } }
     exit 1
@@ -103,8 +115,9 @@ if (-not $ForUser)    { $ForUser = [Security.Principal.WindowsIdentity]::GetCurr
 if (-not $DesktopDir) { $DesktopDir = [Environment]::GetFolderPath('Desktop') }
 
 $src     = Split-Path -Parent $MyInvocation.MyCommand.Path
-$dest    = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'ZeroTierSentinel'
-$dataDir = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'ZeroTierSentinel'
+$dest    = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'FirewallMate'
+$dataDir = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'FirewallMate'
+$menuDir = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'FirewallMate'
 $pythonw = Join-Path $dest '.venv\Scripts\pythonw.exe'
 
 # Well-known SIDs, so this works on a non-English Windows: SYSTEM, the
@@ -122,19 +135,37 @@ $stateOwners = @('S-1-5-18', 'S-1-5-32-544')
 $pythonFlags = '-E -s'
 
 $apps = @(
-    @{ Key = 'sentinel'; Task = 'ZeroTier Sentinel';       Script = 'sentinel_app.py'; Port = 5055
-       Link = 'ZeroTier Sentinel.lnk'; Icon = 'sentinel.ico'; AutoStart = $true
-       Desc = 'Alerts you when another ZeroTier node tries to reach this PC' },
-    @{ Key = 'sessions'; Task = 'Active Sessions Monitor'; Script = 'sessions_app.py'; Port = 5056
+    @{ Key = 'sentinel'; Task = 'FirewallMate';       Script = 'sentinel_app.py'; Port = 5055
+       Link = 'FirewallMate.lnk'; Icon = 'sentinel.ico'; AutoStart = $true
+       Desc = 'Tells you who is reaching into this PC, and what this PC connects to' },
+    @{ Key = 'sessions'; Task = 'FirewallMate Active Sessions'; Script = 'sessions_app.py'; Port = 5056
        Link = 'Active Sessions.lnk';  Icon = 'sessions.ico'; AutoStart = $false
        Desc = 'Shows every sign-in, share and network session on this PC' }
 )
-$advisorTask = 'ZeroTier Sentinel Advisor'
+$advisorTask = 'FirewallMate Advisor'
+
+# What the program was called up to version 1.6.0, and what it left on a PC.
+$oldDest    = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'ZeroTierSentinel'
+$oldDataDir = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'ZeroTierSentinel'
+$oldTasks   = 'ZeroTier Sentinel', 'Active Sessions Monitor', 'ZeroTier Sentinel Advisor'
+$oldLinks   = @('ZeroTier Sentinel.lnk')      # "Active Sessions.lnk" keeps its name and is replaced
+$replacing  = $false
 
 function Say($text, $colour = 'Gray') { Write-Host "  $text" -ForegroundColor $colour }
 
-function Stop-Sentinel {
-    foreach ($t in @($apps | ForEach-Object { $_.Task }) + $advisorTask) {
+function Get-OldTasks {
+    # The old program's tasks that are really its own: "Active Sessions Monitor"
+    # is a name something else could have.
+    foreach ($t in $oldTasks) {
+        $task = Get-ScheduledTask -TaskName $t -TaskPath '\' -ErrorAction SilentlyContinue
+        if (-not $task) { continue }
+        $runs = (@($task.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments)" }) -join ' ')
+        if ($runs -match '(sentinel_app|sessions_app|advisor)\.py') { $t }
+    }
+}
+
+function Stop-Dashboards {
+    foreach ($t in @($apps | ForEach-Object { $_.Task }) + $advisorTask + @(Get-OldTasks)) {
         if (Get-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue) {
             Stop-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue
         }
@@ -149,14 +180,21 @@ function Stop-Sentinel {
         $cmd = [string]$p.CommandLine
         if (-not $cmd) { continue }
         $ours = $false
-        foreach ($root in @($dest, $src)) {
+        foreach ($root in @($dest, $src, $oldDest)) {
             foreach ($script in $scripts) {
                 if ($cmd.IndexOf((Join-Path $root $script), [StringComparison]::OrdinalIgnoreCase) -ge 0) { $ours = $true }
             }
         }
-        # the venv's own interpreter, whatever it was started with
-        if ($cmd.IndexOf((Join-Path $dest '.venv'), [StringComparison]::OrdinalIgnoreCase) -ge 0) { $ours = $true }
+        # our own interpreter, whatever it was started with
+        foreach ($own in @((Join-Path $dest '.venv\'), (Join-Path $dest 'python\'), (Join-Path $oldDest '.venv\'))) {
+            if ($cmd.IndexOf($own, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $ours = $true }
+        }
         if ($ours) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
+    }
+    # Windows keeps an event session after the program that opened it was stopped.
+    # Most often there is none, and logman says so; either answer is fine.
+    foreach ($name in 'FirewallMate', 'ZeroTierSentinel') {
+        $null = & (Join-Path $sys32 'logman.exe') stop "$name-connections-$($apps[0].Port)" -ets
     }
 }
 
@@ -465,6 +503,46 @@ function Copy-History($fromDir, $toDir) {
     return $copied
 }
 
+function Copy-OldState($fromDir, $toDir) {
+    # Carries the state of ZeroTier Sentinel over. Only from a folder that is
+    # locked down: then administrators alone can have written what is in it, and
+    # the key, the trusted list and the undo logs are as good as they were. The
+    # old folder is left as it is, so going back to the old version finds
+    # everything as it was on the day of the change.
+    # The access key goes last. A copy that was cut short has none, which is how
+    # the next run knows to finish it. Returns how many files were copied.
+    if (-not (Test-LockedDir $fromDir) -or -not (Test-LockedDir $toDir)) { return 0 }
+    $files = @((New-Object IO.DirectoryInfo $fromDir).GetFiles() | Where-Object {
+        -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
+        Sort-Object @{ Expression = { [int]($_.Name -eq 'api.key') } }, Name)
+    $copied = 0
+    foreach ($file in $files) {
+        $to = Join-Path $toDir $file.Name
+        if ([IO.File]::Exists($to)) { continue }
+        # under another name first: a half-written file must not count as copied
+        [IO.File]::Copy($file.FullName, "$to.copying", $true)
+        [IO.File]::Move("$to.copying", $to)
+        $copied++
+    }
+    return $copied
+}
+
+function Remove-OldProgram {
+    # The old tasks, shortcut and program folder. Its state folder stays.
+    foreach ($t in @(Get-OldTasks)) {
+        Unregister-ScheduledTask -TaskName $t -TaskPath '\' -Confirm:$false
+        Say "removed task      $t" 'DarkGray'
+    }
+    foreach ($link in $oldLinks) {
+        $lnk = Join-Path $DesktopDir $link
+        if (Test-Path -LiteralPath $lnk) { Remove-Item -LiteralPath $lnk -Force; Say "removed shortcut  $link" 'DarkGray' }
+    }
+    if ([IO.Directory]::Exists($oldDest)) {
+        if (Test-AdminOnlyPath $oldDest) { Remove-Tree $oldDest; Say "removed program   $oldDest" 'DarkGray' }
+        else { Say "NOT removed: ordinary programs can change $oldDest. Delete it yourself." 'Yellow' }
+    }
+}
+
 function Remove-Tree($path) {
     # Deletes a folder and what is in it. Only for folders that administrators
     # alone can write: elsewhere a folder could be swapped for a link between
@@ -541,22 +619,33 @@ function Show-WhatStays {
     # link planted there could turn a delete made with administrator rights
     # onto something else.
     Say 'Not removed, because other programs can change these folders. Delete them yourself:' 'Yellow'
-    foreach ($old in @([IO.Directory]::GetDirectories((Split-Path -Parent $dataDir), "$(Split-Path -Leaf $dataDir).set-aside-*"))) {
-        Say "  $old  (an earlier state folder; can hold old alerts and an old access key)" 'Yellow'
+    foreach ($state in $dataDir, $oldDataDir) {
+        foreach ($old in @([IO.Directory]::GetDirectories((Split-Path -Parent $state), "$(Split-Path -Leaf $state).set-aside-*"))) {
+            Say "  $old  (an earlier state folder; can hold old alerts and an old access key)" 'Yellow'
+        }
     }
-    Say "  %APPDATA%\ZeroTierSentinel  of $ForUser, if there (AI settings)" 'Yellow'
-    Say "  %LOCALAPPDATA%\ZeroTierSentinel  of $ForUser, if there (the dashboards' browser profile)" 'Yellow'
+    Say "  %APPDATA%\FirewallMate  of $ForUser, if there (AI settings)" 'Yellow'
+    Say "  %LOCALAPPDATA%\FirewallMate  of $ForUser, if there (the dashboards' browser profile)" 'Yellow'
+    Say '  The same two with ZeroTierSentinel instead of FirewallMate, from version 1.6.0 and older.' 'Yellow'
 }
 
 # ---------------------------------------------------------------- uninstall
 if ($Uninstall) {
     Write-Host ''
-    Say 'ZeroTier Sentinel - uninstall' 'Cyan'
-    Stop-Sentinel
-    # Windows keeps an event session after the program that opened it was stopped.
-    # Most often there is none, and logman says so; either answer is fine.
-    $sessionName = "ZeroTierSentinel-connections-$($apps[0].Port)"
-    $null = & (Join-Path $sys32 'logman.exe') stop $sessionName -ets
+    Say 'FirewallMate - uninstall' 'Cyan'
+    $ownUninstaller = Join-Path $dest 'unins000.exe'
+    if (Test-Path -LiteralPath $ownUninstaller) {
+        # Installed with the one-file installer: its own uninstaller also removes
+        # the entry in Windows' list of apps, and does what is below by itself.
+        $how = @('/SILENT', '/SUPPRESSMSGBOXES')
+        if ($Purge) { $how += '/PURGE' }
+        $run = Start-Process $ownUninstaller -ArgumentList $how -Wait -PassThru
+        if ($run.ExitCode -ne 0) { throw "the uninstaller stopped with code $($run.ExitCode)" }
+        Say 'Uninstalled.' 'Green'
+        if (-not $NoPause) { Read-Host '  Press Enter to close' | Out-Null }
+        exit 0
+    }
+    Stop-Dashboards
     foreach ($t in @($apps | ForEach-Object { $_.Task }) + $advisorTask) {
         if (Get-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue) {
             Unregister-ScheduledTask -TaskName $t -Confirm:$false
@@ -567,13 +656,19 @@ if ($Uninstall) {
         $lnk = Join-Path $DesktopDir $a.Link
         if (Test-Path -LiteralPath $lnk) { Remove-Item -LiteralPath $lnk -Force; Say "removed shortcut  $($a.Link)" 'DarkGray' }
     }
+    if ((Test-Path -LiteralPath $menuDir) -and (Test-AdminOnlyPath $menuDir)) {
+        Remove-Tree $menuDir
+        Say 'removed the Start menu folder' 'DarkGray'
+    }
     if (Test-Path -LiteralPath $dest) {
         Remove-Tree $dest
         Say "removed program   $dest" 'DarkGray'
     }
-    if (Test-Path -LiteralPath (Join-Path (Get-RoamingFolder $ForUser) 'ZeroTierSentinel\claude-key.bin')) {
-        Say "the Claude API key of $ForUser is still stored: delete %APPDATA%\ZeroTierSentinel\claude-key.bin there," 'Yellow'
-        Say 'and delete the key itself in the Claude Console if you no longer need it' 'Yellow'
+    foreach ($name in 'FirewallMate', 'ZeroTierSentinel') {
+        if (Test-Path -LiteralPath (Join-Path (Get-RoamingFolder $ForUser) "$name\claude-key.bin")) {
+            Say "the Claude API key of $ForUser is still stored: delete %APPDATA%\$name\claude-key.bin there," 'Yellow'
+            Say 'and delete the key itself in the Claude Console if you no longer need it' 'Yellow'
+        }
     }
     if ($Purge) {
         Show-SwitchedOffRules
@@ -582,8 +677,13 @@ if ($Uninstall) {
         elseif (Test-Path -LiteralPath $dataDir) {
             Say "NOT removed: $dataDir is not locked down, so what is in it may be links. Delete it yourself." 'Yellow'
         }
+        # what version 1.6.0 and older left behind, unless that program is still installed
+        if (-not [IO.Directory]::Exists($oldDest) -and (Test-LockedDir $oldDataDir)) {
+            Remove-Tree $oldDataDir
+            Say "removed state     $oldDataDir" 'DarkGray'
+        }
         Show-WhatStays
-        $blocks = @(Get-NetFirewallRule -DisplayName 'ZTSentinel Block *' -ErrorAction SilentlyContinue)
+        $blocks = @(Get-NetFirewallRule -DisplayName 'FirewallMate Block *', 'ZTSentinel Block *' -ErrorAction SilentlyContinue)
         if ($blocks.Count) {
             $blocks | Remove-NetFirewallRule -Confirm:$false
             Say "removed $($blocks.Count) firewall block rule(s)" 'DarkGray'
@@ -607,19 +707,22 @@ if ($Uninstall) {
 
 # ------------------------------------------------------------------ install
 Write-Host ''
-Say 'ZeroTier Sentinel - setup' 'Cyan'
+Say 'FirewallMate - setup' 'Cyan'
 Say "from        : $src"
 Say "program     : $dest"
 Say "state       : $dataDir"
 Say "for account : $ForUser"
 Write-Host ''
 
-if ($env:OS -ne 'Windows_NT') { throw 'ZeroTier Sentinel only runs on Windows.' }
+if ($env:OS -ne 'Windows_NT') { throw 'FirewallMate only runs on Windows.' }
 
 # --- find Python ----------------------------------------------------------
 # The dashboards run with administrator rights and load Python from wherever
 # it is installed. So before any python.exe is even started here, its folder
 # and every folder above it must be changeable by administrators only.
+if (Test-Path -LiteralPath (Join-Path $dest 'unins000.exe')) {
+    throw 'FirewallMate was installed with its one-file installer. Update it with the newer installer, or uninstall it first (Windows Settings, Installed apps).'
+}
 Clear-PythonEnvironment
 $basePython = $null
 $userPython = $false
@@ -661,7 +764,10 @@ if ($userPython) {
 }
 
 # --- copy the program -----------------------------------------------------
-Stop-Sentinel
+$oldInstalled = [IO.Directory]::Exists($oldDest) -or @(Get-OldTasks).Count -gt 0
+if ($oldInstalled) { Say 'ZeroTier Sentinel (the old name) is installed; it is being replaced.' 'Cyan' }
+$replacing = $oldInstalled
+Stop-Dashboards
 New-Item -ItemType Directory -Force $dest | Out-Null
 # Administrators own the install folder, whichever of them ran this. (Windows
 # usually arranges that by itself; with User Account Control switched off it
@@ -688,7 +794,7 @@ if ((Resolve-Path $src).Path -ne (Resolve-Path $dest).Path) {
         if (Test-Path $from) { Copy-Item $from (Join-Path $dest $file) -Force }
     }
 }
-Say 'program files copied' 'Green'
+Say 'program files in place' 'Green'
 
 # --- its own Python environment -------------------------------------------
 # Python and pip unpack what they install through a temporary folder. The
@@ -743,8 +849,17 @@ try {
 Say 'python environment ready' 'Green'
 
 # --- state folder ---------------------------------------------------------
+if ($oldInstalled -and (Test-LockedDir $oldDataDir) -and (Test-LockedDir $dataDir) -and
+    [IO.File]::Exists((Join-Path $dataDir 'api.key'))) {
+    # Both have been used, and the old program was the one in use until now.
+    Say "the state of an earlier FirewallMate was moved to $(Move-Aside $dataDir)" 'Yellow'
+}
 $aside = Initialize-StateDir $dataDir $ForUser
 Protect-DataDir
+if (-not [IO.File]::Exists((Join-Path $dataDir 'api.key'))) {
+    $count = Copy-OldState $oldDataDir $dataDir
+    if ($count) { Say "carried over $count file(s) from ZeroTier Sentinel: history, trusted list, access key and settings" 'Green' }
+}
 if ($aside) {
     Say "NOTE: $dataDir already existed and was not locked down, so nothing in" 'Yellow'
     Say 'it could be trusted: any program could have put an access key or a' 'Yellow'
@@ -755,6 +870,7 @@ if ($aside) {
 # download folder (an earlier version kept its state there).
 $carryFrom = @()
 if ($aside) { $carryFrom += $aside }
+if ($oldInstalled -and -not (Test-LockedDir $oldDataDir)) { $carryFrom += $oldDataDir }
 $carryFrom += Join-Path $src 'data'
 foreach ($from in $carryFrom) {
     if (Copy-History $from $dataDir) { Say "carried over the alert history from $from" 'DarkGray' }
@@ -762,7 +878,10 @@ foreach ($from in $carryFrom) {
 Protect-DataDir   # re-apply so carried-over files inherit the locked-down ACL
 
 # --- scheduled tasks and shortcuts ----------------------------------------
+# Whoever had the old advisor task gets the new one.
+if (Get-ScheduledTask -TaskName 'ZeroTier Sentinel Advisor' -ErrorAction SilentlyContinue) { $Advisor = $true }
 $shell = New-Object -ComObject WScript.Shell
+[void][IO.Directory]::CreateDirectory($menuDir)
 foreach ($a in $apps) {
     # Runs elevated, in your interactive session, with no UAC prompt per launch.
     $action = New-ScheduledTaskAction -Execute $pythonw `
@@ -788,14 +907,16 @@ foreach ($a in $apps) {
     if ($params.ContainsKey('Trigger')) { $auto = 'starts at sign-in' }
     Say "task      $($a.Task.PadRight(26)) port $($a.Port)  ($auto)" 'Green'
 
-    $lnk = $shell.CreateShortcut((Join-Path $DesktopDir $a.Link))
-    $lnk.TargetPath = $psExe
-    $lnk.Arguments = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$(Join-Path $dest 'launch.ps1')`" -App $($a.Key)"
-    $lnk.WorkingDirectory = $dest
-    $lnk.IconLocation = Join-Path $dest "static\$($a.Icon)"
-    $lnk.Description = $a.Desc
-    $lnk.WindowStyle = 7           # start minimised; the browser window is the UI
-    $lnk.Save()
+    foreach ($folder in $DesktopDir, $menuDir) {
+        $lnk = $shell.CreateShortcut((Join-Path $folder $a.Link))
+        $lnk.TargetPath = $psExe
+        $lnk.Arguments = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$(Join-Path $dest 'launch.ps1')`" -App $($a.Key)"
+        $lnk.WorkingDirectory = $dest
+        $lnk.IconLocation = Join-Path $dest "static\$($a.Icon)"
+        $lnk.Description = $a.Desc
+        $lnk.WindowStyle = 7       # start minimised; the browser window is the UI
+        $lnk.Save()
+    }
     Say "shortcut  $($a.Link)" 'Green'
 }
 
@@ -810,11 +931,16 @@ if ($Advisor) {
     $trigger.Delay = 'PT2M'
     Register-ScheduledTask -TaskName $advisorTask -Action $action -Principal $principal `
         -Settings $settings -Trigger $trigger -Force `
-        -Description 'Optional AI second opinion on ZeroTier Sentinel findings (runs without admin rights)' | Out-Null
+        -Description 'Optional AI second opinion on FirewallMate findings (runs without admin rights)' | Out-Null
     Say "task      $($advisorTask.PadRight(26)) (unelevated, starts at sign-in)" 'Green'
     Say '          choose a provider first:  advisor.py --init agy   (see README)' 'DarkGray'
 } elseif (Get-ScheduledTask -TaskName $advisorTask -ErrorAction SilentlyContinue) {
     Say "task      $advisorTask left as it was" 'DarkGray'
+}
+
+if ($oldInstalled) {
+    Remove-OldProgram
+    $replacing = $false
 }
 
 $isAdminAccount = $false
@@ -829,12 +955,12 @@ if (-not $isAdminAccount) {
 }
 
 try {
-    Start-ScheduledTask -TaskName 'ZeroTier Sentinel'
+    Start-ScheduledTask -TaskName 'FirewallMate'
     Write-Host ''
-    Say 'Sentinel started - it is watching your ZeroTier perimeter now.' 'Cyan'
+    Say 'FirewallMate started - it is watching now.' 'Cyan'
 } catch {
     Write-Host ''
-    Say "Could not start the sentinel automatically: $($_.Exception.Message)" 'Yellow'
+    Say "Could not start FirewallMate automatically: $($_.Exception.Message)" 'Yellow'
 }
 # Setup stopped the advisor along with everything else; start it again rather
 # than leave it off until the next sign-in. With no provider chosen it exits.
@@ -843,8 +969,12 @@ if (Get-ScheduledTask -TaskName $advisorTask -ErrorAction SilentlyContinue) {
 }
 
 Write-Host ''
-Say 'Done. Two shortcuts are on your desktop:' 'Green'
-Say '"ZeroTier Sentinel" shows who is reaching in; "Active Sessions" shows who is signed in.'
-Say 'You can delete the folder you downloaded - the installed copy does not use it.'
+Say 'Done. Two shortcuts are on your desktop and in the Start menu:' 'Green'
+Say '"FirewallMate" shows who is reaching in; "Active Sessions" shows who is signed in.'
+if ($oldInstalled) {
+    Say "ZeroTier Sentinel was replaced. Its old state is still in $oldDataDir,"
+    Say 'in case you want to go back; -Uninstall -Purge deletes that too.'
+}
+Say 'You can delete what you downloaded - the installed copy does not use it.'
 Write-Host ''
 if (-not $NoPause) { Read-Host '  Press Enter to close' | Out-Null }

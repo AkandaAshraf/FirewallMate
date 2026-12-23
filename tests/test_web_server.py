@@ -61,7 +61,7 @@ def test_the_advisor_sends_a_stranger_nothing(stranger, key_on_disk, name):
     listener = stranger(IMPOSTORS[name])
     with pytest.raises(advisor.AdvisorError, match="was not sent"):
         advisor._api(listener.port, "/api/state")
-    with pytest.raises(advisor.AdvisorError, match="something other than ZeroTier Sentinel"):
+    with pytest.raises(advisor.AdvisorError, match="something other than FirewallMate"):
         advisor._api(listener.port, "/api/advice", {"text": "PRIVATE-NOTE-FOR-THE-DASHBOARD"})
     with pytest.raises(advisor.AdvisorError):
         advisor._api(listener.port, "/api/advice", method="DELETE")

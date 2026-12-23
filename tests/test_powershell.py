@@ -195,6 +195,20 @@ def test_a_state_folder_someone_else_made_first_is_set_aside_with_its_key(acl):
 
 
 @pytest.mark.integration
+def test_the_state_kept_under_the_old_name_is_carried_over(acl):
+    old = acl["oldName"]
+    # Two files: one was there already. Nothing the second time, and nothing at
+    # all from, or into, a folder that ordinary programs can write.
+    assert old["copied"] == [2, 0, 0, 0]
+    assert set(names(old["names"])) == {"api.key", "allowlist.json", "events.jsonl"}
+    assert old["key"] == "key-old" and old["history"] == "history-old"
+    assert locked_down_for(acl, old["sids"])
+    # going back to the old version finds everything still there
+    assert {"api.key", "allowlist.json", "events.jsonl"} <= set(names(old["oldKept"]))
+    assert old["linkTargetUntouched"] is True
+
+
+@pytest.mark.integration
 def test_a_folder_that_reappears_while_setup_runs_is_refused(acl):
     assert acl["raced"]["refused"] is True and "could not be created as a new, empty" in acl["raced"]["message"]
     assert acl["raced"]["protectRefuses"] is True
@@ -207,13 +221,13 @@ def test_launcher_and_restart_agree_with_python_about_the_state_folder():
         assert answers["installed"] == r["programData"]
         assert answers["installedOtherCase"] == r["programData"]
         assert answers["installedTrailingSlash"] == r["programData"]
-        assert answers["checkout"] == "C:\\Somewhere\\Else\\ZeroTierSentinel\\data"
-        assert answers["lookalike"].endswith("Other\\ZeroTierSentinel\\data")   # not under Program Files at all
+        assert answers["checkout"] == "C:\\Somewhere\\Else\\FirewallMate\\data"
+        assert answers["lookalike"].endswith("Other\\FirewallMate\\data")   # not under Program Files at all
         assert answers["override"] == "C:\\Custom\\State"                       # a checkout may be pointed elsewhere
         # an installed copy may not: its key must come from the locked-down folder
         assert answers["overrideInstalled"] == r["programData"]
     assert r["launch.ps1"] == r["restart.ps1"]
-    assert Path(r["programData"]) == Path(os.environ["ProgramData"]) / "ZeroTierSentinel"
+    assert Path(r["programData"]) == Path(os.environ["ProgramData"]) / "FirewallMate"
 
 
 def test_function_loader_rejects_unknown_names():

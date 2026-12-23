@@ -35,5 +35,5 @@ def test_the_tests_are_never_set_up_without_the_programs_own_requirements(name):
 def test_the_readme_says_what_uninstalling_leaves_behind():
     text = (ROOT / "README.md").read_text(encoding="utf-8")
     after = text[text.index("setup.ps1\" -Uninstall -Purge"):][:1500]
-    for left in (r"%APPDATA%\ZeroTierSentinel", r"%LOCALAPPDATA%\ZeroTierSentinel", "set-aside", "harden.ps1"):
+    for left in (r"%APPDATA%\FirewallMate", r"%LOCALAPPDATA%\FirewallMate", "set-aside", "harden.ps1"):
         assert left in after, left

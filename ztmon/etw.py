@@ -176,7 +176,7 @@ def _properties() -> _Properties:
 class Listener:
     """One event session, from start() to stop()."""
 
-    def __init__(self, on_flow: OnFlow, mine: Callable[[], set[str]], name: str = "ZeroTierSentinel-connections"):
+    def __init__(self, on_flow: OnFlow, mine: Callable[[], set[str]], name: str = "FirewallMate-connections"):
         self.name, self._on_flow, self._mine = name, on_flow, mine
         self.problem: str | None = "not started"
         self.skipped = 0                                   # flows not looked at, in a flood

@@ -100,15 +100,15 @@ def test_installed_copy_ignores_the_environment_when_choosing_its_state_folder(m
     program_files = core._known_folder("ProgramFiles")
     program_data = core._known_folder("ProgramData")
     assert program_files and program_files.is_dir() and program_data and program_data.is_dir()
-    monkeypatch.setattr(core, "ROOT", program_files / "ZeroTierSentinel")
+    monkeypatch.setattr(core, "ROOT", program_files / "FirewallMate")
     monkeypatch.setenv("ZTSENTINEL_DATA", str(tmp_path / "planted"))
     for name in ("ProgramFiles", "ProgramData", "SystemRoot"):
         monkeypatch.setenv(name, str(tmp_path / "planted"))
     assert core._installed() is True
-    assert core._default_data_dir() == program_data / "ZeroTierSentinel"
+    assert core._default_data_dir() == program_data / "FirewallMate"
     # the same from the 32-bit Program Files
-    monkeypatch.setattr(core, "ROOT", core._known_folder("ProgramFilesX86") / "ZeroTierSentinel")
-    assert core._default_data_dir() == program_data / "ZeroTierSentinel"
+    monkeypatch.setattr(core, "ROOT", core._known_folder("ProgramFilesX86") / "FirewallMate")
+    assert core._default_data_dir() == program_data / "FirewallMate"
     # a checkout is not an installed copy, and may be pointed elsewhere
     monkeypatch.setattr(core, "ROOT", ROOT)
     assert core._installed() is False and core._default_data_dir() == tmp_path / "planted"

@@ -1,5 +1,5 @@
 <#
-  One-pass collector for ZeroTier Sentinel / Active Sessions Monitor.
+  One-pass collector for FirewallMate / FirewallMate Active Sessions.
 
   Emits a SINGLE JSON object on stdout and nothing else - the Python side
   (ztmon/core.py) parses stdout wholesale, so every diagnostic has to go into
@@ -571,7 +571,7 @@ function Test-ZeroTierListens([int]$port) {
 }
 
 $zt = [ordered]@{
-  ok = $false; address = $null; version = $null; online = $null
+  ok = $false; installed = $true; address = $null; version = $null; online = $null
   networks = @(); peers = @(); peerCount = 0; directPeers = 0
 }
 try {
@@ -625,7 +625,8 @@ try {
   $ztErr = [string]$_.Exception.Message
   $ztState = $null
   try { $ztState = [string](Get-Service ZeroTierOneService -EA Stop).Status } catch { }
-  if (-not $ztState) { Note 'zt' 'ZeroTier does not appear to be installed (no ZeroTierOneService)' }
+  # ZeroTier is one of the things watched, not something this PC must have
+  if (-not $ztState) { $zt.installed = $false }
   elseif ($ztState -ne 'Running') { Note 'zt' "the ZeroTier service is $ztState, so there is no mesh to watch" }
   else { Note 'zt' ('the ZeroTier API did not answer: ' + $ztErr) }
 }

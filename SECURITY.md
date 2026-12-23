@@ -1,6 +1,6 @@
 # Security
 
-ZeroTier Sentinel runs with administrator rights and can add firewall rules.
+FirewallMate runs with administrator rights and can add firewall rules.
 This document says what it defends against, how, and what it does not.
 
 ## Reporting a vulnerability
@@ -19,7 +19,8 @@ volunteer project with no guaranteed response time.
 | `sentinel_app.py`, `sessions_app.py` | administrator (scheduled task, "highest privileges") | read the Security log, file-share sessions and firewall rules; add block rules |
 | `ztmon/collect.ps1` | administrator (started by the above) | the read-only collector |
 | `advisor.py` (optional) | ordinary user | talks to a language model; deliberately not elevated |
-| `launch.ps1`, the browser window | ordinary user | opens the dashboard |
+| `ztmon/open.py` or `launch.ps1`, the browser window | ordinary user | opens the dashboard |
+| the installer, `ztmon/install.py`, `setup.ps1` | administrator (after the Windows prompt) | copies the program, locks down the state folder, registers the tasks |
 
 The dashboards listen on `127.0.0.1` only. There is no setting to change that.
 The one thing that ever listens on a network is the page of the block test
@@ -65,7 +66,7 @@ Windows Security log and from there in this program.
   only makes it "could not be checked", which is itself a finding. Software
   running as you could still hold a config file in a way that makes the
   collector wait on it (an opportunistic lock); the pass then times out and
-  the sentinel's "not watching" alert fires, which is loud, not silent.
+  FirewallMate's "not watching" alert fires, which is loud, not silent.
   WireGuard is asked only through the
   `wg.exe` in Program Files, one field at a time (`wg show all <field>`), so
   its private keys are never printed, and each call is stopped after five
@@ -116,7 +117,7 @@ users. It can also listen on a dashboard's port itself, before the dashboard
 starts or while the on-demand sessions dashboard is not running, and wait to
 be handed whatever the shortcut sends.
 
-*Defence:* the access key is stored in `C:\ProgramData\ZeroTierSentinel`,
+*Defence:* the access key is stored in `C:\ProgramData\FirewallMate`,
 which only SYSTEM and Administrators can write and only they and the
 installing account can read. Any account can create a folder in
 `C:\ProgramData`, so setup trusts one that is already there only if it is
@@ -124,7 +125,7 @@ already locked down: owned by SYSTEM or Administrators, inheriting no
 permissions, and granting nobody else any kind of write. Only an administrator
 can have made a folder like that, or put anything in it. Anything else, whoever
 made it, including a program running as you, is moved aside whole
-(`ZeroTierSentinel.set-aside-<date>`), and a new folder is created together
+(`FirewallMate.set-aside-<date>`), and a new folder is created together
 with its permissions and checked to be empty. An access key, trusted list or
 firewall undo log found in a folder that was not locked down is never used;
 only the alert history is copied across, as data to display. A link placed
@@ -148,7 +149,7 @@ key, and never placed in an address or a cookie (`ztmon/web.py`):
   made when the process started. Restarting the dashboard ends every session.
 - the dashboards bind their port exclusively (`SO_EXCLUSIVEADDRUSE`), so a
   second program cannot join the listening address and take it over.
-- if another program holds the sentinel's port, the sentinel goes on
+- if another program holds FirewallMate's port, FirewallMate goes on
   watching and notifying, says once that the page cannot be shown, and takes
   the port when it is free. The sessions dashboard reports it and exits.
 - idle connections are closed after about 15 seconds and up to 400 are
@@ -175,10 +176,18 @@ administrator without a prompt.
 
 *Defence:*
 
-- **The program.** Setup installs to `C:\Program Files\ZeroTierSentinel` and
+- **The program.** Setup installs to `C:\Program Files\FirewallMate` and
   refuses to register the elevated tasks if that folder, or any folder above
   it, could be changed or swapped by anyone but administrators.
-- **Python.** Setup only uses a Python installed for all users, found through
+- **The installer.** It loads no library that lies beside it, unpacks nothing it
+  runs with administrator rights to a place ordinary programs can write (Inno
+  Setup's own part goes to a new folder closed to them), and starts no
+  PowerShell. It copies the files to Program Files, and the Python it put there
+  does the rest (`ztmon/install.py`), after checking that nobody but
+  administrators can change that folder.
+- **Python.** The installer brings its own, in the program folder. A `._pth`
+  file beside it fixes where it looks for modules: only in that folder. From
+  the zip, setup only uses a Python installed for all users, found through
   the machine-wide registry and Program Files, never the `py` launcher or
   whatever `python` is on your PATH. Before it is run at all, its folder and
   every folder above it must be owned by Windows or Administrators and
@@ -192,7 +201,7 @@ administrator without a prompt.
   under your profile is never loaded. PowerShell is started from the system
   folder Windows reports, not from `%SystemRoot%`, and the variables that make
   the .NET runtime load a profiler are not passed on.
-- **State.** An installed copy keeps its state in `C:\ProgramData\ZeroTierSentinel`
+- **State.** An installed copy keeps its state in `C:\ProgramData\FirewallMate`
   whatever `ZTSENTINEL_DATA`, `%ProgramData%` or `%ProgramFiles%` say; those
   folders are asked of Windows. See threat 3 for how that folder is trusted.
 - **The firewall undo log.** `harden.ps1` keeps it in the same locked-down
@@ -391,8 +400,11 @@ The collector uses only cmdlets that ship with Windows, loaded only from
 Windows' own module folders.
 
 Releases are built by GitHub Actions from the tagged commit
-(`.github/workflows/release.yml`). The job that publishes installs nothing
-from the network and runs one standard-library script; the zip holds source
-files only. Each release carries the zip's SHA-256 and a signed build
+(`.github/workflows/release.yml`). The installer holds Python and the libraries
+as their makers published them: `tools/build_installer.py` names each version
+and refuses a file with another SHA-256, and so does the workflow for Inno
+Setup, which makes the installer. The zip holds source files only. The job that
+publishes only uploads what was built and tested. The installer is not signed.
+Each file comes with its SHA-256 and a signed build
 provenance statement (`gh attestation verify`). The actions the workflows use
 are pinned to exact commits.

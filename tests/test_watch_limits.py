@@ -118,13 +118,13 @@ def test_blind_and_recovered_are_notified_and_kept(monkeypatch):
     det = Detector(notify=True)
     blind = det.health("blind", {"failedPasses": 3, "reason": "timed out" + BIDI, "blindSeconds": 130})
     assert blind["severity"] == "critical" and blind["kind"] == "sentinel-blind"
-    assert blind["title"] == "The sentinel cannot see"
+    assert blind["title"] == "FirewallMate cannot see"
     assert "3 collector passes in a row failed (timed out)" in blind["detail"]
     assert "for about 2 min" in blind["detail"] and "restart.ps1" in blind["detail"]
     back = det.health("recovered", {"failedPasses": 7, "blindSeconds": None})
     assert back["severity"] == "info" and back["meta"]["state"] == "recovered"
     assert "after 7 failed ones" in back["detail"] and "for about" not in back["detail"]
-    assert [title[2:] for title, _ in sent] == ["The sentinel cannot see", "The sentinel can see again"]
+    assert [title[2:] for title, _ in sent] == ["FirewallMate cannot see", "FirewallMate can see again"]
     # the two are in different logs and may carry the same timestamp, so their order is not fixed
     assert sorted(e["key"] for e in core.read_events()) == ["health:blind", "health:recovered"]
     assert Detector(notify=False).health("blind", None)["meta"]["failedPasses"] == 0

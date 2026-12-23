@@ -1,6 +1,6 @@
 """OpenVPN and WireGuard, read from their own configuration.
 
-For these two the sentinel goes past "there is another VPN": it reads which
+For these two FirewallMate goes past "there is another VPN": it reads which
 tunnels exist, whether they start with Windows, and above all whether this
 PC waits for other machines to connect in through one. Config files and
 tunnel names are written by whoever set the VPN up, so they are hostile

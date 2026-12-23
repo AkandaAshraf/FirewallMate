@@ -23,7 +23,7 @@
 
   Nothing is deleted. Rules are *disabled*, and their names are written to
   harden-log.json so -Undo re-enables exactly what was changed and nothing
-  else. The log is kept in C:\ProgramData\ZeroTierSentinel, which only
+  else. The log is kept in C:\ProgramData\FirewallMate, which only
   administrators can write. -Undo does not take the log's word for it: a rule
   is switched back on only if it is one this script would have switched off.
 
@@ -75,7 +75,7 @@ if (-not $isAdmin -or $PSVersionTable.PSVersion.Major -gt 5) {
 # The undo log lives where only administrators can write. -Undo re-enables the
 # rules it names, so a log that any program could edit would let that program
 # switch firewall rules back on by waiting for you to run -Undo.
-$logDir  = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'ZeroTierSentinel'
+$logDir  = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'FirewallMate'
 $logPath = Join-Path $logDir 'harden-log.json'
 # Who may own that folder: SYSTEM and the Administrators group.
 $stateOwners = @('S-1-5-18', 'S-1-5-32-544')
@@ -327,7 +327,7 @@ $aside = Initialize-StateDir $logDir $id.Name
 if ($aside) {
   Write-Host "NOTE: $logDir was not locked down, so nothing in it could be trusted." -ForegroundColor Yellow
   Write-Host "It was moved to $aside and a new, empty folder was created." -ForegroundColor Yellow
-  Write-Host "Run setup.ps1 afterwards if ZeroTier Sentinel is installed." -ForegroundColor Yellow
+  Write-Host "Run setup.ps1 afterwards if FirewallMate is installed." -ForegroundColor Yellow
 }
 
 $disabled = @()

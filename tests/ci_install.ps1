@@ -21,10 +21,10 @@ if (-not $env:GITHUB_ACTIONS -and -not $IKnowThisChangesTheMachine) {
 }
 
 $repo    = Split-Path -Parent $PSScriptRoot
-$dest    = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'ZeroTierSentinel'
-$dataDir = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'ZeroTierSentinel'
+$dest    = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'FirewallMate'
+$dataDir = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'FirewallMate'
 $psExe   = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
-$tasks   = 'ZeroTier Sentinel', 'Active Sessions Monitor'
+$tasks   = 'FirewallMate', 'FirewallMate Active Sessions'
 $port    = 5155
 $failed  = @()
 

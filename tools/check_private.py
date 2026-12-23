@@ -15,7 +15,7 @@ Turn the hooks on once per checkout:  git config core.hooksPath .githooks
 It prints where something was found and what kind of thing it is, never the
 thing itself. On your own PC it also looks for the computer's name, your user
 folder, the PC's addresses, and any words you list, one to a line, in
-%APPDATA%\\ZeroTierSentinel\\private-words.txt.
+%APPDATA%\\FirewallMate\\private-words.txt.
 """
 from __future__ import annotations
 
@@ -68,7 +68,10 @@ def own_details() -> dict[str, list[str]]:
         pass
     found["one of this PC's addresses"] = [
         a for a in addresses if not (ipaddress.ip_address(a).is_loopback or ipaddress.ip_address(a).is_unspecified)]
-    words = Path(os.environ.get("APPDATA") or Path.home()) / "ZeroTierSentinel" / "private-words.txt"
+    roaming = Path(os.environ.get("APPDATA") or Path.home())
+    words = roaming / "FirewallMate" / "private-words.txt"
+    if not words.exists():      # the program's name up to 1.6.0
+        words = roaming / "ZeroTierSentinel" / "private-words.txt"
     try:
         found["one of your private words"] = [w.strip() for w in words.read_text(encoding="utf-8-sig").splitlines()
                                               if len(w.strip()) > 2]

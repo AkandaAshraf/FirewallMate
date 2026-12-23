@@ -39,7 +39,7 @@ def test_version_is_the_programs_version(builder):
 
 def test_package_holds_the_program_and_nothing_private(builder, tmp_path):
     target, digest = builder.build(tmp_path)
-    top = f"ZeroTierSentinel-{ztmon.__version__}"
+    top = f"FirewallMate-{ztmon.__version__}"
     assert target.name == f"{top}.zip"
     with zipfile.ZipFile(target) as archive:
         assert archive.testzip() is None

@@ -1,4 +1,4 @@
-"""ZeroTier Sentinel - perimeter dashboard.
+"""FirewallMate - perimeter dashboard.
 
 Watches the ZeroTier interfaces on this PC and raises an alert when another
 node tries to reach in: inbound connections to sensitive services, failed and
@@ -144,7 +144,7 @@ def _on_health(change: str, info: dict) -> None:
     _health_event = event if change == "blind" else None
 
 
-# A collector pass takes several seconds and the sentinel runs all day. A 20s
+# A collector pass takes several seconds and FirewallMate runs all day. A 20s
 # gap keeps the duty cycle low enough not to eat laptop battery while still
 # catching an intrusion within about half a minute.
 # firewall_rules_every counts polls, so 90 x 20s audits the firewall rules
@@ -220,6 +220,7 @@ def _summarise_zt(snap: dict) -> dict:
                               str(p.get("address") or "")))
     return {
         "ok": bool(zt.get("ok")),
+        "installed": zt.get("installed") is not False or bool(nets),
         "address": zt.get("address"),
         "online": zt.get("online"),
         "version": zt.get("version"),
@@ -633,7 +634,7 @@ def api_blocks():
 def api_block():
     """Add or remove a Windows Firewall inbound block for one address.
 
-    Only ever invoked by an explicit click in the dashboard. What the sentinel
+    Only ever invoked by an explicit click in the dashboard. What FirewallMate
     may do by itself is in respond.py: temporary blocks, never these rules.
     """
     body = _json_body()
@@ -970,7 +971,7 @@ def api_advisor_answer():
 
 @app.route("/api/test-toast", methods=["POST"])
 def api_test_toast():
-    ok = toast("🔔 ZeroTier Sentinel", "Test alert - notifications are working.")
+    ok = toast("🔔 FirewallMate", "Test alert - notifications are working.")
     return jsonify({"ok": ok})
 
 
@@ -982,7 +983,7 @@ def api_acknowledge():
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="ZeroTier Sentinel dashboard")
+    ap = argparse.ArgumentParser(description="FirewallMate dashboard")
     ap.add_argument("--port", type=int, default=5055)
     ap.add_argument("--interval", type=float, default=20.0,
                     help="seconds between collector passes (default 20, minimum 5)")
@@ -993,7 +994,7 @@ def main() -> None:
     poller.interval = max(args.interval, 5.0)
     # Only a listener that proves it holds the access key is another copy.
     if web.already_serving(args.port) == web.OURS:
-        print(f"ZeroTier Sentinel is already running on 127.0.0.1:{args.port} "
+        print(f"FirewallMate is already running on 127.0.0.1:{args.port} "
               "- not starting a second collector.")
         return
 
@@ -1001,14 +1002,14 @@ def main() -> None:
     # Watching matters more than the page: the collector and the notifications
     # run whether or not the port can be had.
     poller.start()
-    listener.name = f"ZeroTierSentinel-connections-{args.port}"
+    listener.name = f"FirewallMate-connections-{args.port}"
     listener.start()                # says on the page why, if it cannot
     sock = _claim_port(args.port)
     if sock is None:
         listener.stop()
         return
     # For running by hand. The link signs one browser in, once, within a minute.
-    print(f"ZeroTier Sentinel: {web.ticket_url(key, args.port)}", flush=True)
+    print(f"FirewallMate: {web.ticket_url(key, args.port)}", flush=True)
     # Loopback only, always. These endpoints run elevated; there is no option
     # to serve them to the network.
     web.serve(app, args.port, sock)
@@ -1032,7 +1033,7 @@ def _claim_port(port: int) -> socket.socket | None:
         except OSError:
             failures += 1
         if web.already_serving(port) == web.OURS:
-            print(f"ZeroTier Sentinel is already running on 127.0.0.1:{port} - stopping this copy.")
+            print(f"FirewallMate is already running on 127.0.0.1:{port} - stopping this copy.")
             return None
         # Two copies started together look like this for a moment, until the
         # one that got the port begins answering. Say something only once it
@@ -1045,10 +1046,10 @@ def _claim_port(port: int) -> socket.socket | None:
 def _report_port_taken(port: int) -> None:
     """Say, once, that the dashboard page cannot be served."""
     title = f"Another program is using port {port}"
-    detail = (f"ZeroTier Sentinel cannot show its dashboard: another program is listening on "
+    detail = (f"FirewallMate cannot show its dashboard: another program is listening on "
               f"127.0.0.1:{port} and is not this app. Alerts still work. Close that program; "
               f"the dashboard will take the port back within {int(PORT_RETRY_SECONDS)} seconds.")
-    print(f"ZeroTier Sentinel: {title}. {detail}", flush=True)
+    print(f"FirewallMate: {title}. {detail}", flush=True)
     try:
         append_event({"key": f"port-taken:{port}", "severity": "warning", "kind": "port-taken",
                       "title": title, "detail": detail, "source": None, "meta": {"port": port},

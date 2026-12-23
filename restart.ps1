@@ -41,7 +41,7 @@ function Get-DataDir {
   foreach ($pf in @([Environment]::GetFolderPath('ProgramFiles'),
                     [Environment]::GetFolderPath('ProgramFilesX86'), $env:ProgramW6432)) {
     if ($pf -and ($root.TrimEnd('\') + '\').StartsWith($pf.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
-      return (Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'ZeroTierSentinel')
+      return (Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'FirewallMate')
     }
   }
   if ($env:ZTSENTINEL_DATA) { return $env:ZTSENTINEL_DATA }
@@ -109,7 +109,7 @@ function Test-Dashboard {
   return 'stranger'
 }
 
-$tasks = 'ZeroTier Sentinel', 'Active Sessions Monitor'
+$tasks = 'FirewallMate', 'FirewallMate Active Sessions'
 
 foreach ($t in $tasks) {
   try { Stop-ScheduledTask -TaskName $t -ErrorAction Stop; Write-Host "stopped task  $t" }
@@ -138,11 +138,11 @@ if ($StopOnly) {
 }
 
 Start-Sleep -Seconds 2
-Start-ScheduledTask -TaskName 'ZeroTier Sentinel'
-Write-Host "started  ZeroTier Sentinel (port 5055)" -ForegroundColor Green
+Start-ScheduledTask -TaskName 'FirewallMate'
+Write-Host "started  FirewallMate (port 5055)" -ForegroundColor Green
 if ($All) {
-  Start-ScheduledTask -TaskName 'Active Sessions Monitor'
-  Write-Host "started  Active Sessions Monitor (port 5056)" -ForegroundColor Green
+  Start-ScheduledTask -TaskName 'FirewallMate Active Sessions'
+  Write-Host "started  FirewallMate Active Sessions (port 5056)" -ForegroundColor Green
 }
 
 # The first pass audits firewall rules, which is the slow one.
@@ -161,7 +161,7 @@ while ((Get-Date) -lt $deadline) {
     if ($listener -eq 'free') { Write-Host "  not answering yet" -ForegroundColor DarkGray; continue }
     if ($listener -ne 'ours') {
       if (-not $stranger) {
-        Write-Host ("  another program is answering on port 5055 and is not ZeroTier Sentinel;" +
+        Write-Host ("  another program is answering on port 5055 and is not FirewallMate;" +
           " the access key was not sent to it") -ForegroundColor Yellow
       }
       $stranger = $true

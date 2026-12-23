@@ -9,8 +9,8 @@ def test_a_checkout_outside_program_files_keeps_state_beside_the_code(monkeypatc
     monkeypatch.delenv("ZTSENTINEL_DATA", raising=False)
     folders = {"ProgramFiles": tmp_path / "Program Files", "ProgramFilesX64": tmp_path / "Program Files"}
     monkeypatch.setattr(core, "_known_folder", folders.get)
-    monkeypatch.setattr(core, "ROOT", tmp_path / "Projects" / "ZeroTierSentinel")
-    assert core._default_data_dir() == tmp_path / "Projects" / "ZeroTierSentinel" / "data"
+    monkeypatch.setattr(core, "ROOT", tmp_path / "Projects" / "FirewallMate")
+    assert core._default_data_dir() == tmp_path / "Projects" / "FirewallMate" / "data"
 
 
 def test_history_is_still_written_when_the_old_log_cannot_be_rotated(monkeypatch):

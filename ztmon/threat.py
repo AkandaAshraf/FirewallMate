@@ -1063,12 +1063,12 @@ class Detector:
         age = f" for about {max(1, round(seconds / 60))} min" if isinstance(seconds, int) else ""
         if change == "blind":
             reason = clean_text(info.get("reason") or "no reason given", 160)
-            severity, title, mark = "critical", "The sentinel cannot see", "🚨"
+            severity, title, mark = "critical", "FirewallMate cannot see", "🚨"
             detail = (f"{failed} collector passes in a row failed ({reason}), so nothing new "
                       f"has been detected{age}. The dashboard is showing its last good "
                       "reading. If this does not clear by itself, run restart.ps1.")
         else:
-            severity, title, mark = "info", "The sentinel can see again", "✅"
+            severity, title, mark = "info", "FirewallMate can see again", "✅"
             detail = (f"A collector pass succeeded after {failed} failed ones; nothing was "
                       f"being detected{age}. The findings are current again.")
         event = {"key": f"health:{change}", "severity": severity, "kind": "sentinel-blind",
@@ -2105,7 +2105,7 @@ class Detector:
                     kind="audit-policy",
                     title=f"Windows is not recording {' or '.join(off)} sign-ins",
                     detail=(f"The audit policy on this PC does not log {' or '.join(off)} "
-                            "sign-ins, so the sentinel cannot see them: no sign-in findings "
+                            "sign-ins, so FirewallMate cannot see them: no sign-in findings "
                             "here does not mean nobody tried. Turn it back on with: auditpol "
                             '/set /subcategory:"Logon" /success:enable /failure:enable'),
                     source=None,

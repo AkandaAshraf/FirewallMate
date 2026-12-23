@@ -29,8 +29,8 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 
 $cfg = @{
-    sentinel = @{ Port = 5055; Task = 'ZeroTier Sentinel';        Title = 'ZeroTier Sentinel' }
-    sessions = @{ Port = 5056; Task = 'Active Sessions Monitor';  Title = 'Active Sessions' }
+    sentinel = @{ Port = 5055; Task = 'FirewallMate';        Title = 'FirewallMate' }
+    sessions = @{ Port = 5056; Task = 'FirewallMate Active Sessions';  Title = 'Active Sessions' }
 }[$App]
 
 $port = $cfg.Port
@@ -43,7 +43,7 @@ function Get-DataDir {
     foreach ($pf in @([Environment]::GetFolderPath('ProgramFiles'),
                       [Environment]::GetFolderPath('ProgramFilesX86'), $env:ProgramW6432)) {
         if ($pf -and ($root.TrimEnd('\') + '\').StartsWith($pf.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
-            return (Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'ZeroTierSentinel')
+            return (Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'FirewallMate')
         }
     }
     if ($env:ZTSENTINEL_DATA) { return $env:ZTSENTINEL_DATA }
@@ -144,7 +144,7 @@ if ($state -eq 'free') {
     } catch {
         Show-Message ("The scheduled task '$($cfg.Task)' is not registered yet.`n`n" +
             "Right-click setup.ps1 and choose 'Run with PowerShell' to finish installing.") `
-            'ZeroTier Sentinel - setup needed' 'Warning'
+            'FirewallMate - setup needed' 'Warning'
         exit 1
     }
     # The app writes the key on its first start, so keep looking for it too.
@@ -159,7 +159,7 @@ if ($state -eq 'free') {
 if ($state -eq 'free') {
     Show-Message ("$($cfg.Title) did not start within 45 seconds.`n`n" +
         "Check Task Scheduler for '$($cfg.Task)', or run restart.ps1.") `
-        'ZeroTier Sentinel - start failed' 'Error'
+        'FirewallMate - start failed' 'Error'
     exit 1
 }
 
@@ -168,7 +168,7 @@ if ($state -ne 'ours' -and -not $key) {
         "Without it this shortcut cannot tell whether the program on port $port is the " +
         "dashboard, so nothing was opened. If the dashboard was installed by a different " +
         "Windows account, sign in as that account or run setup.ps1 again.") `
-        'ZeroTier Sentinel - locked' 'Warning'
+        'FirewallMate - locked' 'Warning'
     exit 1
 }
 
@@ -180,7 +180,7 @@ if ($state -ne 'ours') {
         "nothing was sent to that program.`n`n" +
         "Close the program that is using the port (netstat -ano | findstr :$port shows its " +
         "process id), then use this shortcut again. Alerts are not affected.") `
-        'ZeroTier Sentinel - port in use' 'Error'
+        'FirewallMate - port in use' 'Error'
     exit 1
 }
 
@@ -190,7 +190,7 @@ if ($NoBrowser) { exit 0 }
 $url = "http://127.0.0.1:$port/?t=" + (New-Ticket -Port $port -Key $key)
 
 # 4. open in a browser profile reserved for these dashboards
-$profileDir = Join-Path $env:LOCALAPPDATA 'ZeroTierSentinel\browser'
+$profileDir = Join-Path $env:LOCALAPPDATA 'FirewallMate\browser'
 $browsers = @(
     "$env:ProgramFiles\BraveSoftware\Brave-Browser\Application\brave.exe",
     "$env:LOCALAPPDATA\BraveSoftware\Brave-Browser\Application\brave.exe",

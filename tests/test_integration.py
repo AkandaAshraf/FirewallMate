@@ -466,7 +466,8 @@ def test_this_pcs_own_addresses_can_be_neither_trusted_nor_blocked(sentinel):
         assert sentinel.json("/api/block", method="POST", body={"action": "block", "ip": junk})[0] == 400
     # the listing only ever contains rules this app created
     status, payload = sentinel.json("/api/blocks")
-    assert status == 200 and all(str(r.get("rule", "")).startswith("ZTSentinel Block ") for r in payload["blocked"])
+    assert status == 200 and all(
+        str(r.get("rule", "")).startswith(("FirewallMate Block ", "ZTSentinel Block ")) for r in payload["blocked"])
 
 
 def test_findings_are_written_to_the_history_file(sentinel):
@@ -527,7 +528,7 @@ def test_the_shortcut_and_restart_scripts_accept_the_real_dashboard(sentinel, tm
 
 # ------------------------------------------- another program holds the port
 def test_the_sentinel_keeps_watching_and_takes_its_port_back_from_a_stranger(tmp_path):
-    """Something else is listening where the dashboard should be. The sentinel
+    """Something else is listening where the dashboard should be. FirewallMate
     must not mistake it for itself and quit, and must not hand it anything:
     it says what is wrong, goes on collecting, and serves once the port is free."""
     import threading
@@ -544,7 +545,7 @@ def test_the_sentinel_keeps_watching_and_takes_its_port_back_from_a_stranger(tmp
     try:
         deadline = time.time() + 60
         while "Another program is using port" not in "".join(lines) and time.time() < deadline:
-            assert dash.proc.poll() is None, f"the sentinel quit:\n{''.join(lines)}"
+            assert dash.proc.poll() is None, f"FirewallMate quit:\n{''.join(lines)}"
             time.sleep(0.5)
         said = "".join(lines)
         assert f"Another program is using port {dash.port}" in said and "already running" not in said
@@ -602,7 +603,7 @@ def run_advisor(sentinel, appdata: Path, *args):
 
 
 def test_advisor_end_to_end_with_a_stand_in_model(sentinel, tmp_path):
-    config = tmp_path / "ZeroTierSentinel" / "advisor.json"
+    config = tmp_path / "FirewallMate" / "advisor.json"
     config.parent.mkdir(parents=True)
     config.write_text(json.dumps({"enabled": False, "port": sentinel.port}), encoding="utf-8")
     off = run_advisor(sentinel, tmp_path, "--once")
@@ -637,7 +638,7 @@ def test_advisor_end_to_end_with_a_stand_in_model(sentinel, tmp_path):
 
 
 def test_advisor_reports_a_model_that_fails(sentinel, tmp_path):
-    config = tmp_path / "ZeroTierSentinel" / "advisor.json"
+    config = tmp_path / "FirewallMate" / "advisor.json"
     config.parent.mkdir(parents=True)
     config.write_text(json.dumps({"enabled": True, "provider": "command", "port": sentinel.port,
                                   "command": [sys.executable, "-c", "import sys; sys.exit('not signed in')"]}),
@@ -698,7 +699,7 @@ def _try(browser: str) -> bool:
     A Chromium browser asks Windows whether the account's password is blank the
     first time a profile is used, and Windows logs that as a failed sign-in.
     A fresh profile per test left about ten of them on this PC every run (and
-    the sentinel reported them). The answer is kept in "Local State"; one seed
+    FirewallMate reported them). The answer is kept in "Local State"; one seed
     run per session finds it, and every later profile starts with only that.
     """
     if browser not in _PRINTS:

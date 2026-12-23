@@ -1,6 +1,6 @@
 """The Firewall card: the rules that let other machines in, and a switch.
 
-ZeroTier Sentinel is not a firewall; Windows Firewall is. This module reads
+FirewallMate is not a firewall; Windows Firewall is. This module reads
 Windows Firewall's enabled inbound Allow rules - the only things that let a
 connection this PC did not ask for come in - and says for each one what it
 lets in, from where, and on which kind of network. Any one of them can be
@@ -298,7 +298,7 @@ def _fail(proc: subprocess.CompletedProcess, doing: str) -> str:
     low = err.lower()
     if "access is denied" in low or "requires elevation" in low or "0x80070005" in low:
         return (f"{doing} needs admin rights - launch the dashboard from the "
-                "ZeroTier Sentinel desktop shortcut")
+                "FirewallMate desktop shortcut")
     for raw in err.splitlines():
         line = raw.strip()
         if line and not line.startswith(("At line:", "+", "CategoryInfo", "FullyQualifiedErrorId")):
@@ -354,7 +354,7 @@ def load_record() -> list[dict]:
 
 def _save_record(rows: list[dict]) -> None:
     text = json.dumps({
-        "note": ("Firewall rules switched off from the ZeroTier Sentinel dashboard. "
+        "note": ("Firewall rules switched off from the FirewallMate dashboard. "
                  "Switch them back on there, or in Windows Defender Firewall."),
         "off": rows[:RECORD_LIMIT],
     }, indent=2)

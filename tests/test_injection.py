@@ -53,7 +53,7 @@ def test_block_reason_never_enters_the_script(captured, payload):
     script, values = captured[0]
     assert script == block._BLOCK
     assert values["ZTS_IP"] == "203.0.113.5"
-    assert values["ZTS_RULE"] == "ZTSentinel Block 203.0.113.5"
+    assert values["ZTS_RULE"] == "FirewallMate Block 203.0.113.5"
 
 
 @pytest.mark.parametrize("bad", ["203.0.113.5'; calc; '", "203.0.113.5 -Enabled False",

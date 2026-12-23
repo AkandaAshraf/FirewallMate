@@ -1,4 +1,4 @@
-"""The sentinel dashboard's own logic: summaries, the block API and start-up."""
+"""The FirewallMate dashboard's own logic: summaries, the block API and start-up."""
 import sentinel_app
 from conftest import LAN_IP, NWID, PEER, ZT_IP
 from ztmon import web
@@ -135,7 +135,7 @@ def test_block_and_unblock_call_the_firewall_layer_and_notify(sentinel, monkeypa
     client, h = sentinel
     sentinel_app.poller._snapshot = snap
     calls, toasts = [], []
-    blocked_now = [{"ip": "203.0.113.9", "rule": "ZTSentinel Block 203.0.113.9"}]
+    blocked_now = [{"ip": "203.0.113.9", "rule": "FirewallMate Block 203.0.113.9"}]
 
     def fake_block(ip, reason="", protected=None):
         calls.append(("block", ip, reason, protected))

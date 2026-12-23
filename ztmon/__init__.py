@@ -1,2 +1,2 @@
-"""ZeroTier Sentinel - local network intrusion monitoring for this PC."""
-__version__ = "1.6.0"
+"""FirewallMate - local network intrusion monitoring for this PC."""
+__version__ = "2.0.0"

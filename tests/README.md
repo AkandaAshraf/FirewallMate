@@ -61,6 +61,9 @@ administrator, two more tests each make one firewall rule of their own (named
 | `test_claude_api.py` | unit + a pretend service on this PC | the Claude API: the spending limit over 24 hours and 31 days, across restarts and at the same moment; every kind of failure; which model is asked; the stand-in; and that the key appears in nothing written, shown or stored. No test reaches the real service |
 | `test_ai_questions.py` | unit | the dashboard side of "Ask AI": only findings on the page, no question asked twice, a bounded list, plain bounded answers, only built-in setups can be chosen, other sites and callers without the key refused |
 | `test_demo.py` | unit | the demo server (`demo.py`): its invented data raises the findings it is meant to show, uses only reserved addresses, and its stand-ins keep the dashboards away from the machine |
+| `test_install_steps.py` | unit, some on Windows only | what the installer's own Python does: folder rights, scheduled tasks, taking over from ZeroTier Sentinel, an interrupted copy, removal. Nothing on the machine is changed |
+| `test_installer.py` | unit | what goes into the one-file installer, its fixed downloads, that it starts nothing but its own Python, and the program behind the shortcuts |
+| `ci_installer.ps1` | a throwaway machine only | the built installer for real: over 1.5.0 and 1.6.0, an update, the way back, removal, planted files |
 | `test_powershell.py` | Windows | every script parses; the installer's permission code on a real folder; the real collector's output |
 | `test_integration.py` | Windows, end to end | both dashboards started as real processes, reached over real HTTP, rendered in a real browser |
 

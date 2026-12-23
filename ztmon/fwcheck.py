@@ -485,7 +485,7 @@ def check(snap: dict, rules: list[dict], rules_error: str | None = None,
 def first_layer(snap: dict) -> tuple[bool, str]:
     """Is a firewall known to be working underneath? (yes or no, in words)
 
-    Sentinel's own blocks are a second layer. They stop single addresses after
+    FirewallMate's own blocks are a second layer. They stop single addresses after
     the event; they are no replacement for something that refuses strangers to
     begin with. Anything not known counts as no.
     """

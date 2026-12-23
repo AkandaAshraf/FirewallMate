@@ -1,5 +1,5 @@
 name: False alarm
-description: The sentinel reported something that was not an intrusion, or missed something it should have reported.
+description: FirewallMate reported something that was not an intrusion, or missed something it should have reported.
 body:
   - type: markdown
     attributes:
@@ -68,7 +68,7 @@ body:
   - type: input
     id: version
     attributes:
-      label: ZeroTier Sentinel version
+      label: FirewallMate version
       placeholder: "1.0.0"
   - type: dropdown
     id: started

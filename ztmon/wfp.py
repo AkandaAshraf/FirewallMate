@@ -13,7 +13,7 @@ happens on a given PC can only be found out by trying, so a block added here
 is not proof that the address is shut out.
 
 Everything lives in one *dynamic* session. Windows deletes all of it when this
-process ends, however it ends, so nothing outlives the sentinel and a restart
+process ends, however it ends, so nothing outlives FirewallMate and a restart
 always clears it. Each block also has a deadline of its own.
 
 A connection already open is judged again at its next packet.
@@ -31,7 +31,7 @@ from typing import Any
 
 MAX_SECONDS = 24 * 3600
 MAX_BLOCKS = 64
-NAME = "ZeroTier Sentinel temporary block"
+NAME = "FirewallMate temporary block"
 
 _ACCESS_DENIED = 5
 _NOT_FOUND = 0x80320003              # FWP_E_FILTER_NOT_FOUND

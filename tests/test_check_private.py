@@ -69,8 +69,8 @@ def test_this_pcs_own_details(monkeypatch, tmp_path):
     monkeypatch.setattr(check_private.socket, "gethostname", lambda: "SAMS-PC")
     monkeypatch.setattr(check_private.socket, "getaddrinfo", lambda *a: [
         (0, 0, 0, "", ("192.0.2.1", 0)), (0, 0, 0, "", ("127.0.0.1", 0)), (0, 0, 0, "", ("fe80::1%7", 0))])
-    (tmp_path / "ZeroTierSentinel").mkdir()
-    (tmp_path / "ZeroTierSentinel" / "private-words.txt").write_text("Blue Harbour\n\n", encoding="utf-8")
+    (tmp_path / "FirewallMate").mkdir()
+    (tmp_path / "FirewallMate" / "private-words.txt").write_text("Blue Harbour\n\n", encoding="utf-8")
     own = check_private.own_details()
     text = "at 192.0.2.1\nsams-pc\nC:\\Users\\Sam\\x\nblue harbour\n192.0.2.12 127.0.0.1\n1192.0.2.1\nfe80::1"
     lines = [f.split(":")[1] for f in check_private.problems_in("a", text.encode(), own)]

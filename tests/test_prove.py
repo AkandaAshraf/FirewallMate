@@ -218,7 +218,7 @@ def test_strangers_get_no_answer_and_do_not_count(rig):
                  phone.path + "/k?n=99999999", "/../../etc/passwd"):
         assert phone.get(path) == ""
     page = phone.get(phone.path)
-    assert "Sentinel block test" in page and "192.168" not in page
+    assert "FirewallMate block test" in page and "192.168" not in page
     assert rig.proof._device == "" and rig.proof._knocks == []
 
 

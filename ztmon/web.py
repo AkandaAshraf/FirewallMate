@@ -89,10 +89,10 @@ _CSP = ("default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'
         "form-action 'none'; frame-ancestors 'none'")
 
 _UNAUTHORISED_PAGE = """<!doctype html><meta charset="utf-8">
-<title>ZeroTier Sentinel - locked</title>
+<title>FirewallMate - locked</title>
 <body style="font:14px Segoe UI,sans-serif;background:#0E161D;color:#C9D6DF;padding:48px;max-width:640px">
 <h1 style="font-size:18px">This dashboard is locked</h1>
-<p>Open it from the <strong>ZeroTier Sentinel</strong> desktop shortcut, or run
+<p>Open it from the <strong>FirewallMate</strong> desktop shortcut, or run
 <code>launch.ps1</code>. That signs the browser in with a one-time ticket made
 from the access key, which only your Windows account can read.</p>
 <p style="color:#7B93A6">The dashboard reads sign-in history and can change
@@ -218,7 +218,7 @@ def _ask(sock: socket.socket, path: str, port: int, deadline: float) -> http.cli
     """GET `path`, with the whole reply in by `deadline`, however it is sent.
 
     A time limit on each read alone is no limit: a program that sends one byte
-    now and then would keep the caller waiting for good, and the sentinel asks
+    now and then would keep the caller waiting for good, and FirewallMate asks
     this before it starts to watch.
     """
     sock.sendall(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
@@ -284,7 +284,7 @@ def serve(app: Flask, port: int, sock: socket.socket | None = None) -> None:
     # waitress tries to switch address sharing on for any socket it is given;
     # on a socket bound exclusively that request is refused and changes
     # nothing (tests/test_web_server.py holds it to that).
-    waitress_serve(app, sockets=[sock], threads=6, ident="ZeroTierSentinel",
+    waitress_serve(app, sockets=[sock], threads=6, ident="FirewallMate",
                    max_request_body_size=MAX_BODY, connection_limit=CONNECTION_LIMIT,
                    channel_timeout=CHANNEL_SECONDS, cleanup_interval=CLEANUP_SECONDS,
                    _quiet=True)

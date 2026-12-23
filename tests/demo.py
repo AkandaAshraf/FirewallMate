@@ -371,7 +371,7 @@ class FakeFirewall:
     def block(self, ip, reason: str = "", protected: set[str] | None = None) -> dict:
         ip = self._validate(ip, protected)    # the real refusals still apply
         note = reason if isinstance(reason, str) else ""
-        note = " ".join(note.split())[:200] or "blocked from the ZeroTier Sentinel dashboard"
+        note = " ".join(note.split())[:200] or "blocked from the FirewallMate dashboard"
         with self._lock:
             self._rules[ip] = {"ip": ip, "rule": self._rule_name(ip), "enabled": True,
                                "description": note}
@@ -599,7 +599,7 @@ def demo_advisor(app_module, stop: threading.Event) -> None:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="ZeroTier Sentinel demo server (invented data)")
+    ap = argparse.ArgumentParser(description="FirewallMate demo server (invented data)")
     ap.add_argument("--port", type=int, default=5155, help="sentinel dashboard (default 5155)")
     ap.add_argument("--sessions-port", type=int, default=5156,
                     help="sessions dashboard (default 5156)")
@@ -645,8 +645,8 @@ def main() -> None:
 
     def print_links() -> None:
         # Each link signs one browser in, once, within a minute.
-        print(f"ZeroTier Sentinel: {web.ticket_url(key, args.port)}")
-        print(f"Active Sessions Monitor: {web.ticket_url(key, args.sessions_port)}")
+        print(f"FirewallMate: {web.ticket_url(key, args.port)}")
+        print(f"FirewallMate Active Sessions: {web.ticket_url(key, args.sessions_port)}")
         print("Press Enter for fresh sign-in links, Ctrl+C to stop.", flush=True)
 
     print_links()

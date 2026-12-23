@@ -1,4 +1,4 @@
-/* ZeroTier Sentinel — dashboard controller. */
+/* FirewallMate — dashboard controller. */
 (() => {
   "use strict";
 
@@ -66,7 +66,9 @@
     const conns = state.ztConnections || [];
 
     if (!nets.length) {
-      host.innerHTML = `<div class="empty">No ZeroTier networks joined.</div>`;
+      host.innerHTML = `<div class="empty">${state.zt.installed === false
+        ? "ZeroTier is not on this PC, and does not have to be. The other networks and every connection are watched as usual."
+        : "No ZeroTier networks joined."}</div>`;
       $("schematic-legend").textContent = "";
       return;
     }
@@ -243,7 +245,7 @@
     const host = $("alerts");
     if (!events.length) {
       host.innerHTML = `<div class="card"><div class="empty">${checked
-        ? "Nothing is reaching into this PC over ZeroTier. The sentinel keeps watching."
+        ? "Nothing suspicious is reaching into this PC. FirewallMate keeps watching."
         : "This PC has not been checked yet. The first look can take a minute or two."}</div></div>`;
       return;
     }
@@ -513,7 +515,7 @@
       : `<tr><td colspan="4"><div class="empty">No networks joined.</div></td></tr>`;
   }
 
-  function renderPeers(peers) {
+  function renderPeers(peers, installed) {
     const real = peers.filter((p) => !p.controllerFor).length;
     $("peer-count").textContent = peers.length
       ? `${real} node${real === 1 ? "" : "s"} · ${peers.length - real} controller${peers.length - real === 1 ? "" : "s"}`
@@ -526,7 +528,7 @@
           <td class="num dim">${p.latency >= 0 ? esc(p.latency) + " ms" : "—"}</td>
           <td><span class="chip ${p.pathActive && !p.controllerFor ? "c-good" : ""}">${p.pathActive ? "direct" : "relay"}</span></td>
         </tr>`).join("")
-      : `<tr><td colspan="4"><div class="empty">No peers visible. ZeroTier API needs admin rights.</div></td></tr>`;
+      : `<tr><td colspan="4"><div class="empty">${installed === false ? "ZeroTier is not on this PC." : "No peers visible. ZeroTier API needs admin rights."}</div></td></tr>`;
   }
 
   /* ---------- other VPNs ---------- */
@@ -648,7 +650,7 @@
               >${v.expected ? "Expected" : "Not expected"}</button></td>
           </tr>${vpnDetails(v)}`;
         }).join("")
-      : `<tr><td colspan="4"><div class="empty">No VPN detected. ZeroTier is the only overlay network on this PC.</div></td></tr>`;
+      : `<tr><td colspan="4"><div class="empty">No other VPN detected on this PC.</div></td></tr>`;
 
     // A VPN marked as expected that is not here right now would otherwise be
     // invisible, with no way to take the mark back.
@@ -735,8 +737,8 @@
     if (!state.elevated) {
       out.push(`<div class="banner err"><span class="banner-k">Blind spot</span><span>
         Running without admin rights, so the ZeroTier API, sign-in history and file-share sessions
-        are all unreadable — the sentinel can only see raw connections.
-        Close this and launch from the <strong>ZeroTier Sentinel</strong> desktop shortcut to get the full picture.
+        are all unreadable — FirewallMate can only see raw connections.
+        Close this and launch from the <strong>FirewallMate</strong> desktop shortcut to get the full picture.
       </span></div>`);
     }
     const age = Number.isFinite(state.findingsAgeSeconds)
@@ -787,7 +789,7 @@
       help = adv.everSeen
         ? "The AI helper has stopped checking in. It starts again when you sign in to Windows."
         : "The AI helper is a separate task that runs without admin rights. Turn it on by " +
-          "running setup.ps1 -Advisor once; then choose an AI here.";
+          "running the installer again and ticking the AI helper (from the zip: setup.ps1 -Advisor); then choose an AI here.";
     } else if (adv.wanted) {
       text = `AI helper: switching to ${aiLabel(adv.wanted)}…`;
     } else if (!adv.enabled) {
@@ -864,7 +866,7 @@
     if (!respTouched && document.activeElement !== $("resp-mode")) $("resp-mode").value = r.mode;
     $("resp-mode").querySelector('option[value="auto"]').disabled = Boolean(r.autoProblem);
     const help = [first.text];
-    if (!first.ok) help.push("Sentinel does not replace a firewall. Get one working first.");
+    if (!first.ok) help.push("FirewallMate does not replace a firewall. Get one working first.");
     if (r.autoProblem && first.ok) help.push(`Automatic is not available: ${r.autoProblem}`);
     if (!r.proven && !(r.autoProblem && first.ok)) help.push("Temporary blocks have not been shown to hold on this PC yet.");
     if (!r.lifelinesRead) {
@@ -996,12 +998,12 @@
     document.body.dataset.threat = "clear";
     document.body.dataset.locked = "1";
     $("headline").textContent = "Locked";
-    $("note").textContent = "Reopen this dashboard from the ZeroTier Sentinel desktop shortcut.";
+    $("note").textContent = "Reopen this dashboard from the FirewallMate desktop shortcut.";
     $("foot-live").textContent = "locked";
     $("banners").innerHTML =
       `<div class="banner err"><span class="banner-k">Signed out</span><span>The dashboard was
        restarted, so this window is no longer signed in and what it shows is out of date.
-       Reopen it from the ZeroTier Sentinel desktop shortcut.</span></div>`;
+       Reopen it from the FirewallMate desktop shortcut.</span></div>`;
   }
 
   // Kept for a while: the banners are drawn again every few seconds.
@@ -1115,7 +1117,7 @@
     set("n-warn", c.warning, "is-warn");
     set("n-peers", state.zt.peerCount, "is-good");
 
-    $("mast-sub").textContent = state.zt.address ? `node ${state.zt.address}` : "ZeroTier perimeter";
+    $("mast-sub").textContent = state.zt.address ? `ZeroTier node ${state.zt.address}` : "a second pair of eyes on your firewall";
     $("foot-host").textContent =
       `${state.host || "?"} · ${state.elevated ? "elevated" : "limited"} · poll ${state.pollDurationMs ?? "?"}ms · ${new Date(state.ts || Date.now()).toLocaleTimeString()}`;
     $("foot-live").textContent = "live";
@@ -1128,7 +1130,7 @@
     if (Array.isArray(state.sensitivePorts)) SENSITIVE = new Set(state.sensitivePorts);
     renderConns(state.ztConnections || [], state.inboundElsewhere || []);
     renderNets(state.zt.networks);
-    renderPeers(state.zt.peers);
+    renderPeers(state.zt.peers, state.zt.installed);
     renderVpns(state.vpns || [], state.allowlist || {});
     renderAllowlist(state.allowlist, state.accountAddresses || []);
     renderBlocked(state.blocked || [], state.blockedKnown);
@@ -1138,7 +1140,7 @@
 
     // Retitle the tab so a minimised window still signals trouble.
     const crit = c.critical;
-    document.title = crit ? `(${crit}) ⚠ ZeroTier Sentinel` : "ZeroTier Sentinel";
+    document.title = crit ? `(${crit}) ⚠ FirewallMate` : "FirewallMate";
   }
 
   $("cx-which").addEventListener("change", renderConnections);

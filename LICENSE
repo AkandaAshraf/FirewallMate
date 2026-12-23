@@ -1,5 +1,5 @@
 THE ROBOT SHRUG LICENSE
-Version 1.0
+Version 1.1
 
 Copyright (c) 2026 Akanda Wahid-Ul-Ashraf
 
@@ -11,16 +11,23 @@ THE SHORT VERSION (not the license; the numbered terms below are)
   - This software was written largely by AI agents.
   - Nobody takes responsibility for what it does: not the copyright holder,
     not the contributors, not the AI agents, not the companies that make them.
+  - It is not a finished product. We do not advise you to simply install it
+    and rely on it. Review the code first, and use it at your own risk.
   - If you accept that, you may use it, read it, change it and build on it
-    for non-commercial purposes, free of charge.
-  - If you want to use it commercially, ask first.
+    for non-commercial purposes, free of charge. Your own PC at home is fine.
+  - If you want to use it commercially, ask first. The same goes for every
+    company, public office or other organisation, whatever the purpose.
+  - If your company wants to help build it, ask too. There is a way.
   - Anything this license does not clearly allow, ask first.
+  - Found something wrong, or something to make better? Please help.
 
 
 1. DEFINITIONS
 
 "Software" means the source code, scripts, documentation and other files
-distributed with this license, and any part of them.
+distributed with this license, and any part of them, in any form, including
+installers and other built copies. It does not include the separate programs
+and libraries described in section 7.
 
 "Copyright Holder" means the person or organisation named in the copyright
 notice above.
@@ -32,18 +39,44 @@ with the people and organisations that build, train, host or operate it.
 "You" means the person or organisation exercising rights under this license.
 
 "Modified Version" means any work that contains or is derived from the
-Software.
+Software. This includes a translation or rewrite made by giving any of the
+Software's code to a person or an AI model to work from, whether or not
+anyone is paid for it, as far as the law allows this license to cover it.
+
+A "contributor" is anyone whose contribution the Copyright Holder has
+accepted into the Software.
+
+An "Organisation" is anything other than a private person acting for private
+purposes. It includes companies, sole traders acting in their trade, public
+offices and government bodies, schools, universities, charities and clubs.
 
 "Commercial Use" means any use that is intended for, or directed toward,
-commercial advantage or payment. It includes, for example:
+commercial advantage or payment, and any use by or for an Organisation, whether
+or not it is run for profit. It includes, for example:
   (a) selling, renting or licensing the Software or a Modified Version;
   (b) offering it as, or as part of, a paid product or a paid service,
       including hosting, managed services, support or consulting whose value
       comes mainly from the Software;
   (c) including it in a product or device that is sold;
-  (d) using it in or on behalf of a business or other for-profit activity.
-Trying the Software for up to 30 days in order to decide whether to ask for
-permission is not Commercial Use.
+  (d) running it in, for or on behalf of an Organisation, or on a computer
+      that an Organisation provides or manages;
+  (e) earning money from copies in other ways, for example through
+      advertising, paid downloads or bundled offers;
+  (f) selling, or offering for payment, a Modified Version or an AI model
+      that was made or trained using the Software's code.
+
+Protecting Your own personal computer is not Commercial Use, even if You
+sometimes also work on it, as long as You use it mainly for private purposes,
+no Organisation provides or manages it or asks You to run the Software, and
+nothing in (a) to (c), (e) or (f) is going on as well.
+
+There is no free trial for Organisations. Looking at the published source code
+in order to decide whether to ask for permission is allowed. Keeping a private
+person's copy or fork on a code-hosting website is not Commercial Use by that
+person or by the website. The same goes for a private person who builds or
+tests the Software on such a website's computers, or on a computer rented for
+that purpose, in order to prepare a contribution or a Modified Version for
+private use.
 
 
 2. THE UNDERSTANDING
@@ -63,7 +96,14 @@ accept that:
       You alone are responsible for the result;
   (e) neither the Copyright Holder, nor any contributor, nor any AI Agent
       accepts any responsibility of any kind toward You or anyone else for
-      the Software or for anything that happens because of it.
+      the Software or for anything that happens because of it, except where
+      section 9 says that the law does not allow this;
+  (f) the Software is one extra layer. It does not replace a firewall,
+      antivirus software, updates or backups;
+  (g) the Software is not a finished product. The Copyright Holder does not
+      advise You to install it and rely on it as it is, and asks You to
+      review the code first, or have someone You trust review it. If You
+      install, use or uninstall it, You do so at Your own risk.
 
 If You do not accept this understanding, You have no permission to use the
 Software.
@@ -90,11 +130,19 @@ charge and for any purpose that is not Commercial Use:
   (c) State clearly that You changed the Software, so that Your changes are
       not mistaken for the original.
   (d) Do not charge for copies.
-  (e) Do not use the name of the Copyright Holder, or the name of the
-      Software, to suggest that the Copyright Holder endorses You or Your
-      Modified Version.
+  (e) Do not use the name of the Copyright Holder, or the name or icon of
+      the Software, to suggest that the Copyright Holder endorses You or Your
+      Modified Version. If You offer a Modified Version to the public as a
+      program to install, give it a different name and icon. You may say what
+      it is based on. A public fork of the source code may keep the name, as
+      long as it says that it is a fork and offers no installer of its own.
   (f) Do not remove or hide the statement that the Software was written
       largely by AI Agents.
+  (g) Run it only on computers that You own or have permission to run it on.
+      Do not use it to spy on people. Owning the computer does not by itself
+      give You the right to watch the other people who use it.
+  (h) Do not add anything harmful or hidden to the Software or a Modified
+      Version that You share, such as malware, spyware or a back door.
 
 
 5. WHAT NEEDS PERMISSION
@@ -103,15 +151,28 @@ You need the Copyright Holder's written permission, in advance, for:
 
   (a) any Commercial Use;
   (b) sharing the Software or a Modified Version under any other terms;
-  (c) anything else that this license does not expressly allow.
+  (c) anything else that this license does not expressly allow and that the
+      law does not already let You do without permission.
 
 To ask, open an issue in the public repository where the Copyright Holder
 publishes the Software, or use the contact details published there.
-Permission exists only when the Copyright Holder gives it in writing. It may
-come with conditions or a fee. Silence is not permission.
+Permission exists only when the Copyright Holder personally gives it in
+writing, saying who may do what. An email or a reply in that repository
+counts if it does that. A reply from a contributor, a bot or an AI Agent does
+not. Permission may come with conditions or a fee. Silence is not permission.
 
-Permission to use the Software commercially does not change sections 2, 8
-and 9. Nobody takes responsibility then either.
+An Organisation that wants to contribute to the Software can ask for a
+contributor permission in the same way. The request says who they are, who will
+do the work and what they want to change. Unless the written permission says
+otherwise, it lets the named people copy, change, run and test the Software
+only as far as needed to prepare that contribution. It does not allow the
+Organisation to use the Software for its own work, to sell it or to share it
+elsewhere. The Copyright Holder may end it at any time by telling them in
+writing. Section 6 applies to everything they send. A private person does not
+need this permission to contribute in their own name and time.
+
+A permission of any kind does not change sections 2, 8 and 9. Nobody takes
+responsibility then either.
 
 
 6. CONTRIBUTIONS
@@ -119,19 +180,32 @@ and 9. Nobody takes responsibility then either.
 If You send a change, fix or other contribution to the Copyright Holder for
 inclusion in the Software, You:
 
-  (a) confirm that You have the right to send it;
+  (a) confirm that You have the right to send it and that, if You work for or
+      act for an Organisation that may own it, the Organisation has agreed;
   (b) give the Copyright Holder a permanent, worldwide, free, irrevocable
       right to use, change, share and license it under this license or any
-      other terms, including when granting permission under section 5;
-  (c) accept that contributions written with the help of AI Agents are
+      other terms, including when granting permission under section 5, without
+      owing You payment. You give this right in return for the permissions
+      in this license, and You cannot take it back later;
+  (c) agree that this section applies in place of any standard contribution
+      terms of the website You send it through;
+  (d) accept that contributions written with the help of AI Agents are
       welcome and fall under section 2 like everything else.
 
 
 7. OTHER PEOPLE'S SOFTWARE
 
 The Software relies on separate programs and libraries that are not part of
-it. Each of those is provided under its own license by its own authors. This
-license neither covers them nor changes their terms.
+it, even when they come in the same download or installer. Each of those is
+provided under its own license by its own authors. This license neither covers
+them nor changes or limits the rights their licenses give You.
+
+Sections 8 and 9 also protect the Copyright Holder, every contributor and
+every AI Agent in connection with these programs and libraries, including
+choosing them, packing them and passing them on. When You share a copy that
+contains them, keep their license texts, copyright notices and any NOTICE
+files with it. Sections 4(b) and 4(d) do not apply to these programs and
+libraries themselves.
 
 This license gives You no rights in any trademark, service mark or product
 name.
@@ -139,12 +213,12 @@ name.
 
 8. NO WARRANTY
 
-THE SOFTWARE IS PROVIDED "AS IS" AND "AS AVAILABLE", WITHOUT WARRANTY OF ANY
-KIND, EXPRESS, IMPLIED OR STATUTORY, INCLUDING BUT NOT LIMITED TO WARRANTIES
-OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, ACCURACY, SECURITY,
-TITLE AND NON-INFRINGEMENT. NO ONE PROMISES THAT THE SOFTWARE WORKS, THAT IT
-IS SAFE, THAT IT IS FREE OF ERRORS, OR THAT IT WILL DETECT OR PREVENT
-ANYTHING.
+TO THE FULLEST EXTENT THE LAW ALLOWS, THE SOFTWARE IS PROVIDED "AS IS" AND
+"AS AVAILABLE", WITHOUT WARRANTY OF ANY KIND, EXPRESS, IMPLIED OR STATUTORY,
+INCLUDING BUT NOT LIMITED TO WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE, ACCURACY, SECURITY, TITLE AND NON-INFRINGEMENT. NO ONE
+PROMISES THAT THE SOFTWARE WORKS, THAT IT IS SAFE, THAT IT IS FREE OF ERRORS,
+OR THAT IT WILL DETECT OR PREVENT ANYTHING.
 
 
 9. NO RESPONSIBILITY
@@ -158,25 +232,49 @@ OR NETWORK, WHETHER IN CONTRACT, TORT (INCLUDING NEGLIGENCE) OR OTHERWISE,
 ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR ITS USE, EVEN IF
 ADVISED THAT SUCH DAMAGE WAS POSSIBLE.
 
-Where the law does not allow responsibility to be excluded completely, it is
-limited to the greatest extent the law allows.
+Some responsibility cannot be excluded by law. Depending on the country and
+on who is involved, this can include responsibility for fraud, or for death
+or personal injury caused by negligence. Where the law does not allow
+responsibility to be excluded or limited, this license does not try to. It
+also does not take away rights that the law gives You as a consumer and that
+cannot be given up. Everything else is excluded or limited as far as the law
+allows. This paragraph comes before everything else in this license, and it
+does not create any responsibility that the law does not.
+
+This section and section 8 do not protect anyone who puts harmful code into
+the Software or a Modified Version on purpose, or who knowingly shares it.
+The robot does not shrug for them.
 
 
 10. WHEN THIS LICENSE ENDS
 
 If You break any term of this license, Your rights under it end at once. If
 You put the matter right within 30 days of first learning of it, Your rights
-return, once. Sections 2, 6, 8, 9 and 11 continue to apply after Your rights
+return, once. They do not return if You broke section 4(h), or if You broke
+the license on purpose, unless the Copyright Holder agrees in writing. Getting
+Your rights back does not cancel any claim for what You did before. People who
+received copies from You keep their own rights as long as they keep to this
+license. Sections 2, 6, 7, 8, 9 and 11 continue to apply after Your rights
 end.
 
 
 11. GENERAL
 
+This license is a permission under copyright and any similar rights. Where
+You accept it, it is also an agreement between You and the Copyright Holder,
+and that agreement covers every part of the Software, whoever or whatever
+wrote it, as far as the law allows.
+
 If a court finds any part of this license unenforceable, that part is to be
 applied as far as the law allows and the rest stays in force.
 
+If the permission given to an Organisation says something different from this
+license, the written permission comes first.
+
 The Copyright Holder may publish the Software under a later version of this
 license or under other terms. A copy You already received stays under the
-terms it came with.
+terms it came with. If You have a copy under version 1.0, You may choose to
+use and share it, and Your Modified Versions of it, under this version
+instead.
 
 Not exercising a right under this license is not giving it up.

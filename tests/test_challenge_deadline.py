@@ -1,6 +1,6 @@
 """A program on the dashboard's port that never finishes its answer.
 
-The sentinel asks the port before it starts to watch, so an answer that is
+FirewallMate asks the port before it starts to watch, so an answer that is
 drawn out must not hold it up.
 """
 import socket

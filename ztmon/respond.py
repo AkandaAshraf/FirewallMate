@@ -150,7 +150,7 @@ class Responder:
     def auto_problem(self, first_layer: tuple[bool, str]) -> str:
         """Why automatic blocking cannot be offered, or ''."""
         if not first_layer[0]:
-            return f"{first_layer[1]} Sentinel is a second layer: it needs a working firewall underneath."
+            return f"{first_layer[1]} FirewallMate is a second layer: it needs a working firewall underneath."
         if not self.proven:
             return "A block has not been shown to hold on this PC yet."
         if self.proven_with and self.proven_with != first_layer[1]:

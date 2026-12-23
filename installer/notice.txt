@@ -1,0 +1,21 @@
+PLEASE READ THIS FIRST
+
+FirewallMate is not a finished product.
+
+We do not advise you to simply install it and rely on it as it is. If you
+install it, you do so at your own risk. Nobody takes responsibility for what
+it does.
+
+Review the code first, or ask someone you trust to review it. Most of it was
+written with the help of AI, and it runs with administrator rights. The code
+is public:
+
+    https://github.com/AkandaAshraf/FirewallMate
+
+It is a second layer. Keep your firewall and your antivirus switched on.
+
+You can help: review the code, report what is wrong, or send a fix. If you act
+for a company or any other organisation, please ask for permission first.
+
+The next page is the licence. Private use on your own computer is free. Every
+company, public office and other organisation needs written permission first.

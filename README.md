@@ -1,41 +1,52 @@
-# ZeroTier Sentinel
+# FirewallMate
 
-[![tests](https://github.com/AkandaAshraf/ZeroTierSentinel/actions/workflows/tests.yml/badge.svg)](https://github.com/AkandaAshraf/ZeroTierSentinel/actions/workflows/tests.yml)
+[![tests](https://github.com/AkandaAshraf/FirewallMate/actions/workflows/tests.yml/badge.svg)](https://github.com/AkandaAshraf/FirewallMate/actions/workflows/tests.yml)
 
-A small Windows tool that tells you when another machine on your ZeroTier
-network reaches into your PC.
+A small Windows program that shows who is reaching into your PC and what your
+PC connects to, checks your firewall, and tells you when something looks wrong.
 
-ZeroTier puts every member of a network on one flat LAN. That is the point of
-it, and it also means every other member can try your file shares, Remote
-Desktop and anything else your PC is listening on. ZeroTier Sentinel watches
-for exactly that and raises a Windows notification when it happens.
+It watches every network the PC is on: the home network, the internet, VPNs,
+and [ZeroTier](https://www.zerotier.com/) if you use it. A ZeroTier network is
+like one big home network over the internet, so every member can try your file
+shares and Remote Desktop; that is where this program started. You do not need
+ZeroTier to use it.
+
+> **Not a finished product. Use it at your own risk.** We do not advise you to
+> simply install it and rely on it as it is. Review the code first, or ask
+> someone you trust to: most of it was written with the help of AI, directed
+> and tested by the maintainer, and it runs with administrator rights. Nobody
+> takes responsibility for what it does.
+>
+> **How you can help:** review the code, [report what is
+> wrong](https://github.com/AkandaAshraf/FirewallMate/issues), or send a fix.
+> Companies and other organisations [ask first](CONTRIBUTING.md#companies-and-other-organisations).
+
+*FirewallMate was called ZeroTier Sentinel up to version 1.6.0.
+[Updating from it](#updating-from-zerotier-sentinel) keeps your data.*
 
 It runs entirely on your PC. Nothing is sent anywhere unless you turn on the
 optional AI advisor, and even then identities are stripped first.
 
 | Dashboard | Port | What it answers |
 |---|---|---|
-| **ZeroTier Sentinel** | 5055 | Is anyone on my mesh trying to reach into this machine? |
+| **FirewallMate** | 5055 | Is anyone trying to reach into this machine, and what does it connect to? |
 | **Active Sessions** | 5056 | Who is signed in, what is connected, what is listening? |
 
-![The sentinel dashboard showing invented demo data: three critical findings, each with Trust and Block buttons](docs/dashboard.png)
+![The FirewallMate dashboard showing invented demo data: four critical findings, each with Trust and Block buttons](docs/dashboard.png)
 
-*The sentinel dashboard, showing invented data from the demo server (`tests/demo.py`).*
+*The FirewallMate dashboard, showing invented data from the demo server (`tests/demo.py`).*
 
 > **It is a second layer, not a firewall to rely on alone.** Keep a working
 > firewall underneath: Windows Firewall, or the one in your antivirus suite.
-> Sentinel looks at what got past it, and can block single addresses for a
+> FirewallMate looks at what got past it, and can block single addresses for a
 > while with the help of an AI, if you want that.
 
 Windows 10 and 11 only. This is an independent project and is not affiliated
 with ZeroTier, Inc.
 
-> **Written largely by AI, and nobody takes responsibility for it.** Most of
-> this code was written by AI coding agents, directed and tested by the
-> maintainer. It runs with administrator rights. It is tested, and the
-> [threat model](SECURITY.md) is written down, but there is no warranty of any
-> kind. Read the code before you trust it. Non-commercial use is free under
-> [The Robot Shrug License](LICENSE); commercial use needs permission first.
+Private use on your own computer is free under
+[The Robot Shrug License 1.1](LICENSE). Every company, public office or other
+organisation needs written permission first, whatever the purpose.
 
 ---
 
@@ -48,7 +59,7 @@ with ZeroTier, Inc.
   through a tunnel on this PC itself; a burst of failed sign-ins from one
   source, or guessing spread over many sources; any failed sign-in over
   ZeroTier; a file-share session opened by a ZeroTier peer; a flood of
-  connections held by one address; the sentinel itself being unable to see
+  connections held by one address; FirewallMate itself being unable to see
   for three passes in a row; an OpenVPN server running on this PC that checks
   nobody, or whose control port is open to the network
 - **warning** — a ZeroTier or VPN peer connected to any other port, or to a
@@ -78,63 +89,91 @@ and a **Block** button (add an inbound Windows Firewall block for it).
 
 ## Install
 
-You need:
+You need Windows 10 or 11 (64-bit) and an administrator account. Nothing else:
+Python comes with it, and setup downloads nothing.
 
-- Windows 10 or 11, and an administrator account
-- [Python 3.10 or newer](https://www.python.org/downloads/), installed for
-  all users: tick **"Install for all users"** in its installer (under
-  *Customize installation*), so that it lives under `C:\Program Files`. On the
-  download page take a **Windows installer**, not the *Python install
-  manager*, which installs for one user only. Setup will not use a Python that
-  ordinary programs can modify (see [Security](#security)). Python 3.10 still
-  works, but has had no security fixes since October 2026
-- ZeroTier One, joined to at least one network
+1. Download `FirewallMate-Setup-<version>.exe` from the
+   [latest release](https://github.com/AkandaAshraf/FirewallMate/releases/latest).
+2. Check the file (below), then double-click it.
+3. Read the notice and the licence, and accept them if you agree.
+4. Answer the Windows prompt for administrator rights.
 
-Download `ZeroTierSentinel-<version>.zip` from the
-[latest release](https://github.com/AkandaAshraf/ZeroTierSentinel/releases/latest),
-unpack all of it, and double-click **`Install.cmd`**. The zip holds the same
-source files you see in this repository, nothing compiled. Each release lists
-the zip's SHA-256, and you can check that GitHub built it from this source:
+**Windows will warn you.** The installer is not signed, because signing costs
+money, so Windows shows "Windows protected your PC" and an *unknown
+publisher*. Your antivirus may hold a new file back too, or block it. Do not
+switch either of them off for this. The warning is right that Windows cannot
+tell who made the file, so check that yourself: it must have the SHA-256 that
+the release page shows, and GitHub can confirm that it was built from this
+source. If the file does not match, or you are not sure, do not run it.
 
 ```powershell
-Get-FileHash ZeroTierSentinel-<version>.zip -Algorithm SHA256
-gh attestation verify ZeroTierSentinel-<version>.zip --repo AkandaAshraf/ZeroTierSentinel
+Get-FileHash FirewallMate-Setup-<version>.exe -Algorithm SHA256
+gh attestation verify FirewallMate-Setup-<version>.exe --repo AkandaAshraf/FirewallMate
 ```
 
-Or clone the repository and run setup from a PowerShell window:
+Setup puts the program and its own Python in `C:\Program Files\FirewallMate`,
+where only administrators can change it, keeps the alert history in
+`C:\ProgramData\FirewallMate`, registers two scheduled tasks and adds shortcuts
+to the desktop and the Start menu. The program starts at sign-in and keeps
+watching in the background; open a dashboard from its shortcut.
+
+To update, run the newer installer. To uninstall, use **Installed apps** in
+Windows Settings. It asks whether to delete the alert history, the trusted
+list and the blocks you added as well.
+
+### Updating from ZeroTier Sentinel
+
+Run the installer. It replaces ZeroTier Sentinel (the tests
+do this with 1.5.0 and 1.6.0; older versions keep their data in the same places) and keeps the alert history,
+the trusted list, the access key, your settings for the AI and the blocks you
+added. The old tasks, shortcuts and program folder are removed, so only one
+copy runs. What changes for you:
+
+- The folders are now `C:\Program Files\FirewallMate` and
+  `C:\ProgramData\FirewallMate`. If you made an exception in your antivirus
+  for the old folder, it no longer applies.
+- The scheduled tasks are now called `FirewallMate`, `FirewallMate Active
+  Sessions` and `FirewallMate Advisor`. A script of yours that starts or stops
+  the old ones needs the new names.
+- New blocks are Windows Firewall rules called `FirewallMate Block <address>`.
+  Older ones keep the name `ZTSentinel Block <address>` and can still be
+  removed on the dashboard.
+- The dashboard window has a new browser profile. The old one stays in
+  `%LOCALAPPDATA%\ZeroTierSentinel`; you can delete it.
+- The licence changed: every organisation now has to ask, and there is no free
+  trial for them. Copies up to 1.6.0 stay under version 1.0 of the licence.
+
+**Going back:** uninstall FirewallMate *without* deleting the history, then
+install ZeroTier Sentinel 1.6.0 again. Its state folder was left as it was on
+the day you updated. Remove blocks you added with FirewallMate first, because
+the older version does not list them. Do not run the old installer while
+FirewallMate is installed: it does not know the new name, so you would have two.
+
+### From the source
+
+The zip on the release page holds the same source files you see here, nothing
+compiled. It needs [Python 3.10 or newer](https://www.python.org/downloads/)
+installed **for all users** (a *Windows installer*, not the *Python install
+manager*; tick "Install for all users" under *Customize installation*). Unpack
+all of it and double-click **`Install.cmd`**, or run setup from a checkout:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File setup.ps1
 ```
 
-Windows asks for administrator permission once. Setup then:
-
-1. copies the program to `C:\Program Files\ZeroTierSentinel`
-2. builds a private Python environment there and installs the pinned
-   dependencies (this needs internet the first time)
-3. creates `C:\ProgramData\ZeroTierSentinel` for alert history, readable only
-   by administrators and your account
-4. registers two scheduled tasks and puts two shortcuts on your desktop
-
-The sentinel starts at sign-in and keeps watching in the background. Open a
-dashboard from its desktop shortcut. After installing you can delete the
-folder you downloaded.
-
-To update, download the new version and run `Install.cmd` (or `setup.ps1`)
-again.
-
-Setup stops if the only Python it finds is a per-user one (under your
-profile), because the dashboards run with administrator rights and would load
-it. Install Python for all users and run setup again. If you cannot, this
-accepts the risk and installs anyway, with a warning:
+This downloads the pinned dependencies and builds a Python environment in
+`C:\Program Files\FirewallMate`. Setup stops if the only Python it finds is a
+per-user one, because the dashboards run with administrator rights and would
+load it. If you cannot install one for all users, this accepts the risk, with a
+warning:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File setup.ps1 -AllowUserPython
 ```
 
-If `C:\ProgramData\ZeroTierSentinel` already exists and is not locked down
+If `C:\ProgramData\FirewallMate` already exists and is not locked down
 (something other than setup created it), setup moves it aside to
-`ZeroTierSentinel.set-aside-<date>` and starts with a new folder. The alert
+`FirewallMate.set-aside-<date>` and starts with a new folder. The alert
 history is carried over; the access key and the trusted list are not.
 
 To uninstall, use the copy of setup that was installed. The first line keeps
@@ -142,18 +181,22 @@ your alert history; the second also deletes it, and the firewall blocks you
 added with **Block**:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File "C:\Program Files\ZeroTierSentinel\setup.ps1" -Uninstall
-powershell -ExecutionPolicy Bypass -File "C:\Program Files\ZeroTierSentinel\setup.ps1" -Uninstall -Purge
+powershell -ExecutionPolicy Bypass -File "C:\Program Files\FirewallMate\setup.ps1" -Uninstall
+powershell -ExecutionPolicy Bypass -File "C:\Program Files\FirewallMate\setup.ps1" -Uninstall -Purge
 ```
 
 (Windows does not run a script by its name alone unless you have allowed that,
 so the commands here start PowerShell with `-ExecutionPolicy Bypass`, for that
-one run.) Three things stay even after `-Purge`; delete them yourself if you
-want: `%APPDATA%\ZeroTierSentinel` (settings for the AI, and your Claude API key
-if you stored one), `%LOCALAPPDATA%\ZeroTierSentinel` (the dashboard window's
-browser profile), and any `ZeroTierSentinel.set-aside-<date>` folder in
-`C:\ProgramData`. If you used `harden.ps1`, run its `-Undo` **before**
-`-Purge`, which deletes the list of rules it switched off.
+one run.)
+
+However you installed it, three things stay even after everything else is
+deleted; delete them yourself if you want: `%APPDATA%\FirewallMate` (settings
+for the AI, and your Claude API key if you stored one),
+`%LOCALAPPDATA%\FirewallMate` (the dashboard window's browser profile), and any
+`FirewallMate.set-aside-<date>` folder in `C:\ProgramData`. If ZeroTier Sentinel
+was installed before, look for the same names with `ZeroTierSentinel`. If you
+used `harden.ps1`, run its `-Undo` **before** deleting everything, because the
+list of rules it switched off goes too.
 
 ### Why it needs administrator rights
 
@@ -184,8 +227,8 @@ malware. The script only reads: it downloads nothing and writes nothing, and
 the only programs it starts are Windows' own `netsh` and `auditpol` and, if you have it,
 WireGuard's `wg.exe`. You can check that yourself in a few minutes. If your antivirus flags it, choose to
 allow it rather than quarantine it, or add an exception for
-`C:\Program Files\ZeroTierSentinel`; if the file is already gone, run
-`setup.ps1` again.
+`C:\Program Files\FirewallMate`; if the file is already gone, run
+the installer again.
 
 ---
 
@@ -255,8 +298,8 @@ lists where your trusted accounts signed in from. Press **This is mine** for
 the ones you know: only those are safe from a temporary block. One you do not
 know may be somebody with the password.
 
-If the collector fails three passes in a row the sentinel says so with a
-notification ("The sentinel cannot see"), and again when it recovers, instead
+If the collector fails three passes in a row FirewallMate says so with a
+notification ("FirewallMate cannot see"), and again when it recovers, instead
 of quietly showing old findings.
 
 ### Other VPNs
@@ -283,7 +326,7 @@ not from test installs; please report misses.
 
 ### OpenVPN and WireGuard, looked at closely
 
-For these two the sentinel also reads their own configuration, because it
+For these two FirewallMate also reads their own configuration, because it
 answers the question that matters for incoming connections: does this PC
 wait for other machines to connect in through a tunnel?
 
@@ -322,8 +365,8 @@ whatever you mark, critical while the tunnel runs and a warning otherwise:
   reaches it controls the tunnel;
 - a **server that checks nobody**: no client certificate, no password check
   and no shared key. A server whose clients a plugin or the program on its
-  control port checks is not counted as one, but its finding says that the
-  sentinel cannot tell what that check does.
+  control port checks is not counted as one, but its finding says that 
+  FirewallMate cannot tell what that check does.
 
 **WireGuard.** Every tunnel is listed, up or not, with whether it starts
 with Windows. For a tunnel that is up, the card shows the UDP port it
@@ -343,7 +386,7 @@ app) is shown under that product, without these details.
 
 ### Blocking an address
 
-**Block** adds an inbound Windows Firewall rule named `ZTSentinel Block <ip>`
+**Block** adds an inbound Windows Firewall rule named `FirewallMate Block <ip>`
 on all profiles. The **Blocked** card lists every rule the app created, with
 an ✕ to remove it. If Windows Firewall is not filtering (another product has
 taken over, or it is off), the dashboard says that the block has no effect.
@@ -375,7 +418,7 @@ is all that is used. The AI cannot name an address, choose a time or write a
 rule, and an answer that is not exactly one of the four words is ignored. It is
 asked about one threat at a time, at most 6 an hour and 30 a day.
 
-**3. Sentinel decides**, by the mode you choose on the dashboard:
+**3. FirewallMate decides**, by the mode you choose on the dashboard:
 
 | Mode | When the AI would block |
 |---|---|
@@ -391,7 +434,7 @@ If the AI is slow, offline or out of usage, nothing is blocked and the alerts
 carry on.
 
 A block is **inbound only and temporary**. It ends after its hour or day, when
-you press **Unblock now**, or when Sentinel stops or the PC restarts. Windows
+you press **Unblock now**, or when FirewallMate stops or the PC restarts. Windows
 removes it then, even after a crash. **Stop everything** lifts all of them and
 goes back to advice only.
 
@@ -400,15 +443,15 @@ goes back to advice only.
 because the blocks go through the Windows Filtering Platform, beside whatever
 firewall is in charge, and that firewall can be made so that its "allow" is
 final. **Test that blocks hold** finds out: you open a small page on your
-phone or another computer, Sentinel blocks that device for ten seconds, and the
+phone or another computer, FirewallMate blocks that device for ten seconds, and the
 page counts how often it tried and got no answer. A device that simply went
 quiet proves nothing, and the result says so. The test never switches Automatic
 on, and has to be done again if another firewall takes over.
 
 While the test runs, and for no more than about five minutes, that page is
-reachable from the network you pick. It is the only thing Sentinel ever opens to
+reachable from the network you pick. It is the only thing FirewallMate ever opens to
 a network. If your firewall refuses the page, the test cannot be done from that
-device; Sentinel changes no rule to make it work.
+device; FirewallMate changes no rule to make it work.
 
 ### Every connection, with a verdict
 
@@ -444,7 +487,7 @@ lets replies to your own connections back in. The only other way in is an enable
 rule — and a rule that names neither a program nor a port lets anything
 listening accept unsolicited traffic.
 
-The sentinel reports those rules where they apply to the **Public** profile
+FirewallMate reports those rules where they apply to the **Public** profile
 (where ZeroTier adapters sit), graded by how narrowly each is scoped:
 
 - limited by `RemoteAddress` to hosts outside your ZeroTier subnet — `info`
@@ -455,7 +498,7 @@ The sentinel reports those rules where they apply to the **Public** profile
 `harden.ps1` acts on them:
 
 ```powershell
-cd "C:\Program Files\ZeroTierSentinel"
+cd "C:\Program Files\FirewallMate"
 powershell -ExecutionPolicy Bypass -File harden.ps1 -List          # show what would change, touch nothing
 powershell -ExecutionPolicy Bypass -File harden.ps1                # disable them
 powershell -ExecutionPolicy Bypass -File harden.ps1 -Undo          # re-enable exactly what was disabled
@@ -468,7 +511,7 @@ touched, and outbound is untouched entirely.
 
 ### The Firewall card
 
-ZeroTier Sentinel is not a firewall: Windows Firewall is, unless another
+FirewallMate is not a firewall: Windows Firewall is, unless another
 security product has taken over from it. The **Firewall** card at the bottom of the dashboard shows Windows
 Firewall's enabled inbound *Allow* rules, the only things that let in a
 connection this PC did not ask for. For each one it shows what it lets in
@@ -534,7 +577,7 @@ addresses. If it has been changed since, the card says so and leaves it to
 you in Windows Defender Firewall. Uninstalling never switches a rule on; it
 leaves them off and lists them, so switch back on what you want first.
 
-Like Block, this only ever happens on a click. The sentinel never switches a
+Like Block, this only ever happens on a click. FirewallMate never switches a
 rule by itself, and never touches outbound rules.
 
 ---
@@ -549,8 +592,8 @@ the **AI second opinion** card near the top of the dashboard.
 On the dashboard you can also:
 
 - press **Ask AI** on any finding. The AI gets that finding, a fixed
-  description of what that kind of finding means, and everything else the
-  sentinel sees as context (the other findings, the alert history, what is
+  description of what that kind of finding means, and everything else 
+  FirewallMate sees as context (the other findings, the alert history, what is
   exposed). It answers in four parts: what it means, how worried to be, what
   to check and what to do. The answer appears under the finding;
 - press **Review everything now** for a fresh overall review;
@@ -565,7 +608,7 @@ It is **off by default**:
 - **It cannot change anything itself.** It reads findings and posts back
   text, which the dashboard shows as plain text. Only for the
   [AI firewall](#the-ai-firewall) does an answer lead to anything: one word
-  from a fixed list, which Sentinel checks, and in the default mode you
+  from a fixed list, which FirewallMate checks, and in the default mode you
   approve.
 - **Identities are removed before anything is sent.** Addresses, account
   names, host names, network ids and firewall rule names are replaced with
@@ -588,7 +631,7 @@ It is **off by default**:
 Check what would be sent before you send anything:
 
 ```powershell
-cd "C:\Program Files\ZeroTierSentinel"
+cd "C:\Program Files\FirewallMate"
 .venv\Scripts\python.exe advisor.py --preview    # prints the exact prompt, sends nothing
 ```
 
@@ -621,10 +664,11 @@ documentation and has not been tried against a real install.
 The tool you choose must already be installed and signed in (`agy` is also
 found in the folder its installer uses, even when that is not on your PATH,
 and has been tested with version 1.5). `--init` writes
-`%APPDATA%\ZeroTierSentinel\advisor.json`; edit `command` there to use any
+`%APPDATA%\FirewallMate\advisor.json`; edit `command` there to use any
 other tool that takes a prompt as an argument (`{prompt}`) or on standard
-input. To keep it running in the background, run
-`powershell -ExecutionPolicy Bypass -File "C:\Program Files\ZeroTierSentinel\setup.ps1" -Advisor`;
+input. To keep it running in the background, run the installer again and tick
+the AI helper, or, if you installed from the zip, run
+`powershell -ExecutionPolicy Bypass -File "C:\Program Files\FirewallMate\setup.ps1" -Advisor`;
 after that you can choose or change the AI from the dashboard. On its own it asks the model only when the findings change, and
 at most once per `interval_minutes` (default 30); questions you ask on the
 page are answered straight away.
@@ -642,7 +686,7 @@ call**. It is off until you store a key and choose it.
 2. Store the key. It is asked for, and nothing shows while you paste it:
 
    ```powershell
-   cd "C:\Program Files\ZeroTierSentinel"
+   cd "C:\Program Files\FirewallMate"
    .venv\Scripts\python.exe advisor.py --set-key
    .venv\Scripts\python.exe advisor.py --limits 5 150   # optional: change the limits
    ```
@@ -655,7 +699,7 @@ AI firewall asks about at most 6 threats an hour and 30 a day, and several
 findings about one machine are one question.
 
 **The spending limit** is $5 in any 24 hours and $150 in any 31 days unless you
-change it. Sentinel keeps to it itself: before each call it writes down the
+change it. FirewallMate keeps to it itself: before each call it writes down the
 most that call could cost, refuses if that would pass a limit, and corrects the
 amount when the answer comes. The record survives restarts; if it is missing or
 damaged, nothing is sent. Because it counts the last 31 days and not a calendar
@@ -671,11 +715,11 @@ labelled data to that AI's company, so it is off unless you choose it. Your
 Claude plan (`claude`) is never used as a stand-in. `agy` has its own weekly
 limits; check in its settings whether going over them can cost you credits.
 
-**The key** is kept in `%APPDATA%\ZeroTierSentinel\claude-key.bin`, encrypted
+**The key** is kept in `%APPDATA%\FirewallMate\claude-key.bin`, encrypted
 by Windows for your account. No command shows it again, and it is not in the
 dashboard, the logs or any message. That protects it in a copied file or a
 backup. It does **not** protect it from a program already running under your
-Windows account, which can ask Windows to decrypt it just as Sentinel does.
+Windows account, which can ask Windows to decrypt it just as FirewallMate does.
 `advisor.py --forget-key` deletes it; if you think it has leaked, delete it in
 the Console at once. Anthropic's own terms decide how long it keeps what it is
 sent; Opus 5.6 needs an account that allows 30 days.
@@ -700,11 +744,12 @@ assumes they will be attacked. The full threat model is in
 - **Installed where it cannot be tampered with.** The program runs from
   Program Files, which ordinary programs cannot modify, so nothing running as
   you can rewrite it to borrow its administrator rights. For the same reason
-  setup only uses a Python that is installed for all users, starts it so that
-  it ignores your environment variables, and makes PowerShell load modules
-  only from Windows' own folders.
-- **Dependencies are checked.** Setup installs only files whose SHA-256
-  matches the list in `requirements.txt`, from PyPI only.
+  the Python that comes with it lives there too (from the zip, setup only uses
+  one installed for all users), is started so that it ignores your environment
+  variables, and PowerShell loads modules only from Windows' own folders.
+- **Dependencies are checked.** Python and every library are fixed versions,
+  checked by SHA-256 when the installer is built (`tools/build_installer.py`,
+  `requirements.txt`) or, from the zip, when setup downloads them.
 - **Outside text is never executed.** Account names and other strings from
   logs are passed to PowerShell as data and shown in the page as text.
 
@@ -740,7 +785,7 @@ Please report security problems privately — see [SECURITY.md](SECURITY.md).
   whatever the caller claimed.
 - **Audit policy.** If Windows is not auditing sign-ins there is nothing to
   read; this is detected only on English-language Windows.
-- **Only while you are signed in.** The sentinel starts when you sign in. A
+- **Only while you are signed in.** FirewallMate starts when you sign in. A
   PC that is on but signed out is not watched, and on the next start only the
   last 24 hours of sign-ins are read back.
 - **Remote-control tools that connect outward** (TeamViewer, AnyDesk, Chrome
@@ -844,9 +889,12 @@ ztmon/prove.py      the test that shows whether a temporary block holds
 ztmon/measure.py    what a trial run counts: alerts, false alarms, processor, memory
 ztmon/claude_api.py the Claude API with your own key, and its spending limit
 ztmon/redact.py     what the AI advisor is allowed to see
-setup.ps1           install / update / uninstall
+ztmon/install.py    what the installer does after copying the files
+ztmon/open.py       what the installer's shortcuts start: opens a dashboard
+installer/          the one-file installer (Inno Setup) and the notice it shows
+setup.ps1           install / update / uninstall, from the zip or a checkout
 Install.cmd         double-click starter for setup.ps1 (in the release zip)
-tools/              build the release zip; refresh the dependency hashes; run a trial
+tools/              build the installer and the zip; refresh the dependency hashes; run a trial
 Trial.cmd           try a checkout beside the installed copy (see CONTRIBUTING.md)
 launch.ps1          starts a dashboard and opens it in its own browser window
 restart.ps1         stop and restart both dashboards, with a health check
@@ -857,32 +905,41 @@ ruff.toml, mypy.ini, .coveragerc, pytest.ini    lint, type-check and test settin
 ```
 
 The dashboard window uses Brave, Chrome, Chromium or Edge (first one found)
-with a separate profile in `%LOCALAPPDATA%\ZeroTierSentinel\browser`.
+with a separate profile in `%LOCALAPPDATA%\FirewallMate\browser`.
 
 ## Contributing
 
-Bug reports, false-alarm reports and fixes are welcome; open an issue or a
-pull request. Changes written with AI help are fine. By sending a change you
-agree to section 6 of the [license](LICENSE), which lets the maintainer
-include it and license it onward. Report security problems privately, as
-described in [SECURITY.md](SECURITY.md).
+Reviews, bug reports, false-alarm reports and fixes are welcome; open an issue
+or a pull request. Changes written with AI help are fine. By sending a change
+you agree to section 6 of the [licence](LICENSE), which lets the maintainer
+include it and license it onward. If you do it for a company or another
+organisation, ask for a contributor permission first: see
+[CONTRIBUTING.md](CONTRIBUTING.md#companies-and-other-organisations). Report
+security problems privately, as described in [SECURITY.md](SECURITY.md).
 
 ## License
 
-[The Robot Shrug License 1.0](LICENSE). The source is public, but this is not
-an open-source license in the formal sense, because commercial use is
-restricted. In short:
+[The Robot Shrug License 1.1](LICENSE). The source is public, but this is not
+an open-source license in the formal sense, because its use is restricted. In
+short:
 
-- The code was written largely by AI agents. Nobody takes responsibility for
-  what it does: not the maintainer, not contributors, not the AI agents or the
-  companies behind them.
-- If you accept that, you may use, read, change and share it for
+- The code was written largely by AI agents, and it is not a finished product.
+  Nobody takes responsibility for what it does: not the maintainer, not
+  contributors, not the AI agents or the companies behind them.
+- If you accept that, you may use, read, change and share it for private,
   non-commercial purposes, free of charge, under the same license.
-- Commercial use, including use in or for a business, needs written
-  permission first. Open an issue to ask. Trying it for up to 30 days to
-  decide is allowed.
-- Anything the license does not clearly allow needs permission.
+- Every company, public office, school, charity, club or other organisation
+  needs written permission first, whatever the purpose. There is no free trial
+  for them; reading the source to decide whether to ask is allowed. So does
+  every commercial use.
+- An organisation that wants to help build it can ask for a contributor
+  permission.
+- Anything the license does not clearly allow needs permission. To ask, open
+  an [issue](https://github.com/AkandaAshraf/FirewallMate/issues/new/choose).
 
-The license text is the authority; this summary is not. The libraries this
-project depends on (Flask, waitress and their requirements) keep their own
-licenses.
+Versions up to 1.6.0, released as ZeroTier Sentinel, stay under version 1.0 of
+the license, which is in those releases.
+
+The license text is the authority; this summary is not. Python, Flask, waitress
+and the other programs and libraries it comes with keep their own licenses. The
+installer puts them all in `C:\Program Files\FirewallMate\licenses`.

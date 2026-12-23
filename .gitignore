@@ -9,8 +9,9 @@ data/
 harden-log.json
 advisor.json
 
-# Release packages built by tools/build_release.py
+# Release packages built by tools/build_release.py and tools/build_installer.py
 dist/
+build/
 
 # Python
 .venv/

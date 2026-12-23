@@ -1,6 +1,6 @@
 """Other VPNs and overlay networks on this PC.
 
-The sentinel watches ZeroTier. Any other VPN is a second way into and out of
+FirewallMate watches ZeroTier. Any other VPN is a second way into and out of
 the machine that it does not watch, so the dashboard should at least say it is
 there. The collector reports raw facts (adapters, Windows VPN profiles,
 running services); everything that decides "this is a VPN" lives here, where

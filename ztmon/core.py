@@ -89,7 +89,7 @@ def _default_data_dir() -> Path:
     ZTSENTINEL_DATA names another folder (the tests do that).
     """
     if _installed():
-        return (_known_folder("ProgramData") or Path(r"C:\ProgramData")) / "ZeroTierSentinel"
+        return (_known_folder("ProgramData") or Path(r"C:\ProgramData")) / "FirewallMate"
     env = os.environ.get("ZTSENTINEL_DATA")
     if env:
         return Path(env)
@@ -661,7 +661,7 @@ def storage_error() -> str | None:
     """Why the alert history or trusted list is unusable right now, if it is."""
     if not _storage_problems:
         return None
-    return "; ".join(sorted(_storage_problems.values())) + " - run setup.ps1 again to repair"
+    return "; ".join(sorted(_storage_problems.values())) + " - run the installer again to repair"
 
 
 def _atomic_write(path: Path, text: str) -> None:

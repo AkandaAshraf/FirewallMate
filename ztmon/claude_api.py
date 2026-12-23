@@ -52,7 +52,19 @@ DAY_LIMIT, MONTH_LIMIT = 5 * DOLLAR, 150 * DOLLAR
 DAY_HOURS, MONTH_HOURS = 24, 31 * 24
 KEEP_HOURS = 2 * MONTH_HOURS
 
-FOLDER = Path(os.environ.get("APPDATA") or Path.home()) / "ZeroTierSentinel"
+
+def settings_folder(roaming: Path) -> Path:
+    """The owner's settings for the AI: which one to use, and the Claude key.
+
+    Up to 1.6.0 the program was called ZeroTier Sentinel. Settings made then stay
+    where they are and are used from there, so nothing has to be entered again
+    and the older version still finds them.
+    """
+    new, old = roaming / "FirewallMate", roaming / "ZeroTierSentinel"
+    return old if old.is_dir() and not new.is_dir() else new
+
+
+FOLDER = settings_folder(Path(os.environ.get("APPDATA") or Path.home()))
 PROGRAM = Path(__file__).resolve().parents[1]
 _KEY_SHAPE = re.compile(r"sk-ant-[A-Za-z0-9_-]{20,300}")
 _threads = threading.Lock()

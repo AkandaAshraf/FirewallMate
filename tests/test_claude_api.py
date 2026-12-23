@@ -503,3 +503,12 @@ def test_an_unusable_second_opinion_does_not_replace_a_usable_answer(service):
     first = "CHOICE: block_hour\nWHY: guessing\nUNSURE: yes"
     service.answers = [(200, reply(first)), (200, reply("Well, it depends."))]
     assert advisor.answer(chosen(), "threat", hard=True, check=advisor.unclear) == (first, "Claude API (Sonnet 5.6)")
+
+
+def test_settings_made_under_the_old_name_are_still_used(tmp_path):
+    new, old = tmp_path / "FirewallMate", tmp_path / "ZeroTierSentinel"
+    assert api.settings_folder(tmp_path) == new
+    old.mkdir()
+    assert api.settings_folder(tmp_path) == old
+    new.mkdir()
+    assert api.settings_folder(tmp_path) == new

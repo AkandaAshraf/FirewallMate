@@ -1,5 +1,5 @@
 @echo off
-rem Installs or updates ZeroTier Sentinel. Double-click this file.
+rem Installs or updates FirewallMate. Double-click this file.
 rem It only starts setup.ps1 from the same folder; Windows then asks once for
 rem administrator permission. Anything you add after the name is passed on,
 rem for example:  Install.cmd -Advisor   or   Install.cmd -Uninstall

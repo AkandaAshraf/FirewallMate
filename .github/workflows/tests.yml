@@ -77,6 +77,54 @@ jobs:
         shell: powershell
         run: .\tests\ci_install.ps1
 
+  # The one-file installer is built once. What is tested below is what a release
+  # publishes: release.yml takes this very file.
+  build-installer:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.14"
+      - run: python tools/build_release.py --out dist
+      - run: python tools/build_installer.py --fetch-inno --out dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: packages
+          path: dist/*
+          if-no-files-found: error
+
+  # On a throwaway machine: over ZeroTier Sentinel 1.5.0 and 1.6.0, updated,
+  # back to 1.6.0, and removed, with planted libraries and variables around it.
+  installer:
+    needs: build-installer
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0      # the old versions come from their tags
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Put Python where an all-users install puts it (the old versions need one)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dest = Join-Path $env:ProgramFiles 'Python313'
+          Copy-Item -Recurse -LiteralPath $env:pythonLocation -Destination $dest
+          & icacls $dest /setowner '*S-1-5-32-544' /T /C /Q | Out-Null
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: packages
+          path: dist
+      - name: Replace, update, go back, uninstall
+        shell: powershell
+        run: .\tests\ci_installer.ps1 -Setup (Get-Item dist\FirewallMate-Setup-*.exe).FullName
+
   # The program only runs on Windows, but the detection rules, the redaction
   # and the access checks are plain Python. Running them elsewhere keeps them
   # honest and proves the Windows-only tests skip cleanly.

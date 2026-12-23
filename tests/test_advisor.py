@@ -141,7 +141,7 @@ def test_dashboard_problems_are_explained(server, key):
 
 def test_no_key_means_start_the_dashboard_first():
     web.key_path().unlink(missing_ok=True)
-    with pytest.raises(advisor.AdvisorError, match="start the ZeroTier Sentinel dashboard"):
+    with pytest.raises(advisor.AdvisorError, match="start the FirewallMate dashboard"):
         advisor._api(5055, "/api/state")
 
 

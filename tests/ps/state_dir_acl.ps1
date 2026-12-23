@@ -17,7 +17,7 @@ $env:PSModulePath = $PSHOME + '\Modules;' + [Environment]::GetFolderPath('Progra
 $ErrorActionPreference = 'Stop'
 . (& (Join-Path $PSScriptRoot 'Import-Functions.ps1') -ScriptPath (Join-Path $Repo 'setup.ps1') `
         -Names 'Test-WritableByNonAdmins', 'Test-AdminOnlyPath', 'Get-LockedAcl', 'Test-LockedDir',
-               'Move-Aside', 'Initialize-StateDir', 'Protect-DataDir', 'Copy-History', 'Remove-Tree')
+               'Move-Aside', 'Initialize-StateDir', 'Protect-DataDir', 'Copy-History', 'Copy-OldState', 'Remove-Tree')
 
 # The variables setup.ps1 defines before it calls these functions.
 $identity  = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -290,6 +290,47 @@ try {
         carried        = @($carried, $carriedAgain, $carriedFromNowhere)
         names          = Get-Names $dataDir
         history        = (Get-Content (Join-Path $dataDir 'events.jsonl') -Raw).Trim()
+        linkTargetUntouched = Test-OutsideUntouched
+    }
+
+    # ------------------------ the state of the program under its old name
+    $oldState = Join-Path $Work 'old-name'
+    $made += $oldState
+    $dataDir = $oldState
+    Initialize-StateDir $oldState $ForUser | Out-Null
+    Open-State
+    'key-old'     | Set-Content (Join-Path $oldState 'api.key')
+    'trusted-old' | Set-Content (Join-Path $oldState 'allowlist.json')
+    'history-old' | Set-Content (Join-Path $oldState 'events.jsonl')
+    New-Item -ItemType Junction -Path (Join-Path $oldState 'link') -Target $outside | Out-Null
+    Close-State
+    $dataDir = Join-Path $Work 'new-name'
+    $made += $dataDir
+    Initialize-StateDir $dataDir $ForUser | Out-Null
+    Open-State
+    # a copy that was cut short: one file done, one half written, no key yet
+    'trusted-old' | Set-Content (Join-Path $dataDir 'allowlist.json')
+    'his'         | Set-Content (Join-Path $dataDir 'events.jsonl.copying')
+    # Opened for the test to write in, the new folder no longer counts as locked
+    # down. Setup, an administrator, needs no such opening; so these two folders
+    # are taken for what they were a moment ago. The real rule judges the rest.
+    $realLocked = ${function:Test-LockedDir}
+    function Test-LockedDir($path) { return ($path -eq $oldState) -or ($path -eq $dataDir) -or (& $realLocked $path) }
+    $first = Copy-OldState $oldState $dataDir
+    $second = Copy-OldState $oldState $dataDir
+    'planted' | Set-Content (Join-Path $plain 'respond.json')
+    $fromUnlocked = Copy-OldState $plain $dataDir
+    Set-Item function:Test-LockedDir $realLocked
+    $intoUnlocked = Copy-OldState $oldState $plain
+    Close-State
+    Protect-DataDir
+    $result.oldName = [ordered]@{
+        copied       = @($first, $second, $fromUnlocked, $intoUnlocked)
+        names        = Get-Names $dataDir
+        key          = (Get-Content (Join-Path $dataDir 'api.key') -Raw).Trim()
+        history      = (Get-Content (Join-Path $dataDir 'events.jsonl') -Raw).Trim()
+        sids         = Get-Sids (Join-Path $dataDir 'api.key')
+        oldKept      = Get-Names $oldState
         linkTargetUntouched = Test-OutsideUntouched
     }
 

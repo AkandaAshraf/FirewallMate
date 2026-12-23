@@ -179,7 +179,7 @@ def test_with_the_fakes_installed_the_dashboard_works_and_nothing_real_runs(sent
                       json={"action": "block", "ip": demo.PEER_RDP, "reason": "demo"})
     assert res.status_code == 200
     assert [b["ip"] for b in res.get_json()["blocked"]] == [demo.PEER_RDP]
-    assert block.list_blocks()[0]["rule"] == f"ZTSentinel Block {demo.PEER_RDP}"
+    assert block.list_blocks()[0]["rule"] == f"FirewallMate Block {demo.PEER_RDP}"
     refused = client.post("/api/block", headers=headers,
                           json={"action": "block", "ip": demo.ZT_IP})
     assert refused.status_code == 400      # the real refusals still apply

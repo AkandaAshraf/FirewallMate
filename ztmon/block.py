@@ -26,12 +26,15 @@ from .core import norm_ip, run_powershell
 
 # Every rule this app creates carries this prefix, so listing and removal can
 # never touch a rule the user (or Windows) made.
-RULE_PREFIX = "ZTSentinel Block"
+RULE_PREFIX = "FirewallMate Block"
+# The program was called ZeroTier Sentinel up to 1.6.0. Rules it made then keep
+# working, are listed, and can be removed here like the new ones.
+OLD_RULE_PREFIX = "ZTSentinel Block"
 
 _LIST = r"""
 $ErrorActionPreference='Stop'
 $out = @()
-foreach ($r in @(Get-NetFirewallRule -DisplayName ($env:ZTS_PREFIX + ' *') -EA Stop)) {
+foreach ($r in @(Get-NetFirewallRule -DisplayName @(($env:ZTS_PREFIX + ' *'), ($env:ZTS_OLD_PREFIX + ' *')) -EA Stop)) {
   $ips = @(($r | Get-NetFirewallAddressFilter -EA Stop).RemoteAddress)
   $out += [ordered]@{
     ip = ($ips -join ', '); rule = $r.DisplayName
@@ -56,9 +59,10 @@ if (Get-NetFirewallRule -DisplayName $name -EA SilentlyContinue) {
 
 _UNBLOCK = r"""
 $ErrorActionPreference='Stop'
-$name = $env:ZTS_RULE
-if (Get-NetFirewallRule -DisplayName $name -EA SilentlyContinue) {
-  Remove-NetFirewallRule -DisplayName $name -Confirm:$false
+foreach ($name in $env:ZTS_RULE, $env:ZTS_OLD_RULE) {
+  if (Get-NetFirewallRule -DisplayName $name -EA SilentlyContinue) {
+    Remove-NetFirewallRule -DisplayName $name -Confirm:$false
+  }
 }
 'ok'
 """
@@ -102,7 +106,7 @@ def _fail(proc: subprocess.CompletedProcess) -> str:
     err = (proc.stderr or proc.stdout or "").strip()
     if "Access is denied" in err or "requires elevation" in err.lower():
         return ("blocking needs admin rights - launch the dashboard from the "
-                "ZeroTier Sentinel desktop shortcut")
+                "FirewallMate desktop shortcut")
     return err.splitlines()[0][:300] if err else "the firewall command failed"
 
 
@@ -112,7 +116,7 @@ def list_blocks() -> list[dict]:
     Raises if that could not be read: no answer is not "nothing is blocked".
     """
     try:
-        proc = run_powershell(_LIST, {"ZTS_PREFIX": RULE_PREFIX}, timeout=40)
+        proc = run_powershell(_LIST, {"ZTS_PREFIX": RULE_PREFIX, "ZTS_OLD_PREFIX": OLD_RULE_PREFIX}, timeout=40)
     except subprocess.TimeoutExpired:
         raise BlockError("listing firewall rules timed out") from None
     if proc.returncode != 0:
@@ -142,7 +146,7 @@ def block(ip, reason: str = "", protected: set[str] | None = None) -> dict:
     ip = validate(ip, protected)
     name = rule_name(ip)
     note = reason if isinstance(reason, str) else ""
-    note = " ".join(note.split())[:200] or "blocked from the ZeroTier Sentinel dashboard"
+    note = " ".join(note.split())[:200] or "blocked from the FirewallMate dashboard"
     _apply(_BLOCK, {"ZTS_RULE": name, "ZTS_IP": ip, "ZTS_NOTE": note})
     return {"ip": ip, "rule": name}
 
@@ -151,5 +155,5 @@ def unblock(ip) -> dict:
     """Remove the rule this app created for `ip`. Idempotent."""
     ip = validate(ip)
     name = rule_name(ip)
-    _apply(_UNBLOCK, {"ZTS_RULE": name})
+    _apply(_UNBLOCK, {"ZTS_RULE": name, "ZTS_OLD_RULE": f"{OLD_RULE_PREFIX} {ip}"})
     return {"ip": ip, "rule": name}

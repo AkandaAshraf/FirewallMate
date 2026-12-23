@@ -11,26 +11,26 @@ foreach ($name in 'launch.ps1', 'restart.ps1') {
     $answers = [ordered]@{}
 
     $env:ZTSENTINEL_DATA = $null
-    $root = Join-Path $env:ProgramFiles 'ZeroTierSentinel'
+    $root = Join-Path $env:ProgramFiles 'FirewallMate'
     $answers.installed = Get-DataDir
     $root = (Join-Path $env:ProgramFiles 'zerotiersentinel').ToUpper()      # case must not matter
     $answers.installedOtherCase = Get-DataDir
-    $root = 'C:\Somewhere\Else\ZeroTierSentinel'
+    $root = 'C:\Somewhere\Else\FirewallMate'
     $answers.checkout = Get-DataDir
-    $root = (Join-Path $env:ProgramFiles 'ZeroTierSentinel') + '\'        # a trailing slash must not matter
+    $root = (Join-Path $env:ProgramFiles 'FirewallMate') + '\'        # a trailing slash must not matter
     $answers.installedTrailingSlash = Get-DataDir
-    $root = $env:ProgramFiles + 'Other\ZeroTierSentinel'                  # a folder that only starts the same
+    $root = $env:ProgramFiles + 'Other\FirewallMate'                  # a folder that only starts the same
     $answers.lookalike = Get-DataDir
     # The variable moves a checkout's state. An installed copy ignores it.
     $env:ZTSENTINEL_DATA = 'C:\Custom\State'
-    $root = 'C:\Somewhere\Else\ZeroTierSentinel'
+    $root = 'C:\Somewhere\Else\FirewallMate'
     $answers.override = Get-DataDir
-    $root = Join-Path $env:ProgramFiles 'ZeroTierSentinel'
+    $root = Join-Path $env:ProgramFiles 'FirewallMate'
     $answers.overrideInstalled = Get-DataDir
     $env:ZTSENTINEL_DATA = $null
 
     $result[$name] = $answers
     Remove-Item function:Get-DataDir
 }
-$result.programData = Join-Path $env:ProgramData 'ZeroTierSentinel'
+$result.programData = Join-Path $env:ProgramData 'FirewallMate'
 $result | ConvertTo-Json -Compress -Depth 4

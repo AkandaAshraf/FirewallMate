@@ -107,7 +107,7 @@ def test_snapshot_normalisation_handles_powershell_quirks():
 def test_state_folder_follows_the_install_location(monkeypatch, tmp_path):
     monkeypatch.delenv("ZTSENTINEL_DATA", raising=False)
     program_files = tmp_path / "Program Files"
-    installed = program_files / "ZeroTierSentinel"
+    installed = program_files / "FirewallMate"
     installed.mkdir(parents=True)
     # what Windows itself says its folders are; the 64-bit one is not there for a 32-bit Python
     folders = {"ProgramFiles": tmp_path / "elsewhere", "ProgramFilesX86": program_files,
@@ -124,9 +124,9 @@ def test_state_folder_follows_the_install_location(monkeypatch, tmp_path):
 
     # an installed copy keeps it in ProgramData, whichever Program Files it is under
     monkeypatch.setattr(core, "ROOT", installed.resolve())
-    assert core._default_data_dir() == tmp_path / "ProgramData" / "ZeroTierSentinel"
+    assert core._default_data_dir() == tmp_path / "ProgramData" / "FirewallMate"
     folders["ProgramData"] = None                     # Windows would not say: the usual place
-    assert str(core._default_data_dir()) == str(core.Path(r"C:\ProgramData") / "ZeroTierSentinel")
+    assert str(core._default_data_dir()) == str(core.Path(r"C:\ProgramData") / "FirewallMate")
     folders["ProgramData"] = tmp_path / "ProgramData"
 
     # and nothing in the environment moves it: the installed dashboards run with
@@ -134,7 +134,7 @@ def test_state_folder_follows_the_install_location(monkeypatch, tmp_path):
     monkeypatch.setenv("ZTSENTINEL_DATA", str(tmp_path / "planted"))
     for name in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData"):
         monkeypatch.setenv(name, str(tmp_path / "planted"))
-    assert core._default_data_dir() == tmp_path / "ProgramData" / "ZeroTierSentinel"
+    assert core._default_data_dir() == tmp_path / "ProgramData" / "FirewallMate"
 
 
 def test_a_checkout_cannot_pass_for_an_installed_copy_through_the_environment(monkeypatch, tmp_path):

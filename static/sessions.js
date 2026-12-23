@@ -1,4 +1,4 @@
-/* Active Sessions Monitor — dashboard controller. */
+/* FirewallMate Active Sessions — dashboard controller. */
 (() => {
   "use strict";
 

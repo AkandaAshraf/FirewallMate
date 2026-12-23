@@ -1,7 +1,7 @@
 """Build the release package: one zip that a user downloads, unpacks and
 installs from by double-clicking Install.cmd.
 
-    python tools/build_release.py            # writes dist/ZeroTierSentinel-<version>.zip
+    python tools/build_release.py            # writes dist/FirewallMate-<version>.zip
     python tools/build_release.py --out DIR
 
 The zip holds exactly what setup.ps1 installs, plus Install.cmd. Nothing is
@@ -59,7 +59,7 @@ def package_files(root: Path = ROOT) -> list[Path]:
 
 def build(out_dir: Path, root: Path = ROOT) -> tuple[Path, str]:
     """Write the zip and its .sha256 file; return (zip path, hex digest)."""
-    name = f"ZeroTierSentinel-{version()}"
+    name = f"FirewallMate-{version()}"
     out_dir.mkdir(parents=True, exist_ok=True)
     target = out_dir / f"{name}.zip"
     with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
@@ -76,7 +76,7 @@ def build(out_dir: Path, root: Path = ROOT) -> tuple[Path, str]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Build the ZeroTier Sentinel release zip")
+    parser = argparse.ArgumentParser(description="Build the FirewallMate release zip")
     parser.add_argument("--out", type=Path, default=ROOT / "dist")
     args = parser.parse_args()
     target, digest = build(args.out)

@@ -3,7 +3,7 @@
 Another firewall can be made so that its "allow" is final, and then a block
 made beside it does nothing. This finds out. The owner opens a small page on a
 phone or another computer; the page knocks on this PC about once a second;
-Sentinel blocks that device for ten seconds and lifts the block again.
+FirewallMate blocks that device for ten seconds and lifts the block again.
 
 Silence alone proves nothing: the phone may have gone to sleep. The page
 therefore counts the attempts that got no answer and says the number with every
@@ -12,7 +12,7 @@ was back afterwards, does the block count as holding. What it may have missed
 between the end of the block and its first knock after that is taken off: a
 phone that slept through the block and then lost a few tries proves nothing.
 
-This is the one thing in Sentinel that listens on the network. It runs only
+This is the one thing in FirewallMate that listens on the network. It runs only
 after a click, for a few minutes at most, on one address. It answers nothing
 but this page, to whoever knows its random name, and reads nothing but a number.
 """
@@ -41,8 +41,8 @@ _ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"      # nothing easily mistaken whe
 _REQUEST = re.compile(rb"GET /([a-z0-9]{10})(?:/k\?n=([0-9]{1,6}))? HTTP/1\.[01]\r\n")
 
 _PAGE = """<!doctype html><html lang="en"><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>Sentinel block test</title>
-<body style="font:18px/1.5 system-ui;margin:2em;max-width:32em"><h1 style="font-size:1.3em">Sentinel block test</h1>
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>FirewallMate block test</title>
+<body style="font:18px/1.5 system-ui;margin:2em;max-width:32em"><h1 style="font-size:1.3em">FirewallMate block test</h1>
 <p id="s">Knocking on your PC&hellip;</p><p>Keep this page open and the screen on. The test takes about half a
 minute. In the middle of it this page is meant to lose the PC for ten seconds.</p>
 <script>
@@ -199,7 +199,7 @@ class Proof:
         if not self._until(lambda: len(self._knocks) >= KNOCKS_FIRST, OPEN_WITHIN):
             return None, "unclear", (
                 "No device reached the test page. It must be on the same network as the address, and the firewall "
-                "you already have may be refusing it. Nothing was learned about Sentinel's own blocks.")
+                "you already have may be refusing it. Nothing was learned about FirewallMate's own blocks.")
         device = self._device
         why_not = self._refused(device)
         if why_not:
