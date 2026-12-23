@@ -22,12 +22,48 @@ def slow(sentinel, monkeypatch):
         return NEW
     monkeypatch.setattr(sentinel_app, "_blocks", OLD)
     monkeypatch.setattr(sentinel_app.blocker, "list_blocks", listing)
-    first = threading.Thread(target=sentinel_app._blocked_cache, daemon=True)
-    first.start()
+    sentinel_app._blocked_cache()
     assert began.wait(5)
-    yield client, headers, finish, reads, first
+    yield client, headers, finish, reads, sentinel_app._blocks_reader
     finish.set()
-    first.join(10)
+
+
+def test_the_first_page_waits_for_no_list_and_does_not_say_nothing_is_blocked(sentinel, monkeypatch):
+    client, headers = sentinel
+    finish, tries = threading.Event(), []
+
+    def listing():
+        tries.append(1)
+        finish.wait(10)
+        if len(tries) == 1:
+            raise sentinel_app.blocker.BlockError("timed out")
+        return []
+
+    def state():
+        return client.get("/api/state", headers=headers).get_json()
+    monkeypatch.setattr(sentinel_app.blocker, "list_blocks", listing)
+    began = time.monotonic()
+    first = state()
+    assert time.monotonic() - began < 3 and first["blockedKnown"] is False and first["blocked"] == []
+    finish.set()
+    sentinel_app._blocks_reader.join(5)
+    failed = state()
+    assert failed["blockedKnown"] is False and "timed out" in failed["errors"]["blocks"]
+    sentinel_app._blocked_cache(force=True)
+    known = state()
+    assert known["blockedKnown"] is True and "blocks" not in known["errors"]
+
+
+def test_a_reading_that_cannot_start_is_tried_again(sentinel, monkeypatch):
+    def none_left(self):
+        raise RuntimeError("can't start new thread")
+    with monkeypatch.context() as full:
+        full.setattr(sentinel_app.threading.Thread, "start", none_left)
+        assert sentinel_app._blocked_cache() == []
+    monkeypatch.setattr(sentinel_app, "_blocks_reader", None)
+    sentinel_app._blocked_cache()
+    sentinel_app._blocks_reader.join(5)
+    assert sentinel_app._blocks_known
 
 
 def test_the_page_is_answered_while_the_rules_are_being_listed(slow):

@@ -93,6 +93,9 @@ def sentinel(monkeypatch):
     monkeypatch.setattr(sentinel_app, "trial", None)
     monkeypatch.setattr(sentinel_app, "_blocks", [])
     monkeypatch.setattr(sentinel_app, "_blocks_at", 0.0)
+    monkeypatch.setattr(sentinel_app, "_blocks_known", False)
+    monkeypatch.setattr(sentinel_app, "_blocks_problem", "")
+    monkeypatch.setattr(sentinel_app, "_blocks_reader", None)
     monkeypatch.setattr(sentinel_app, "_advice", None)
     monkeypatch.setattr(sentinel_app, "_questions", {})
     monkeypatch.setattr(sentinel_app, "_advisor_seen", {})
@@ -106,7 +109,9 @@ def sentinel(monkeypatch):
         sentinel_app.app.config["_ZTS_PROTECTED"] = True
     client = sentinel_app.app.test_client()
     headers = {"Host": "127.0.0.1:5055", web.HEADER: SENTINEL_KEY}
-    return client, headers
+    yield client, headers
+    if sentinel_app._blocks_reader:
+        sentinel_app._blocks_reader.join(15)        # before what it uses is put back
 
 
 @pytest.fixture

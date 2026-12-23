@@ -710,7 +710,7 @@
       b.addEventListener("click", () => trust("own", b.dataset.own, b.dataset.ownAction)));
   }
 
-  function renderBlocked(rows) {
+  function renderBlocked(rows, known) {
     // A rule somebody switched off blocks nothing: the button stays on offer,
     // and pressing it switches the rule back on.
     blockedIps = new Set(rows.filter((r) => r.enabled).map((r) => String(r.ip || "").trim()).filter(Boolean));
@@ -722,6 +722,7 @@
             <button class="btn" style="padding:0 4px;border:0;letter-spacing:0"
               data-unblock="${esc(r.ip)}" aria-label="Unblock ${esc(r.ip)}">✕</button>
           </span>`).join("")}</div>`
+      : !known ? `<div class="empty" style="padding:12px">The list of blocked addresses has not been read yet.</div>`
       : `<div class="empty" style="padding:12px">Nothing is blocked. Use Block on an alert to
          stop an address reaching this PC.</div>`;
     host.querySelectorAll("[data-unblock]").forEach((b) =>
@@ -1130,7 +1131,7 @@
     renderPeers(state.zt.peers);
     renderVpns(state.vpns || [], state.allowlist || {});
     renderAllowlist(state.allowlist, state.accountAddresses || []);
-    renderBlocked(state.blocked || []);
+    renderBlocked(state.blocked || [], state.blockedKnown);
     renderAdvice(state.advice, state.advisor);
     renderResponse(state.response);
     loadConnections();

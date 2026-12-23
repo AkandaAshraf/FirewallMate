@@ -15,6 +15,7 @@ import secrets
 import socket
 import threading
 import time
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -271,39 +272,54 @@ def _inbound_elsewhere(snap: dict) -> list[dict]:
             and (c["via"] == "vpn" or (c["via"] == "lan" and c.get("lport") in CONTROL_PORTS))]
 
 
-# Enumerating firewall rules costs about a second, and /api/state is polled
-# continuously, so serve a short-lived cache and refresh it after every change.
+# Listing the block rules takes PowerShell about a second, and most of a minute
+# on a busy PC, while the open page asks for the state every few seconds. So the
+# list is read in the background, and again at once after every change.
 _blocks: list[dict] = []
 _blocks_at = 0.0
+_blocks_known = False           # read at least once: until then an empty list says nothing
 _blocks_problem = ""
 _BLOCKS_TTL = 15.0
 _blocks_lock = threading.Lock()
+_blocks_reader: threading.Thread | None = None
+
+
+def _read_blocks(listing: Callable[[], list[dict]]) -> None:
+    """Read the permanent blocks. Called with _blocks_lock held."""
+    global _blocks, _blocks_at, _blocks_known, _blocks_problem
+    try:
+        _blocks, _blocks_problem = listing(), ""
+        _blocks_known = True
+    except blocker.BlockError as exc:
+        _blocks_problem = str(exc)      # keep the last known list rather than claiming nothing is blocked
+    _blocks_at = time.time()
 
 
 def _blocked_cache(force: bool = False) -> list[dict]:
-    """The permanent blocks, read again when the last reading is old.
+    """The permanent blocks as last read; a reading that is old starts a new one.
 
-    One request does the reading; it can take PowerShell most of a minute on a
-    busy PC. The others are given the last list meanwhile. If they waited too,
-    the open page would soon hold every thread the server has, and nothing
-    would be answered, not even the shortcut asking whether this is the
-    dashboard. After a change (`force`) the new list is waited for.
+    Nobody waits for that. If the page did, it would show nothing for as long
+    as PowerShell takes, and its next requests would soon hold every thread the
+    server has. After a change (`force`) the new list is waited for.
     """
-    global _blocks, _blocks_at, _blocks_problem
-    if not force and (time.time() - _blocks_at) <= _BLOCKS_TTL:
-        return _blocks
-    if not _blocks_lock.acquire(blocking=force):
-        return _blocks
-    try:
-        if force or (time.time() - _blocks_at) > _BLOCKS_TTL:
+    global _blocks_reader
+    if force:
+        with _blocks_lock:
+            _read_blocks(blocker.list_blocks)
+    elif (time.time() - _blocks_at) > _BLOCKS_TTL and _blocks_lock.acquire(blocking=False):
+        listing = blocker.list_blocks
+
+        def read() -> None:
             try:
-                _blocks, _blocks_problem = blocker.list_blocks(), ""
-            except blocker.BlockError as exc:
-                _blocks_problem = str(exc)      # keep the last known list rather than claiming nothing is blocked
-            _blocks_at = time.time()
-        return _blocks
-    finally:
-        _blocks_lock.release()
+                _read_blocks(listing)
+            finally:
+                _blocks_lock.release()
+        try:
+            _blocks_reader = threading.Thread(target=read, name="block-rules", daemon=True)
+            _blocks_reader.start()
+        except RuntimeError:            # no thread to be had: try again at the next request
+            _blocks_lock.release()
+    return _blocks
 
 
 def _protected_ips() -> set[str]:
@@ -463,6 +479,7 @@ def api_state():
         "allowlist": allowlist,
         "accountAddresses": _account_addresses(allowlist),
         "blocked": blocked,
+        "blockedKnown": _blocks_known,
         "response": {**responder.view(fwcheck.first_layer(snap)), "baseline": detector.baseline.view(),
                      "lifelinesRead": snap.get("lifelinesRead") is True,
                      "test": {**proof.view(), "addresses": _test_addresses(snap)}},
