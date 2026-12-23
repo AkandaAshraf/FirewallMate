@@ -7,6 +7,7 @@ import os
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 _TMP = tempfile.mkdtemp(prefix="ztsentinel-tests-")
 os.environ["ZTSENTINEL_DATA"] = _TMP
@@ -17,6 +18,7 @@ import copy  # noqa: E402
 import pytest  # noqa: E402
 from pretend_blocks import PretendBlocks  # noqa: E402
 
+import advisor  # noqa: E402
 from ztmon import claude_api, core, firewall  # noqa: E402
 
 assert str(core.DATA) == _TMP, "tests must not touch real state"
@@ -120,6 +122,18 @@ def analyse():
 def real_program_states():
     """Ask for this to test firewall._program_states itself."""
     return firewall._program_states
+
+
+@pytest.fixture(autouse=True)
+def _no_ai_from_this_pc(request, monkeypatch):
+    """Unit tests find no AI program, as on a PC without one; a test that needs one says so.
+
+    Otherwise they would pass or fail depending on what is installed here.
+    """
+    if not request.node.get_closest_marker("integration"):
+        monkeypatch.setattr(advisor, "shutil", SimpleNamespace(
+            which=lambda name: name if Path(name).is_absolute() and Path(name).is_file() else None))
+        monkeypatch.setattr(advisor, "_TOOL_DIRS", {})
 
 
 @pytest.fixture(autouse=True)

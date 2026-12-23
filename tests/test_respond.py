@@ -363,6 +363,7 @@ def whole(sentinel, healthy, monkeypatch):
             raise advisor.AdvisorError(str(res.status_code))
         return res.get_json()
     monkeypatch.setattr(advisor, "_api", api)
+    monkeypatch.setattr(advisor, "_find_tool", lambda name: "C:/tools/" + name)
     monkeypatch.setattr(sentinel_app.poller, "_snapshot", healthy)
 
     class Whole:
@@ -398,6 +399,18 @@ def test_from_finding_to_block_and_back(whole):
     assert whole.post(action="approve", id=case["id"]).status_code == 200
     assert [b["ip"] for b in whole.state()["blocks"]] == [BAD]
     assert whole.post(action="lift", ip=BAD).status_code == 200 and whole.state()["blocks"] == []
+
+
+def test_without_the_ai_installed_a_case_waits_and_the_page_says_why(whole, monkeypatch, sentinel):
+    client, headers = sentinel
+    monkeypatch.setattr(advisor, "_find_tool", lambda name: None)
+    whole.see(finding())
+    (case,) = whole.state()["cases"]
+    assert case["state"] == "waiting" and whole.prompts == [] and whole.state()["blocks"] == []
+    assert "not installed" in client.get("/api/state", headers=headers).get_json()["advisor"]["error"]
+    monkeypatch.setattr(advisor, "_find_tool", lambda name: "C:/tools/" + name)       # and now it is
+    whole.loop.tick(2.0)
+    assert len(whole.prompts) == 1 and whole.state()["cases"][0]["state"] == "suggested"
 
 
 def test_neither_addresses_nor_the_attackers_words_reach_the_ai(whole):

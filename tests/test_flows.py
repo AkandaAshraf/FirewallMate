@@ -300,6 +300,7 @@ def whole(sentinel, monkeypatch, rig):
             raise advisor.AdvisorError(str(reply.status_code))
         return reply.get_json()
     monkeypatch.setattr(advisor, "_api", api)
+    monkeypatch.setattr(advisor, "_find_tool", lambda name: "C:/tools/" + name)
     loop = advisor.Loop({**advisor.DEFAULTS, **advisor.PRESETS["claude"], "enabled": True})
     loop.next_look = float("inf")
     rig.loop, rig.get = loop, lambda: client.get("/api/connections", headers=headers).get_json()
