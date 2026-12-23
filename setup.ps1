@@ -49,7 +49,7 @@ param(
 # as administrator. Load them only from where administrators alone can write.
 # Setting this also drops the folders PowerShell 7 hands down, which Windows
 # PowerShell cannot load its own built-in modules from.
-$env:PSModulePath = [Environment]::GetFolderPath('ProgramFiles') + '\WindowsPowerShell\Modules;' + $PSHOME + '\Modules'
+$env:PSModulePath = $PSHOME + '\Modules;' + [Environment]::GetFolderPath('ProgramFiles') + '\WindowsPowerShell\Modules'
 
 $ErrorActionPreference = 'Stop'
 

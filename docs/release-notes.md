@@ -34,6 +34,8 @@ A security audit found this and a number of smaller faults, also fixed here:
   clock back no longer silences any.
 - The page no longer says all is clear before it has looked, or that nothing is
   blocked when it could not read the rules.
+- Looks at a PC with many PowerShell modules installed no longer lose time
+  reading all of them, which could leave a program's state as *unknown*.
 
 **If you trust an account,** open the **Trusted** card once after updating. It
 lists where that account signed in from, addresses remembered by earlier

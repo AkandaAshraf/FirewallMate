@@ -45,7 +45,7 @@ param(
 # user's Documents folder first and loads one the first time a command of that
 # name is used; this script runs elevated, so a module planted there would run
 # as administrator. Load them only from where administrators alone can write.
-$env:PSModulePath = [Environment]::GetFolderPath('ProgramFiles') + '\WindowsPowerShell\Modules;' + $PSHOME + '\Modules'
+$env:PSModulePath = $PSHOME + '\Modules;' + [Environment]::GetFolderPath('ProgramFiles') + '\WindowsPowerShell\Modules'
 
 $ErrorActionPreference = 'Stop'
 

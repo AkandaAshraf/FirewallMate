@@ -266,10 +266,10 @@ def test_elevated_scripts_drop_module_folders_they_cannot_load_from(script, modu
                               env=env_with_module_path(module_path_from_powershell_7)))
     foreign = module_path_from_powershell_7.split(";")[0]
     assert foreign in r["before"] and foreign not in r["after"]
-    # what is left is the all-users folder and Windows PowerShell's own, and nothing else
+    # what is left is Windows PowerShell's own folder, first, and the all-users one, and nothing else
     assert [p.lower() for p in r["after"]] == [
-        (r["programFiles"] + "\\WindowsPowerShell\\Modules").lower(),
-        (r["system"] + "\\WindowsPowerShell\\v1.0\\Modules").lower()]
+        (r["system"] + "\\WindowsPowerShell\\v1.0\\Modules").lower(),
+        (r["programFiles"] + "\\WindowsPowerShell\\Modules").lower()]
     assert r["owner"], "Get-Acl still does not work after the repair"
 
 

@@ -13,7 +13,7 @@ param(
     [Parameter(Mandatory)][string]$Repo,
     [Parameter(Mandatory)][string]$Work
 )
-$env:PSModulePath = [Environment]::GetFolderPath('ProgramFiles') + '\WindowsPowerShell\Modules;' + $PSHOME + '\Modules'
+$env:PSModulePath = $PSHOME + '\Modules;' + [Environment]::GetFolderPath('ProgramFiles') + '\WindowsPowerShell\Modules'
 $ErrorActionPreference = 'Stop'
 . (& (Join-Path $PSScriptRoot 'Import-Functions.ps1') -ScriptPath (Join-Path $Repo 'setup.ps1') `
         -Names 'Test-WritableByNonAdmins', 'Test-AdminOnlyPath', 'Get-LockedAcl', 'Test-LockedDir',

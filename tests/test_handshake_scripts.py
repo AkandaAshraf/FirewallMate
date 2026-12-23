@@ -170,8 +170,9 @@ def statements_after_param(name: str) -> list[str]:
 @pytest.mark.parametrize("name", SCRIPTS)
 def test_the_module_path_is_pinned_before_anything_else_runs(name):
     first = statements_after_param(name)[0]
-    assert first == ("$env:PSModulePath = [Environment]::GetFolderPath('ProgramFiles') + "
-                     "'\\WindowsPowerShell\\Modules;' + $PSHOME + '\\Modules'")
+    # PowerShell's own folder first: it reads every module it passes on the way to a command
+    assert first == ("$env:PSModulePath = $PSHOME + '\\Modules;' + "
+                     "[Environment]::GetFolderPath('ProgramFiles') + '\\WindowsPowerShell\\Modules'")
 
 
 def test_the_launcher_never_puts_the_key_anywhere_it_could_leak():

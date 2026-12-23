@@ -243,6 +243,7 @@ function Get-ProgramState([string]$path) {
 $paths = ''
 for ($i = 0; $null -ne ($part = [Environment]::GetEnvironmentVariable("ZTS_PATHS$i")); $i++) { $paths += $part }
 $number = 0
+[Console]::Out.WriteLine('started')
 foreach ($path in ($paths -split "`t")) {
   [Console]::Out.WriteLine("$number $(Get-ProgramState $path)")
   $number++
@@ -391,25 +392,32 @@ def _program_states(paths: list[str]) -> dict[str, str]:
 
     Never fails: what could not be found out in time is "unknown". A file that
     keeps the check waiting is skipped, and asked about last from then on, so
-    that a few of them cannot use up the time for the rest.
+    that a few of them cannot use up the time for the rest. When PowerShell had
+    not even started by then, no file is to blame: it is given longer.
     """
     todo = [p for p in dict.fromkeys(paths) if p and p.isprintable()]
     todo.sort(key=lambda p: p in _stalled)
     states = dict.fromkeys(paths, "unknown")
     give_up = time.monotonic() + PROGRAMS_WAIT
+    wait = PROGRAM_WAIT
     while todo and (left := give_up - time.monotonic()) > 1:
         stuck = False
         try:
             out = run_powershell(_PROGRAMS, _in_parts("ZTS_PATHS", todo),
-                                 timeout=int(min(PROGRAM_WAIT, left))).stdout
+                                 timeout=int(min(wait, left))).stdout
         except subprocess.TimeoutExpired as exc:
             stuck, out = True, exc.stdout
         except OSError:
             break
         if isinstance(out, bytes):
             out = out.decode("utf-8", errors="replace")
+        lines = (out or "").splitlines()
+        started = bool(lines) and lines[0].strip() == "started"
+        if stuck and not started:
+            wait *= 4
+            continue
         answered = 0
-        for line in (out or "").splitlines():
+        for line in lines[started:]:
             number, _, state = line.strip().partition(" ")
             if number != str(answered) or answered >= len(todo):
                 break

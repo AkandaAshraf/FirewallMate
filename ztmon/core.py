@@ -118,12 +118,17 @@ POWERSHELL = str((_system_directory() or Path(r"C:\Windows\System32"))
 # elevated, a "NetSecurity" module planted there would stand in for the real
 # Get-NetFirewallRule. Setting the variable in the child's environment does
 # not help (PowerShell puts the Documents folder back while starting), so
-# every script sets it itself, as its first statement: the all-users folder
-# and PowerShell's own, both writable only by administrators. This also keeps
+# every script sets it itself, as its first statement: PowerShell's own folder
+# and the all-users one, both writable only by administrators. This also keeps
 # out the folders PowerShell 7 hands down, which Windows PowerShell cannot
 # load its built-in modules from. collect.ps1 starts with the same line.
-PS_MODULE_PATH = ("$env:PSModulePath = [Environment]::GetFolderPath('ProgramFiles') + "
-                  "'\\WindowsPowerShell\\Modules;' + $PSHOME + '\\Modules'")
+#
+# PowerShell's own comes first. It looks through the folders in this order for
+# the module a command is in, reading each one it passes, and short runs like
+# ours end before it has saved what it learned. Where many modules are
+# installed for all users, every run took some 14 seconds longer.
+PS_MODULE_PATH = ("$env:PSModulePath = $PSHOME + '\\Modules;' + "
+                  "[Environment]::GetFolderPath('ProgramFiles') + '\\WindowsPowerShell\\Modules'")
 
 # Rule, account and share names are not always ASCII. Without this Windows
 # PowerShell writes a piped stdout in the console's old code page, which reads

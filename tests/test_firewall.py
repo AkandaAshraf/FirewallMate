@@ -661,9 +661,11 @@ def program_check(monkeypatch, real_program_states):
     class Check:
         replies: list = []
         asked: list = []
+        waits: list = []
 
         def run(self, script, values=None, timeout=30):
-            assert script == fw._PROGRAMS and 0 < timeout <= fw.PROGRAM_WAIT
+            assert script == fw._PROGRAMS and 0 < timeout <= fw.PROGRAMS_WAIT
+            self.waits.append(timeout)
             self.asked.append(values["ZTS_PATHS0"].split("\t"))
             reply = self.replies.pop(0)
             if isinstance(reply, Exception):
@@ -671,17 +673,20 @@ def program_check(monkeypatch, real_program_states):
             return Result(reply)
 
     c = Check()
-    c.replies, c.asked = [], []
+    c.replies, c.asked, c.waits = [], [], []
     monkeypatch.setattr(fw, "run_powershell", c.run)
     return c
 
 
 def too_slow(output):
+    """Stopped at its time limit; with None, before PowerShell had started."""
+    if output is not None:
+        output = (b"started\r\n" if isinstance(output, bytes) else "started\n") + output
     return subprocess.TimeoutExpired("powershell", 12, output=output)
 
 
 def test_each_program_gets_its_answer(program_check):
-    program_check.replies = ["0 ok\n1 missing\n2 replaceable\n"]
+    program_check.replies = ["started\n0 ok\n1 missing\n2 replaceable\n"]
     assert fw._program_states([A, B, A, C]) == {A: "ok", B: "missing", C: "replaceable"}
     assert program_check.asked == [[A, B, C]]
 
@@ -693,10 +698,18 @@ def test_a_file_that_never_answers_costs_only_itself(program_check, output):
     assert program_check.asked == [[A, B, C], [C]]
 
 
-def test_files_that_all_wait_do_not_wait_for_ever(program_check, monkeypatch):
+def test_a_powershell_that_starts_slowly_is_given_longer_and_no_file_is_blamed(program_check):
+    program_check.replies = [too_slow(None), too_slow("0 ok\n"), "started\n0 missing\n"]
+    assert fw._program_states([A, B, C]) == {A: "ok", B: "unknown", C: "missing"}
+    assert program_check.asked == [[A, B, C], [A, B, C], [C]] and fw._stalled == {B}
+    assert program_check.waits == [fw.PROGRAM_WAIT] + [fw.PROGRAM_WAIT * 4] * 2
+
+
+@pytest.mark.parametrize("output", [None, ""])
+def test_files_that_all_wait_do_not_wait_for_ever(program_check, monkeypatch, output):
     clock = iter(range(0, 10_000, 45))
     monkeypatch.setattr(fw.time, "monotonic", lambda: next(clock))
-    program_check.replies = [too_slow(None) for _ in range(50)]
+    program_check.replies = [too_slow(output) for _ in range(50)]
     paths = [f"C:\\Demo\\{n}.exe" for n in range(50)]
     assert fw._program_states(paths) == dict.fromkeys(paths, "unknown")
     assert len(program_check.asked) <= 3

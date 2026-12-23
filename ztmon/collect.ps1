@@ -17,7 +17,7 @@ param(
 # Must stay the first statement. Windows PowerShell looks for modules in the
 # user's Documents folder first, and this runs elevated: load them only from
 # where administrators alone can write. (ztmon/core.py: PS_MODULE_PATH.)
-$env:PSModulePath = [Environment]::GetFolderPath('ProgramFiles') + '\WindowsPowerShell\Modules;' + $PSHOME + '\Modules'
+$env:PSModulePath = $PSHOME + '\Modules;' + [Environment]::GetFolderPath('ProgramFiles') + '\WindowsPowerShell\Modules'
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference    = 'SilentlyContinue'
