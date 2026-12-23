@@ -28,6 +28,25 @@ def finding(ip, kind="failed-logon", severity="critical"):
             "title": f"9 failed sign-in attempts from {ip}", "meta": {"origin": "remote", "count": 9}}
 
 
+def browser_program(monkeypatch) -> str:
+    program = e2e.find_browser()
+    if not program:
+        program = next(filter(None, map(shutil.which, ("chromium", "google-chrome", "chrome"))), None)
+        if not program:
+            pytest.skip("no Chromium-family browser installed")
+        if sys.platform == "linux":
+            monkeypatch.setattr(e2e, "BROWSER_FLAGS", [*e2e.BROWSER_FLAGS, "--no-sandbox"])
+    return program
+
+
+def served(app) -> int:
+    """The port `app` now answers on."""
+    sock = web.listen_socket(0)
+    port = sock.getsockname()[1]
+    threading.Thread(target=web.serve, args=(app, port, sock), daemon=True).start()
+    return port
+
+
 @pytest.fixture
 def line(sentinel, snap, tmp_path, monkeypatch):
     client, headers = sentinel
@@ -41,24 +60,15 @@ def line(sentinel, snap, tmp_path, monkeypatch):
     @app.route("/api/<path:path>", methods=["GET", "POST", "DELETE"])
     def passed_on(path):
         if line.down:
-            return Response("gone", 502)
+            return Response('{"ok": false, "error": "no"}', 502 if line.down is True else line.down,
+                            content_type="application/json" if line.down is not True else "text/plain")
         if request.method == "POST":
             line.posts.append((path, request.get_json(silent=True)))
         got = client.open("/api/" + path, method=request.method, query_string=request.query_string.decode(),
                           data=request.get_data(), content_type=request.content_type, headers=headers)
         return Response(got.data, got.status_code, content_type=got.content_type)
 
-    program = e2e.find_browser()
-    if not program:
-        program = next(filter(None, map(shutil.which, ("chromium", "google-chrome", "chrome"))), None)
-        if not program:
-            pytest.skip("no Chromium-family browser installed")
-        if sys.platform == "linux":
-            monkeypatch.setattr(e2e, "BROWSER_FLAGS", [*e2e.BROWSER_FLAGS, "--no-sandbox"])
-    sock = web.listen_socket(0)
-    port = sock.getsockname()[1]
-    threading.Thread(target=web.serve, args=(app, port, sock), daemon=True).start()
-    line.page = Browser(program, tmp_path / "profile", f"http://127.0.0.1:{port}/")
+    line.page = Browser(browser_program(monkeypatch), tmp_path / "profile", f"http://127.0.0.1:{served(app)}/")
     try:
         line.page.until("document.querySelectorAll('.alert').length === 2")
         yield line

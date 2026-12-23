@@ -203,16 +203,19 @@ def test_the_shortcut_flow_swaps_a_ticket_for_a_session_cookie(sentinel):
     from ztmon import web
     ticket = web.make_ticket(sentinel.key, sentinel.port)
     status, headers, _ = sentinel.request(f"/?t={ticket}")
-    assert status == 302 and headers["Location"] == "/"
+    assert status == 302 and headers["Location"].startswith("/#page=")
+    page = {"X-ZTS-Page": headers["Location"].partition("=")[2]}          # what the window keeps besides the cookie
     cookie = headers["Set-Cookie"]
     assert f"zts_{sentinel.port}=" in cookie and "HttpOnly" in cookie and "SameSite=Strict" in cookie
     assert sentinel.key not in cookie                                     # the browser never holds the key
     session = cookie.split(";")[0]
-    assert sentinel.request("/api/state", headers={"Cookie": session})[0] == 200
+    assert sentinel.request("/api/state", headers={"Cookie": session, **page})[0] == 200
+    assert sentinel.request("/api/state", headers={"Cookie": session})[0] == 401      # what another port is sent
     # a cookie of the same name planted by another local page does not lock the dashboard
-    assert sentinel.request("/api/state", headers={"Cookie": f"zts_{sentinel.port}=planted; {session}"})[0] == 200
-    assert sentinel.request("/api/state", headers={"Cookie": f"zts_{sentinel.port}=planted"})[0] == 401
-    assert sentinel.request("/api/state", headers={"Cookie": f"zts_{sentinel.port}={sentinel.key}"})[0] == 401
+    assert sentinel.request("/api/state", headers={"Cookie": f"zts_{sentinel.port}=planted; {session}",
+                                                  **page})[0] == 200
+    assert sentinel.request("/api/state", headers={"Cookie": f"zts_{sentinel.port}=planted", **page})[0] == 401
+    assert sentinel.request("/api/state", headers={"Cookie": f"zts_{sentinel.port}={sentinel.key}", **page})[0] == 401
 
     # the ticket is spent: a second browser shown the same address stays locked
     status, headers, _ = sentinel.request(f"/?t={ticket}")
@@ -223,13 +226,15 @@ def test_the_shortcut_flow_swaps_a_ticket_for_a_session_cookie(sentinel):
     jar = http.cookiejar.CookieJar()
     browser = urllib.request.build_opener(urllib.request.ProxyHandler({}),
                                           urllib.request.HTTPCookieProcessor(jar))
-    with browser.open(sentinel.sign_in_url(), timeout=30) as page:
-        html = page.read().decode()
-        assert page.status == 200 and page.url == sentinel.base + "/"      # the ticket has left the address
+    with browser.open(sentinel.sign_in_url(), timeout=30) as opened:
+        html = opened.read().decode()
+        address, _, value = opened.url.partition("#page=")
+        assert opened.status == 200 and address == sentinel.base + "/"     # the ticket has left the address
     assert "<title>" in html and "sentinel.js" in html and sentinel.key not in html
     assert [c.value for c in jar] and all(c.value != sentinel.key for c in jar)
-    with browser.open(f"{sentinel.base}/api/state", timeout=30) as resp:
-        assert json.loads(resp.read())["ok"] is True                      # the cookie alone now works
+    with browser.open(urllib.request.Request(f"{sentinel.base}/api/state", headers={"X-ZTS-Page": value}),
+                      timeout=30) as resp:
+        assert json.loads(resp.read())["ok"] is True                      # signed in, without the key
 
 
 def hello(dash, nonce="0123456789abcdef" * 2):

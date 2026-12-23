@@ -67,12 +67,14 @@ def test_the_key_in_the_address_no_longer_opens_anything(client):
 
 def test_a_ticket_becomes_a_session_cookie_and_leaves_the_address(client):
     resp = get(client, f"/?t={web.make_ticket(KEY, PORT)}")
-    assert resp.status_code == 302 and resp.headers["Location"] == "/"
+    assert resp.status_code == 302 and resp.headers["Location"].startswith("/#page=")
+    page = {web.PAGE_HEADER: resp.headers["Location"].partition("=")[2]}
     cookie = resp.headers["Set-Cookie"]
     assert "HttpOnly" in cookie and "SameSite=Strict" in cookie
     assert get(client, "/").status_code == 200           # cookie now carried
-    assert get(client, "/api/state").status_code == 200
-    assert post(client, "/api/write", Origin=f"http://{HOST}").status_code == 200
+    assert get(client, "/api/state", **page).status_code == 200
+    assert post(client, "/api/write", Origin=f"http://{HOST}", **page).status_code == 200
+    assert post(client, "/api/write", Origin=f"http://{HOST}").status_code == 401
 
 
 def test_key_header_works_for_scripts(client):

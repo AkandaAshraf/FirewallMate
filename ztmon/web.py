@@ -65,6 +65,7 @@ HELPER_ROUTES = frozenset({
     ("POST", "/api/advisor/answer"), ("POST", "/api/advisor/connections"), ("POST", "/api/advisor/decision"),
     ("POST", "/api/advisor/tested")})
 HEADER = "X-ZTS-Key"
+PAGE_HEADER = "X-ZTS-Page"
 MAX_BODY = 16 * 1024
 
 # One prefix per purpose. A MAC made for one can never be presented as the
@@ -342,8 +343,11 @@ def protect(app: Flask, port: int, key: str | None = None, helper_key: str | Non
     port = int(port)
     cookie = f"zts_{port}"
     # What a signed-in browser holds. Random, made here, gone when the process
-    # ends; knowing it says nothing about the key.
-    session = secrets.token_urlsafe(32)
+    # ends; knowing them says nothing about the key. The cookie reaches whatever
+    # listens on any port of 127.0.0.1, so alone it opens only the bare page.
+    # The page's own value stays with this port (static/signed-in.js), and
+    # everything the page reads or changes needs both.
+    session, page = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
     spent: dict[str, int] = {}          # ticket nonce -> when it stops mattering (ms)
     spent_lock = threading.Lock()
     allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
@@ -429,10 +433,11 @@ def protect(app: Flask, port: int, key: str | None = None, helper_key: str | Non
         if request.method == "GET" and request.path == "/" and "t" in request.args:
             if not _ticket_ok(request.args.get("t")):
                 return _refuse(401, "that sign-in link has been used or has expired")
-            resp = redirect("/")
+            resp = redirect(f"/#page={page}")       # a browser sends nothing after # to anybody
             resp.set_cookie(cookie, session, httponly=True, samesite="Strict", path="/")
             return resp
-        if any(_matches(value, session) for value in _cookie_values(request.headers.get("Cookie"), cookie)):
+        if any(_matches(value, session) for value in _cookie_values(request.headers.get("Cookie"), cookie)) \
+                and (request.path == "/" or _matches(request.headers.get(PAGE_HEADER), page)):
             return None
         if _matches(request.headers.get(HEADER), key):
             return None

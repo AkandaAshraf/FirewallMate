@@ -195,7 +195,7 @@
   async function refresh() {
     let d;
     try {
-      const resp = await fetch("/api/sessions", { cache: "no-store", signal: AbortSignal.timeout(20000) });
+      const resp = await signedIn.fetch("/api/sessions", { cache: "no-store", signal: AbortSignal.timeout(20000) });
       if (resp.status === 401 || resp.status === 403) {
         // The dashboard was restarted (a session lasts as long as its
         // process) or the page was opened without the shortcut. What is on

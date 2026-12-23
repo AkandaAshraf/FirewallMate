@@ -151,11 +151,12 @@ def test_the_real_server_answers_the_challenge_and_only_for_its_own_port_and_key
 
 def test_a_ticket_signs_in_over_real_http_once(live):
     status, headers, _ = live.request(f"/?t={web.make_ticket(KEY, live.port)}")
-    assert status == 302 and headers["Location"] == "/"
+    assert status == 302 and headers["Location"].startswith("/#page=")
+    page = {web.PAGE_HEADER: headers["Location"].partition("=")[2]}
     cookie = headers["Set-Cookie"].split(";")[0]
     assert KEY not in headers["Set-Cookie"]
-    assert live.request("/api/state", headers={"Cookie": cookie})[0] == 200
-    assert live.request("/api/state", headers={"Cookie": f"zts_{live.port}=planted; {cookie}"})[0] == 200
+    assert live.request("/api/state", headers={"Cookie": cookie, **page})[0] == 200
+    assert live.request("/api/state", headers={"Cookie": f"zts_{live.port}=planted; {cookie}", **page})[0] == 200
     assert live.request("/api/state", headers={web.HEADER: KEY})[0] == 200
     assert live.request(f"/?k={KEY}")[0] == 401
 

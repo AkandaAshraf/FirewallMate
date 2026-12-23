@@ -134,7 +134,7 @@
     let res;
     $("notice").hidden = true;          // it spoke of the click before this one
     try {
-      const resp = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" },
+      const resp = await signedIn.fetch(url, { method: "POST", headers: { "Content-Type": "application/json" },
                                       body: JSON.stringify(body || {}), signal: AbortSignal.timeout(60000) });
       if (resp.status === 401) {
         showLocked();
@@ -526,7 +526,7 @@
 
   async function fwLoad(fresh) {
     try {
-      const resp = await fetch("/api/firewall" + (fresh ? "?fresh=1" : ""), { cache: "no-store" });
+      const resp = await signedIn.fetch("/api/firewall" + (fresh ? "?fresh=1" : ""), { cache: "no-store" });
       if (resp.status === 401 || resp.status === 403) { showLocked(); return; }
       if (!resp.ok) throw new Error("no answer");
       fwData = await resp.json();
@@ -1067,7 +1067,7 @@
     if (!host.innerHTML) host.innerHTML = `<div class="empty">Reading…</div>`;
     let rows;
     try {
-      const resp = await fetch("/api/events?limit=2000", { cache: "no-store" });
+      const resp = await signedIn.fetch("/api/events?limit=2000", { cache: "no-store" });
       if (resp.status === 401) { showLocked(); return; }
       rows = (await resp.json()).events;
     } catch {
@@ -1208,7 +1208,7 @@
 
   async function loadConnections() {
     try {
-      const resp = await fetch("/api/connections", { cache: "no-store" });
+      const resp = await signedIn.fetch("/api/connections", { cache: "no-store" });
       if (!resp.ok) return;
       cxData = await resp.json();
       renderConnections();
@@ -1316,7 +1316,7 @@
   async function refresh() {
     let state;
     try {
-      const resp = await fetch("/api/state", { cache: "no-store", signal: AbortSignal.timeout(20000) });
+      const resp = await signedIn.fetch("/api/state", { cache: "no-store", signal: AbortSignal.timeout(20000) });
       if (resp.status === 401 || resp.status === 403) { showLocked(); return; }
       if (!resp.ok) throw new Error("no answer");
       state = await resp.json();

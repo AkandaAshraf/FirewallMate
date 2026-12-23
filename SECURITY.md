@@ -153,8 +153,14 @@ key, and never placed in an address or a cookie (`ztmon/web.py`):
   `/?t=<ms>.<nonce>.<HMAC-SHA256(key, "zts-ticket|<port>|<ms>|<nonce>")>`. It
   works once, for one minute, on one port, and not on a dashboard that
   started after it was made. A ticket left in a browser's history is spent.
-- the dashboard answers a ticket with a session cookie holding a random value
-  made when the process started. Restarting the dashboard ends every session.
+- the dashboard answers a ticket with a session cookie and a second value for
+  the page, both random and made when the process started. Restarting the
+  dashboard ends every session. The page needs both to read or change
+  anything. A cookie is sent to every port of `127.0.0.1`, so a program
+  listening on another port can receive it; on its own it opens only the page
+  without its contents. The second value is handed over after the `#` of the
+  address, which a browser sends to nobody, and is kept in the window's
+  `sessionStorage`, which browsers keep apart for each port.
 - the dashboards bind their port exclusively (`SO_EXCLUSIVEADDRUSE`), so a
   second program cannot join the listening address and take it over.
 - if another program holds FirewallMate's port, FirewallMate goes on
@@ -165,13 +171,12 @@ key, and never placed in an address or a cookie (`ztmon/web.py`):
   program on this PC that keeps opening more can still slow the page or keep
   it from answering; the watch and its notifications go on.
 
-*Residual risk:* the session cookie, like any cookie, is sent to every port on
-`127.0.0.1`. `SameSite=Strict` keeps it out of requests started by other
-sites, but if you type another loopback address into the dashboard's own
-browser window, the program on that port receives a value that works until
-the dashboard restarts. Scripts send the key itself in a header straight
-after the challenge; a program that took over the port in that instant would
-receive it. A local program can still slow the page by opening connections
+*Residual risk:* up to 2.0.0 the cookie alone was enough. One dashboard's open
+window could hand the other's to a program on a port that had become free,
+without anybody typing an address. Scripts send the key itself in a header
+straight after the challenge; a program that took over the port in that
+instant would receive it. A local program can still slow the page by opening
+connections
 continuously. These defences were tested with one Windows account playing both
 sides, not with two real accounts.
 

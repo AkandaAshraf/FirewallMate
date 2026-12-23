@@ -49,6 +49,11 @@ def session_cookie(resp, port=PORT):
     return re.search(rf"zts_{port}=([^;]+)", resp.headers["Set-Cookie"]).group(1)
 
 
+def page_value(resp):
+    """The page's own value, after the # of the address, which is sent to nobody."""
+    return re.fullmatch(r"/#page=([\w-]{43})", resp.headers["Location"]).group(1)
+
+
 def mac(key, message):
     return hmac.new(key.encode(), message.encode(), hashlib.sha256).hexdigest()
 
@@ -129,14 +134,15 @@ def test_a_ticket_is_exactly_this(client):
 def test_a_ticket_signs_in_once(client):
     ticket = web.make_ticket(KEY, PORT)
     first = get(client, f"/?t={ticket}")
-    assert first.status_code == 302 and first.headers["Location"] == "/"
+    assert first.status_code == 302 and page_value(first)
     fresh = make_app().test_client()                  # same server state is needed for a replay:
     assert get(fresh, "/").status_code == 401         # (a different process knows nothing of it)
     replay = client.application.test_client()         # another browser, same server
     again = get(replay, f"/?t={ticket}")
     assert again.status_code == 401 and "Set-Cookie" not in again.headers
     assert get(replay, "/api/state").status_code == 401
-    assert get(client, "/api/state").status_code == 200                      # the first browser is still in
+    page = {web.PAGE_HEADER: page_value(first)}
+    assert get(client, "/api/state", **page).status_code == 200              # the first browser is still in
 
 
 def test_a_ticket_for_the_other_dashboard_is_refused():
@@ -230,29 +236,52 @@ def test_the_cookie_is_not_the_key_and_says_nothing_about_it():
 
 def test_a_session_ends_when_the_dashboard_restarts():
     before = make_app().test_client()
-    value = session_cookie(get(before, f"/?t={web.make_ticket(KEY, PORT)}"))
-    assert get(before, "/api/state").status_code == 200
+    came = get(before, f"/?t={web.make_ticket(KEY, PORT)}")
+    value, page = session_cookie(came), {web.PAGE_HEADER: page_value(came)}
+    assert get(before, "/api/state", **page).status_code == 200
     after = make_app().test_client(use_cookies=False)                        # the same key, a new process
-    assert get(after, "/api/state", Cookie=f"zts_{PORT}={value}").status_code == 401
+    assert get(after, "/api/state", Cookie=f"zts_{PORT}={value}", **page).status_code == 401
+
+
+def test_the_cookie_alone_opens_nothing_but_the_empty_page(client):
+    """Every port on 127.0.0.1 is sent the cookie, so another account's program
+    on the other dashboard's port can hold it. Without the page's own value,
+    which no other port is given, it must be of no use there."""
+    came = get(client, f"/?t={web.make_ticket(KEY, PORT)}")
+    value, page = session_cookie(came), page_value(came)
+    bare = client.application.test_client(use_cookies=False)
+
+    def state(**headers):
+        return get(bare, "/api/state", Cookie=f"zts_{PORT}={value}", **headers).status_code
+
+    assert state() == 401
+    assert state(**{web.PAGE_HEADER: "x" * 43}) == 401 and state(**{web.PAGE_HEADER: value}) == 401
+    assert state(**{web.PAGE_HEADER: page}) == 200
+    assert get(bare, "/", Cookie=f"zts_{PORT}={value}").status_code == 200           # the page, which holds no data
+    assert get(bare, "/api/state", **{web.PAGE_HEADER: page}).status_code == 401      # nor is the other half enough
+    assert get(bare, "/", **{web.PAGE_HEADER: page}).status_code == 401
+    assert page != value and page not in came.headers["Set-Cookie"] and KEY not in came.headers["Location"]
 
 
 def test_neither_the_key_nor_a_session_value_works_in_the_wrong_place(client):
-    value = session_cookie(get(client, f"/?t={web.make_ticket(KEY, PORT)}"))
+    came = get(client, f"/?t={web.make_ticket(KEY, PORT)}")
+    value, page = session_cookie(came), {web.PAGE_HEADER: page_value(came)}
     bare = client.application.test_client(use_cookies=False)
-    assert get(bare, "/api/state", Cookie=f"zts_{PORT}={KEY}").status_code == 401       # the key is not a cookie
+    assert get(bare, "/api/state", Cookie=f"zts_{PORT}={KEY}", **page).status_code == 401   # the key is not a cookie
     assert get(bare, "/api/state", **{web.HEADER: value}).status_code == 401            # the cookie is not a key
-    assert get(bare, "/api/state", Cookie=f"zts_{OTHER_PORT}={value}").status_code == 401
-    assert get(bare, "/api/state", Cookie=f"zts_{PORT}={value}").status_code == 200
+    assert get(bare, "/api/state", Cookie=f"zts_{OTHER_PORT}={value}", **page).status_code == 401
+    assert get(bare, "/api/state", Cookie=f"zts_{PORT}={value}", **page).status_code == 200
 
 
 def test_a_planted_cookie_of_the_same_name_cannot_lock_the_dashboard(client):
     """Cookies are shared by every port on 127.0.0.1, so another local page
     can set one with our name. Every value sent is tried, not just the first."""
-    value = session_cookie(get(client, f"/?t={web.make_ticket(KEY, PORT)}"))
+    came = get(client, f"/?t={web.make_ticket(KEY, PORT)}")
+    value, page = session_cookie(came), {web.PAGE_HEADER: page_value(came)}
     bare = client.application.test_client(use_cookies=False)
 
     def state(cookie):
-        return get(bare, "/api/state", Cookie=cookie).status_code
+        return get(bare, "/api/state", Cookie=cookie, **page).status_code
 
     assert state(f"zts_{PORT}=planted; zts_{PORT}={value}") == 200
     assert state(f"zts_{PORT}={value}; zts_{PORT}=planted") == 200
