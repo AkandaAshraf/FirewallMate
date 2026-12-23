@@ -165,6 +165,21 @@
         Launch from the <strong>Active Sessions</strong> desktop shortcut for the full list.
       </span></div>`);
     }
+    if (d.stale) {
+      const age = Number.isFinite(d.ageSeconds)
+        ? (d.ageSeconds < 120 ? `${d.ageSeconds} seconds` : `${Math.round(d.ageSeconds / 60)} minutes`) : null;
+      out.push(`<div class="banner err"><span class="banner-k">Stale</span><span>
+        Showing the last good reading${age ? `, ${esc(age)} old` : ""}: the most recent pass did not
+        complete (${esc(d.staleReason || "unknown")}). Newer sign-ins and connections are not shown.
+      </span></div>`);
+    }
+    const errs = Object.entries(d.errors || {});
+    if (errs.length && d.elevated) {
+      out.push(`<div class="banner"><span class="banner-k">Partial</span><span>
+        Some parts could not be read: ${errs.map(([k, v]) =>
+          `<strong>${esc(k)}</strong> (${esc(String(v).slice(0, 220))})`).join(", ")}
+      </span></div>`);
+    }
     if (d.fatal) out.push(`<div class="banner err"><span class="banner-k">Collector</span><span>${esc(d.fatal)}</span></div>`);
     $("banners").innerHTML = out.join("");
   }
@@ -228,7 +243,7 @@
     $("foot-host").textContent =
       `${d.host || "?"} · ${d.elevated ? "elevated" : "limited"} · poll ${d.pollDurationMs ?? "?"}ms`;
     $("foot-user").textContent = d.currentUser ? `running as ${d.currentUser}` : "";
-    $("foot-live").textContent = "live";
+    $("foot-live").textContent = d.stale ? "stale" : "live";
 
     renderBanners(d);
     renderLogons(d);

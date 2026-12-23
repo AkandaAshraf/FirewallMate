@@ -25,6 +25,12 @@ $ProgressPreference    = 'SilentlyContinue'
 # stdout in the console's legacy code page and the Python side reads mojibake.
 try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false } catch { }
 
+# The two Windows programs run below, by full path. By name alone they would be
+# looked for along the PATH, and with the PATHEXT, that this account can change.
+$sys32 = [Environment]::GetFolderPath('System')
+$netshExe = Join-Path $sys32 'netsh.exe'
+$auditpolExe = Join-Path $sys32 'auditpol.exe'
+
 $errors = [ordered]@{}
 function Note($key, $msg) { if (-not $errors.Contains($key)) { $errors[$key] = [string]$msg } }
 
@@ -379,15 +385,23 @@ function Test-NoLinkBetween([string]$base, [string]$path) {
   return $true
 }
 
-function Read-OvpnFolder([string]$dir, [string]$kind, $into, [string[]]$extensions = @('.ovpn')) {
+function Read-OvpnFolder([string]$dir, [string]$kind, $into, [string[]]$extensions = @('.ovpn'),
+                         [string]$top = $dir) {
   # Config files two folders deep, as OpenVPN GUI finds them. A link (file
   # or folder) is never followed: this runs elevated, and a link planted in
   # a folder the user can write could point at a file only administrators
   # may read. A file that cannot be read is still listed, as unreadable.
+  # $top is the first folder on the way to $dir that the user can swap for a
+  # link; everything from there down is checked, not only what is in $dir.
   if (-not $dir) { return }
   $maxFiles = 64
   $maxBytes = 262144
   $base = (New-Object IO.DirectoryInfo $dir).FullName.TrimEnd('\')
+  $top = (New-Object IO.DirectoryInfo $top).FullName.TrimEnd('\')
+  if ([IO.Directory]::Exists($base) -and -not (Test-NoLinkBetween $top $base)) {
+    Note 'openvpnConfigs' "the $kind config folder is reached through a link, so it was not read"
+    return
+  }
   $pending = New-Object Collections.Queue
   $pending.Enqueue(@($base, 0))
   while ($pending.Count -gt 0) {
@@ -411,7 +425,7 @@ function Read-OvpnFolder([string]$dir, [string]$kind, $into, [string[]]$extensio
         lines = @(); blocks = @(); tooBig = $false; unreadable = $false
       }
       try {
-        if (-not (Test-NoLinkBetween $base $entry.FullName)) { continue }
+        if (-not (Test-NoLinkBetween $top $entry.FullName)) { continue }
         $text = Read-OvpnFile $entry.FullName $maxBytes
         if ($null -eq $text) { $row.tooBig = $true }
         else {
@@ -453,8 +467,15 @@ try {
   } catch { }
   Read-OvpnFolder $autoDir 'auto' $openvpnConfigs $ovpnExtensions
   Read-OvpnFolder $systemDir 'system' $openvpnConfigs $ovpnExtensions
-  if ($env:USERPROFILE) { Read-OvpnFolder (Join-Path $env:USERPROFILE 'OpenVPN\config') 'user' $openvpnConfigs $ovpnExtensions }
-  if ($env:APPDATA) { Read-OvpnFolder (Join-Path $env:APPDATA 'OpenVPN Connect\profiles') 'connect' $openvpnConfigs }
+  $homeDir = [Environment]::GetFolderPath('UserProfile')
+  if ($homeDir) {
+    Read-OvpnFolder (Join-Path $homeDir 'OpenVPN\config') 'user' $openvpnConfigs $ovpnExtensions (Join-Path $homeDir 'OpenVPN')
+  }
+  $roaming = [Environment]::GetFolderPath('ApplicationData')
+  if ($roaming) {
+    $connectDir = Join-Path $roaming 'OpenVPN Connect'
+    Read-OvpnFolder (Join-Path $connectDir 'profiles') 'connect' $openvpnConfigs @('.ovpn') $connectDir
+  }
 } catch { Note 'openvpnConfigs' $_.Exception.Message }
 
 # Which configs are running: OpenVPN names its config on its command line.
@@ -532,15 +553,33 @@ if (@($wireguardTunnels | Where-Object { $_.status -eq 'Running' }).Count -gt 0)
 # The service keeps its API token under ProgramData (admin-only). The ZeroTier
 # desktop UI keeps a copy the signed-in user can read, so fall back to that and
 # the mesh view survives an unelevated run.
+#
+# The token gives control of ZeroTier, whose service runs as SYSTEM. While that
+# service is stopped any account on this PC can listen on its port, so the
+# token is sent only if the port is held by the service itself.
+function Test-ZeroTierListens([int]$port) {
+  $service = Get-CimInstance Win32_Service -Filter "Name='ZeroTierOneService'" -EA Stop
+  if (-not $service -or [int]$service.ProcessId -le 0) { return $false }
+  $all = Get-NetTCPConnection -State Listen -LocalPort $port -EA Stop
+  # Windows hands a connection to the listener with the closest address
+  foreach ($address in '127.0.0.1', '0.0.0.0', '::') {
+    $here = @($all | Where-Object { [string]$_.LocalAddress -eq $address })
+    if ($here.Count -eq 0) { continue }
+    return (@($here | Where-Object { [int]$_.OwningProcess -ne [int]$service.ProcessId }).Count -eq 0)
+  }
+  return $false
+}
+
 $zt = [ordered]@{
   ok = $false; address = $null; version = $null; online = $null
   networks = @(); peers = @(); peerCount = 0; directPeers = 0
 }
 try {
-  $ztDir = Join-Path $env:ProgramData 'ZeroTier\One'
+  # asked of Windows: a variable could name a folder with another port and token
+  $ztDir = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'ZeroTier\One'
   $token = $null
   foreach ($tokenFile in @((Join-Path $ztDir 'authtoken.secret'),
-                           (Join-Path $env:LOCALAPPDATA 'ZeroTier\authtoken.secret'))) {
+                           (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'ZeroTier\authtoken.secret'))) {
     try {
       $token = (Get-Content $tokenFile -Raw -EA Stop).Trim()
       if ($token) { break }
@@ -549,6 +588,7 @@ try {
   if (-not $token) { throw 'no readable ZeroTier API token' }
   $port  = 9993
   try { $port = [int]((Get-Content (Join-Path $ztDir 'zerotier-one.port') -Raw -EA Stop).Trim()) } catch { }
+  if (-not (Test-ZeroTierListens $port)) { throw "port $port is not held by the ZeroTier service, so nothing was sent to it" }
   $hdr  = @{ 'X-ZT1-Auth' = $token }
   $base = "http://127.0.0.1:$port"
   $status = Invoke-RestMethod -Uri "$base/status" -Headers $hdr -TimeoutSec 5 -EA Stop
@@ -724,8 +764,7 @@ function LeafName([string]$path) {
 # folder. A caller recorded anywhere else is a program that asked Windows to
 # check a password - a browser checking for a blank one, for instance - not a
 # person at the sign-in screen.
-$windowsDir = ([string]$env:SystemRoot).TrimEnd('\')
-if (-not $windowsDir) { $windowsDir = [Environment]::GetFolderPath('Windows').TrimEnd('\') }
+$windowsDir = [Environment]::GetFolderPath('Windows').TrimEnd('\')
 function Test-OutsideWindows([string]$path) {
   if (-not $path -or $path -eq '-' -or -not $windowsDir) { return $false }
   return -not $path.StartsWith($windowsDir + '\', [StringComparison]::OrdinalIgnoreCase)
@@ -883,7 +922,7 @@ try {
   $netshState = @{}
   try {
     $cur = $null
-    foreach ($line in (netsh advfirewall show allprofiles)) {
+    foreach ($line in (& $netshExe advfirewall show allprofiles)) {
       if ($line -match '^(Domain|Private|Public)\s+Profile\s+Settings') { $cur = $matches[1] }
       elseif ($cur -and $line -match '^State\s+(ON|OFF)\s*$') { $netshState[$cur] = $matches[1] }
       elseif ($cur -and $line -match '^Firewall Policy\s+(.+)$') {
@@ -983,6 +1022,25 @@ try {
   if ($bits -band 2) { $firewallActiveProfiles.Add('Private') }
   if ($bits -band 4) { $firewallActiveProfiles.Add('Public') }
 } catch { Note 'firewallActiveProfiles' $_.Exception.Message }
+
+# The addresses this PC cannot do without: its routers, DNS and DHCP servers.
+# A temporary block must never land on one, so "not read" is said, not guessed.
+$lifelines = NewList
+$lifelinesRead = $false
+try {
+  # A VPN that takes all traffic often does it with two routes of half the internet each
+  $everything = '0.0.0.0/0', '::/0', '0.0.0.0/1', '128.0.0.0/1', '::/1', '8000::/1'
+  foreach ($r in @(Get-NetRoute -EA Stop | Where-Object { $_.DestinationPrefix -in $everything })) {
+    if ($r.NextHop -and $r.NextHop -notin '0.0.0.0', '::') { $lifelines.Add([string]$r.NextHop) }
+  }
+  foreach ($d in @(Get-DnsClientServerAddress -EA Stop)) {
+    foreach ($a in @($d.ServerAddresses)) { if ($a) { $lifelines.Add([string]$a) } }
+  }
+  foreach ($c in @(Get-CimInstance Win32_NetworkAdapterConfiguration -Filter 'IPEnabled=TRUE' -EA Stop)) {
+    if ($c.DHCPServer) { $lifelines.Add([string]$c.DHCPServer) }
+  }
+  $lifelinesRead = $true
+} catch { Note 'lifelines' $_.Exception.Message }
 
 # Enabled inbound Allow rules, sorted by how they admit traffic, so that the
 # detector can match each listener against every rule that could let a peer
@@ -1189,7 +1247,7 @@ if ($IncludeFirewallRules) {
   # port to another address: a local service exposed inward, or a way through
   # this PC to somewhere else.
   try {
-    foreach ($line in @(netsh interface portproxy show all)) {
+    foreach ($line in @(& $netshExe interface portproxy show all)) {
       if ([string]$line -match '^\s*(\S+)\s+(\d+)\s+(\S+)\s+(\d+)\s*$') {
         $portProxies.Add([ordered]@{
           listen = $matches[1]; lport = [int]$matches[2]
@@ -1213,7 +1271,7 @@ if ($IncludeFirewallRules) {
   # as unknown rather than guessed.
   if ($elevated) {
     try {
-      $rows = @(auditpol /get /subcategory:'{0CCE9215-69AE-11D9-BED3-505054503030}' /r |
+      $rows = @(& $auditpolExe /get /subcategory:'{0CCE9215-69AE-11D9-BED3-505054503030}' /r |
         Where-Object { [string]$_ -match '0CCE9215-69AE-11D9-BED3-505054503030' })
       if ($rows.Count -gt 0) {
         $setting = ([string]$rows[$rows.Count - 1] -split ',')[4]
@@ -1263,6 +1321,8 @@ $payload = [ordered]@{
   firewallOwnersRead = [bool]$firewallOwnersRead
   firewallServices = $firewallServices
   firewallActiveProfiles = AsArray $firewallActiveProfiles
+  lifelines = AsArray @($lifelines | Select-Object -Unique)
+  lifelinesRead = [bool]$lifelinesRead
   firewallAllowPorts = AsArray $firewallAllowPorts
   firewallAllowPrograms = AsArray $firewallAllowPrograms
   firewallAllowOther = AsArray $firewallAllowOther

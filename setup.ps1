@@ -216,9 +216,11 @@ function Test-AdminOnlyPath($path) {
 # ------------------------------------------------------------------- Python
 function Clear-PythonEnvironment {
     # Variables that change what Python or pip loads or where pip downloads
-    # from. Removed from this process only; nothing is written to the registry.
+    # from. OpenSSL, which pip uses, reads its own: OPENSSL_CONF can name a
+    # library to load, and SSLKEYLOGFILE a file to write.
+    # Removed from this process only; nothing is written to the registry.
     foreach ($name in @([Environment]::GetEnvironmentVariables('Process').Keys)) {
-        if ($name -match '^(PYTHON|PIP_|PY_PYTHON|CONDA_|SSL_CERT_|VIRTUAL_ENV$|__PYVENV_LAUNCHER__$|REQUESTS_CA_BUNDLE$|CURL_CA_BUNDLE$)') {
+        if ($name -match '^(PYTHON|PIP_|PY_PYTHON|CONDA_|SSL_CERT_|VIRTUAL_ENV$|__PYVENV_LAUNCHER__$|REQUESTS_CA_BUNDLE$|CURL_CA_BUNDLE$|OPENSSL_|SSLKEYLOGFILE$)') {
             [Environment]::SetEnvironmentVariable($name, $null, 'Process')
         }
     }
@@ -439,7 +441,13 @@ function Copy-History($fromDir, $toDir) {
     # data: the dashboards only ever display it. The access key, the trusted
     # list (which silences alerts) and the firewall undo log are NOT carried
     # over, because whoever could write that folder could have written them.
+    # They could also have put a link there, to a file only administrators may
+    # read, and the copy is readable by the installing account. A link can be
+    # in any folder above, or appear after a check, so what counts is what was
+    # read: only lines that are alerts or notes of this program are kept.
     # Returns $true if a file was copied.
+    $line = '^\{(?=.*"ts": ?")(?=.*"kind": ?")(?=.*"severity": ?"(critical|warning|info)").*\}$'
+    $utf8 = New-Object Text.UTF8Encoding $false
     $copied = $false
     foreach ($name in 'events.jsonl', 'alerts.jsonl') {   # notes and alerts
         try {
@@ -448,7 +456,9 @@ function Copy-History($fromDir, $toDir) {
             if (-not $from.Exists -or [IO.File]::Exists($to)) { continue }
             if ($from.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }   # a link: not followed
             if ($from.Length -gt 16MB) { continue }                                      # the program caps it at 5 MB
-            [IO.File]::Copy($from.FullName, $to, $false)
+            $kept = @([IO.File]::ReadAllLines($from.FullName, $utf8) -cmatch $line)
+            if (-not $kept.Count) { continue }
+            [IO.File]::WriteAllLines($to, [string[]]$kept, $utf8)
             $copied = $true
         } catch { }
     }
@@ -456,7 +466,9 @@ function Copy-History($fromDir, $toDir) {
 }
 
 function Remove-Tree($path) {
-    # Deletes a folder and what is in it. A link inside is removed as a link;
+    # Deletes a folder and what is in it. Only for folders that administrators
+    # alone can write: elsewhere a folder could be swapped for a link between
+    # the look and the delete. A link inside is removed as a link;
     # what it points to is left alone.
     $info = New-Object IO.DirectoryInfo $path
     if (-not $info.Exists) { return }
@@ -495,11 +507,56 @@ function Show-SwitchedOffRules {
     Say 'Switch them back on in Windows Defender Firewall if you want them.' 'Yellow'
 }
 
+function Show-HardenedRules {
+    # The same for the rules harden.ps1 switched off. Its undo log is in the
+    # state folder, so once that is gone "harden.ps1 -Undo" has nothing to go by.
+    $path = Join-Path $dataDir 'harden-log.json'
+    if (-not (Test-Path -LiteralPath $path)) { return }
+    $entries = @()
+    try { $entries = @((Get-Content -LiteralPath $path -Raw | ConvertFrom-Json).disabled | Where-Object { $_ }) } catch { }
+    if (-not $entries.Count) { return }
+    Say "$($entries.Count) firewall rule(s) switched off by harden.ps1 stay off:" 'Yellow'
+    foreach ($entry in ($entries | Select-Object -First 30)) {
+        $label = ([string]$entry.displayName) -replace '[^\x20-\x7E]', '?'
+        if ($label.Length -gt 100) { $label = $label.Substring(0, 100) }
+        Say "  $label" 'Yellow'
+    }
+    Say 'harden.ps1 -Undo cannot restore them after this; use Windows Defender Firewall.' 'Yellow'
+}
+
+function Get-RoamingFolder($account) {
+    # The settings folder of $account. Not of whoever runs this: another
+    # administrator may have approved it.
+    try {
+        $sid = (New-Object Security.Principal.NTAccount $account).Translate([Security.Principal.SecurityIdentifier]).Value
+        $key = "Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid"
+        $folder = [string](Get-ItemProperty -LiteralPath $key -Name ProfileImagePath -ErrorAction Stop).ProfileImagePath
+        if ($folder) { return (Join-Path $folder 'AppData\Roaming') }
+    } catch { }
+    return [Environment]::GetFolderPath('ApplicationData')
+}
+
+function Show-WhatStays {
+    # Named, not deleted: these are where ordinary programs can write, and a
+    # link planted there could turn a delete made with administrator rights
+    # onto something else.
+    Say 'Not removed, because other programs can change these folders. Delete them yourself:' 'Yellow'
+    foreach ($old in @([IO.Directory]::GetDirectories((Split-Path -Parent $dataDir), "$(Split-Path -Leaf $dataDir).set-aside-*"))) {
+        Say "  $old  (an earlier state folder; can hold old alerts and an old access key)" 'Yellow'
+    }
+    Say "  %APPDATA%\ZeroTierSentinel  of $ForUser, if there (AI settings)" 'Yellow'
+    Say "  %LOCALAPPDATA%\ZeroTierSentinel  of $ForUser, if there (the dashboards' browser profile)" 'Yellow'
+}
+
 # ---------------------------------------------------------------- uninstall
 if ($Uninstall) {
     Write-Host ''
     Say 'ZeroTier Sentinel - uninstall' 'Cyan'
     Stop-Sentinel
+    # Windows keeps an event session after the program that opened it was stopped.
+    # Most often there is none, and logman says so; either answer is fine.
+    $sessionName = "ZeroTierSentinel-connections-$($apps[0].Port)"
+    $null = & (Join-Path $sys32 'logman.exe') stop $sessionName -ets
     foreach ($t in @($apps | ForEach-Object { $_.Task }) + $advisorTask) {
         if (Get-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue) {
             Unregister-ScheduledTask -TaskName $t -Confirm:$false
@@ -514,9 +571,18 @@ if ($Uninstall) {
         Remove-Tree $dest
         Say "removed program   $dest" 'DarkGray'
     }
+    if (Test-Path -LiteralPath (Join-Path (Get-RoamingFolder $ForUser) 'ZeroTierSentinel\claude-key.bin')) {
+        Say "the Claude API key of $ForUser is still stored: delete %APPDATA%\ZeroTierSentinel\claude-key.bin there," 'Yellow'
+        Say 'and delete the key itself in the Claude Console if you no longer need it' 'Yellow'
+    }
     if ($Purge) {
         Show-SwitchedOffRules
-        if (Test-Path -LiteralPath $dataDir) { Remove-Tree $dataDir; Say "removed state     $dataDir" 'DarkGray' }
+        Show-HardenedRules
+        if (Test-LockedDir $dataDir) { Remove-Tree $dataDir; Say "removed state     $dataDir" 'DarkGray' }
+        elseif (Test-Path -LiteralPath $dataDir) {
+            Say "NOT removed: $dataDir is not locked down, so what is in it may be links. Delete it yourself." 'Yellow'
+        }
+        Show-WhatStays
         $blocks = @(Get-NetFirewallRule -DisplayName 'ZTSentinel Block *' -ErrorAction SilentlyContinue)
         if ($blocks.Count) {
             $blocks | Remove-NetFirewallRule -Confirm:$false
@@ -648,6 +714,14 @@ try {
         & $basePython -I -m venv $venv
         if ($LASTEXITCODE -ne 0) { throw 'could not create the Python environment' }
     }
+    # Python runs the line in a .pth file at every start, before the program.
+    # This one drops the variables that would make OpenSSL load a library of
+    # the caller's choosing; the -E and -s the tasks use do not cover those.
+    # (See ztmon\clean_start.py. Not sitecustomize.py: the Python that the
+    # environment is built from can have one of its own, which would win.)
+    $sitePackages = Join-Path $venv 'Lib\site-packages'
+    Copy-Item -LiteralPath (Join-Path $dest 'ztmon\clean_start.py') (Join-Path $sitePackages 'zts_clean_start.py') -Force
+    [IO.File]::WriteAllText((Join-Path $sitePackages 'zts_clean_start.pth'), "import zts_clean_start`n")
     Say 'installing dependencies (needs internet the first time)...'
     # Exactly the files that were tested, or nothing: every wheel must match a
     # SHA-256 recorded in requirements.txt, come from pypi.org, and be a wheel

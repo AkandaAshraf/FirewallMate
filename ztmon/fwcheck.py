@@ -480,3 +480,28 @@ def check(snap: dict, rules: list[dict], rules_error: str | None = None,
     in_force = False if owner else (True if snap.get("firewallOwnersRead") is True else None)
     return {"state": state, "headline": headline, "inForce": in_force, "items": items,
             "listeners": ports[:LISTENERS_SHOWN], "listenersTotal": len(ports)}
+
+
+def first_layer(snap: dict) -> tuple[bool, str]:
+    """Is a firewall known to be working underneath? (yes or no, in words)
+
+    Sentinel's own blocks are a second layer. They stop single addresses after
+    the event; they are no replacement for something that refuses strangers to
+    begin with. Anything not known counts as no.
+    """
+    if not snap.get("ok") or snap.get("stale") or snap.get("blind"):
+        return False, "This PC has not been read lately, so whether a firewall is working is not known."
+    down = threat.firewall_services_down(snap)
+    services = snap.get("firewallServices") or {}
+    if "BFE" in down or not services.get("BFE"):
+        return False, "Windows' filtering service (BFE) is not known to be running."
+    owner = threat.firewall_owner(snap)
+    if owner:
+        if owner["state"] == "on":
+            return True, f"{owner['name']} is the firewall on this PC, and says it is on."
+        return False, f"{owner['name']} has taken over the firewall, but is not known to be on."
+    if snap.get("firewallOwnersRead") is not True:
+        return False, "Which firewall is in charge of this PC could not be read."
+    if _profiles(snap, False)["state"] != "ok" or not_in_force(snap):
+        return False, "Windows Firewall is in charge, but it is not on and blocking everywhere."
+    return True, "Windows Firewall is on, and blocks by default."

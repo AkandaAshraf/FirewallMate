@@ -68,10 +68,12 @@ def test_the_advisor_checks_in_and_gets_the_waiting_questions(page):
     asked = post("/api/ask", {"key": FINDING["key"]}).get_json()["question"]
     res = post("/api/advisor/poll", {"enabled": True, "preset": "claude", "provider": "claude",
                                      "error": None}).get_json()
-    assert res == {"ok": True, "wanted": None, "questions": [{"id": asked["id"], "key": FINDING["key"]}]}
+    assert res == {"ok": True, "wanted": None, "backup": "none",
+                   "questions": [{"id": asked["id"], "key": FINDING["key"]}],
+                   "case": None, "connections": None}
     advisor = state()["advisor"]
     assert advisor["running"] and advisor["enabled"] and advisor["preset"] == "claude"
-    assert advisor["choices"] == ["agy", "claude", "codex", "gemini", "ollama"]
+    assert advisor["choices"] == ["agy", "claude", "claude-api", "codex", "gemini", "ollama"]
     post("/api/advisor/answer", {"id": asked["id"], "state": "working"})
     assert post("/api/advisor/poll", {}).get_json()["questions"] == []       # taken
 
@@ -163,3 +165,43 @@ def test_a_question_left_working_can_be_asked_again_later(page, monkeypatch):
     monkeypatch.setattr(sentinel_app.time, "time", lambda: later)
     again = post("/api/ask", {"key": "summary"}).get_json()["question"]
     assert again["id"] != first["id"] and again["state"] == "waiting"
+
+
+# ------------------------------------------------------- the Claude API and its stand-in
+SPEND = {"day": 1, "dayLimit": 5, "month": 1, "monthLimit": 150}
+
+
+def test_a_stand_in_is_chosen_with_the_claude_api_and_only_then(page):
+    post, state = page
+    assert post("/api/advisor/choose", {"preset": "claude-api", "backup": "agy"}).status_code == 200
+    poll = {"enabled": True, "preset": "claude-api", "provider": "Claude API", "backup": "none"}
+    res = post("/api/advisor/poll", poll).get_json()
+    assert (res["wanted"], res["backup"]) == ("claude-api", "agy")          # not switched yet: only half is right
+    assert post("/api/advisor/poll", {**poll, "backup": "agy"}).get_json()["wanted"] is None
+    assert state()["advisor"]["backup"] == "agy"
+    post("/api/advisor/choose", {"preset": "ollama", "backup": "agy"})
+    assert post("/api/advisor/poll", poll).get_json()["backup"] == "none"
+
+
+def test_the_claude_plan_cannot_be_chosen_as_a_stand_in(page):
+    post, _ = page
+    for backup in ("claude", "claude-api", "calc", None, 5, ["agy"]):
+        assert post("/api/advisor/choose", {"preset": "claude-api", "backup": backup}).status_code == 400
+
+
+def test_what_was_spent_is_shown_and_nonsense_is_not(page):
+    post, state = page
+    post("/api/advisor/poll", {"enabled": True, "preset": "claude-api", "spend": {**SPEND, "extra": "x"}})
+    assert state()["advisor"]["spend"] == SPEND
+    for wrong in (None, "x", {}, {**SPEND, "day": -1}, {**SPEND, "day": True}, {**SPEND, "day": 1.5}):
+        post("/api/advisor/poll", {"enabled": True, "preset": "claude-api", "spend": wrong})
+        assert state()["advisor"]["spend"] is None
+
+
+def test_while_the_ai_cannot_be_used_threats_wait_instead_of_failing(page, monkeypatch):
+    import sentinel_app
+    post, _ = page
+    monkeypatch.setattr(sentinel_app.responder, "next_case", lambda: {"id": "a", "key": "b"})
+    poll = {"enabled": True, "preset": "claude-api"}
+    assert post("/api/advisor/poll", {**poll, "ready": False}).get_json()["case"] is None
+    assert post("/api/advisor/poll", {**poll, "ready": True}).get_json()["case"] == {"id": "a", "key": "b"}

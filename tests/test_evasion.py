@@ -492,7 +492,7 @@ def test_a_trusted_account_is_trusted_from_where_it_has_been(snap):
     assert not kinds(Detector(notify=False).analyse(snap), "remote-logon")
     # and the trusted list itself is exactly what was saved
     assert core.load_allowlist()["users"] == ["Alice"] and core.load_allowlist()["ips"] == []
-    assert set(core.load_allowlist()) == {"ips", "users", "vpns", "note"}
+    assert set(core.load_allowlist()) == {"ips", "users", "vpns", "own", "note"}
 
 
 def test_a_new_address_stops_being_shown_after_a_while(snap):

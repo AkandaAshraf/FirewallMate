@@ -34,3 +34,13 @@ Thumbs.db
 desktop.ini
 *.swp
 *.tmp
+
+# The Claude API key and what was spent with it. Kept outside this folder;
+# listed in case a copy ever lands here.
+claude-key.*
+claude-spend.json*
+flows.json*
+trial.json*
+private-words.txt
+.env
+.env.*

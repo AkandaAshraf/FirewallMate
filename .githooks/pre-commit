@@ -1,0 +1,11 @@
+#!/bin/sh
+# Stops keys, private files and this PC's own details from leaving it.
+# On:  git config core.hooksPath .githooks
+top=$(git rev-parse --show-toplevel) || exit 1
+for python in "$top/.venv/Scripts/python.exe" "$top/.venv/bin/python" python3 python; do
+    if "$python" -c "" >/dev/null 2>&1; then
+        exec "$python" "$top/tools/check_private.py" --staged
+    fi
+done
+echo "no Python found, so nothing was checked and nothing goes out" >&2
+exit 1

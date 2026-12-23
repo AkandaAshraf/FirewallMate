@@ -22,6 +22,11 @@ optional AI advisor, and even then identities are stripped first.
 
 *The sentinel dashboard, showing invented data from the demo server (`tests/demo.py`).*
 
+> **It is a second layer, not a firewall to rely on alone.** Keep a working
+> firewall underneath: Windows Firewall, or the one in your antivirus suite.
+> Sentinel looks at what got past it, and can block single addresses for a
+> while with the help of an AI, if you want that.
+
 Windows 10 and 11 only. This is an independent project and is not affiliated
 with ZeroTier, Inc.
 
@@ -78,9 +83,11 @@ You need:
 - Windows 10 or 11, and an administrator account
 - [Python 3.10 or newer](https://www.python.org/downloads/), installed for
   all users: tick **"Install for all users"** in its installer (under
-  *Customize installation*), so that it lives under `C:\Program Files`. Setup
-  will not use a Python that ordinary programs can modify (see
-  [Security](#security))
+  *Customize installation*), so that it lives under `C:\Program Files`. On the
+  download page take a **Windows installer**, not the *Python install
+  manager*, which installs for one user only. Setup will not use a Python that
+  ordinary programs can modify (see [Security](#security)). Python 3.10 still
+  works, but has had no security fixes since October 2026
 - ZeroTier One, joined to at least one network
 
 Download `ZeroTierSentinel-<version>.zip` from the
@@ -122,7 +129,7 @@ it. Install Python for all users and run setup again. If you cannot, this
 accepts the risk and installs anyway, with a warning:
 
 ```powershell
-.\setup.ps1 -AllowUserPython
+powershell -ExecutionPolicy Bypass -File setup.ps1 -AllowUserPython
 ```
 
 If `C:\ProgramData\ZeroTierSentinel` already exists and is not locked down
@@ -130,10 +137,23 @@ If `C:\ProgramData\ZeroTierSentinel` already exists and is not locked down
 `ZeroTierSentinel.set-aside-<date>` and starts with a new folder. The alert
 history is carried over; the access key and the trusted list are not.
 
+To uninstall, use the copy of setup that was installed. The first line keeps
+your alert history; the second also deletes it, and the firewall blocks you
+added with **Block**:
+
 ```powershell
-.\setup.ps1 -Uninstall          # remove the program, keep alert history
-.\setup.ps1 -Uninstall -Purge   # remove everything, including firewall blocks it added
+powershell -ExecutionPolicy Bypass -File "C:\Program Files\ZeroTierSentinel\setup.ps1" -Uninstall
+powershell -ExecutionPolicy Bypass -File "C:\Program Files\ZeroTierSentinel\setup.ps1" -Uninstall -Purge
 ```
+
+(Windows does not run a script by its name alone unless you have allowed that,
+so the commands here start PowerShell with `-ExecutionPolicy Bypass`, for that
+one run.) Three things stay even after `-Purge`; delete them yourself if you
+want: `%APPDATA%\ZeroTierSentinel` (settings for the AI, and your Claude API key
+if you stored one), `%LOCALAPPDATA%\ZeroTierSentinel` (the dashboard window's
+browser profile), and any `ZeroTierSentinel.set-aside-<date>` folder in
+`C:\ProgramData`. If you used `harden.ps1`, run its `-Undo` **before**
+`-Purge`, which deletes the list of rules it switched off.
 
 ### Why it needs administrator rights
 
@@ -160,8 +180,9 @@ sessions on a timer from a background process. Behaviour-based antivirus can
 mistake that for malware and quarantine the file; the dashboard then shows
 "bad JSON from collector". Such a report is a guess from behaviour (the name
 usually says "heuristic", "behaviour" or "IDP"), not a match against known
-malware. The script only reads — it has no download, write or execute step,
-and you can check that yourself in a few minutes. If your antivirus flags it, choose to
+malware. The script only reads: it downloads nothing and writes nothing, and
+the only programs it starts are Windows' own `netsh` and `auditpol` and, if you have it,
+WireGuard's `wg.exe`. You can check that yourself in a few minutes. If your antivirus flags it, choose to
 allow it rather than quarantine it, or add an exception for
 `C:\Program Files\ZeroTierSentinel`; if the file is already gone, run
 `setup.ps1` again.
@@ -183,7 +204,8 @@ local port and is never reported as an intrusion.
 
 **Which door.** Each connection is classed by the local address it arrived
 on: ZeroTier, another VPN, a virtual-machine switch, or the local network.
-Over ZeroTier or a VPN every inbound connection is reported; from the local
+Over ZeroTier or a VPN every inbound connection is reported, except on four
+ports Windows uses for its own chatter (7680, 5357, 2869, 5040); from the local
 network only remote-control ports are; virtual switches are the owner's own
 software and are skipped.
 
@@ -228,7 +250,10 @@ are kept in `trusted_sources.json`.
 
 **Trust has limits.** A trusted address still warns if it produces a burst of
 failed sign-ins, and a trusted account is quiet only from addresses it has
-used before; trust never covers a Remote Desktop sign-in.
+used before; trust never covers a Remote Desktop sign-in. The **Trusted** card
+lists where your trusted accounts signed in from. Press **This is mine** for
+the ones you know: only those are safe from a temporary block. One you do not
+know may be somebody with the password.
 
 If the collector fails three passes in a row the sentinel says so with a
 notification ("The sentinel cannot see"), and again when it recovers, instead
@@ -323,10 +348,94 @@ on all profiles. The **Blocked** card lists every rule the app created, with
 an ✕ to remove it. If Windows Firewall is not filtering (another product has
 taken over, or it is off), the dashboard says that the block has no effect.
 
-Blocking is always an explicit click — the sentinel never adds a rule by
-itself, so a false alarm can never cut off a peer you depend on. It refuses
+These rules stay until you remove them, so making one is always an explicit
+click. (The [AI firewall](#the-ai-firewall) makes blocks of another kind, which
+end by themselves.) It refuses
 loopback, multicast and any address this PC owns. Rules are inbound only: an
 outbound block would also cut sessions you opened yourself.
+
+### The AI firewall
+
+A second layer behind the firewall you already have. It works in three steps.
+
+**1. It learns what is normal here.** For the first three days it only
+watches: who connects in, to which ports, at what hours, and which programs
+accept connections. After that it points out what does not fit: an address
+that never connected before, a known one using a new port or an unusual hour,
+and a program that starts listening. Two more need no learning: one address
+trying port after port within a day, and failed sign-ins from one address on
+several days. What it learns stays in `baseline.json` on your PC. Somebody who
+is already inside and quiet during those days is learned as normal; the fixed
+rules above still apply to them.
+
+**2. An AI suggests one of four words**: `nothing`, `notify`, `block_hour` or
+`block_day`. This needs the [AI advisor](#optional-ai-advisor) (Claude, agy or
+another), and sends it what "Ask AI" sends: labels, never addresses. The word
+is all that is used. The AI cannot name an address, choose a time or write a
+rule, and an answer that is not exactly one of the four words is ignored. It is
+asked about one threat at a time, at most 6 an hour and 30 a day.
+
+**3. Sentinel decides**, by the mode you choose on the dashboard:
+
+| Mode | When the AI would block |
+|---|---|
+| Advice only | you are told; nothing is blocked |
+| Ask first (the default) | you are asked, and one click blocks |
+| Automatic | the address is blocked and you are told, at most 5 an hour |
+
+Whatever the mode, the AI or your click says, it refuses to block this PC, a
+trusted address, an address you confirmed for a trusted account, and your
+router,
+DNS and DHCP servers. It also refuses when it could not read which those are.
+If the AI is slow, offline or out of usage, nothing is blocked and the alerts
+carry on.
+
+A block is **inbound only and temporary**. It ends after its hour or day, when
+you press **Unblock now**, or when Sentinel stops or the PC restarts. Windows
+removes it then, even after a crash. **Stop everything** lifts all of them and
+goes back to advice only.
+
+**Automatic is only offered** where a working firewall was found underneath
+*and* a block has been shown to hold on that PC. The second part matters,
+because the blocks go through the Windows Filtering Platform, beside whatever
+firewall is in charge, and that firewall can be made so that its "allow" is
+final. **Test that blocks hold** finds out: you open a small page on your
+phone or another computer, Sentinel blocks that device for ten seconds, and the
+page counts how often it tried and got no answer. A device that simply went
+quiet proves nothing, and the result says so. The test never switches Automatic
+on, and has to be done again if another firewall takes over.
+
+While the test runs, and for no more than about five minutes, that page is
+reachable from the network you pick. It is the only thing Sentinel ever opens to
+a network. If your firewall refuses the page, the test cannot be done from that
+device; Sentinel changes no rule to make it work.
+
+### Every connection, with a verdict
+
+The **All connections** card lists what goes in and out of the PC: TCP and
+UDP, IPv4 and IPv6, on every network. Connections are grouped by direction,
+program, kind of network and port, because one browser makes hundreds a
+minute. Each group shows the addresses behind it, when it was last seen, and a
+verdict: *safe*, *unusual* or *suspicious*, with a reason and who said so.
+
+- **Where it comes from.** Windows reports each connection as it happens
+  (event tracing, provider `Microsoft-Windows-Kernel-Network`), so short ones
+  are seen too. It needs no driver and changes no setting. Nothing of what was
+  sent is read. If the events cannot be had, the card says so and shows the
+  connections found on each pass.
+- **Who gives the verdict.** A few kinds of traffic Windows makes all day are
+  marked *checked by rules*. The rest go to your AI, if you turned one on: up
+  to 20 groups at a time, at most 12 times a day, new and incoming ones first.
+  A verdict is kept for two weeks. Until then it says *waiting for the AI*.
+- **What the AI is told:** direction, protocol, port, the program's file name,
+  the kind of folder it is in, the kind of network at the other end, and how
+  often it was seen. No addresses, and so no way for it to know that an
+  address is a bad one.
+- **What a verdict does:** you are told about a suspicious one. It blocks
+  nothing.
+
+Addresses are kept in memory only. The groups and verdicts are kept in
+`flows.json` on your PC.
 
 ### Closing the door: `harden.ps1`
 
@@ -346,10 +455,11 @@ The sentinel reports those rules where they apply to the **Public** profile
 `harden.ps1` acts on them:
 
 ```powershell
-.\harden.ps1 -List        # show what would change, touch nothing
-.\harden.ps1              # disable them
-.\harden.ps1 -Undo        # re-enable exactly what was disabled
-.\harden.ps1 -IncludePing # also close ICMP rules
+cd "C:\Program Files\ZeroTierSentinel"
+powershell -ExecutionPolicy Bypass -File harden.ps1 -List          # show what would change, touch nothing
+powershell -ExecutionPolicy Bypass -File harden.ps1                # disable them
+powershell -ExecutionPolicy Bypass -File harden.ps1 -Undo          # re-enable exactly what was disabled
+powershell -ExecutionPolicy Bypass -File harden.ps1 -IncludePing   # also close ICMP rules
 ```
 
 Nothing is deleted. Rules are disabled and their names logged so `-Undo` can
@@ -444,16 +554,19 @@ On the dashboard you can also:
   exposed). It answers in four parts: what it means, how worried to be, what
   to check and what to do. The answer appears under the finding;
 - press **Review everything now** for a fresh overall review;
-- choose which AI answers (agy, Claude Code, Codex, Gemini CLI or Ollama) and
+- choose which AI answers (agy, Claude Code, the Claude API, Codex, Gemini CLI
+  or Ollama) and
   press **Use this AI**. The card shows whether the AI helper is running,
   which AI it uses, and what went wrong if it cannot answer (for example, a
   tool that is not installed).
 
-It is **off by default** and strictly advisory:
+It is **off by default**:
 
-- **It cannot change anything.** It reads findings and posts back text. It
-  has no way to block, trust or run anything, and the dashboard shows its
-  reply as plain text.
+- **It cannot change anything itself.** It reads findings and posts back
+  text, which the dashboard shows as plain text. Only for the
+  [AI firewall](#the-ai-firewall) does an answer lead to anything: one word
+  from a fixed list, which Sentinel checks, and in the default mode you
+  approve.
 - **Identities are removed before anything is sent.** Addresses, account
   names, host names, network ids and firewall rule names are replaced with
   labels such as `zt-peer-1` and `account-2`. The reply is translated back on
@@ -482,7 +595,7 @@ cd "C:\Program Files\ZeroTierSentinel"
 Choose a provider, then try one review:
 
 ```powershell
-.venv\Scripts\python.exe advisor.py --init agy   # or: claude, codex, gemini, ollama
+.venv\Scripts\python.exe advisor.py --init agy   # or: claude, claude-api, codex, gemini, ollama
 .venv\Scripts\python.exe advisor.py --once
 ```
 
@@ -490,6 +603,7 @@ Choose a provider, then try one review:
 |---|---|---|
 | `agy` | Google Antigravity CLI: `agy --sandbox --mode plan -p "<prompt>"` | Google |
 | `claude` | Claude Code CLI: `claude -p --tools ""` (prompt on standard input) | Anthropic |
+| `claude-api` | nothing: it calls the Claude API with your own key, and **costs money** (see below) | Anthropic |
 | `codex` | OpenAI Codex CLI: `codex exec --sandbox read-only --skip-git-repo-check -` (prompt on standard input) | OpenAI |
 | `gemini` | Gemini CLI: `gemini -p "<prompt>"` | Google |
 | `ollama` | a model on your own PC at `127.0.0.1:11434` | nowhere |
@@ -509,11 +623,62 @@ found in the folder its installer uses, even when that is not on your PATH,
 and has been tested with version 1.5). `--init` writes
 `%APPDATA%\ZeroTierSentinel\advisor.json`; edit `command` there to use any
 other tool that takes a prompt as an argument (`{prompt}`) or on standard
-input. To keep it running in the background, re-run setup with
-`.\setup.ps1 -Advisor`; after that you can choose or change the AI from the
-dashboard. On its own it asks the model only when the findings change, and
+input. To keep it running in the background, run
+`powershell -ExecutionPolicy Bypass -File "C:\Program Files\ZeroTierSentinel\setup.ps1" -Advisor`;
+after that you can choose or change the AI from the dashboard. On its own it asks the model only when the findings change, and
 at most once per `interval_minutes` (default 30); questions you ask on the
 page are answered straight away.
+
+### Using the Claude API with your own key
+
+The other choices use a program you already have. `claude-api` calls Anthropic's
+API directly and **is billed to your own Claude Console account for each
+call**. It is off until you store a key and choose it.
+
+1. In the [Claude Console](https://platform.claude.com/), make a **workspace
+   only for this**, give it its own spend limit, turn auto-reload off if you do
+   not want credit bought for you, and create an ordinary API key in it (not an
+   admin key, which is refused).
+2. Store the key. It is asked for, and nothing shows while you paste it:
+
+   ```powershell
+   cd "C:\Program Files\ZeroTierSentinel"
+   .venv\Scripts\python.exe advisor.py --set-key
+   .venv\Scripts\python.exe advisor.py --limits 5 150   # optional: change the limits
+   ```
+3. On the dashboard choose **Claude API** and press **Use this AI**.
+
+**What it asks which model.** Routine looks and lists of connections go to
+Haiku 5.5, threats and your own questions to Sonnet 5.6, and Opus 5.6 is asked
+only when Sonnet's answer on a threat cannot be used or says it is unsure. The
+AI firewall asks about at most 6 threats an hour and 30 a day, and several
+findings about one machine are one question.
+
+**The spending limit** is $5 in any 24 hours and $150 in any 31 days unless you
+change it. Sentinel keeps to it itself: before each call it writes down the
+most that call could cost, refuses if that would pass a limit, and corrects the
+amount when the answer comes. The record survives restarts; if it is missing or
+damaged, nothing is sent. Because it counts the last 31 days and not a calendar
+month, it holds whatever day your billing month starts on. Prices are written
+into the program (read on 23 December 2026), so if Anthropic raises them the
+real bill can be higher than the count: keep the workspace's own limit as well.
+
+**At a limit** the AI is not asked, the card says so, and the alerts carry on
+by their own rules. Threats wait until it can be asked again. If you want, choose another
+AI under **if it cannot answer, use**: the card then shows that it is standing
+in and why, and each answer names the AI that gave it. This sends the same
+labelled data to that AI's company, so it is off unless you choose it. Your
+Claude plan (`claude`) is never used as a stand-in. `agy` has its own weekly
+limits; check in its settings whether going over them can cost you credits.
+
+**The key** is kept in `%APPDATA%\ZeroTierSentinel\claude-key.bin`, encrypted
+by Windows for your account. No command shows it again, and it is not in the
+dashboard, the logs or any message. That protects it in a copied file or a
+backup. It does **not** protect it from a program already running under your
+Windows account, which can ask Windows to decrypt it just as Sentinel does.
+`advisor.py --forget-key` deletes it; if you think it has leaked, delete it in
+the Console at once. Anthropic's own terms decide how long it keeps what it is
+sent; Opus 5.6 needs an account that allows 30 days.
 
 ---
 
@@ -523,7 +688,8 @@ The dashboards run elevated and can change firewall rules, so the design
 assumes they will be attacked. The full threat model is in
 [SECURITY.md](SECURITY.md). In short:
 
-- **Loopback only.** Both dashboards listen on `127.0.0.1`. There is no
+- **Loopback only.** Both dashboards listen on `127.0.0.1` (the block test
+  opens one small page of its own, see above). There is no
   option to serve them to the network.
 - **Access key.** Every request must be signed in with a key that only your
   Windows account and administrators can read. The key itself is never sent
@@ -551,12 +717,19 @@ Please report security problems privately — see [SECURITY.md](SECURITY.md).
 
 ## Known limits
 
-- **Polling.** The collector runs about every 20 seconds. A connection that
-  opens and closes between two passes is not seen as a live connection,
-  though a sign-in it made still shows up from the Security log.
-- **TCP only.** UDP listeners are collected but not analysed. UDP traffic and
-  connections shorter than one pass would need the Windows Firewall log,
-  which is not read.
+- **The AI firewall acts after the event.** It looks every 20 seconds or so
+  and then waits for an AI, so whoever it blocks has been connected already.
+  It may also not hold beside every firewall product (see above).
+- **Alerts look every 20 seconds.** The All connections card sees short
+  connections and UDP, but the alerts do not use it yet: they work from the
+  TCP connections found on each pass. A connection that opens and closes
+  between two passes raises no alert, though a sign-in it made still shows up
+  from the Security log.
+- **What the connections card cannot see:** ping and other ICMP, IGMP, GRE and
+  ESP, attempts your firewall turned away, and traffic inside a virtual
+  machine that does not pass through Windows. In a flood it lists the first
+  few thousand a second and counts the rest. A program can give itself any
+  name, and an answer from the AI is an opinion.
 - **It sees arrivals, not actions.** It reports a peer reaching a service; it
   does not inspect what the peer did once connected.
 - **Exposure checks are ZeroTier-scoped.** Listening-port exposure is assessed
@@ -622,7 +795,7 @@ memory.
 There are three layers, described in [tests/README.md](tests/README.md):
 
 - **Unit tests** for every rule, the access checks, the redaction and both
-  dashboards' APIs. Statement and branch coverage is above 99%, and the run
+  dashboards' APIs. Statement and branch coverage is about 98%, and the run
   fails below 97%.
 - **PowerShell tests** that parse every script, run the installer's
   permission code against a real folder, and check the real collector's
@@ -659,13 +832,22 @@ ztmon/collect.ps1   one-pass collector, emits a single JSON object
 ztmon/core.py       paths, PowerShell bridge, background poller, event log
 ztmon/threat.py     detection rules and Windows notifications
 ztmon/block.py      firewall block / unblock
+ztmon/novelty.py    learns what is normal on this PC and points out what is not
+ztmon/respond.py    the AI firewall: modes, limits, and who is never blocked
+ztmon/etw.py        hears of every TCP and UDP connection from Windows
+ztmon/flows.py      groups the connections and keeps the verdicts on them
+ztmon/wfp.py        temporary blocks through the Windows Filtering Platform
 ztmon/firewall.py   the Firewall card: inbound Allow rules, switching one off or on
 ztmon/fwcheck.py    the Firewall card's full check: who filters, what is open, risky rules
 ztmon/web.py        access control and security headers for the local API
+ztmon/prove.py      the test that shows whether a temporary block holds
+ztmon/measure.py    what a trial run counts: alerts, false alarms, processor, memory
+ztmon/claude_api.py the Claude API with your own key, and its spending limit
 ztmon/redact.py     what the AI advisor is allowed to see
 setup.ps1           install / update / uninstall
 Install.cmd         double-click starter for setup.ps1 (in the release zip)
-tools/              build the release zip; refresh the dependency hashes
+tools/              build the release zip; refresh the dependency hashes; run a trial
+Trial.cmd           try a checkout beside the installed copy (see CONTRIBUTING.md)
 launch.ps1          starts a dashboard and opens it in its own browser window
 restart.ps1         stop and restart both dashboards, with a health check
 harden.ps1          disable unscoped inbound firewall rules (reversible)

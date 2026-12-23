@@ -71,7 +71,7 @@ def index():
 @app.route("/api/sessions")
 def api_sessions():
     snap = poller.snapshot
-    zt_ips, zt_nets, lan_nets = _build_nets(snap)
+    _, zt_nets, lan_nets = _build_nets(snap)
 
     # --- network connections -------------------------------------------
     established, listening = [], []
@@ -96,7 +96,8 @@ def api_sessions():
         }
         if state == "Listen":
             row["scope"] = _scope(local or "", zt_nets, lan_nets)
-            row["exposed"] = local in ("0.0.0.0", "::") or local in zt_ips
+            # every address but loopback is one another machine can try
+            row["exposed"] = row["scope"] != "loopback"
             listening.append(row)
         elif state == "Established":
             scope = _scope(remote or "", zt_nets, lan_nets)
@@ -138,6 +139,9 @@ def api_sessions():
     return jsonify({
         "ok": bool(snap.get("ok")),
         "fatal": snap.get("fatal"),
+        "stale": bool(snap.get("stale")),
+        "staleReason": snap.get("staleReason"),
+        "ageSeconds": snap.get("sinceGoodSeconds"),
         "ts": snap.get("ts"),
         "host": snap.get("host"),
         "elevated": bool(snap.get("elevated")),

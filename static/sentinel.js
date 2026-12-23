@@ -13,7 +13,7 @@
 
   // Only findings that name a real remote party can be allowlisted. Exposure
   // and firewall notes describe this PC's own posture — there is nobody to trust.
-  const TRUSTABLE = new Set(["zt-inbound", "inbound", "failed-logon", "remote-logon", "smb-session"]);
+  const TRUSTABLE = new Set(["zt-inbound", "inbound", "failed-logon", "remote-logon", "smb-session", "unusual"]);
   // The chip shown where a Trust button would go. It has to track what the
   // finding actually says: "close the port" on a port the firewall already
   // blocks, or "at the keyboard" on a probe this PC aimed at itself, is the
@@ -30,6 +30,7 @@
                       "log-limit": "counts are low",
                       "audit-policy": "turn auditing on",
                       "port-proxy": "remove the forwarder",
+                      "unusual": "find out what it is",
                       "sentinel-blind": "run restart.ps1" };
 
   function sideHint(e) {
@@ -191,7 +192,7 @@
   // Questions asked on the page, by finding key, as the server last told us.
   let aiQuestions = new Map();
   let aiChoiceTouched = false;
-  const AI_LABEL = { agy: "agy", claude: "Claude Code", codex: "Codex", gemini: "Gemini CLI",
+  const AI_LABEL = { agy: "agy", claude: "Claude Code", "claude-api": "Claude API", codex: "Codex", gemini: "Gemini CLI",
                      ollama: "Ollama", custom: "a custom setup" };
   const aiLabel = (p) => AI_LABEL[p] || "the AI";
   const aiBusy = (q) => q && (q.state === "waiting" || q.state === "working");
@@ -219,12 +220,31 @@
       title="Ask the AI what this means, with everything else on this page as context">${label}</button>`;
   }
 
-  function renderAlerts(events) {
+  // Only in a trial run (tools/trial.py): the owner says which alerts were right.
+  let trialMarks = null;
+  function markButtons(e) {
+    const mark = trialMarks[e.key];
+    return [["right", "Right"], ["false", "False alarm"]].map(([word, label]) =>
+      `<button class="btn${mark === word ? " is-on" : ""}" data-mark="${word}" data-mark-key="${esc(e.key)}"
+        aria-pressed="${mark === word}">${label}</button>`).join("");
+  }
+
+  function renderTrial(t) {
+    trialMarks = t ? t.marks || {} : null;
+    $("trial-bar").hidden = !t;
+    if (t) {
+      $("trial-bar").textContent = `Trial copy, beside your installed one. Measured for ${t.hours} hours so far. ` +
+        "Mark each alert Right or False alarm. It shows no Windows notifications and leaves Windows Firewall's rules " +
+        "alone. To stop it and see the numbers, run: Trial.cmd --stop";
+    }
+  }
+
+  function renderAlerts(events, checked) {
     const host = $("alerts");
     if (!events.length) {
-      host.innerHTML = `<div class="card"><div class="empty">
-        Nothing is reaching into this PC over ZeroTier. The sentinel keeps watching.
-      </div></div>`;
+      host.innerHTML = `<div class="card"><div class="empty">${checked
+        ? "Nothing is reaching into this PC over ZeroTier. The sentinel keeps watching."
+        : "This PC has not been checked yet. The first look can take a minute or two."}</div></div>`;
       return;
     }
     host.innerHTML = events.map((e) => `
@@ -251,6 +271,7 @@
             ? `<button class="btn" data-fw-find="${esc(e.meta.name)}"
                  data-fw-label="${esc(e.meta.rule || "")}">Switch off this rule…</button>` : ""}
           ${e.key ? askButton(e) : ""}
+          ${trialMarks && e.key ? markButtons(e) : ""}
         </div>
       </article>`).join("");
 
@@ -258,6 +279,8 @@
       b.addEventListener("click", () => trust("ips", b.dataset.trust)));
     host.querySelectorAll("[data-block]").forEach((b) =>
       b.addEventListener("click", () => setBlock(b.dataset.block, "block", b.dataset.reason, b)));
+    host.querySelectorAll("[data-mark]").forEach((b) => b.addEventListener("click", () =>
+      respondTo({ key: b.dataset.markKey, mark: b.dataset.mark }, b, "/api/trial/mark")));
     host.querySelectorAll("[data-ask]").forEach((b) =>
       b.addEventListener("click", () => askAI(b.dataset.ask, b)));
     host.querySelectorAll("[data-fw-find]").forEach((b) =>
@@ -646,7 +669,7 @@
       b.addEventListener("click", () => trust("vpns", b.dataset.vpn, b.dataset.vpnAction)));
   }
 
-  function renderAllowlist(al) {
+  function renderAllowlist(al, addresses) {
     const buckets = [["ips", "IP"], ["users", "Account"]];
     const parts = [];
     for (const [k, label] of buckets) {
@@ -662,6 +685,19 @@
           </span>`).join("")}</div>
       </div>`);
     }
+    if (addresses.length) {
+      const open = addresses.filter((a) => !a.yours).length;
+      parts.push(`<div style="margin-bottom:8px" id="own-addresses">
+        <div class="eyebrow" style="margin-bottom:5px">Where trusted accounts signed in from
+          <em>${open ? `${open} to check` : "all confirmed"}</em></div>
+        <div class="faint" style="margin-bottom:5px">Confirm the ones you know. The AI firewall never blocks a
+          confirmed address. One you do not know may be somebody with the password: change it.</div>
+        ${addresses.map((a) => `<div class="row" style="margin-bottom:4px">
+          <span class="chip ${a.yours ? "c-good" : "c-warn"}">${esc(a.account)} from ${esc(a.ip)}</span>
+          <button class="btn" data-own="${esc(`${a.account}|${a.ip}`)}" data-own-action="${a.yours ? "remove" : "add"}"
+            >${a.yours ? "Not mine any more" : "This is mine"}</button></div>`).join("")}
+      </div>`);
+    }
     const host = $("allow-list");
     host.innerHTML = parts.join("") ||
       `<div class="empty" style="padding:12px">Nothing is allowlisted yet. Trust a source to stop it alerting.</div>`;
@@ -670,15 +706,19 @@
     host.querySelectorAll("[data-untrust-value]").forEach((b) =>
       b.addEventListener("click", () =>
         trust(b.dataset.untrustBucket, b.dataset.untrustValue, "remove")));
+    host.querySelectorAll("[data-own]").forEach((b) =>
+      b.addEventListener("click", () => trust("own", b.dataset.own, b.dataset.ownAction)));
   }
 
   function renderBlocked(rows) {
-    blockedIps = new Set(rows.map((r) => String(r.ip || "").trim()).filter(Boolean));
+    // A rule somebody switched off blocks nothing: the button stays on offer,
+    // and pressing it switches the rule back on.
+    blockedIps = new Set(rows.filter((r) => r.enabled).map((r) => String(r.ip || "").trim()).filter(Boolean));
     $("block-count").textContent = rows.length ? `${rows.length} blocked` : "";
     const host = $("block-list");
     host.innerHTML = rows.length
       ? `<div class="row">${rows.map((r) =>
-          `<span class="chip ${r.enabled ? "c-crit" : ""}">${esc(r.ip)}
+          `<span class="chip ${r.enabled ? "c-crit" : ""}">${esc(r.ip)}${r.enabled ? "" : " (rule is off)"}
             <button class="btn" style="padding:0 4px;border:0;letter-spacing:0"
               data-unblock="${esc(r.ip)}" aria-label="Unblock ${esc(r.ip)}">✕</button>
           </span>`).join("")}</div>`
@@ -756,6 +796,10 @@
       text = `AI helper: ${adv.provider || aiLabel(adv.preset)} has a problem`;
       cls = "c-warn";
       help = adv.error;
+    } else if (adv.standin) {
+      text = `AI helper: ${aiLabel(adv.backup)}, for the Claude API`;
+      cls = "c-warn";
+      help = adv.standin;
     } else {
       text = `AI helper: ${adv.provider || aiLabel(adv.preset)}`;
       cls = "c-good";
@@ -774,7 +818,18 @@
     }
     if (!aiChoiceTouched && document.activeElement !== choice && AI_LABEL[current]) {
       choice.value = current;
+      $("ai-backup").value = adv.backup || "none";
     }
+    $("ai-backup-row").hidden = choice.value !== "claude-api";
+    const s = adv.running && adv.spend, usd = (n) => `$${(n / 1e6).toFixed(2)}`;
+    $("ai-spend").textContent = s
+      ? `Claude API: ${usd(s.day)} of ${usd(s.dayLimit)} in the last 24 hours, ` +
+        `${usd(s.month)} of ${usd(s.monthLimit)} in the last 31 days. ` +
+        "At either limit it is not asked; the alerts carry on by their own rules."
+      : choice.value === "claude-api"
+        ? "This costs money on your own Claude Console account. Store a key first, in PowerShell: " +
+          "advisor.py --set-key (see the README)."
+        : "";
     const review = $("ai-review");
     const summary = aiQuestions.get("summary");
     review.disabled = aiBusy(summary);
@@ -786,6 +841,142 @@
     $("advice-text").textContent = advice && advice.text ? advice.text : "";
     $("advice-meta").textContent = advice && advice.text
       ? `${advice.provider || "advisor"} · ${fmtWhen(advice.ts)}` : "";
+  }
+
+  /* ---------- the second layer ---------- */
+  let respTouched = false;
+  const RESP_STATE = { waiting: "waiting for the AI", asking: "the AI is looking", suggested: "your decision",
+                       blocked: "blocked", closed: "closed" };
+  const RESP_CHIP = { suggested: "c-warn", blocked: "c-good", asking: "c-info", waiting: "c-info" };
+  const RESP_CHOICE = { block_hour: "Block for an hour", block_day: "Block for a day" };
+
+  function fmtLeft(seconds) {
+    return seconds >= 5400 ? `${Math.round(seconds / 3600)} h left` : `${Math.max(1, Math.round(seconds / 60))} min left`;
+  }
+
+  // Titles and the AI's reasons are untrusted text: esc() keeps them text.
+  function renderResponse(r) {
+    if (!r) return;
+    const first = r.firstLayer || {};
+    $("resp-first").textContent = first.ok ? "first firewall: working" : "first firewall: not confirmed";
+    $("resp-first").className = "chip " + (first.ok ? "c-good" : "c-warn");
+    if (!respTouched && document.activeElement !== $("resp-mode")) $("resp-mode").value = r.mode;
+    $("resp-mode").querySelector('option[value="auto"]').disabled = Boolean(r.autoProblem);
+    const help = [first.text];
+    if (!first.ok) help.push("Sentinel does not replace a firewall. Get one working first.");
+    if (r.autoProblem && first.ok) help.push(`Automatic is not available: ${r.autoProblem}`);
+    if (!r.proven && !(r.autoProblem && first.ok)) help.push("Temporary blocks have not been shown to hold on this PC yet.");
+    if (!r.lifelinesRead) {
+      help.push("Threats are not put to the AI now: this PC's router and DNS servers could not be read, " +
+                "and one of them must never be blocked.");
+    }
+    if (r.baseline && r.baseline.learning) {
+      help.push(`Still learning what is normal here, for about ${Math.ceil(r.baseline.secondsLeft / 86400)} more day(s).`);
+    }
+    $("resp-help").textContent = help.filter(Boolean).join(" ");
+    const t = r.test || {}, running = Boolean(t.url);
+    $("test-text").innerHTML = running
+      ? `${esc(t.text)} <strong class="ip">${esc(t.url)}</strong>`
+      : esc(t.text || "Find out whether a temporary block really holds here. You need a phone or another computer on " +
+            "one of these networks; it is blocked for ten seconds. Until the test ends, that network can reach a small test page.");
+    const pick = $("test-address"), offered = t.addresses || [];
+    if ([...pick.options].map((o) => o.value).join() !== offered.join()) {
+      pick.replaceChildren(...offered.map((a) => new Option(a, a)));
+    }
+    pick.hidden = $("test-go").hidden = running;
+    $("test-go").disabled = !offered.length;
+    $("test-stop").hidden = !running;
+    const open = (r.cases || []).filter((c) => c.state === "suggested").length;
+    $("resp-meta").textContent = open ? `${open} waiting for you` : "";
+    $("resp-blocks").innerHTML = (r.blocks || []).map((b) => `<div class="resp-row">
+      <span class="chip c-good">blocked</span> <span class="ip">${esc(b.ip)}</span>
+      <span class="resp-why">${esc(fmtLeft(b.secondsLeft))} · ${esc(b.why)}</span>
+      <button class="btn" data-lift="${esc(b.ip)}">Unblock now</button></div>`).join("");
+    $("resp-cases").innerHTML = (r.cases || []).filter((c) => c.state !== "blocked")
+      .sort((a, b) => (b.state === "suggested") - (a.state === "suggested")).slice(0, Math.max(8, open)).map((c) => `
+      <div class="resp-row">
+        <span class="chip ${RESP_CHIP[c.state] || ""}">${esc(RESP_STATE[c.state] || "closed")}</span>
+        <span class="resp-why"><strong>${esc(c.title)}</strong>${c.reason ? ` — ${esc(c.provider)}: ${esc(c.reason)}` : ""}
+          ${c.note ? `<em>${esc(c.note)}</em>` : ""}</span>
+        ${c.state === "suggested" ? `<button class="btn danger" data-approve="${esc(c.id)}">${esc(RESP_CHOICE[c.choice] || "Block")}</button>
+          <button class="btn" data-dismiss="${esc(c.id)}">No</button>` : ""}
+      </div>`).join("");
+    $("resp-blocks").querySelectorAll("[data-lift]").forEach((b) =>
+      b.addEventListener("click", () => respondTo({ action: "lift", ip: b.dataset.lift }, b)));
+    $("resp-cases").querySelectorAll("[data-approve]").forEach((b) =>
+      b.addEventListener("click", () => respondTo({ action: "approve", id: b.dataset.approve }, b)));
+    $("resp-cases").querySelectorAll("[data-dismiss]").forEach((b) =>
+      b.addEventListener("click", () => respondTo({ action: "dismiss", id: b.dataset.dismiss }, b)));
+  }
+
+  /* ---------- every connection ---------- */
+  let cxData = null;
+  const CX_ROWS = 150;
+  const CX_CHIP = { safe: "c-good", unusual: "c-warn", suspicious: "c-crit", asking: "c-info", waiting: "", none: "" };
+  const CX_WORD = { asking: "the AI is looking", waiting: "waiting for the AI", none: "no verdict" };
+
+  function cxAgo(seconds) {
+    const s = Math.max(0, Math.round(Date.now() / 1000 - seconds));
+    if (s < 60) return "just now";
+    if (s < 5400) return `${Math.round(s / 60)} min ago`;
+    return s < 129600 ? `${Math.round(s / 3600)} h ago` : `${Math.round(s / 86400)} days ago`;
+  }
+
+  // Program names and the AI's reasons are untrusted text: esc() keeps them text.
+  function renderConnections() {
+    const d = cxData;
+    if (!d) return;
+    $("cx-live").textContent = d.live ? "live: every TCP and UDP connection" : "snapshots only";
+    $("cx-live").className = "chip " + (d.live ? "c-good" : "c-warn");
+    const help = [];
+    if (!d.live) help.push(`Short connections and UDP are missing: ${d.problem}.`);
+    if (d.learning) help.push("On the first day nothing is marked as new.");
+    if (d.skipped || d.unlisted) help.push(`${d.skipped + d.unlisted} were not listed, because too many came at once.`);
+    $("cx-help").textContent = help.join(" ");
+    const which = $("cx-which").value;
+    const words = $("cx-search").value.trim().toLowerCase();
+    const rows = d.groups.filter((g) => (which === "all" || g.direction === which
+        || (which === "new" && g.new) || (which === "look" && ["unusual", "suspicious"].includes(g.verdict.verdict)))
+      && (!words || [g.program, g.folder, g.network, g.service, g.protocol, g.port, ...g.remotes].join(" ").toLowerCase().includes(words)));
+    $("cx-count").textContent = `${Math.min(rows.length, CX_ROWS)} of ${d.groups.length} groups`;
+    $("cx-rows").innerHTML = rows.slice(0, CX_ROWS).map((g) => {
+      const v = g.verdict;
+      const by = v.by === "rules" ? "checked by rules" : v.by ? `${v.by}, ${cxAgo(v.at)}` : "";
+      return `<tr>
+        <td><span class="chip ${g.direction === "in" ? "c-warn" : "c-net"}">${g.direction === "in" ? "in" : "out"}</span></td>
+        <td>${esc(g.program)}${g.new ? ` <span class="chip c-info">new</span>` : ""}<div class="faint">${esc(g.folder)}</div></td>
+        <td>${esc(g.network)}<div class="faint ip">${g.remotes.slice(0, 2).map(esc).join(", ")}${g.remoteCount > 2 ? ` and ${g.remoteCount - 2}${g.remoteCount >= 50 ? "+" : ""} more` : ""}</div></td>
+        <td>${esc(g.protocol.toUpperCase())} ${esc(g.port || "random")}<div class="faint">${esc(g.service)}</div></td>
+        <td>${esc(cxAgo(g.last))}<div class="faint">${esc(g.times)} seen</div></td>
+        <td class="cx-why"><span class="chip ${CX_CHIP[v.verdict] || ""}">${esc(CX_WORD[v.verdict] || v.verdict)}</span> ${esc(v.why)}
+          <div class="faint">${esc(by)}</div></td></tr>`;
+    }).join("") || `<tr><td colspan="6" class="empty">Nothing here yet.</td></tr>`;
+  }
+
+  async function loadConnections() {
+    try {
+      const resp = await fetch("/api/connections", { cache: "no-store" });
+      if (!resp.ok) return;
+      cxData = await resp.json();
+      renderConnections();
+    } catch { /* the next refresh tries again */ }
+  }
+
+  async function respondTo(body, btn, where = "/api/respond") {
+    if (btn) btn.disabled = true;
+    try {
+      const resp = await fetch(where, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (resp.status === 401) { showLocked(); return; }
+      const res = await resp.json();
+      if (!res.ok) flash("Not done", res.error || "the request was refused");
+      respTouched = false;
+    } catch { /* the next refresh shows the real state */ }
+    finally { if (btn) btn.disabled = false; }
+    await refresh();
   }
 
   function fmtWhen(iso) {
@@ -841,7 +1032,7 @@
       const resp = await fetch("/api/advisor/choose", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ preset }),
+        body: JSON.stringify({ preset, backup: preset === "claude-api" ? $("ai-backup").value : "none" }),
       });
       if (resp.status === 401) { showLocked(); return; }
       const res = await resp.json();
@@ -866,8 +1057,8 @@
     } catch { /* next poll will resync */ }
   }
 
-  // Blocking is only ever an explicit click: the sentinel never adds a rule on
-  // its own, so a false positive cannot cut off a peer this PC depends on.
+  // These blocks are firewall rules and stay until removed, so they are only
+  // ever an explicit click. The AI firewall's own blocks are temporary.
   async function setBlock(ip, action, reason, btn) {
     const label = btn && btn.textContent;
     if (btn) { btn.disabled = true; btn.textContent = action === "block" ? "Blocking…" : "…"; }
@@ -907,7 +1098,9 @@
     $("lamp").title = state.threatLevel;
 
     const c = state.counts;
-    const note = state.threatLevel === "clear"
+    const note = !state.ok && !state.events.length
+      ? "Waiting for the first look at this PC."
+      : state.threatLevel === "clear"
       ? `Watching ${state.zt.networks.length} network${state.zt.networks.length === 1 ? "" : "s"} · ${state.zt.peerCount} peers reachable`
       : `${c.critical} critical · ${c.warning} warning · ${c.info} note${c.info === 1 ? "" : "s"}`;
     $("note").textContent = note;
@@ -928,23 +1121,38 @@
 
     renderBanners(state);
     aiQuestions = new Map((state.questions || []).map((q) => [q.key, q]));
-    renderAlerts(state.events);
+    renderTrial(state.trial);
+    renderAlerts(state.events, state.ok);
     drawSchematic(state);
     if (Array.isArray(state.sensitivePorts)) SENSITIVE = new Set(state.sensitivePorts);
     renderConns(state.ztConnections || [], state.inboundElsewhere || []);
     renderNets(state.zt.networks);
     renderPeers(state.zt.peers);
     renderVpns(state.vpns || [], state.allowlist || {});
-    renderAllowlist(state.allowlist);
+    renderAllowlist(state.allowlist, state.accountAddresses || []);
     renderBlocked(state.blocked || []);
     renderAdvice(state.advice, state.advisor);
+    renderResponse(state.response);
+    loadConnections();
 
     // Retitle the tab so a minimised window still signals trouble.
     const crit = c.critical;
     document.title = crit ? `(${crit}) ⚠ ZeroTier Sentinel` : "ZeroTier Sentinel";
   }
 
-  $("ai-choice").addEventListener("change", () => { aiChoiceTouched = true; });
+  $("cx-which").addEventListener("change", renderConnections);
+  $("cx-search").addEventListener("input", renderConnections);
+  $("resp-mode").addEventListener("change", () => { respTouched = true; });
+  $("resp-use").addEventListener("click", (e) => respondTo({ action: "mode", mode: $("resp-mode").value }, e.currentTarget));
+  $("test-go").addEventListener("click", (e) =>
+    respondTo({ action: "test", address: $("test-address").value }, e.currentTarget));
+  $("test-stop").addEventListener("click", (e) => respondTo({ action: "test-stop" }, e.currentTarget));
+  $("resp-stop").addEventListener("click", (e) => respondTo({ action: "stop" }, e.currentTarget));
+  $("ai-choice").addEventListener("change", (e) => {
+    aiChoiceTouched = true;
+    $("ai-backup-row").hidden = e.target.value !== "claude-api";
+  });
+  $("ai-backup").addEventListener("change", () => { aiChoiceTouched = true; });
   $("ai-use").addEventListener("click", (e) => {
     if ($("ai-choice").value === "custom") return;      // already in use; nothing to switch to
     chooseAI($("ai-choice").value, e.currentTarget);

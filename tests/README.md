@@ -1,6 +1,7 @@
 # Tests
 
 ```powershell
+.venv\Scripts\python.exe -m pip install --require-hashes -r requirements.txt
 .venv\Scripts\python.exe -m pip install -r requirements-dev.txt
 .venv\Scripts\python.exe -m pytest                          # everything, about two minutes
 .venv\Scripts\python.exe -m pytest -m "not integration"     # the fast ones, about 20 seconds
@@ -34,6 +35,21 @@ administrator, two more tests each make one firewall rule of their own (named
 | `test_fwcheck.py` | unit | the full check: every answer it can give, that nothing unread or out of date is called fine, and whether a Block or switch is in force |
 | `test_firewall_owner.py` | unit | another product in charge of the firewall: reachability, findings, the dashboard's warnings, and that the product's name never reaches the advisor |
 | `test_fwcheck_windows.py` | Windows | who could replace a rule's program, on real files with real permissions, links and a file held to stall the check; the collector's answer for made-up products; one elevated test with a rule of its own |
+| `test_novelty.py` | unit | what is learned as normal and what is pointed out: new addresses, ports, hours and listeners, slow scans, returning failures; damaged or full state files |
+| `test_etw.py` | unit | connection events byte by byte: IPv4 and IPv6, TCP and UDP, both directions; floods, damaged events, and an event session that cannot start |
+| `test_flows.py` | unit | grouping, limits, what is kept on disk, what the AI is told and how its verdicts are read, and the way from a connection to a verdict on the page |
+| `test_check_private.py` | unit | the check that keeps keys, private files and personal details out of commits and pushes, with a real git repository |
+| `test_prove.py` | unit + real connections to this PC | the block test with a pretend device: holds, leaks, a device that went to sleep or did not come back, strangers, stopping it half-way. No filter is made |
+| `test_trial.py` | unit | the trial run: false alarms, load and memory are counted right, no address in the report, Windows Firewall left alone, one question from Windows, starting and stopping |
+| `test_reliability.py` | unit | faults that show only over time: repeated or silenced alerts, a clock set back, a look at the PC that never ends, a rule scan that fails, a flood that hides a slow scan |
+| `test_trust_unknown.py` | unit | nothing is blocked, and the trusted list not overwritten, while it cannot be read |
+| `test_rights_openssl.py`, `test_rights_windows_folders.py` | unit | variables and folders an ordinary program can choose do not load code into, or fool, what runs elevated |
+| `test_rights_zerotier_token.py`, `test_rights_openvpn_links.py`, `test_rights_history_copy.py`, `test_rights_uninstall.py` | unit + PowerShell | ZeroTier's token goes only to ZeroTier; links are not followed; setup copies only alerts, and says what removing leaves behind |
+| `test_challenge_deadline.py`, `test_key_race.py`, `test_slow_firewall_list.py` | unit, real sockets | a program on the port that never finishes its answer; two dashboards starting at once; a slow list of block rules |
+| `test_pages_say_what_they_know.py` | unit + a real browser | no all-clear, "live" or "local only" about something that was not read |
+| `test_docs.py`, `test_pins.py` | unit | commands in the documents work as typed; every pinned package exists for every supported Python |
+| `test_respond.py` | unit | the AI firewall: who is never blocked, the three modes, limits, unclear or late answers, prompt injection from finding to block, and the check for a firewall underneath |
+| `test_wfp.py` | unit | temporary blocks, against a stand-in for Windows' filtering library: scope, deadlines, failures. `live_block.py` tries one real block by hand; it is not part of the suite |
 | `test_core.py`, `test_core_edges.py`, `test_poller.py` | unit | state files, the PowerShell bridge, every way the collector can fail, the background loop |
 | `test_web.py`, `test_web_plumbing.py` | unit | the access key, host and origin checks, security headers |
 | `test_web_signin.py` | unit | signing in without sending the key: the `/hello` proof, one-time tickets (wrong port, expired, replayed, altered), the session cookie |
@@ -42,6 +58,7 @@ administrator, two more tests each make one firewall rule of their own (named
 | `test_sentinel_app.py`, `test_sessions.py` | unit | both dashboards' APIs and start-up paths |
 | `test_redact.py`, `test_redact_edges.py` | unit | nothing identifying reaches the AI advisor, including planted canary values |
 | `test_advisor.py` | unit + real child process | advisor configuration, providers (including Codex), the check-in loop: questions about one finding with the rest as context, reviews, switching to a built-in setup by name only, errors reported to the page |
+| `test_claude_api.py` | unit + a pretend service on this PC | the Claude API: the spending limit over 24 hours and 31 days, across restarts and at the same moment; every kind of failure; which model is asked; the stand-in; and that the key appears in nothing written, shown or stored. No test reaches the real service |
 | `test_ai_questions.py` | unit | the dashboard side of "Ask AI": only findings on the page, no question asked twice, a bounded list, plain bounded answers, only built-in setups can be chosen, other sites and callers without the key refused |
 | `test_demo.py` | unit | the demo server (`demo.py`): its invented data raises the findings it is meant to show, uses only reserved addresses, and its stand-ins keep the dashboards away from the machine |
 | `test_powershell.py` | Windows | every script parses; the installer's permission code on a real folder; the real collector's output |
@@ -78,4 +95,4 @@ tested without running the installer.
   and access checks are plain Python, and the suite runs on Linux with the
   Windows-only tests skipped.
 - **Coverage.** `pytest --cov` fails below 97% (statement and branch); it is
-  currently above 99%.
+  currently about 98%.

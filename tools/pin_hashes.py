@@ -6,7 +6,9 @@ each wheel published for that version.
 setup.ps1 installs with --require-hashes, so pip refuses any file whose
 content differs from what was published when this was run, whatever index or
 cache it came from. Run this after changing a version, and review the diff.
-Only wheels are listed; setup never builds from source.
+Only wheels are listed; setup never builds from source. A version without a
+wheel for every Python in PYTHONS is refused: setup would accept that Python
+and then fail to install.
 """
 from __future__ import annotations
 
@@ -17,16 +19,34 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+# The Pythons setup.ps1 can be given, on every kind of Windows PC. Add a new
+# one here when it comes out, then run this again.
+PYTHONS = ("3.10", "3.11", "3.12", "3.13", "3.14", "3.15")
+PLATFORMS = ("win_amd64", "win32", "win_arm64")
 PIN = re.compile(r"^([A-Za-z0-9_.-]+)==([A-Za-z0-9_.!+-]+)\s*\\?$")
+
+
+def missing_wheels(filenames: list[str]) -> list[str]:
+    """The Python and Windows pairs that none of these wheels can be installed on."""
+    missing = []
+    for python in PYTHONS:
+        tag = "cp" + python.replace(".", "")
+        for platform in PLATFORMS:
+            if not any(name.endswith(("-none-any.whl", f"-{tag}-{tag}-{platform}.whl")) for name in filenames):
+                missing.append(f"Python {python} on {platform}")
+    return missing
 
 
 def wheel_hashes(name: str, version: str) -> list[str]:
     url = f"https://pypi.org/pypi/{name}/{version}/json"
     with urllib.request.urlopen(url, timeout=60) as response:
         files = json.load(response)["urls"]
-    hashes = sorted({f["digests"]["sha256"] for f in files if f["packagetype"] == "bdist_wheel"})
+    wheels = [f for f in files if f["packagetype"] == "bdist_wheel"]
+    hashes = sorted({f["digests"]["sha256"] for f in wheels})
     if not hashes:
         raise SystemExit(f"{name}=={version} has no wheels on PyPI; setup could not install it")
+    if missing := missing_wheels([f["filename"] for f in wheels]):
+        raise SystemExit(f"{name}=={version} has no wheel for {', '.join(missing)}; setup could not install it there")
     return hashes
 
 

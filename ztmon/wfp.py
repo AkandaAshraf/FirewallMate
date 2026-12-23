@@ -1,0 +1,279 @@
+"""Temporary inbound blocks that work beside another firewall.
+
+Windows Firewall applies none of its rules while another product has taken
+over, so a rule made there (see block.py) does nothing. Underneath both is the
+Windows Filtering Platform, which lets several programs filter side by side:
+each has its own sublayer, all of them are asked, and a block from one is not
+undone by an ordinary allow from another. This module adds such blocks from
+user mode. It needs administrator rights and no driver.
+
+What Microsoft documents as the limit: a product placed higher can make its
+allow final ("hard"), and then a block below it does not count. Whether that
+happens on a given PC can only be found out by trying, so a block added here
+is not proof that the address is shut out.
+
+Everything lives in one *dynamic* session. Windows deletes all of it when this
+process ends, however it ends, so nothing outlives the sentinel and a restart
+always clears it. Each block also has a deadline of its own.
+
+A connection already open is judged again at its next packet.
+"""
+from __future__ import annotations
+
+import ctypes
+import ipaddress
+import os
+import threading
+import time
+import uuid
+from ctypes import wintypes
+from typing import Any
+
+MAX_SECONDS = 24 * 3600
+MAX_BLOCKS = 64
+NAME = "ZeroTier Sentinel temporary block"
+
+_ACCESS_DENIED = 5
+_NOT_FOUND = 0x80320003              # FWP_E_FILTER_NOT_FOUND
+_AUTHN_WINNT = 10
+_SESSION_DYNAMIC = 0x1
+_ACTION_BLOCK = 0x1001               # FWP_ACTION_BLOCK | FWP_ACTION_FLAG_TERMINATING
+_CLEAR_ACTION_RIGHT = 0x8            # the block is final
+_MATCH_EQUAL = 0
+_UINT8, _UINT16, _UINT32, _BYTE_ARRAY16 = 1, 2, 3, 11
+_RECV_ACCEPT_V4 = "e1cd9fe7-f4b5-4273-96c0-592e487b8650"
+_RECV_ACCEPT_V6 = "a3b42c97-9f04-4672-b87e-cee9c483257f"
+_REMOTE_ADDRESS = "b235ae9a-1d64-49b8-a44c-5ff3d9095045"
+_LOCAL_PORT = "0c1ba1af-5765-453f-af22-a8f791ac775b"
+
+
+class WfpError(Exception):
+    """A temporary block could not be added or removed; the message is user-facing."""
+
+
+class _Guid(ctypes.Structure):
+    _fields_ = [("a", ctypes.c_uint32), ("b", ctypes.c_uint16), ("c", ctypes.c_uint16),
+                ("d", ctypes.c_ubyte * 8)]
+
+    @classmethod
+    def of(cls, text: str | uuid.UUID) -> _Guid:
+        return cls.from_buffer_copy(uuid.UUID(str(text)).bytes_le)
+
+
+class _Display(ctypes.Structure):
+    _fields_ = [("name", ctypes.c_wchar_p), ("description", ctypes.c_wchar_p)]
+
+
+class _Blob(ctypes.Structure):
+    _fields_ = [("size", ctypes.c_uint32), ("data", ctypes.c_void_p)]
+
+
+class _Session(ctypes.Structure):
+    _fields_ = [("key", _Guid), ("display", _Display), ("flags", ctypes.c_uint32),
+                ("wait", ctypes.c_uint32), ("process", ctypes.c_uint32), ("sid", ctypes.c_void_p),
+                ("user", ctypes.c_wchar_p), ("kernel", ctypes.c_int32)]
+
+
+class _Sublayer(ctypes.Structure):
+    _fields_ = [("key", _Guid), ("display", _Display), ("flags", ctypes.c_uint32),
+                ("provider", ctypes.c_void_p), ("data", _Blob), ("weight", ctypes.c_uint16)]
+
+
+class _ValueUnion(ctypes.Union):
+    _fields_ = [("uint8", ctypes.c_uint8), ("uint16", ctypes.c_uint16), ("uint32", ctypes.c_uint32),
+                ("pointer", ctypes.c_void_p)]
+
+
+class _Value(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_uint32), ("value", _ValueUnion)]
+
+
+class _Condition(ctypes.Structure):
+    _fields_ = [("field", _Guid), ("match", ctypes.c_uint32), ("value", _Value)]
+
+
+class _Action(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_uint32), ("callout", _Guid)]
+
+
+class _Context(ctypes.Union):
+    _fields_ = [("raw", ctypes.c_uint64), ("key", _Guid)]
+
+
+class _Filter(ctypes.Structure):
+    _fields_ = [("key", _Guid), ("display", _Display), ("flags", ctypes.c_uint32),
+                ("provider", ctypes.c_void_p), ("data", _Blob), ("layer", _Guid),
+                ("sublayer", _Guid), ("weight", _Value), ("count", ctypes.c_uint32),
+                ("conditions", ctypes.POINTER(_Condition)), ("action", _Action),
+                ("context", _Context), ("reserved", ctypes.c_void_p), ("id", ctypes.c_uint64),
+                ("effective", _Value)]
+
+
+def _library():
+    """fwpuclnt.dll from the Windows folder, with its signatures declared."""
+    if os.name != "nt":
+        raise WfpError("temporary blocks need Windows")
+    dll = ctypes.WinDLL("fwpuclnt.dll", winmode=0x800)       # System32 only
+    handle, u64 = wintypes.HANDLE, ctypes.c_uint64
+    for name, args in {
+        "FwpmEngineOpen0": [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_void_p,
+                            ctypes.POINTER(_Session), ctypes.POINTER(handle)],
+        "FwpmEngineClose0": [handle],
+        "FwpmSubLayerAdd0": [handle, ctypes.POINTER(_Sublayer), ctypes.c_void_p],
+        "FwpmFilterAdd0": [handle, ctypes.POINTER(_Filter), ctypes.c_void_p, ctypes.POINTER(u64)],
+        "FwpmFilterDeleteById0": [handle, u64],
+    }.items():
+        fn = getattr(dll, name)
+        fn.argtypes, fn.restype = args, ctypes.c_uint32
+    return dll
+
+
+def _check(code: int, what: str) -> None:
+    if code == _ACCESS_DENIED:
+        raise WfpError("temporary blocks need administrator rights")
+    if code:
+        raise WfpError(f"{what} failed (Windows error 0x{code:08X})")
+
+
+def _address(ip: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    """One remote host. The last line of defence: callers check far more."""
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        raise WfpError("that is not a valid IP address") from None
+    addr = getattr(addr, "ipv4_mapped", None) or addr
+    if (addr.is_loopback or addr.is_unspecified or addr.is_multicast
+            or str(addr) == "255.255.255.255"):
+        raise WfpError(f"{addr} is not a single remote host")
+    return addr
+
+
+class Blocks:
+    """This process's temporary blocks. Closing it, or dying, removes them all.
+
+    With `port`, only that local port is closed to the address; this is for
+    trying out whether blocks work here without cutting anything else off.
+    """
+
+    def __init__(self, clock=time.monotonic, port: int | None = None):
+        self._clock = clock
+        self._port = port
+        self._lock = threading.RLock()
+        self._dll: Any = None
+        self._engine: Any = None
+        self._sublayer: Any = None
+        self._held: dict[str, tuple[int, float]] = {}      # address -> (filter id, deadline)
+
+    def __enter__(self) -> Blocks:
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
+
+    def _open(self) -> None:
+        if self._engine is not None:
+            return
+        dll = self._dll or _library()
+        session = _Session(display=_Display(NAME, None), flags=_SESSION_DYNAMIC)
+        engine = wintypes.HANDLE()
+        _check(dll.FwpmEngineOpen0(None, _AUTHN_WINNT, None, ctypes.byref(session),
+                                   ctypes.byref(engine)), "opening the Windows filtering engine")
+        key = _Guid.of(uuid.uuid4())
+        sublayer = _Sublayer(key=key, display=_Display(NAME, None), weight=0xFFFF)
+        code = dll.FwpmSubLayerAdd0(engine, ctypes.byref(sublayer), None)
+        if code:
+            dll.FwpmEngineClose0(engine)
+            _check(code, "preparing temporary blocks")
+        self._dll, self._engine, self._sublayer = dll, engine, key
+
+    def add(self, ip: str, seconds: float) -> float:
+        """Block `ip` inbound for `seconds`. Again: only the deadline changes.
+
+        Returns how long the block will last.
+        """
+        addr = _address(ip)
+        if not 0 < seconds <= MAX_SECONDS:
+            raise WfpError("a temporary block lasts from a moment to a day")
+        with self._lock:
+            self.expire()
+            text = str(addr)
+            deadline = self._clock() + seconds
+            if text in self._held:
+                self._held[text] = (self._held[text][0], deadline)
+            else:
+                if len(self._held) >= MAX_BLOCKS:
+                    raise WfpError("too many temporary blocks already")
+                self._open()
+                self._held[text] = (self._add(addr), deadline)
+            timer = threading.Timer(seconds + 0.05, self.expire)
+            timer.daemon = True
+            timer.start()
+            return seconds
+
+    def _add(self, addr) -> int:
+        conditions = (_Condition * 2)()
+        condition = conditions[0]
+        condition.field, condition.match = _Guid.of(_REMOTE_ADDRESS), _MATCH_EQUAL
+        packed = (ctypes.c_ubyte * 16)()                    # must outlive the call
+        if addr.version == 4:
+            condition.value.type = _UINT32
+            condition.value.value.uint32 = int(addr)        # host byte order
+        else:
+            packed[:] = addr.packed
+            condition.value.type = _BYTE_ARRAY16
+            condition.value.value.pointer = ctypes.addressof(packed)
+        if self._port is not None:
+            conditions[1].field, conditions[1].match = _Guid.of(_LOCAL_PORT), _MATCH_EQUAL
+            conditions[1].value.type = _UINT16
+            conditions[1].value.value.uint16 = self._port
+        row = _Filter(display=_Display(NAME, None), flags=_CLEAR_ACTION_RIGHT,
+                      layer=_Guid.of(_RECV_ACCEPT_V4 if addr.version == 4 else _RECV_ACCEPT_V6),
+                      sublayer=self._sublayer, count=1 if self._port is None else 2,
+                      conditions=ctypes.cast(conditions, ctypes.POINTER(_Condition)))
+        row.weight.type = _UINT8
+        row.weight.value.uint8 = 15
+        row.action.type = _ACTION_BLOCK
+        found = ctypes.c_uint64()
+        _check(self._dll.FwpmFilterAdd0(self._engine, ctypes.byref(row), None, ctypes.byref(found)),
+               "adding the temporary block")
+        return found.value
+
+    def remove(self, ip: str) -> bool:
+        """Lift the block on `ip` now. False if there was none."""
+        text = str(_address(ip))
+        with self._lock:
+            held = self._held.get(text)
+            if held is None:
+                return False
+            code = self._dll.FwpmFilterDeleteById0(self._engine, held[0])
+            if code != _NOT_FOUND:
+                _check(code, "lifting the temporary block")
+            del self._held[text]
+            return True
+
+    def expire(self) -> None:
+        """Lift what is past its deadline. If that fails, end the session: a
+        block must never last longer than was said."""
+        with self._lock:
+            now = self._clock()
+            late = [ip for ip, (_, deadline) in self._held.items() if deadline <= now]
+            try:
+                for ip in late:
+                    self.remove(ip)
+            except WfpError:
+                self.close()
+
+    def active(self) -> dict[str, float]:
+        """The blocked addresses and the seconds each has left."""
+        with self._lock:
+            self.expire()
+            now = self._clock()
+            return {ip: deadline - now for ip, (_, deadline) in self._held.items()}
+
+    def close(self) -> None:
+        """Lift every block at once by ending the session."""
+        with self._lock:
+            engine, self._engine = self._engine, None
+            self._held.clear()
+            if engine is not None and self._dll is not None:
+                self._dll.FwpmEngineClose0(engine)

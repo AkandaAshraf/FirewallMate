@@ -27,7 +27,10 @@ if (-not (New-Object Security.Principal.WindowsPrincipal $id).IsInRole(
   $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"")
   if ($StopOnly) { $argList += '-StopOnly' }
   if ($All)      { $argList += '-All' }
-  Start-Process "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList $argList -Verb RunAs
+  # Where Windows is, asked of Windows: %SystemRoot% can be set by any program
+  # running as you, and what is started here gets administrator rights.
+  $psExe = Join-Path ([Environment]::GetFolderPath('System')) 'WindowsPowerShell\v1.0\powershell.exe'
+  Start-Process $psExe -ArgumentList $argList -Verb RunAs
   return
 }
 
@@ -80,13 +83,26 @@ function Test-Dashboard {
     $req.KeepAlive = $false
     $req.Timeout = $TimeoutMs
     $req.ReadWriteTimeout = $TimeoutMs
-    $resp = $req.GetResponse()
+    # One time limit for the whole answer: the two above are for each read,
+    # so a byte now and then would keep this waiting for minutes.
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $asked = $req.GetResponseAsync()
+    if (-not $asked.Wait($TimeoutMs)) { $req.Abort(); return 'stranger' }
+    $resp = $asked.Result
     try {
       if ([int]$resp.StatusCode -ne 200) { return 'stranger' }
-      $reader = New-Object IO.StreamReader ($resp.GetResponseStream())
-      $buffer = New-Object char[] 65
-      $count = $reader.ReadBlock($buffer, 0, $buffer.Length)
-      $answer = (New-Object string ($buffer, 0, $count)).Trim()
+      $stream = $resp.GetResponseStream()
+      $buffer = New-Object byte[] 65
+      $count = 0
+      while ($count -lt $buffer.Length) {
+        $left = $TimeoutMs - [int]$clock.ElapsedMilliseconds
+        if ($left -le 0) { $req.Abort(); return 'stranger' }
+        $part = $stream.ReadAsync($buffer, $count, $buffer.Length - $count)
+        if (-not $part.Wait($left)) { $req.Abort(); return 'stranger' }
+        if ($part.Result -eq 0) { break }
+        $count += $part.Result
+      }
+      $answer = [Text.Encoding]::ASCII.GetString($buffer, 0, $count).Trim()
     } finally { $resp.Close() }
   } catch { return 'stranger' }
   if ($answer -ceq (Get-HmacHex -Key $Key -Message "zts-hello|$Port|$nonce")) { return 'ours' }

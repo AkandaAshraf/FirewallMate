@@ -321,6 +321,7 @@ def build_snapshot(now: datetime | None = None, started: datetime | None = None,
              "lines": [["dev", "tun"], ["config"]], "blocks": []},
         ],
         "openvpnAutoStart": True,
+        "lifelines": ["192.168.77.1"], "lifelinesRead": True,
         "openvpnProcesses": [
             {"pid": 4410, "path": f"{OPENVPN}\\bin\\openvpn.exe",
              "commandLine": (f'"{OPENVPN}\\bin\\openvpn.exe" --config '
@@ -472,14 +473,51 @@ def refuse_powershell(*args, **kwargs):
     raise RuntimeError("the demo server does not run PowerShell")
 
 
+def no_events():
+    raise OSError("the demo listens to no real connections")
+
+
+# (protocol, direction, process id, local, local port, remote, remote port), all invented
+DEMO_FLOWS = [
+    ("tcp", "out", 1, LAN_IP, 50001, "203.0.113.80", 443), ("udp", "out", 1, LAN_IP, 50002, "203.0.113.81", 443),
+    ("tcp", "out", 1, LAN_IP, 50003, "203.0.113.82", 443), ("udp", "out", 2, LAN_IP, 50004, "192.168.77.1", 53),
+    ("udp", "in", 2, "224.0.0.251", 5353, "192.168.77.40", 5353),
+    ("tcp", "out", 3, LAN_IP, 50005, "198.51.100.66", 4444),
+    ("udp", "out", 4, LAN_IP, 50006, "198.51.100.7", 9993), ("tcp", "in", 5, LAN_IP, 8080, "192.168.77.40", 50100),
+]
+DEMO_PROGRAMS = {1: ("browser", "program files"), 2: ("svchost", "windows"),
+                 3: ("invoice_viewer", "user-writable folder"),
+                 4: ("zerotier-one_x64", "user-writable folder"), 5: ("python", "another folder")}
+
+
+def demo_connections(app_module) -> None:
+    """Put invented connections on the page."""
+    app_module.connections._programs = lambda pid: DEMO_PROGRAMS.get(pid, ("unknown", "unknown"))
+    app_module.listener.problem = None
+    for flow in DEMO_FLOWS:
+        app_module.connections.add(*flow)
+
+
+def demo_verdict(group: dict) -> dict:
+    if group["port"] == 4444:
+        return {"n": group["n"], "verdict": "suspicious",
+                "why": "Invented demo text: a file viewer has no reason to call out on this port."}
+    if group["direction"] == "in":
+        return {"n": group["n"], "verdict": "unusual",
+                "why": "Invented demo text: is this test server meant to be open?"}
+    return {"n": group["n"], "verdict": "safe", "why": "Invented demo text: ordinary for this program."}
+
+
 def patches(echo_toasts: bool = True) -> list[tuple[object, str, object]]:
     """(module, attribute, replacement) for everything that could touch the PC.
 
     Returned instead of applied so the tests can install the same set through
     pytest's monkeypatch and have it undone afterwards.
     """
+    from pretend_blocks import PretendBlocks
+
     import sentinel_app
-    from ztmon import block, core, threat
+    from ztmon import block, core, etw, threat, wfp
     from ztmon import firewall as rules_module
 
     started = datetime.now().astimezone()
@@ -499,6 +537,9 @@ def patches(echo_toasts: bool = True) -> list[tuple[object, str, object]]:
         (block, "list_blocks", firewall.list_blocks),
         (rules_module, "_read_rules", rules.read),
         (rules_module, "_switch_rule", rules.switch),
+        (sentinel_app.responder, "blocks", PretendBlocks()),
+        (wfp, "_library", refuse_powershell),
+        (etw, "_library", no_events),
         (threat, "toast", toasts),
         (sentinel_app, "toast", toasts),
         # Nothing above should reach these any more; if something does, it fails.
@@ -525,15 +566,28 @@ DEMO_ANSWERS = {
 
 def demo_advisor(app_module, stop: threading.Event) -> None:
     """A pretend AI helper: checks in like the real one and answers with invented text."""
-    preset = "claude"
+    preset, backup = "claude", "none"
     while not stop.wait(1.5):
         with app_module._ai_lock:
             if app_module._advisor_wanted:
-                preset = app_module._advisor_wanted
+                preset, backup = app_module._advisor_wanted, app_module._advisor_backup
                 app_module._advisor_wanted = None
             app_module._advisor_seen.update({"at": time.time(), "enabled": True, "preset": preset,
-                                             "provider": preset, "error": None})
+                                             "provider": preset, "error": None, "backup": backup,
+                                             "standin": (f"{backup} answers for now: the Claude spending limit is "
+                                                         "reached ($5.00 in 24 hours)") if backup != "none" else None,
+                                             "spend": {"day": 4_930_000, "dayLimit": 5_000_000, "month": 21_400_000,
+                                                       "monthLimit": 150_000_000} if preset == "claude-api" else None})
             waiting = [q for q in app_module._questions.values() if q["state"] == "waiting"]
+        case = app_module.responder.next_case()
+        if case:
+            app_module.responder.taken(case["id"])
+            app_module.responder.decide(
+                case["id"], "block_hour", "Invented demo text: it keeps guessing passwords.", preset,
+                app_module._refusal(app_module.poller.snapshot), "This is the demo.")
+        batch = app_module.connections.next_batch()
+        if batch:
+            app_module.connections.answered(batch["id"], [demo_verdict(g) for g in batch["groups"]], preset)
         for question in waiting[:1]:
             text = DEMO_ANSWERS.get(question["key"], DEMO_ANSWERS[""])
             with app_module._ai_lock:
@@ -549,6 +603,7 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=5155, help="sentinel dashboard (default 5155)")
     ap.add_argument("--sessions-port", type=int, default=5156,
                     help="sessions dashboard (default 5156)")
+    ap.add_argument("--trial", action="store_true", help="show the page as it is in a trial run")
     ap.add_argument("--real-ai", action="store_true",
                     help="leave the questions to a real advisor.py instead of the pretend one")
     args = ap.parse_args()
@@ -576,6 +631,10 @@ def main() -> None:
         except OSError:
             sys.exit(f"something is already listening on 127.0.0.1:{port}; choose another port")
 
+    if args.trial:
+        from ztmon import measure
+        sentinel_app.trial = measure.Trial()
+
     for event in history_events():
         core.append_event(event)
 
@@ -595,6 +654,8 @@ def main() -> None:
     for app_module, port in ((sentinel_app, args.port), (sessions_app, args.sessions_port)):
         app_module.poller.interval = 5.0
         app_module.poller.start()
+        if app_module is sentinel_app:
+            demo_connections(sentinel_app)
         threading.Thread(target=web.serve, args=(app_module.app, port, sockets[port]),
                          name=f"demo-{port}", daemon=True).start()
     if not args.real_ai:

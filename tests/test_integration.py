@@ -175,7 +175,8 @@ def test_it_listens_on_loopback_only(sentinel):
 
 def test_state_folder_holds_the_key_and_nothing_unexpected(sentinel):
     names = {p.name for p in sentinel.data.iterdir()}
-    assert "api.key" in names and names <= {"api.key", "events.jsonl", "events.jsonl.1", "allowlist.json"}
+    assert "api.key" in names and names <= {"api.key", "events.jsonl", "events.jsonl.1", "allowlist.json",
+                                                    "baseline.json", "flows.json"}
     assert re.fullmatch(r"[A-Za-z0-9_-]{32,}", sentinel.key)
     assert ROOT not in sentinel.data.parents                 # never the checkout's own state folder
 
@@ -658,6 +659,15 @@ def test_advice_is_stored_as_bounded_plain_text(sentinel):
 
 # ---------------------------------------------------------------- browser
 def find_browser():
+    """An installed browser that can print a page; else the first one, to fail with.
+
+    Some releases exit without a word when asked to (Edge 160 did).
+    """
+    installed = _browsers()
+    return next((b for b in installed if _try(b)), installed[0] if installed else None)
+
+
+def _browsers() -> list[str]:
     pf, pf86, local = (os.environ.get(v, "") for v in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"))
     candidates = [
         rf"{pf86}\Microsoft\Edge\Application\msedge.exe", rf"{pf}\Microsoft\Edge\Application\msedge.exe",
@@ -667,7 +677,7 @@ def find_browser():
         rf"{local}\BraveSoftware\Brave-Browser\Application\brave.exe",
         rf"{pf}\Chromium\Application\chrome.exe",
     ]
-    return next((c for c in candidates if c and os.path.isfile(c)), None)
+    return [c for c in candidates if c and os.path.isfile(c)]
 
 
 # Started from an administrator's prompt, the browser hands over to a copy
@@ -677,10 +687,13 @@ BROWSER_FLAGS = ["--headless=new", "--do-not-de-elevate", "--disable-gpu", "--no
                  "--no-default-browser-check", "--disable-extensions",
                  "--disable-background-networking"]
 _PASSWORD_CHECK: dict[str, dict | None] = {}
+_PRINTS: dict[str, bool] = {}
 
 
-def _seed(browser: str, profile: Path) -> None:
-    """Start a new profile with the browser's answer to its blank-password check.
+def _try(browser: str) -> bool:
+    """Run a browser once per session: can it print a page?
+
+    It also finds the browser's answer to its blank-password check.
 
     A Chromium browser asks Windows whether the account's password is blank the
     first time a profile is used, and Windows logs that as a failed sign-in.
@@ -688,20 +701,27 @@ def _seed(browser: str, profile: Path) -> None:
     the sentinel reported them). The answer is kept in "Local State"; one seed
     run per session finds it, and every later profile starts with only that.
     """
-    if browser not in _PASSWORD_CHECK:
+    if browser not in _PRINTS:
+        _PRINTS[browser], _PASSWORD_CHECK[browser] = False, None
         seed = Path(tempfile.mkdtemp(prefix="zts-browser-seed-"))
         try:
-            subprocess.run([browser, *BROWSER_FLAGS, f"--user-data-dir={seed}",
-                            "--virtual-time-budget=2000", "--dump-dom", "about:blank"],
-                           capture_output=True, timeout=150, check=False)
+            ran = subprocess.run([browser, *BROWSER_FLAGS, f"--user-data-dir={seed}",
+                                  "--virtual-time-budget=2000", "--dump-dom", "about:blank"],
+                                 capture_output=True, timeout=60, check=False)
+            _PRINTS[browser] = b"<html" in ran.stdout
             state = json.loads((seed / "Local State").read_text(encoding="utf-8"))
             found = state.get("password_manager")
             _PASSWORD_CHECK[browser] = found if isinstance(found, dict) else None
         except (OSError, ValueError, subprocess.TimeoutExpired):
-            _PASSWORD_CHECK[browser] = None
+            pass
         finally:
             shutil.rmtree(seed, ignore_errors=True)
-    found = _PASSWORD_CHECK[browser]
+    return _PRINTS[browser]
+
+
+def _seed(browser: str, profile: Path) -> None:
+    """Start a new profile with the browser's answer to its blank-password check."""
+    found = _PASSWORD_CHECK.get(browser)
     if found:
         profile.mkdir(parents=True, exist_ok=True)
         (profile / "Local State").write_text(json.dumps({"password_manager": found}),
@@ -751,6 +771,14 @@ def vpn_card(dom: str) -> str:
     match = re.search(r'<section class="card" id="vpn-card">(.*?)</section>', dom, re.S)
     assert match, "the VPN card is missing from the page"
     return match.group(1)
+
+
+def test_sentinel_page_shows_the_ai_firewall(sentinel, tmp_path):
+    dom, _ = render(sentinel.sign_in_url(), tmp_path / "profile")
+    assert text_of(dom, "resp-first").startswith("first firewall: ")
+    assert "Still learning what is normal here" in text_of(dom, "resp-help")
+    assert re.search(r'<option value="auto"[^>]* disabled', dom)            # no block has been proven here
+    assert sentinel.json("/api/state")[1]["response"]["mode"] == "ask"
 
 
 def test_sentinel_page_shows_the_vpn_card(sentinel, tmp_path):

@@ -508,7 +508,7 @@ def collect(products=(), center=(), whole=True, broken=(), bits=4, services=None
              "whole": whole, "broken": list(broken), "bits": bits,
              "services": {"mpssvc": "Running", "BFE": "Running"} if services is None else services}
     script = (_FAKES + between(COLLECTOR, "function Note(", "$elevated = ")
-              + between(COLLECTOR, "$firewallOwners = NewList", "# Enabled inbound Allow rules") + _REPORT)
+              + between(COLLECTOR, "$firewallOwners = NewList", "# The addresses this PC cannot do without") + _REPORT)
     return core.normalise_snapshot(run(script, {"ZTS_WORLD": json.dumps(world)}))
 
 
@@ -645,6 +645,7 @@ $ErrorActionPreference = 'Stop'
 $errors = [ordered]@{}
 $world = ConvertFrom-Json $env:ZTS_WORLD
 function netsh { }
+$netshExe = 'netsh'
 function Get-NetFirewallProfile {
   [CmdletBinding()] param([string]$PolicyStore)
   return $world.profiles
@@ -687,3 +688,39 @@ def test_harden_says_who_is_in_charge_or_that_it_cannot_tell(products, broken, s
     world = {"products": products, "whole": True, "broken": ["HNetCfg.FwProducts"] if broken else []}
     [said_so] = run(script, {"ZTS_WORLD": json.dumps(world)})
     assert (says in said_so) if says else said_so.strip() == ""
+
+
+# ------------------------------------------ the addresses a block must never land on
+_NETWORK = r"""
+$errors = [ordered]@{}
+function NewList { return ,(New-Object System.Collections.Generic.List[object]) }
+function Note($key, $msg) { $errors[$key] = [string]$msg }
+function Get-NetRoute { [CmdletBinding()] param()
+  if ($env:ZTS_FAIL -eq 'route') { throw 'no routes' }
+  [pscustomobject]@{ DestinationPrefix = '0.0.0.0/0'; NextHop = '192.0.2.1' }
+  [pscustomobject]@{ DestinationPrefix = '::/0'; NextHop = 'fe80::1' }
+  [pscustomobject]@{ DestinationPrefix = '0.0.0.0/0'; NextHop = '0.0.0.0' }
+  [pscustomobject]@{ DestinationPrefix = '198.51.100.0/24'; NextHop = '192.0.2.9' }
+}
+function Get-DnsClientServerAddress { [CmdletBinding()] param()
+  if ($env:ZTS_FAIL -eq 'dns') { throw 'no dns' }
+  [pscustomobject]@{ ServerAddresses = @('192.0.2.1', '192.0.2.53') }
+  [pscustomobject]@{ ServerAddresses = @() }
+}
+function Get-CimInstance { [CmdletBinding()] param($ClassName, $Filter)
+  if ($env:ZTS_FAIL -eq 'dhcp') { throw 'no dhcp' }
+  [pscustomobject]@{ DHCPServer = '192.0.2.67' }; [pscustomobject]@{ DHCPServer = $null }
+}
+"""
+
+
+@pytest.mark.parametrize("broken", ["", "route", "dns", "dhcp"])
+def test_the_router_dns_and_dhcp_servers_are_read_or_said_not_to_be(broken):
+    script = (_NETWORK
+              + between(COLLECTOR, "# The addresses this PC cannot do without", "# Enabled inbound Allow rules")
+              + "\nConvertTo-Json -Compress @{ found = @($lifelines | Select-Object -Unique); read = $lifelinesRead; "
+                "errors = @($errors.Keys) }")
+    found = json.loads(core.run_powershell(script, {"ZTS_FAIL": broken}, timeout=60).stdout)
+    assert found["read"] is (not broken) and found["errors"] == (["lifelines"] if broken else [])
+    if not broken:
+        assert found["found"] == ["192.0.2.1", "fe80::1", "192.0.2.53", "192.0.2.67"]

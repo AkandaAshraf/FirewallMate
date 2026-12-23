@@ -3,6 +3,7 @@ name: tests
 on:
   push:
   pull_request:
+  workflow_call:          # release.yml runs all of this first
 
 permissions:
   contents: read
@@ -12,6 +13,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0      # every commit, for the check for private data
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.13"
@@ -19,6 +22,7 @@ jobs:
       - run: python -m pip install --disable-pip-version-check -r requirements-dev.txt
       - run: python -m ruff check .
       - run: python -m mypy
+      - run: python tools/check_private.py --history
 
   # The real thing: Windows, every supported Python, including the tests that
   # start the dashboards, run the collector and render the pages in a browser.

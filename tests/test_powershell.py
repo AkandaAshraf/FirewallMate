@@ -191,7 +191,7 @@ def test_a_state_folder_someone_else_made_first_is_set_aside_with_its_key(acl):
     # Only the alert history is carried over, as data, and never over a file
     # that is there. The key, the trusted list and the undo log are not.
     assert planted["carried"] == [True, False, False]
-    assert names(planted["names"]) == ["events.jsonl"] and planted["history"] == "old history"
+    assert names(planted["names"]) == ["events.jsonl"] and '"old history"' in planted["history"]
 
 
 @pytest.mark.integration

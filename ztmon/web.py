@@ -39,6 +39,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import http.client
+import io
 import os
 import re
 import secrets
@@ -46,6 +47,7 @@ import socket
 import threading
 import time
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 from flask import Flask, jsonify, make_response, redirect, request
@@ -66,6 +68,7 @@ TICKET_SECONDS = 60
 FREE = ""                # nothing accepts connections ("" so it tests false)
 OURS = "ours"            # a dashboard holding our key
 STRANGER = "stranger"    # something else: it must not be sent anything
+REPLY_LIMIT = 16 * 1024  # a dashboard's whole answer is a few hundred bytes
 
 # An idle connection costs the server a slot. The limit stays under what one
 # select() call can watch on Windows (512 sockets), and a connection that says
@@ -103,25 +106,52 @@ def key_path() -> Path:
     return core.DATA / KEY_FILE_NAME
 
 
+def _stored_key(path: Path) -> str | None:
+    """The key on disk; "" if the file holds none, None if there is no file."""
+    for wait in (0.05, 0.1, 0.2, 0.4, 0.0):
+        try:
+            key = path.read_text(encoding="ascii").strip()
+            return key if len(key) >= 32 else ""
+        except FileNotFoundError:
+            return None
+        except UnicodeError:
+            return ""
+        except OSError:
+            time.sleep(wait)        # held for a moment by a scanner or a backup, say
+    return ""
+
+
 def load_or_create_key() -> str:
     """The access key, created on first use.
 
     It lives in the data folder. Installed, that folder is readable only by
     administrators and the account that ran setup; in a checkout it sits in
     your user profile. Either way other accounts on the PC cannot read it.
+
+    Both dashboards may start at the same moment and find no key. The file
+    appears complete or not at all, and only once, so they agree on one: a
+    dashboard holding any other key could not be opened until it restarted.
     """
     path = key_path()
-    try:
-        key = path.read_text(encoding="ascii").strip()
-        if len(key) >= 32:
-            return key
-    except (OSError, UnicodeError):
-        pass
+    stored = _stored_key(path)
+    if stored:
+        return stored
     key = secrets.token_urlsafe(32)
-    tmp = path.with_name(path.name + ".tmp")
+    tmp = path.with_name(f"{path.name}.{secrets.token_hex(4)}.tmp")
     tmp.write_text(key, encoding="ascii")
-    os.replace(tmp, path)
-    return key
+    try:
+        if stored is None:
+            try:
+                os.link(tmp, path)          # unlike a rename, this never replaces a file
+                return key
+            except FileExistsError:
+                return _stored_key(path) or key
+            except OSError:
+                pass                        # a file system without links
+        os.replace(tmp, path)
+        return key
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def is_loopback_host(host: str) -> bool:
@@ -155,27 +185,58 @@ def challenge(port: int, key: str, timeout: float = 4.0) -> str:
     """Ask whatever listens on `port` to prove it holds `key`.
 
     Returns FREE, OURS or STRANGER. Nothing secret is sent: only a random
-    number, which a holder of the key can sign and nobody else can.
+    number, which a holder of the key can sign and nobody else can. `timeout`
+    is for the whole reply.
     """
     port = int(port)
     nonce = secrets.token_hex(16)
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1.0)   # never through a proxy
     try:
+        sock = socket.create_connection(("127.0.0.1", port), timeout=1.0)   # never through a proxy
+    except OSError:
+        return FREE
+    with sock:
         try:
-            conn.connect()
-        except OSError:
-            return FREE
-        try:
-            conn.sock.settimeout(timeout)
-            conn.request("GET", f"/hello?n={nonce}")
-            resp = conn.getresponse()
+            resp = _ask(sock, f"/hello?n={nonce}", port, time.monotonic() + timeout)
             answer = resp.read(65)
         except (OSError, http.client.HTTPException):
             return STRANGER
-    finally:
-        conn.close()
     good = resp.status == 200 and hmac.compare_digest(answer, hello_answer(key, port, nonce).encode())
     return OURS if good else STRANGER
+
+
+class _Received:
+    """A reply that has already arrived, in the shape HTTPResponse reads from."""
+
+    def __init__(self, data: bytes):
+        self._data = data
+
+    def makefile(self, *_args) -> io.BytesIO:
+        return io.BytesIO(self._data)
+
+
+def _ask(sock: socket.socket, path: str, port: int, deadline: float) -> http.client.HTTPResponse:
+    """GET `path`, with the whole reply in by `deadline`, however it is sent.
+
+    A time limit on each read alone is no limit: a program that sends one byte
+    now and then would keep the caller waiting for good, and the sentinel asks
+    this before it starts to watch.
+    """
+    sock.sendall(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                 "Accept-Encoding: identity\r\nConnection: close\r\n\r\n".encode())
+    data = b""
+    while len(data) < REPLY_LIMIT:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError
+        sock.settimeout(left)
+        part = sock.recv(REPLY_LIMIT - len(data))
+        if not part:
+            break
+        data += part
+    received: Any = _Received(data)
+    resp = http.client.HTTPResponse(received, method="GET")
+    resp.begin()
+    return resp
 
 
 def already_serving(port: int) -> str:

@@ -482,14 +482,14 @@ def test_marking_a_vpn_as_expected_takes_effect_at_once(sentinel, snap):
     client, h = sentinel
     snap["netAdapters"] = [adapter("WireGuard Tunnel", "home")]
     sentinel_app.poller._snapshot = snap
-    sentinel_app.detector.seen = {"x": 1.0}
     vpn_id = client.get("/api/state", headers=h).get_json()["vpns"][0]["id"]
+    sentinel_app.detector.seen = {"x": 1.0, f"vpn:{vpn_id}:connected": 1.0}
 
     def post(action, value, bucket="vpns"):
         return client.post("/api/allowlist", json={"action": action, "bucket": bucket, "value": value}, headers=h)
 
     assert post("add", vpn_id).get_json()["allowlist"]["vpns"] == [vpn_id]
-    assert sentinel_app.detector.seen == {}                                       # dedup memory cleared
+    assert sentinel_app.detector.seen == {"x": 1.0}                 # only what was said about this VPN
     assert post("add", vpn_id).get_json()["allowlist"]["vpns"] == [vpn_id]        # no duplicate
     assert client.get("/api/state", headers=h).get_json()["vpns"][0]["expected"] is True
     assert vpn_events(snap) == []

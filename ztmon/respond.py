@@ -1,0 +1,463 @@
+"""The agentic part: an AI suggests what to do about a threat; this decides.
+
+A finding with a remote party behind it becomes a *case*. The advisor (a
+separate process without administrator rights) shows the AI the case with
+every identity replaced, and the AI answers with one word from CHOICES. That
+word is all that comes back here. It never names an address, writes a rule or
+sets a time: the case says who it is about, and this file says what each word
+means.
+
+What the word leads to depends on the mode:
+
+  advise  it is shown
+  ask     a block waits for the owner's click
+  auto    a block is made, within the limits below
+
+`auto` can only be chosen where a working firewall lies underneath and a block
+has been proven to hold on this PC. In every mode `refusal` is asked again at
+the moment of blocking, and it wins: over the AI, and over the owner's click.
+If the AI is slow, away or unclear, nothing is blocked and the alerts carry on
+as they always did.
+"""
+from __future__ import annotations
+
+import ipaddress
+import json
+import secrets
+import threading
+import time
+
+from . import core
+from .core import clean_text, norm_ip
+from .wfp import Blocks, WfpError
+
+MODES = ("advise", "ask", "auto")
+# What each word the AI may say means. Nothing else is understood.
+CHOICES: dict[str, int] = {"nothing": 0, "notify": 0, "block_hour": 3600, "block_day": 86400}
+
+KINDS = {"zt-inbound", "inbound", "failed-logon", "remote-logon", "smb-session", "unusual"}
+ASKS_PER_HOUR = 6               # what the AI is asked, so that a noisy night does not use up a plan
+ASKS_PER_DAY = 30
+AUTO_BLOCKS_PER_HOUR = 5
+CASES_KEPT = 30
+ANSWER_WITHIN = 600.0           # after this the AI's answer no longer counts
+SUGGESTION_LASTS = 3600.0       # a click on yesterday's suggestion is not a decision about today
+ASK_AGAIN_AFTER = 86400.0
+TRIES, RETRY_AFTER = 4, 600.0   # when the AI fails: again after 10 minutes, 40 minutes, and 2 h 40
+SPARE_SECONDS = 86400.0         # a block the owner lifted is not made again by itself
+_OPEN = ("waiting", "asking", "suggested")
+_RANK = {"info": 0, "warning": 1, "critical": 2}
+MUCH_MORE = 10                  # this many times the wrong passwords is a new question
+_LIVE = {"zt-inbound", "inbound", "smb-session"}        # on the page only while it is happening
+
+
+class RespondError(Exception):
+    """An action was refused; the message is user-facing."""
+
+
+def refusal(ip, snap: dict, trusted: set[str], mine: set[str]) -> str:
+    """Why `ip` must not be blocked, or '' if it may be."""
+    try:
+        addr = ipaddress.ip_address(norm_ip(ip))
+    except ValueError:
+        return "it is not an address"
+    if (addr.is_loopback or addr.is_unspecified or addr.is_multicast or addr.is_reserved
+            or str(addr) == "255.255.255.255"):
+        return "it is not a single remote host"
+    if not snap.get("ok") or snap.get("stale") or snap.get("blind"):
+        return "this PC has not been read lately"
+    text = str(addr)
+    if text in {norm_ip(m) for m in mine}:
+        return "it is this PC's own address"
+    if text in {norm_ip(t) for t in trusted}:
+        return "it is trusted"
+    if snap.get("lifelinesRead") is not True:
+        return "this PC's router and DNS servers could not be read, and it might be one of them"
+    if text in {norm_ip(a) for a in snap.get("lifelines") or []}:
+        return "it is this PC's router, DNS or DHCP server"
+    return ""
+
+
+def _guesses(event: dict) -> int:
+    """How many failed sign-ins a finding stands for."""
+    meta = event.get("meta")
+    count = meta.get("count") if event.get("kind") == "failed-logon" and isinstance(meta, dict) else 0
+    return count if type(count) is int and count > 0 else 0
+
+
+class Responder:
+    """The cases, the mode, and the blocks made for them."""
+
+    def __init__(self, blocks: Blocks | None = None, clock=time.time, tell=None):
+        self.blocks = blocks or Blocks()
+        self._clock = clock
+        self._tell = tell or (lambda title, text: None)
+        self._lock = threading.RLock()
+        self.path = core.DATA / "respond.json"
+        self.mode = "ask"
+        self.proven: str | None = None          # when a block was seen to hold here
+        self.proven_with: str | None = None     # and which firewall was in charge then
+        self._cases: dict[str, dict] = {}       # id -> case, oldest first
+        self._judged: dict[str, tuple[int, float]] = {}     # finding -> how serious it was when asked about, and when
+        self._guesses: dict[str, int] = {}      # finding -> failed sign-ins when asked about, or under a block since
+        self._was_blocked: dict[str, str] = {}  # finding -> its address, blocked after it was asked about
+        self._asked: list[float] = []
+        self._auto: list[float] = []
+        self._spared: dict[str, float] = {}
+        self._why: dict[str, str] = {}          # blocked address -> what for
+        self._load()
+
+    # ------------------------------------------------------------- settings
+    def _load(self) -> None:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError):
+            self.mode = "advise"                # unreadable: the careful one
+            return
+        mode = data.get("mode") if isinstance(data, dict) else None
+        self.mode = mode if mode in MODES else "advise"
+        proven = data.get("proven") if isinstance(data, dict) else None
+        self.proven = clean_text(proven, 40) if isinstance(proven, str) and proven else None
+        beside = data.get("provenWith") if isinstance(data, dict) else None
+        self.proven_with = clean_text(beside, 200) if isinstance(beside, str) and beside else None
+        if self.mode == "auto" and not self.proven:
+            self.mode = "ask"
+        # The limits and the lifted blocks outlast a restart
+        now = self._clock()
+
+        def lately(at, seconds: float) -> bool:
+            return type(at) in (int, float) and 0 <= now - at < seconds
+        if isinstance(data, dict):
+            asked, auto, spared = data.get("asked"), data.get("auto"), data.get("spared")
+            self._asked = [t for t in asked if lately(t, 86400)] if isinstance(asked, list) else []
+            self._auto = [t for t in auto if lately(t, 3600)] if isinstance(auto, list) else []
+            self._spared = ({norm_ip(ip): t for ip, t in spared.items() if lately(t, SPARE_SECONDS)}
+                            if isinstance(spared, dict) else {})
+
+    def _save(self) -> None:
+        try:
+            now = self._clock()
+            core._atomic_write(self.path, json.dumps({
+                "mode": self.mode, "proven": self.proven, "provenWith": self.proven_with,
+                "asked": self._asked, "auto": self._auto,
+                "spared": {ip: t for ip, t in self._spared.items() if now - t < SPARE_SECONDS}}))
+            core._storage("cannot write the response settings", None)
+        except OSError as exc:
+            core._storage("cannot write the response settings", exc)
+
+    def auto_problem(self, first_layer: tuple[bool, str]) -> str:
+        """Why automatic blocking cannot be offered, or ''."""
+        if not first_layer[0]:
+            return f"{first_layer[1]} Sentinel is a second layer: it needs a working firewall underneath."
+        if not self.proven:
+            return "A block has not been shown to hold on this PC yet."
+        if self.proven_with and self.proven_with != first_layer[1]:
+            return "The firewall underneath has changed since a block was shown to hold. Test it again."
+        return ""
+
+    def tested(self, held: bool, first_layer: tuple[bool, str]) -> None:
+        """The result of the test in prove.py. It never switches Automatic on, only off."""
+        with self._lock:
+            self.proven = time.strftime("%Y-%m-%d") if held else None
+            self.proven_with = clean_text(first_layer[1], 200) if held else None
+            if not held and self.mode == "auto":
+                self.mode = "ask"
+            self._save()
+            self._log("Block test: the block holds" if held else "Block test: the block does not hold",
+                      "Tested with another device, from the dashboard.")
+
+    def set_mode(self, mode, first_layer: tuple[bool, str]) -> None:
+        if mode not in MODES:
+            raise RespondError(f"choose one of {', '.join(MODES)}")
+        problem = self.auto_problem(first_layer) if mode == "auto" else ""
+        if problem:
+            raise RespondError(problem)
+        with self._lock:
+            if mode != self.mode:
+                self.mode = mode
+                self._save()
+                self._log(f"Response mode set to {mode}", "Chosen on the dashboard.")
+
+    def stop(self) -> int:
+        """The big red button: no automation, no suggestions pending, no blocks."""
+        with self._lock:
+            self.mode = "advise"
+            self._save()
+            for case in self._cases.values():
+                if case["state"] in _OPEN:
+                    case.update(state="closed", note="stopped by you")
+            lifted = len(self.blocks.active())
+            self.blocks.close()
+            self._why.clear()
+            self._was_blocked.clear()
+            self._log("All automatic responses stopped", f"{lifted} temporary block(s) lifted.")
+            return lifted
+
+    # ---------------------------------------------------------------- cases
+    def consider(self, events: list[dict], refused) -> None:
+        """Open a case for each finding with a remote party worth asking about.
+
+        `refused(ip)` says why an address may not be blocked; there is nothing
+        to decide about one of those.
+        """
+        now = self._clock()
+        with self._lock:
+            self._expire(now)
+            for event in events:
+                key, source = event.get("key"), norm_ip(event.get("source"))
+                if (not isinstance(key, str) or event.get("kind") not in KINDS or not source
+                        or (event.get("severity") == "info" and event.get("kind") != "unusual")
+                        or refused(source)):
+                    continue
+                if source in self.blocks.active():
+                    if key in self._judged:
+                        self._was_blocked[key] = source
+                        self._guesses[key] = _guesses(event)
+                    continue
+                rank = _RANK.get(str(event.get("severity")), 0)
+                asked = self._judged.get(key)
+                if (asked and rank <= asked[0] and now - asked[1] < ASK_AGAIN_AFTER
+                        and not self._much_more(key, event)):
+                    continue
+                if any(c["source"] == source and c["state"] == "suggested" and rank <= c["rank"]
+                       for c in self._cases.values()):
+                    continue                    # the owner is being asked about it; looked at again after that
+                self._judged[key] = (rank, now)
+                self._guesses[key] = _guesses(event)
+                self._was_blocked.pop(key, None)
+                title = clean_text(event.get("title"), 200)
+                # One visitor is one question, not one per finding. Only while the
+                # question has not been sent: what comes later was not judged by it.
+                case = next((c for c in self._cases.values()
+                             if c["source"] == source and c["state"] == "waiting"), None)
+                if case:
+                    if rank > case["rank"]:
+                        case.update(key=key, rank=rank, title=title, not_before=0.0)
+                    case["keys"].add(key)
+                    continue
+                for done in [i for i, c in self._cases.items() if c["key"] == key and c["state"] == "closed"]:
+                    del self._cases[done]
+                case = {"id": secrets.token_hex(8), "key": key, "keys": {key}, "source": source, "rank": rank,
+                        "title": title, "opened": now, "since": now, "tries": 0, "not_before": 0.0,
+                        "state": "waiting", "choice": None, "reason": "", "provider": "", "note": ""}
+                self._cases[case["id"]] = case
+            self._make_room()
+
+    def _much_more(self, key: str, event: dict) -> bool:
+        """Whether an answer already given no longer covers this finding.
+
+        "Nothing" to a few wrong passwords says nothing about hundreds. And
+        when a block has run out and it goes on, that is a new question: an
+        hour's block must not buy the rest of the day.
+        """
+        count, then = _guesses(event), self._guesses.get(key, 0)
+        if key not in self._was_blocked:
+            return then > 0 and count >= then * MUCH_MORE
+        self._guesses[key] = min(count, then)       # old ones drop out of the log meanwhile
+        return event.get("kind") in _LIVE or count > then
+
+    def _forget(self, case: dict) -> None:
+        """Nobody has judged what this case is about: look at it again."""
+        for key in case["keys"]:
+            self._judged.pop(key, None)
+
+    def _make_room(self) -> None:
+        """Finished cases go first, then the least serious and newest that waits.
+
+        One that is being answered, or waits for the owner, never goes: a flood
+        of small findings must not push out the one that matters. What was
+        dropped unasked is looked at again on the next pass.
+        """
+        while len(self._cases) > CASES_KEPT:
+            done = next((i for i, c in self._cases.items() if c["state"] not in _OPEN), None)
+            if done is None:
+                waiting = [c for c in reversed(self._cases.values()) if c["state"] == "waiting"]
+                if not waiting:
+                    return
+                least = min(waiting, key=lambda c: c["rank"])
+                done = least["id"]
+                self._forget(least)
+            del self._cases[done]
+
+    def _expire(self, now: float) -> None:
+        self._judged = {k: v for k, v in self._judged.items() if now - v[1] < ASK_AGAIN_AFTER}
+        self._guesses = {k: v for k, v in self._guesses.items() if k in self._judged}
+        self._was_blocked = {k: v for k, v in self._was_blocked.items() if k in self._judged}
+        for case in self._cases.values():
+            if case["state"] == "asking" and now - case["since"] > ANSWER_WITHIN:
+                self._again(case, "the AI did not answer in time")
+            elif case["state"] == "suggested" and now - case["since"] > SUGGESTION_LASTS:
+                case.update(state="closed", note="not acted on in time")
+
+    def _again(self, case: dict, why: str) -> None:
+        """No answer is not an answer: ask again later, a few times, ever further apart."""
+        case["tries"] += 1
+        if case["tries"] >= TRIES:
+            case.update(state="closed", note=why)
+        else:
+            case.update(state="waiting", note=f"{why}; it is asked again later",
+                        not_before=self._clock() + RETRY_AFTER * 4 ** (case["tries"] - 1))
+
+    def next_case(self) -> dict | None:
+        """The most serious case for the AI, if it may be asked again yet."""
+        now = self._clock()
+        with self._lock:
+            self._expire(now)
+            self._asked = [t for t in self._asked if 0 <= now - t < 86400]
+            if (len(self._asked) >= ASKS_PER_DAY
+                    or sum(1 for t in self._asked if now - t < 3600) >= ASKS_PER_HOUR
+                    or any(c["state"] == "asking" for c in self._cases.values())):
+                return None
+            waiting = [c for c in self._cases.values() if c["state"] == "waiting" and now >= c["not_before"]]
+            if not waiting:
+                return None
+            case = max(waiting, key=lambda c: (c["rank"], -c["opened"]))      # the oldest of the most serious
+            return {"id": case["id"], "key": case["key"]}
+
+    def taken(self, case_id) -> None:
+        """The advisor has started on this case."""
+        with self._lock:
+            case = self._find(case_id, "waiting")
+            case.update(state="asking", since=self._clock())
+            self._asked.append(self._clock())
+            self._save()
+
+    def _find(self, case_id, *states: str) -> dict:
+        case = self._cases.get(case_id) if isinstance(case_id, str) else None
+        if case is None or case["state"] not in states:
+            raise RespondError("that case is no longer open")
+        return case
+
+    def failed(self, case_id, error: str) -> None:
+        """No answer came. Before the AI was asked, that costs no question: what
+        was gone by then is looked at again if it comes back."""
+        with self._lock:
+            case, why = self._find(case_id, "asking", "waiting"), clean_text(error, 200) or "the AI failed"
+            if case["state"] == "waiting":
+                self._forget(case)
+                case.update(state="closed", note=why)
+            else:
+                self._again(case, why)
+
+    def decide(self, case_id, choice, reason: str, provider: str, refused, auto_problem: str) -> dict:
+        """The AI's word on a case. Returns the case as it now stands."""
+        with self._lock:
+            self._expire(self._clock())
+            case = self._find(case_id, "asking")
+            case.update(reason=clean_text(reason, 400), provider=clean_text(provider, 40), since=self._clock())
+            if not isinstance(choice, str) or choice not in CHOICES:
+                case.update(state="closed", note="the AI's answer was not one of the choices, so it was ignored")
+                return dict(case)
+            case["choice"] = choice
+            if choice == "nothing":
+                case.update(state="closed", note="the AI saw no need to act")
+            elif choice == "notify":
+                case.update(state="closed", note="the AI thinks you should look at this")
+                self._tell("🔎 Worth a look", case["title"])
+            elif self.mode == "advise":
+                case.update(state="closed", note="the AI would block it; in this mode nothing is blocked")
+                self._tell("🔎 The AI would block this address", case["title"])
+            else:
+                hold = self._why_not_auto(case, auto_problem) if self.mode == "auto" else ""
+                if self.mode == "auto" and not hold:
+                    try:
+                        self._block(case, refused, by="automatically")
+                        self._auto.append(self._clock())
+                        self._save()
+                    except RespondError as exc:
+                        case.update(state="closed", note=str(exc))
+                else:
+                    case.update(state="suggested", note=hold)
+                    self._tell("🛡️ Block suggested - your decision", f"{case['title']}. Open the dashboard to "
+                               "approve or dismiss it.")
+            return dict(case)
+
+    def _why_not_auto(self, case: dict, auto_problem: str) -> str:
+        now = self._clock()
+        self._auto = [t for t in self._auto if 0 <= now - t < 3600]
+        if auto_problem:
+            return auto_problem
+        if len(self._auto) >= AUTO_BLOCKS_PER_HOUR:
+            return "the limit for automatic blocks this hour is reached"
+        if now - self._spared.get(case["source"], float("-inf")) < SPARE_SECONDS:
+            return "you lifted a block on this address not long ago"
+        return ""
+
+    def _block(self, case: dict, refused, by: str) -> None:
+        source, seconds = case["source"], CHOICES[case["choice"]]
+        why_not = refused(source)
+        if why_not:
+            raise RespondError(f"{source} was not blocked: {why_not}")
+        if self.blocks.active().get(source, 0) > seconds:       # an older, milder answer never shortens one
+            case.update(state="blocked", since=self._clock(), note="already blocked for longer")
+            return
+        try:
+            self.blocks.add(source, seconds)
+        except WfpError as exc:
+            raise RespondError(f"{source} was not blocked: {exc}") from exc
+        self._why[source] = case["title"]
+        length = "a day" if seconds >= 86400 else "an hour"
+        case.update(state="blocked", since=self._clock(), note=f"blocked {by} for {length}")
+        self._log(f"{source} blocked {by} for {length}", f"Reason: {case['title']}", source)
+        self._tell("🛡️ Address blocked for a while", f"{source}, for {length}. Undo it on the dashboard.")
+
+    # ------------------------------------------------------ the owner's clicks
+    def approve(self, case_id, refused) -> dict:
+        with self._lock:
+            self._expire(self._clock())
+            case = self._find(case_id, "suggested")
+            self._block(case, refused, by="with your approval")
+            return dict(case)
+
+    def dismiss(self, case_id) -> dict:
+        with self._lock:
+            case = self._find(case_id, "suggested")
+            case.update(state="closed", note="dismissed by you")
+            return dict(case)
+
+    def lift(self, ip) -> None:
+        with self._lock:
+            address = norm_ip(ip) if isinstance(ip, str) else ""
+            try:
+                if not self.blocks.remove(address):
+                    raise RespondError("that address is not blocked")
+            except WfpError as exc:
+                raise RespondError(str(exc)) from exc
+            self._spared[address] = self._clock()
+            self._was_blocked = {k: v for k, v in self._was_blocked.items() if v != address}   # the owner has decided
+            self._save()
+            self._why.pop(address, None)
+            for case in self._cases.values():
+                if case["source"] == address and case["state"] == "blocked":
+                    case.update(state="closed", note="you lifted the block")
+            self._log(f"Block on {address} lifted", "Undone on the dashboard.", address)
+
+    def _log(self, title: str, detail: str, source: str | None = None) -> None:
+        try:
+            core.append_event({"key": f"response:{secrets.token_hex(4)}", "severity": "info", "kind": "response",
+                               "title": title, "detail": detail, "source": source, "meta": {},
+                               "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "new": True})
+        except (OSError, ValueError, TypeError):
+            pass                                # the block matters more than its history line
+
+    def view(self, first_layer: tuple[bool, str]) -> dict:
+        with self._lock:
+            now = self._clock()
+            self._expire(now)
+            active = self.blocks.active()
+            for case in self._cases.values():
+                if case["state"] == "blocked" and case["source"] not in active:
+                    case.update(state="closed", note="the block has ended")
+            fields = ("id", "key", "title", "source", "state", "choice", "reason", "provider", "note")
+            return {
+                "mode": self.mode, "modes": list(MODES), "proven": self.proven,
+                "firstLayer": {"ok": first_layer[0], "text": first_layer[1]},
+                "autoProblem": self.auto_problem(first_layer),
+                "cases": [{f: c[f] for f in fields} for c in reversed(self._cases.values())],
+                "blocks": [{"ip": ip, "secondsLeft": int(left), "why": self._why.get(ip, "")}
+                           for ip, left in active.items()],
+                "asksLeft": max(0, min(ASKS_PER_DAY - sum(1 for t in self._asked if 0 <= now - t < 86400),
+                                       ASKS_PER_HOUR - sum(1 for t in self._asked if 0 <= now - t < 3600))),
+            }

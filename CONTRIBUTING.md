@@ -9,6 +9,7 @@ You need Windows 10 or 11 and Python 3.10 or newer. From a checkout:
 
 ```powershell
 python -m venv .venv
+.venv\Scripts\python.exe -m pip install --require-hashes -r requirements.txt
 .venv\Scripts\python.exe -m pip install -r requirements-dev.txt
 ```
 
@@ -29,6 +30,18 @@ All of these run on every push. The coverage run fails below 97%, so a change
 to the program needs tests with it. [tests/README.md](tests/README.md) says
 what each test file covers and what to know before running them.
 
+This repository is public, and a key that is pushed once has to be revoked.
+Turn on the check that looks for keys, private files and your PC's own details
+before each commit and push:
+
+```powershell
+git config core.hooksPath .githooks
+```
+
+It looks for more if you list words of your own, one to a line, in
+`%APPDATA%\ZeroTierSentinel\private-words.txt`. CI runs the same check over
+every commit.
+
 ## Seeing the dashboards without real data
 
 ```powershell
@@ -39,6 +52,24 @@ This serves both dashboards with invented data and prints their addresses. It
 reads nothing from your PC and changes nothing on it: the Block and Trust
 buttons work, but against a list kept in memory and a temporary folder. Use it
 to try a change to the pages, and for screenshots.
+
+## Trying a version beside the installed one
+
+Double-click `Trial.cmd` in a checkout. Windows asks once for administrator
+rights, for Python. The checkout then runs on port 5455 with a folder and
+settings of its own, on your PC's real connections, while the installed copy
+carries on. It shows no notifications, leaves Windows Firewall's rules alone,
+sends nothing to an AI until you choose one on its page, and stops by itself
+after a week or when you sign out.
+
+Each alert has two more buttons, **Right** and **False alarm**. `Trial.cmd
+--stop` ends the trial and prints the false alarms a day, the processor time
+(with the PowerShell runs) and the memory it used. The report holds counts and
+kinds, no addresses or names. New-behaviour alerts begin only after the first
+three days, while it learns.
+
+The trial runs the checkout's code with administrator rights, so use it only
+with code you trust, in a folder only you can write to.
 
 ## Reporting a false alarm
 

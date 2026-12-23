@@ -101,10 +101,10 @@ def test_init_writes_a_working_config_for_every_preset(monkeypatch, tmp_path, pr
     monkeypatch.setattr(advisor, "CONFIG_PATH", tmp_path / "deep" / "advisor.json")
     written = advisor.write_config(preset)
     assert written["enabled"] is True and advisor.load_config() == written
-    assert written["provider"] in ("command", "ollama")
+    assert written["provider"] in ("command", "ollama", "claude-api")
     if written["provider"] == "command":
         assert isinstance(written["command"], list) and written["command"][0] == preset
-    assert advisor.provider_name(written).startswith(preset)
+    assert advisor.provider_name(written).lower().replace(" ", "-").startswith(preset)
 
 
 def test_provider_name_is_short_and_safe():
@@ -404,7 +404,8 @@ def test_a_round_reports_status_and_looks_at_the_picture_once_per_interval(monke
     monkeypatch.setattr(advisor, "_find_tool", lambda name: "C:/tools/" + name)
     loop = advisor.Loop(enabled())
     assert loop.tick(1000.0) == advisor.POLL_SECONDS
-    assert dash.polls[0] == {"enabled": True, "preset": "claude", "provider": "claude", "error": None}
+    assert dash.polls[0] == {"enabled": True, "preset": "claude", "provider": "claude", "error": None,
+                             "ready": True, "backup": "none", "standin": None}
     assert len(asked) == 1 and dash.advice[0]["text"] == "FIRST: quiet"
     loop.tick(1005.0)
     assert len(asked) == 1                                      # not again until the interval is up

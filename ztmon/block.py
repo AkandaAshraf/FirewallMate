@@ -31,16 +31,13 @@ RULE_PREFIX = "ZTSentinel Block"
 _LIST = r"""
 $ErrorActionPreference='Stop'
 $out = @()
-try {
-  foreach ($r in @(Get-NetFirewallRule -DisplayName ($env:ZTS_PREFIX + ' *') -EA Stop)) {
-    $ips = @()
-    try { $ips = @(($r | Get-NetFirewallAddressFilter -EA Stop).RemoteAddress) } catch { }
-    $out += [ordered]@{
-      ip = ($ips -join ', '); rule = $r.DisplayName
-      enabled = [bool]($r.Enabled -eq 'True'); description = [string]$r.Description
-    }
+foreach ($r in @(Get-NetFirewallRule -DisplayName ($env:ZTS_PREFIX + ' *') -EA Stop)) {
+  $ips = @(($r | Get-NetFirewallAddressFilter -EA Stop).RemoteAddress)
+  $out += [ordered]@{
+    ip = ($ips -join ', '); rule = $r.DisplayName
+    enabled = [bool]($r.Enabled -eq 'True'); description = [string]$r.Description
   }
-} catch { }
+}
 ConvertTo-Json -InputObject @($out) -Depth 4 -Compress
 """
 
@@ -110,22 +107,24 @@ def _fail(proc: subprocess.CompletedProcess) -> str:
 
 
 def list_blocks() -> list[dict]:
-    """The addresses currently blocked by rules this app created."""
+    """The addresses currently blocked by rules this app created.
+
+    Raises if that could not be read: no answer is not "nothing is blocked".
+    """
     try:
         proc = run_powershell(_LIST, {"ZTS_PREFIX": RULE_PREFIX}, timeout=40)
     except subprocess.TimeoutExpired:
         raise BlockError("listing firewall rules timed out") from None
-    out = (proc.stdout or "").strip()
-    if not out:
-        return []
+    if proc.returncode != 0:
+        raise BlockError(_fail(proc))
     try:
-        data = json.loads(out)
+        data = json.loads((proc.stdout or "").strip())
     except json.JSONDecodeError:
-        return []
+        raise BlockError("Windows gave no usable list of firewall rules") from None
     if isinstance(data, dict):
         data = [data]
     if not isinstance(data, list):
-        return []
+        raise BlockError("Windows gave no usable list of firewall rules")
     return [d for d in data if isinstance(d, dict) and d.get("ip")]
 
 

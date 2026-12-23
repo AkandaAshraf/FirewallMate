@@ -11,10 +11,14 @@ permissions:
   contents: read
 
 jobs:
+  # Every test, on this very commit. If one fails, nothing is published.
+  tests:
+    uses: ./.github/workflows/tests.yml
+
   # The job that can publish installs nothing from the network: it runs one
-  # script that uses only Python's standard library. Tests for the commit run
-  # in the "tests" workflow.
+  # script that uses only Python's standard library.
   package:
+    needs: tests
     runs-on: windows-2025
     permissions:
       contents: write        # create the release

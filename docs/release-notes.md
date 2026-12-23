@@ -1,6 +1,6 @@
 ## Install
 
-Download `ZeroTierSentinel-1.5.0.zip` below, unpack all of it and double-click
+Download `ZeroTierSentinel-1.6.0.zip` below, unpack all of it and double-click
 `Install.cmd`. You need Windows 10 or 11 and Python 3.10 or newer installed
 **for all users**. To update from an earlier version, do the same; your alert
 history, your "expected" VPNs, your AI settings and any rules you switched
@@ -10,9 +10,59 @@ compiled.
 Check the download before installing:
 
 ```powershell
-Get-FileHash ZeroTierSentinel-1.5.0.zip -Algorithm SHA256      # compare with the .sha256 file
-gh attestation verify ZeroTierSentinel-1.5.0.zip --repo AkandaAshraf/ZeroTierSentinel
+Get-FileHash ZeroTierSentinel-1.6.0.zip -Algorithm SHA256      # compare with the .sha256 file
+gh attestation verify ZeroTierSentinel-1.6.0.zip --repo AkandaAshraf/ZeroTierSentinel
 ```
+
+## Security: please update from 1.5.0 or earlier
+
+In 1.5.0, a harmful program **already running under your account** could get
+administrator rights through the dashboards, by setting a Windows variable
+(`OPENSSL_CONF`) that Python's encryption library obeys. This was confirmed on
+Windows for 1.5.0; earlier versions start Python the same way, so treat them as
+affected. No way in was found from another machine or from a web page, and no
+case of it being used is known. **Installing 1.6.0 closes it.**
+
+A security audit found this and a number of smaller faults, also fixed here:
+
+- ZeroTier's control token is sent only to the ZeroTier service itself.
+- Links that lead out of the OpenVPN and old state folders are not followed.
+- Removing everything now names what stays behind.
+- The watch reports a look at your PC that hangs, and ends one that takes too
+  long together with everything it started.
+- Trusting one address no longer repeats all the other alerts, and setting the
+  clock back no longer silences any.
+- The page no longer says all is clear before it has looked, or that nothing is
+  blocked when it could not read the rules.
+
+**If you trust an account,** open the **Trusted** card once after updating. It
+lists where that account signed in from, addresses remembered by earlier
+versions included. Press **This is mine** for the ones you know: only those are
+safe from a temporary block. If you see one you do not know, somebody may have
+the password. Change it.
+
+## New in 1.6: an AI firewall, as a second layer
+
+Sentinel now learns what is normal on your PC, points out what is not, and can
+ask your AI what to do about a threat. The AI picks one of four words;
+Sentinel's own rules decide what may happen, and by default you approve every
+block. Blocks are temporary, and vanish when Sentinel stops. Keep a working
+firewall underneath: this is a second layer, not a replacement.
+
+The new **All connections** card shows every TCP and UDP connection, in and
+out, as Windows reports it, grouped by program. Your AI marks each group safe,
+unusual or suspicious, without being told any address. It gets the names of
+your programs, and programs that end within moments show up as *unknown*.
+
+**Test that blocks hold** shows, with your phone's help, whether a temporary
+block really works beside the firewall you have. Automatic blocking is offered
+only after that, and stays off until you choose it.
+
+You can now also use the **Claude API with your own key**. This costs money on
+your Claude Console account, so it is off until you store a key and choose it,
+and Sentinel stops asking at $5 in 24 hours or $150 in 31 days (you can change
+both). The key is encrypted by Windows for your account. The README says how to
+set it up, and what the limits and the encryption do not protect against.
 
 ## New in 1.5: a full firewall check
 
@@ -85,7 +135,13 @@ Switching a rule was tried on a test rule on the build machines and in the
 demo; the card reads this PC's own rules with administrator rights only, so
 it is empty when a dashboard runs without them. The Codex AI setup has still
 not been tried against a real Codex install. Connections
-shorter than about 20 seconds, and UDP traffic in general, are not seen.
+shorter than about 20 seconds, and UDP traffic in general, raise no alert; the
+All connections card lists them. There, unasked UDP from port 443 can be shown
+as outgoing. Blocks have not been tried from a phone or another PC by us yet:
+the test on the dashboard does that for your own setup. The Claude API was
+tried against a stand-in only, never the real service. The sentinel used about
+2% of a 16-thread PC in a trial of five and a half hours. Python 3.15 has not
+been tried on Windows.
 Remote-control tools that connect outward (TeamViewer, AnyDesk and similar)
 are not detected. The PC is watched only while you are signed in. See "Known
 limits" in the README, and SECURITY.md for what the reviews could and could

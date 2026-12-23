@@ -15,10 +15,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import copy  # noqa: E402
 
 import pytest  # noqa: E402
+from pretend_blocks import PretendBlocks  # noqa: E402
 
-from ztmon import core, firewall  # noqa: E402
+from ztmon import claude_api, core, firewall  # noqa: E402
 
 assert str(core.DATA) == _TMP, "tests must not touch real state"
+
+# No test may read the owner's real key or spending record, or reach the real service.
+claude_api.FOLDER = Path(_TMP) / "appdata"
+claude_api.URL = "http://127.0.0.1:9/v1/messages"
 
 # Addresses here are from ranges reserved for documentation and private use;
 # the network id is made up.
@@ -52,7 +57,8 @@ def clean_state():
     threat._toast_state["failed"] = 0
     firewall._cache.update(at=0.0, rules=[], off=[], error=None)
     for path in (core.ALLOWLIST, core.EVENTS_LOG, core.ALERTS_LOG,
-                 core.DATA / "trusted_sources.json", core.DATA / "firewall-off.json"):
+                 core.DATA / "trusted_sources.json", core.DATA / "baseline.json",
+                 core.DATA / "respond.json", core.DATA / "flows.json", core.DATA / "firewall-off.json"):
         try:
             path.unlink()
         except OSError:
@@ -78,12 +84,18 @@ def sentinel(monkeypatch):
         raise AssertionError("a test reached the real firewall switch")
     monkeypatch.setattr(sentinel_app.firewall, "_switch_rule", no_switch)
     monkeypatch.setattr(sentinel_app, "toast", lambda title, message: True)
+    monkeypatch.setattr(sentinel_app.threat, "_toast_async", lambda title, message: None)
+    monkeypatch.setattr(sentinel_app, "responder", sentinel_app.respond.Responder(blocks=PretendBlocks()))
+    monkeypatch.setattr(sentinel_app, "proof", sentinel_app.prove.Proof(
+        sentinel_app.responder.blocks, sentinel_app._not_for_the_test, sentinel_app._tested))
+    monkeypatch.setattr(sentinel_app, "trial", None)
     monkeypatch.setattr(sentinel_app, "_blocks", [])
     monkeypatch.setattr(sentinel_app, "_blocks_at", 0.0)
     monkeypatch.setattr(sentinel_app, "_advice", None)
     monkeypatch.setattr(sentinel_app, "_questions", {})
     monkeypatch.setattr(sentinel_app, "_advisor_seen", {})
     monkeypatch.setattr(sentinel_app, "_advisor_wanted", None)
+    monkeypatch.setattr(sentinel_app, "_advisor_backup", "none")
     monkeypatch.setattr(sentinel_app, "_latest_events", [])
     monkeypatch.setattr(sentinel_app.detector, "seen", {})
     monkeypatch.setattr(sentinel_app.poller, "_snapshot", {"ok": False, "fatal": "starting up", "errors": {}})

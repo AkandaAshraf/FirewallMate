@@ -39,8 +39,8 @@ def test_sign_in_queries_decide_inside_the_query_what_uses_the_budget():
 def test_every_probe_the_newer_rules_need_is_guarded():
     # one probe failing must cost that probe, not the pass
     for probe, note in (("@(Get-NetNeighbor ", "ztNeighbors"),
-                        ("@(netsh interface portproxy show all)", "portProxies"),
-                        ("@(auditpol /get", "auditPolicy"), ("@(Get-NetTCPConnection ", "tcp")):
+                        ("@(& $netshExe interface portproxy show all)", "portProxies"),
+                        ("@(& $auditpolExe /get", "auditPolicy"), ("@(Get-NetTCPConnection ", "tcp")):
         at = COLLECTOR.index(probe)
         handler = re.compile(r"\n\s*\} catch \{([^\n]*)").search(COLLECTOR, at)
         assert handler and f"Note '{note}'" in handler.group(1), probe
@@ -53,7 +53,7 @@ def test_posture_is_read_on_audit_passes_only():
     start = COLLECTOR.index("portproxy")
     guard = COLLECTOR.rfind("if ($IncludeFirewallRules)", 0, start)
     assert guard != -1
-    for probe in ("portproxy", "auditpol", "Get-NetTCPSetting"):
+    for probe in ("portproxy", "$auditpolExe /get", "Get-NetTCPSetting"):
         assert COLLECTOR.index(probe) > guard, probe
 
 

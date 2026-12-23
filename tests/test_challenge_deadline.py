@@ -1,0 +1,93 @@
+"""A program on the dashboard's port that never finishes its answer.
+
+The sentinel asks the port before it starts to watch, so an answer that is
+drawn out must not hold it up.
+"""
+import socket
+import threading
+import time
+
+import pytest
+
+import sentinel_app
+from ztmon import web
+
+KEY = "k" * 43
+STARTS = {"in the headers": b"HTTP/1.1 200 OK\r\nX-Slow: ",
+          "in the body": b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\n"}
+
+
+@pytest.fixture(params=sorted(STARTS))
+def dripping(request):
+    """A listener that sends one more byte every 50 ms for as long as anyone stays."""
+    door = socket.create_server(("127.0.0.1", 0))
+    over = threading.Event()
+
+    def drip(conn):
+        with conn:
+            try:
+                conn.recv(4096)
+                conn.sendall(STARTS[request.param])
+                while not over.wait(0.05):
+                    conn.sendall(b"a")
+            except OSError:
+                pass
+
+    def run():
+        while True:
+            try:
+                conn, _ = door.accept()
+            except OSError:
+                return
+            threading.Thread(target=drip, args=(conn,), daemon=True).start()
+    threading.Thread(target=run, daemon=True).start()
+    yield door.getsockname()[1]
+    over.set()
+    door.close()
+
+
+def finishes(work, within: float) -> bool:
+    thread = threading.Thread(target=work, daemon=True)
+    thread.start()
+    thread.join(within)
+    return not thread.is_alive()
+
+
+def test_an_answer_that_never_ends_is_a_stranger_in_time(dripping):
+    said = []
+    began = time.monotonic()
+    assert finishes(lambda: said.append(web.challenge(dripping, KEY, timeout=0.5)), 2.5), "still waiting"
+    assert said == [web.STRANGER] and time.monotonic() - began < 2.5
+
+
+def test_the_watch_starts_whatever_is_on_the_port(dripping, monkeypatch):
+    started = []
+    real = web.challenge
+    monkeypatch.setattr(web, "challenge", lambda port, key: real(port, key, timeout=0.5))
+    monkeypatch.setattr("sys.argv", ["sentinel_app.py", "--port", str(dripping), "--no-notify"])
+    monkeypatch.setattr(web, "protect", lambda app, port: KEY)
+    monkeypatch.setattr(sentinel_app.poller, "start", lambda: started.append("watching"))
+    monkeypatch.setattr(sentinel_app.listener, "start", lambda: None)
+    monkeypatch.setattr(sentinel_app.listener, "stop", lambda: None)
+    monkeypatch.setattr(sentinel_app, "_claim_port", lambda port: None)
+    assert finishes(sentinel_app.main, 2.5), "still waiting for the port"
+    assert started == ["watching"]
+
+
+def test_an_endless_answer_is_cut_off(monkeypatch):
+    """One that comes fast instead of slowly is not collected without limit."""
+    door = socket.create_server(("127.0.0.1", 0))
+
+    def flood():
+        conn, _ = door.accept()
+        with conn:
+            try:
+                while True:
+                    conn.sendall(b"x" * 65536)
+            except OSError:
+                pass
+    threading.Thread(target=flood, daemon=True).start()
+    try:
+        assert web.challenge(door.getsockname()[1], KEY, timeout=5.0) == web.STRANGER
+    finally:
+        door.close()

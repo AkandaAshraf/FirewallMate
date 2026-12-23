@@ -22,6 +22,8 @@ volunteer project with no guaranteed response time.
 | `launch.ps1`, the browser window | ordinary user | opens the dashboard |
 
 The dashboards listen on `127.0.0.1` only. There is no setting to change that.
+The one thing that ever listens on a network is the page of the block test
+(section 6), for a few minutes after a click.
 
 ## Threats considered
 
@@ -150,8 +152,9 @@ key, and never placed in an address or a cookie (`ztmon/web.py`):
   watching and notifying, says once that the page cannot be shown, and takes
   the port when it is free. The sessions dashboard reports it and exits.
 - idle connections are closed after about 15 seconds and up to 400 are
-  accepted, so a local program cannot freeze the page by holding a hundred
-  sockets open.
+  accepted, so holding a hundred sockets open does not freeze the page. A
+  program on this PC that keeps opening more can still slow the page or keep
+  it from answering; the watch and its notifications go on.
 
 *Residual risk:* the session cookie, like any cookie, is sent to every port on
 `127.0.0.1`. `SameSite=Strict` keeps it out of requests started by other
@@ -227,12 +230,13 @@ output being trusted.
 - the prompt is built field by field from numbers, fixed vocabularies and
   labels. Addresses, account names, host names, network ids, node ids and
   firewall rule names are replaced with labels, and free-text fields (alert
-  titles and details) are never copied in. Attacker-chosen text therefore
-  does not reach the model at all;
+  titles and details) are never copied in. The one text somebody else can
+  choose is the file name of a program on this PC (section 7), and only names
+  of a plain shape are passed on;
 - a final check refuses to send if a real address or network id is still
   present; `advisor.py --preview` shows the exact prompt;
 - the reply is stored as bounded plain text and rendered as text. Nothing in
-  the program acts on it;
+  the program acts on it, except one word for the AI firewall (section 6);
 - the advisor process is unelevated, and the provider's tool is started
   directly with an argument list, never through a shell;
 - the dashboard never runs a model. "Ask AI" and "Review everything now" only
@@ -243,8 +247,8 @@ output being trusted.
   `advisor.py`; the finding's own key, which can hold an address, is never
   sent;
 - choosing an AI on the dashboard sends the advisor a name, which it accepts
-  only if it is one of its own built-in setups (`agy`, `claude`, `codex`,
-  `gemini`, `ollama`). The command line always comes from the advisor's own
+  only if it is one of its own built-in setups (`agy`, `claude`, `claude-api`,
+  `codex`, `gemini`, `ollama`). The command line always comes from the advisor's own
   table, so the dashboard, or anything holding the access key, cannot make it
   run a program of its choosing;
 - the command-line tools it can call (`agy`, `claude`, `codex`, `gemini`) are
@@ -263,6 +267,22 @@ that the prompt is built here from numbers and labels, so nothing an attacker
 controls can ask the agent to do anything. The `gemini` preset sets no such
 switch. The tools also keep their own local history of prompts and replies.
 
+*A Claude API key* (`ztmon/claude_api.py`, only if you store one): it is typed
+at a hidden prompt, never taken from a file, a pipe or the command line, and
+kept encrypted by Windows (DPAPI) for your account, outside the program's
+folder. Only the unelevated advisor reads it; the dashboards never do. It is
+sent to one fixed address, a redirect is not followed, and error messages are
+fixed texts that hold nothing from the request or the reply. The tests run
+every kind of failure against a pretend service that repeats the key back and
+then look for it in everything written, shown or stored. Spending is limited
+before each call, and a missing or damaged record stops the calls.
+
+*Residual risk:* DPAPI protects a copied file or a backup, not against a
+program running as you, which can ask Windows to decrypt the key or change the
+spending record. The limit goes by this PC's clock: setting it days ahead opens
+a new period early. A key in a workspace with its own spend limit bounds what a
+thief could spend.
+
 *What does leave your PC when enabled:* counts, ports, service names,
 severities, dates and hours of past alerts, firewall profile state, whether
 the firewall's service is stopped, whether it is off for a network adapter
@@ -278,6 +298,68 @@ dotted server names are also on the list the last check before sending
 looks for. A bare word or a program's file name given as a server is not
 put on that list, so a config cannot name its server "info" to make every
 prompt look like a leak and switch the advisor off.
+
+### 6. The AI firewall being turned against you
+
+*Risks:* an attacker, or a mistaken AI, getting a machine you depend on
+blocked; or blocks that were never made being believed.
+
+*Defence* (`ztmon/respond.py`, `ztmon/wfp.py`):
+
+- the AI's answer is one word out of four. Which address a case is about, how
+  long a block lasts and how it is made are decided here. A word that is not
+  on the list, two words, or an answer that comes late does nothing;
+- the text a visitor chooses does not reach the AI (section 5), and neither
+  do addresses, so an attacker cannot tell it whom to block;
+- before every block, whoever asked for it, `refusal` is asked again. It says
+  no to this PC's own, loopback and multicast addresses, trusted ones, those
+  the owner confirmed for a trusted account, and routers, DNS and DHCP
+  servers. An address such an account merely signed in from is not covered, or
+  one sign-in with a stolen password would protect the thief. Not knowing is a no:
+  a stale reading, a trusted list that cannot be read, or router and DNS
+  addresses that could not be read, means no block;
+- automatic blocking has to be chosen, is refused without a working firewall
+  underneath and without a block having been shown to hold on this PC, falls
+  back to asking when that changes, makes at most 5 blocks an hour, and does
+  not repeat a block the owner lifted that day;
+- blocks are inbound only and in memory only. They sit in a dynamic session
+  that Windows deletes when the process ends, and each has a deadline; if one
+  cannot be lifted in time, the whole session is ended;
+- unreadable or damaged settings lead to the mode that never blocks;
+- the block test (`ztmon/prove.py`) opens a port on one address you pick, for
+  about five minutes at most. Its page has a random name; every other request
+  is closed without an answer. It reads one number, runs nothing and shows
+  nothing about this PC. Only the first device to open the page is blocked, for
+  ten seconds, after the same `refusal` check. The page travels unencrypted, so
+  somebody on that network can see its name and spoil the test.
+
+*Residual risk:* a machine that shares an address with somebody hostile
+(behind the same router) is blocked along with them until the block ends. On a
+local network, an attacker can borrow the address of a machine that is not
+trusted and get that one blocked. Software running as you can use the access
+key to approve a suggestion or answer in the AI's place, within the same
+limits. To fake the block test it would need a second device on the network
+that plays along.
+
+### 7. The list of connections
+
+`ztmon/etw.py` runs one Windows event session, in memory, of at most 2 MB. It
+receives who, where and which port for each TCP and UDP flow, and no content.
+
+- **A flood.** Packets of a flow already seen are dropped first; past 3,000
+  different flows a second the rest are counted, not kept. Groups, addresses
+  and open connections all have fixed limits, and a flood cannot push out a
+  group seen lately.
+- **Names chosen by an attacker.** A program's file name reaches the AI only if
+  it is short and made of letters, digits, dots, dashes and underscores, and
+  does not look like an address. The rules that skip the AI apply only to
+  programs in the Windows folder, so a copy called `svchost` elsewhere is asked
+  about.
+- **What leaves the PC.** Fixed words, numbers and that file name. The advisor
+  looks for addresses once more and refuses to send if it finds one.
+- **A wrong verdict.** A verdict is shown and does nothing. *Residual risk:* an
+  AI can call malware safe. A malicious program can use an ordinary name, port
+  and folder.
 
 ## Not defended against
 

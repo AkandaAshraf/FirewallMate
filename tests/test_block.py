@@ -131,10 +131,17 @@ def test_timeouts_are_reported(powershell):
         block.list_blocks()
 
 
+@pytest.mark.parametrize("reply", [Result(""), Result("not json"), Result('"a string"'),
+                                   Result("[]", stderr="The service is not running", returncode=1)])
+def test_a_list_that_cannot_be_read_is_not_an_empty_one(powershell, reply):
+    from ztmon import block
+    powershell.reply = reply
+    with pytest.raises(BlockError):
+        block.list_blocks()
+
+
 @pytest.mark.parametrize("stdout,expected", [
-    ("", []),
-    ("not json", []),
-    ('"a string"', []),
+    ("[]", []),
     ('{"ip": "203.0.113.9", "rule": "r"}', [{"ip": "203.0.113.9", "rule": "r"}]),     # one rule arrives bare
     ('[{"ip": "203.0.113.9"}, {"rule": "no address"}, 7]', [{"ip": "203.0.113.9"}]),
 ])

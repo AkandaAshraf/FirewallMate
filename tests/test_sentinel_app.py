@@ -105,13 +105,13 @@ def test_events_endpoint_returns_history(sentinel):
 def test_trusting_and_untrusting_takes_effect_at_once(sentinel, snap):
     client, h = sentinel
     sentinel_app.poller._snapshot = snap
-    sentinel_app.detector.seen = {"x": 1.0}
+    sentinel_app.detector.seen = {"x": 1.0, f"conn:{PEER}:3389": 1.0}
 
     def post(**body):
         return client.post("/api/allowlist", json=body, headers=h)
 
     assert post(action="add", bucket="ips", value=f"::ffff:{PEER}").get_json()["allowlist"]["ips"] == [PEER]
-    assert sentinel_app.detector.seen == {}                       # dedup memory cleared
+    assert sentinel_app.detector.seen == {"x": 1.0}               # only what was said about this address
     assert post(action="add", bucket="ips", value=PEER).get_json()["allowlist"]["ips"] == [PEER]   # no duplicate
     assert post(action="add", bucket="users", value="PC\\alice").get_json()["allowlist"]["users"] == ["PC\\alice"]
     assert post(action="remove", bucket="ips", value=PEER).get_json()["allowlist"]["ips"] == []
@@ -192,6 +192,43 @@ def test_blocked_list_is_cached_and_survives_a_failed_refresh(sentinel, monkeypa
     assert sentinel_app._blocked_cache() == [{"ip": "203.0.113.9"}] and len(calls) == 1   # served from cache
     # a refresh that fails keeps the last known list rather than claiming nothing is blocked
     assert sentinel_app._blocked_cache(force=True) == [{"ip": "203.0.113.9"}] and len(calls) == 2
+    client, headers = sentinel
+    state = client.get("/api/state", headers=headers).get_json()
+    assert state["blocked"] == [{"ip": "203.0.113.9"}] and "timed out" in state["errors"]["blocks"]
+    sentinel_app._blocked_cache(force=True)
+    assert "blocks" not in client.get("/api/state", headers=headers).get_json()["errors"]
+
+
+def test_connection_events_that_windows_ended_are_started_again_now_and_then(monkeypatch):
+    calls, works = [], [False, True]
+
+    class Listener:
+        problem = None
+
+        def stop(self):
+            calls.append("stop")
+            self.problem = "stopped"
+
+        def start(self):
+            calls.append("start")
+            ok = works.pop(0)
+            self.problem = None if ok else "Windows did not start the connection events (error 5)"
+            return ok
+    now, heard = [1000.0], Listener()
+    monkeypatch.setattr(sentinel_app, "listener", heard)
+    monkeypatch.setattr(sentinel_app, "_listened_again", float("-inf"))
+    monkeypatch.setattr(sentinel_app.time, "monotonic", lambda: now[0])
+    for quiet in (None, "not started", "stopped", "connection events need administrator rights"):
+        heard.problem = quiet
+        sentinel_app._listen_again()
+    assert calls == []
+    heard.problem = sentinel_app.etw.ENDED
+    sentinel_app._listen_again()
+    sentinel_app._listen_again()                                  # not on every pass
+    assert calls == ["stop", "start"] and heard.problem == sentinel_app.etw.ENDED
+    now[0] += sentinel_app.LISTEN_AGAIN_AFTER
+    sentinel_app._listen_again()
+    assert calls == ["stop", "start"] * 2 and heard.problem is None
 
 
 # ------------------------------------------------------------ small routes

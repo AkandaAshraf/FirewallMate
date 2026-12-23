@@ -40,6 +40,7 @@
     </div>
   </header>
 
+  <div class="ai-help" id="trial-bar" hidden></div>
   <div id="banners"></div>
 
   <!-- signature: live schematic of this PC's ZeroTier attack surface -->
@@ -54,7 +55,7 @@
   <!-- the optional AI helper: a separate, unelevated process that answers here -->
   <section class="card" id="advice-card" style="margin-bottom:18px">
     <div class="card-head">
-      <span class="eyebrow">AI second opinion <em>it sees the findings with names and addresses replaced; it cannot change anything</em></span>
+      <span class="eyebrow">AI second opinion <em>it sees the findings with names and addresses replaced</em></span>
       <span class="eyebrow" id="advice-meta"></span>
     </div>
     <div class="card-body pad">
@@ -62,20 +63,93 @@
         <span class="chip" id="ai-status">AI helper: checking…</span>
         <select class="inp" id="ai-choice" aria-label="Which AI answers">
           <option value="agy">agy (Antigravity)</option>
-          <option value="claude">Claude Code</option>
+          <option value="claude">Claude Code (your Claude plan)</option>
+          <option value="claude-api">Claude API (your own key, paid per use)</option>
           <option value="codex">Codex</option>
           <option value="gemini">Gemini CLI</option>
           <option value="ollama">Ollama (on this PC)</option>
         </select>
+        <label class="ai-backup" id="ai-backup-row" hidden>if it cannot answer, use
+          <select class="inp" id="ai-backup">
+            <option value="none">no other AI</option>
+            <option value="agy">agy (sends to Google)</option>
+            <option value="codex">Codex (sends to OpenAI)</option>
+            <option value="gemini">Gemini CLI (sends to Google)</option>
+            <option value="ollama">Ollama (stays on this PC)</option>
+          </select>
+        </label>
         <button class="btn" id="ai-use">Use this AI</button>
         <button class="btn" id="ai-review">Review everything now</button>
       </div>
       <div class="ai-help" id="ai-help"></div>
+      <div class="ai-help" id="ai-spend"></div>
       <div class="ai-text" id="advice-text"></div>
     </div>
   </section>
 
+  <!-- the second layer: the AI suggests, Sentinel checks, you decide -->
+  <section class="card" id="resp-card" style="margin-bottom:18px">
+    <div class="card-head">
+      <span class="eyebrow">AI firewall <em>a second layer, behind the firewall you already have</em></span>
+      <span class="eyebrow" id="resp-meta"></span>
+    </div>
+    <div class="card-body pad">
+      <div class="row ai-bar">
+        <span class="chip" id="resp-first">checking…</span>
+        <select class="inp" id="resp-mode" aria-label="What may happen when a threat is found">
+          <option value="advise">Advice only: never block</option>
+          <option value="ask">Ask first: I approve each block</option>
+          <option value="auto">Automatic: block for a while by itself</option>
+        </select>
+        <button class="btn" id="resp-use">Use this mode</button>
+        <button class="btn danger" id="resp-stop">Stop everything</button>
+      </div>
+      <div class="ai-help" id="resp-help"></div>
+      <div class="row ai-bar" id="test-bar">
+        <span class="ai-help" id="test-text" style="flex:1;margin:0"></span>
+        <select class="inp" id="test-address" aria-label="Which network the other device is on"></select>
+        <button class="btn" id="test-go">Test that blocks hold</button>
+        <button class="btn" id="test-stop" hidden>Stop the test</button>
+      </div>
+      <div id="resp-blocks"></div>
+      <div id="resp-cases"></div>
+    </div>
+  </section>
+
   <section class="alerts" id="alerts"></section>
+
+  <!-- every connection, in and out, with a verdict beside each group -->
+  <section class="card" id="cx-card" style="margin-bottom:18px">
+    <div class="card-head">
+      <span class="eyebrow">All connections <em>in and out, on every network</em></span>
+      <span class="eyebrow" id="cx-count"></span>
+    </div>
+    <div class="card-body pad">
+      <div class="row ai-bar">
+        <span class="chip" id="cx-live">checking…</span>
+        <select class="inp" id="cx-which" aria-label="Which connections to show">
+          <option value="all">In and out</option>
+          <option value="in">Coming in</option>
+          <option value="out">Going out</option>
+          <option value="look">Unusual or suspicious</option>
+          <option value="new">New for this PC</option>
+        </select>
+        <input class="inp" id="cx-search" placeholder="Search programs, ports or addresses" style="flex:1"
+               aria-label="Search connections">
+      </div>
+      <div class="ai-help" id="cx-help"></div>
+      <div class="scroll-y" id="cx-scroll">
+        <table class="tbl">
+          <thead>
+            <tr><th>Way</th><th>Program</th><th>Other end</th><th>Port</th><th>Last seen</th><th>Verdict</th></tr>
+          </thead>
+          <tbody id="cx-rows"></tbody>
+        </table>
+      </div>
+      <div class="ai-help" style="margin:8px 0 0">Not shown: ping and other ICMP, IGMP, GRE and ESP, and attempts
+        your firewall turned away. Windows does not report those here. A verdict is an opinion and blocks nothing.</div>
+    </div>
+  </section>
 
   <div class="grid">
 

@@ -132,8 +132,10 @@ UTF8_OUTPUT = ("try { [Console]::OutputEncoding = New-Object System.Text.UTF8Enc
                "catch { }")
 
 # Variables that make the .NET runtime inside PowerShell load code of the
-# caller's choosing (a profiler DLL, another runtime, start-up hooks).
-_DOTNET_HOOKS = ("COR_", "CORECLR_", "COMPLUS_", "DOTNET_")
+# caller's choosing (a profiler DLL, another runtime, start-up hooks, an
+# application domain manager), and the one that says which file PowerShell
+# keeps its list of modules in, which it would then write with our rights.
+_DOTNET_HOOKS = ("COR_", "CORECLR_", "COMPLUS_", "DOTNET_", "APPDOMAIN_MANAGER_", "PSMODULEANALYSISCACHEPATH")
 
 # Windows: don't flash a console window for each poll. (The flag does not
 # exist elsewhere, and passing it there is an error.)
@@ -141,6 +143,62 @@ _NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 _events_lock = threading.Lock()
 _allowlist_lock = threading.Lock()
+
+
+def _end(proc: subprocess.Popen) -> None:
+    """End a program and everything it started."""
+    system = _system_directory()
+    if system:
+        try:
+            subprocess.run([str(system / "taskkill.exe"), "/PID", str(proc.pid), "/T", "/F"],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=10, creationflags=_NO_WINDOW, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            pass                                    # the program itself is ended below in any case
+    proc.kill()
+    try:
+        proc.wait(5)
+    except subprocess.TimeoutExpired:
+        pass                                        # nothing more can be done about it here
+
+
+def _run(cmd: list[str], timeout: float, env: dict[str, str]) -> subprocess.CompletedProcess:
+    """subprocess.run() with a time limit that holds.
+
+    After its limit, that function ends the program it started and then waits
+    for the output to close. What that program had started in turn can keep it
+    open, for ever if need be, and the watch would stand still meanwhile.
+    """
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, creationflags=_NO_WINDOW)
+    said: tuple[list[bytes], list[bytes]] = ([], [])
+
+    def read(stream, into: list[bytes]) -> None:
+        with stream:
+            while part := stream.read1(65536):
+                into.append(part)
+    readers = [threading.Thread(target=read, args=pair, daemon=True)
+               for pair in zip((proc.stdout, proc.stderr), said, strict=True)]
+    for reader in readers:
+        reader.start()
+    try:
+        proc.wait(timeout)
+    except subprocess.TimeoutExpired as exc:
+        _end(proc)
+        for reader in readers:
+            reader.join(1.0)
+        exc.output, exc.stderr = (b"".join(parts) for parts in said)      # what it had said by then, as run() does
+        raise
+    except BaseException:
+        _end(proc)
+        raise
+    for reader in readers:
+        reader.join(OUTPUT_CLOSES_WITHIN)
+    out, err = (b"".join(parts).decode("utf-8", "replace").replace("\r\n", "\n") for parts in said)
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+
+
+# After a program has ended, what it said is there; this is for a child of it that keeps the output open.
+OUTPUT_CLOSES_WITHIN = 5.0
 
 
 def run_powershell(script: str, values: dict[str, str] | None = None,
@@ -153,12 +211,10 @@ def run_powershell(script: str, values: dict[str, str] | None = None,
     The only things put in front of it are constants: PS_MODULE_PATH, and
     UTF8_OUTPUT so that what it prints is read back as UTF-8.
     """
-    return subprocess.run(
+    return _run(
         [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
          "-Command", PS_MODULE_PATH + "; " + UTF8_OUTPUT + "; " + script],
-        capture_output=True, text=True, timeout=timeout, env=powershell_env(values),
-        encoding="utf-8", errors="replace", creationflags=_NO_WINDOW, check=False,
-    )
+        timeout, powershell_env(values))
 
 
 def powershell_env(values: dict[str, str] | None = None) -> dict[str, str]:
@@ -221,10 +277,7 @@ def run_collector(lookback_minutes: int = 1440, max_events: int = 400,
     if include_firewall_rules:
         cmd.append("-IncludeFirewallRules")
     try:
-        proc = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=timeout, env=powershell_env(),
-            encoding="utf-8", errors="replace", creationflags=_NO_WINDOW, check=False,
-        )
+        proc = _run(cmd, timeout, powershell_env())
     except subprocess.TimeoutExpired:
         return {"ok": False, "fatal": f"collector timed out after {timeout}s", "errors": {}}
     except OSError as exc:
@@ -297,7 +350,7 @@ def normalise_snapshot(data: dict) -> dict:
     """Coerce PowerShell's JSON quirks into the shapes the rules expect."""
     data = clean_leaves(data)
     for key in (*_ROW_LISTS, "localIps", "firewallOwnedProfiles", "firewallUdpOwnedProfiles",
-                "firewallActiveProfiles"):
+                "firewallActiveProfiles", "lifelines"):
         data[key] = _as_list(data.get(key))
     for key in _ROW_LISTS:
         # every row must be an object; anything else would crash a rule
@@ -356,6 +409,15 @@ class Poller:
     # This many failed passes in a row and the watch is blind, not just late:
     # one slow pass is ordinary, three is a minute or more without a reading.
     BLIND_AFTER = 3
+    # A pass still running after this many seconds is stuck. The longest honest
+    # one, an audit of every rule, is stopped after four minutes. Without this
+    # a collector that never returns would leave an old reading on the page as
+    # if it were new, because only a pass that ends can be counted as failed.
+    STUCK_AFTER = 360.0
+    WATCH_EVERY = 15.0
+    # A rule scan asked for is tried this many times before it waits for the
+    # regular one: often enough for one bad pass, never on every pass.
+    RESCAN_TRIES = 3
     # What an audit pass collects and the plain passes in between reuse. The
     # first group is only valid once the rules were really read.
     _RULE_KEYS = ("firewallAllowPorts", "firewallWideAllows", "firewallAllowPrograms",
@@ -382,6 +444,7 @@ class Poller:
         self._fw_rules_seen = False
         self._fw_last_try = -1
         self._fw_asked = False
+        self._fw_tries = 0
         self._lock = threading.Lock()
         self._snapshot: dict = {"ok": False, "fatal": "starting up…", "errors": {}}
         self._poll_count = 0
@@ -390,22 +453,28 @@ class Poller:
         self._last_good: float | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._watcher: threading.Thread | None = None
+        self._running = 0           # counts passes; odd while one is running
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
             return
         self._thread = threading.Thread(target=self._loop, name="ztmon-poller", daemon=True)
         self._thread.start()
+        self._watcher = threading.Thread(target=self._watch, name="ztmon-poller-watch", daemon=True)
+        self._watcher.start()
 
     def stop(self) -> None:
         self._stop.set()
 
     def rescan_rules(self) -> None:
         """Read the firewall rules again on the next pass: one was just switched."""
+        self._fw_tries = 0
         self._fw_asked = True
 
     def _loop(self) -> None:
         while not self._stop.is_set():
+            self._running += 1
             try:
                 self._pass()
             except Exception as exc:  # nothing may kill the watch loop
@@ -417,7 +486,39 @@ class Poller:
                     self._snapshot = broken
                     self._poll_count += 1
                 self._health(False, reason)
+            finally:
+                self._running += 1
             self._stop.wait(max(float(self.interval), 1.0))
+
+    def _watch(self) -> None:
+        """Say so when a pass does not come back.
+
+        Time is counted in wake-ups, not read from a clock: a PC that slept in
+        the middle of a pass has not been stuck all night.
+        """
+        pass_seen, waited = 0, 0.0
+        while not self._stop.wait(self.WATCH_EVERY):
+            running = self._running
+            if running % 2 == 0 or running != pass_seen:
+                pass_seen, waited = running, 0.0
+                continue
+            waited += self.WATCH_EVERY
+            if waited >= self.STUCK_AFTER:
+                self._stuck(running, int(waited))
+
+    def _stuck(self, running: int, seconds: int) -> None:
+        reason = f"a pass has been running for {seconds // 60} minutes and has not come back"
+        with self._lock:
+            if self._running != running:
+                return                      # it came back a moment ago
+            self._snapshot = {**self._snapshot, "stale": True, "staleReason": reason}
+            if self._blind:
+                return
+            self._blind = True
+            since = self._last_good
+            info = {"failedPasses": self._failed_passes + 1, "reason": reason,
+                    "blindSeconds": int(time.time() - since) if since else None}
+        self._tell("blind", info)
 
     def _health(self, good: bool, reason: str = "") -> None:
         """Track failed passes in a row; report once on going blind and on recovery."""
@@ -438,12 +539,17 @@ class Poller:
                     since = self._last_good
                     change = ("blind", {"failedPasses": self._failed_passes, "reason": reason,
                                         "blindSeconds": int(now - since) if since else None})
-        if change and self.on_health:
-            try:
-                self.on_health(*change)
-            except Exception as exc:  # telling the owner must not stop the watch
-                with self._lock:
-                    self._snapshot.setdefault("errors", {})["health"] = repr(exc)
+        if change:
+            self._tell(*change)
+
+    def _tell(self, change: str, info: dict) -> None:
+        if not self.on_health:
+            return
+        try:
+            self.on_health(change, info)
+        except Exception as exc:  # telling the owner must not stop the watch
+            with self._lock:
+                self._snapshot.setdefault("errors", {})["health"] = repr(exc)
 
     def _pass(self) -> None:
         started = time.time()
@@ -453,7 +559,7 @@ class Poller:
         # never gets set, so every pass stays an audit pass and the dashboard
         # never gets a usable snapshot again. Space the retries out exactly
         # like the periodic rescan.
-        scan_fw = False
+        scan_fw, asked = False, self._fw_asked
         if self.firewall_rules_every > 0:
             due = self._fw_asked or self._poll_count % self.firewall_rules_every == 0
             self._fw_asked = False
@@ -466,6 +572,10 @@ class Poller:
                 self._fw_last_try = self._poll_count
         snap = run_collector(lookback_minutes=self.lookback_minutes,
                              include_firewall_rules=scan_fw)
+        if asked and scan_fw and not snap.get("firewallRulesScanned"):
+            self._fw_tries += 1
+            if self._fw_tries < self.RESCAN_TRIES:
+                self._fw_asked = True
         if snap.get("firewallRulesScanned"):
             self._fw_carry = {key: snap[key] for key in self._RULE_KEYS if key in snap}
             self._fw_rules_seen = True
@@ -518,10 +628,11 @@ class Poller:
 
 
 # ------------------------------------------------------------------ allowlist
-_ALLOW_DEFAULT = {"ips": [], "users": [], "vpns": [],
+_ALLOW_DEFAULT = {"ips": [], "users": [], "vpns": [], "own": [],
                   "note": "Trusted IP addresses and accounts, and VPNs marked as expected. "
-                          "Entries here raise no alert."}
-_ALLOW_BUCKETS = ("ips", "users", "vpns")
+                          "Entries here raise no alert. Under own: account|address, an address the "
+                          "owner confirmed for a trusted account, which is then never blocked for a while."}
+_ALLOW_BUCKETS = ("ips", "users", "vpns", "own")
 
 # How an expected VPN is named: a product id from the table in ztmon/vpn.py,
 # optionally followed by a label derived from an adapter or profile name. The

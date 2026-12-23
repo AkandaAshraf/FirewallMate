@@ -10,16 +10,18 @@ from __future__ import annotations
 
 import argparse
 import ipaddress
+import json
 import secrets
 import socket
 import threading
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 
 from flask import Flask, jsonify, render_template, request
 
 from ztmon import block as blocker
-from ztmon import firewall, fwcheck, vpn, web
+from ztmon import core, etw, firewall, flows, fwcheck, measure, prove, respond, threat, vpn, web
 from ztmon.core import (
     VPN_ID,
     Poller,
@@ -57,7 +59,9 @@ ADVICE_MAX_CHARS = 4000
 # wait here until the advisor checks in, asks its AI and posts the answer.
 # This process never runs an AI tool, and the only thing it ever passes the
 # advisor is the name of one of the advisor's own built-in setups.
-ADVISOR_PRESETS = ("agy", "claude", "codex", "gemini", "ollama")
+ADVISOR_PRESETS = ("agy", "claude", "claude-api", "codex", "gemini", "ollama")
+# What may stand in for the Claude API. Not "claude": see BACKUPS in advisor.py.
+ADVISOR_BACKUPS = ("none", "agy", "codex", "gemini", "ollama")
 QUESTION_LIMIT = 12
 ADVISOR_FRESH_SECONDS = 30        # checks in every few seconds while it runs
 # Longer than any AI is given to answer: a question still "working" after this
@@ -66,7 +70,44 @@ STUCK_SECONDS = 600
 _questions: dict[str, dict] = {}  # id -> question, oldest first
 _advisor_seen: dict = {}
 _advisor_wanted: str | None = None
+_advisor_backup = "none"            # wanted together with it
 _ai_lock = threading.Lock()
+
+
+def _tell(title: str, text: str) -> None:
+    """A Windows notification, without waiting for it: the caller may hold a lock."""
+    if detector.notify:
+        threat._toast_async(title, text)
+
+
+# The agentic part: the AI suggests, this program decides (see respond.py). Its
+# blocks are temporary, and gone as soon as this process is.
+responder = respond.Responder(tell=_tell)
+
+
+# Every connection, grouped. The events need administrator rights and are
+# switched on in main(); without them the list holds what each pass finds.
+connections = flows.Flows(tell=_tell)
+listener = etw.Listener(connections.add, connections.mine)
+LISTEN_AGAIN_AFTER = 300.0
+_listened_again = float("-inf")
+
+
+def _listen_again() -> None:
+    """Start the connection events again if Windows ended them, now and then."""
+    global _listened_again
+    if listener.problem != etw.ENDED or time.monotonic() - _listened_again < LISTEN_AGAIN_AFTER:
+        return
+    _listened_again = time.monotonic()
+    listener.stop()
+    if not listener.start():
+        listener.problem = etw.ENDED            # so that it is tried once more later
+
+
+# Set by tools/trial.py only: what a trial run counts.
+trial: measure.Trial | None = None
+IN_TRIAL = ("this is a trial copy, which leaves Windows Firewall's rules alone - "
+            "use the installed dashboard for that")
 
 
 # When the findings on the page were worked out, and the finding that says
@@ -84,6 +125,11 @@ def _on_snapshot(snap: dict) -> None:
         return
     _latest_events = detector.analyse(snap)
     _findings_at = time.time()
+    responder.consider(_latest_events, _refusal(snap))
+    connections.snapshot(snap)
+    _listen_again()
+    if trial:
+        trial.events(_latest_events)
     problem = toast_problem()
     if problem and detector.notify:
         # an alert nobody is shown: say so where the owner will look next
@@ -106,6 +152,18 @@ def _on_health(change: str, info: dict) -> None:
 # change when you install software, not minute to minute.
 poller = Poller(interval=20.0, lookback_minutes=1440, on_snapshot=_on_snapshot,
                 firewall_rules_every=90, on_health=_on_health)
+
+
+def _not_for_the_test(ip: str) -> str:
+    return _refusal(poller.snapshot)(ip)
+
+
+def _tested(held: bool) -> None:
+    responder.tested(held, fwcheck.first_layer(poller.snapshot))
+
+
+# The test that shows whether a block holds on this PC. Started by a click only.
+proof = prove.Proof(responder.blocks, _not_for_the_test, _tested)
 
 
 def _threat_level(events: list[dict]) -> tuple[str, str]:
@@ -217,25 +275,110 @@ def _inbound_elsewhere(snap: dict) -> list[dict]:
 # continuously, so serve a short-lived cache and refresh it after every change.
 _blocks: list[dict] = []
 _blocks_at = 0.0
+_blocks_problem = ""
 _BLOCKS_TTL = 15.0
 _blocks_lock = threading.Lock()
 
 
 def _blocked_cache(force: bool = False) -> list[dict]:
-    global _blocks, _blocks_at
-    with _blocks_lock:
+    """The permanent blocks, read again when the last reading is old.
+
+    One request does the reading; it can take PowerShell most of a minute on a
+    busy PC. The others are given the last list meanwhile. If they waited too,
+    the open page would soon hold every thread the server has, and nothing
+    would be answered, not even the shortcut asking whether this is the
+    dashboard. After a change (`force`) the new list is waited for.
+    """
+    global _blocks, _blocks_at, _blocks_problem
+    if not force and (time.time() - _blocks_at) <= _BLOCKS_TTL:
+        return _blocks
+    if not _blocks_lock.acquire(blocking=force):
+        return _blocks
+    try:
         if force or (time.time() - _blocks_at) > _BLOCKS_TTL:
             try:
-                _blocks = blocker.list_blocks()
-            except blocker.BlockError:
-                pass  # keep the last known list rather than claiming nothing is blocked
+                _blocks, _blocks_problem = blocker.list_blocks(), ""
+            except blocker.BlockError as exc:
+                _blocks_problem = str(exc)      # keep the last known list rather than claiming nothing is blocked
             _blocks_at = time.time()
         return _blocks
+    finally:
+        _blocks_lock.release()
 
 
 def _protected_ips() -> set[str]:
     """Addresses the block action must refuse: every one this machine owns."""
     return _local_ips(poller.snapshot)
+
+
+class TrustUnknown(Exception):
+    """Who is trusted could not be read, which is not the same as nobody."""
+
+
+# One change to the trusted list at a time: each one reads it, then writes it.
+_trust_lock = threading.Lock()
+
+
+def _state_file(path: Path, what: str) -> dict:
+    """A state file that must be understood, or known not to exist yet."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        data = None
+    if not isinstance(data, dict):
+        raise TrustUnknown(f"{what} ({path.name}) could not be read")
+    return data
+
+
+def _trusted() -> set[str]:
+    """Every trusted address, and those the owner confirmed for a trusted account.
+
+    Not every address such an account signs in from: one sign-in with a stolen
+    password must not protect the thief.
+
+    load_allowlist() answers "nobody" for a file it cannot read. That is right
+    for alerts, which then all come; it is wrong for deciding what to block.
+    """
+    allow = _state_file(core.ALLOWLIST, "the trusted list")
+    ips, users, own = allow.get("ips", []), allow.get("users", []), allow.get("own", [])
+    if not isinstance(ips, list) or not isinstance(users, list) or not isinstance(own, list):
+        raise TrustUnknown(f"the trusted list ({core.ALLOWLIST.name}) could not be read")
+    names = {u.strip().lower() for u in users if isinstance(u, str)}
+    pairs = [entry.rpartition("|") for entry in own if isinstance(entry, str)]
+    return ({norm_ip(ip) for ip in ips if isinstance(ip, str)}
+            | {norm_ip(ip) for account, _, ip in pairs if account.strip().lower() in names})
+
+
+def _account_addresses(allow: dict) -> list[dict]:
+    """Where the trusted accounts signed in from, and which of those the owner confirmed."""
+    names = {u.lower() for u in allow["users"]}
+    if not names:
+        return []
+    known = threat.KnownSources(allow["own"])
+    found = {(account, ip) for account, sources in known.accounts.items() for ip in sources} | known.own
+    return [{"account": account, "ip": ip, "yours": (account, ip) in known.own}
+            for account, ip in sorted(found) if account in names and _is_ip(ip) and ip not in allow["ips"]]
+
+
+def _is_ip(text: str) -> bool:
+    try:
+        ipaddress.ip_address(text)
+        return True
+    except ValueError:
+        return False
+
+
+def _refusal(snap: dict):
+    """The guard for temporary blocks: ip -> why it must not be blocked, or ''."""
+    mine = _local_ips(snap)
+    try:
+        trusted = _trusted()
+    except TrustUnknown as exc:
+        unknown = f"{exc}, and it might be trusted"
+        return lambda ip: respond.refusal(ip, snap, set(), mine) or unknown
+    return lambda ip: respond.refusal(ip, snap, trusted, mine)
 
 
 # Until the collector has answered once, the list above is empty and nothing
@@ -271,10 +414,20 @@ def api_state():
     if _health_event and snap.get("blind"):
         events.insert(0, _health_event)     # nothing below it is current
     level, headline = _threat_level(events)
+    if not events and not snap.get("ok"):
+        # nothing was found because nothing has been looked at: no all-clear
+        level, headline = "info", "Not checked yet"
     allowlist = load_allowlist()
     errors = dict(snap.get("errors") or {})
     if storage_error():
         errors["storage"] = storage_error()
+    try:
+        _trusted()
+    except TrustUnknown as exc:
+        errors["trusted"] = f"{exc}, so no temporary block is made"
+    blocked = _blocked_cache()
+    if _blocks_problem:
+        errors["blocks"] = f"the block rules could not be listed, so those shown can be out of date: {_blocks_problem}"
     return jsonify({
         "ok": bool(snap.get("ok")),
         "fatal": snap.get("fatal"),
@@ -308,11 +461,42 @@ def api_state():
         "firewall": snap.get("firewall") or [],
         "vpns": vpn.with_expected(vpn.detect(snap), allowlist),
         "allowlist": allowlist,
-        "blocked": _blocked_cache(),
+        "accountAddresses": _account_addresses(allowlist),
+        "blocked": blocked,
+        "response": {**responder.view(fwcheck.first_layer(snap)), "baseline": detector.baseline.view(),
+                     "lifelinesRead": snap.get("lifelinesRead") is True,
+                     "test": {**proof.view(), "addresses": _test_addresses(snap)}},
+        "trial": {"hours": trial.hours(), "marks": trial.marks_for(events)} if trial else None,
         "advice": _advice,
         "advisor": _advisor_view(),
         "questions": _questions_view(),
     })
+
+
+def _test_addresses(snap: dict) -> list[str]:
+    """This PC's addresses that another device could open the test page on."""
+    found = []
+    for text in sorted({norm_ip(ip) for ip in snap.get("localIps") or []}):
+        try:
+            addr = ipaddress.ip_address(text)
+        except ValueError:
+            continue
+        if addr.version == 4 and addr.is_private and not addr.is_loopback and not addr.is_link_local:
+            found.append(text)
+    return found
+
+
+@app.route("/api/trial/mark", methods=["POST"])
+def api_trial_mark():
+    """In a trial run: the owner says whether an alert was right or a false alarm."""
+    body = _json_body()
+    if trial is None:
+        return jsonify({"ok": False, "error": "this is not a trial run"}), 404
+    try:
+        trial.mark(body.get("key"), body.get("mark"))
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    return jsonify({"ok": True})
 
 
 def _stamp() -> str:
@@ -332,6 +516,9 @@ def _advisor_view() -> dict:
         "provider": seen.get("provider"),
         "error": seen.get("error"),
         "wanted": wanted,
+        "backup": seen.get("backup"),
+        "standin": seen.get("standin"),
+        "spend": seen.get("spend"),
         "choices": list(ADVISOR_PRESETS),
     }
 
@@ -367,7 +554,7 @@ def api_allowlist():
     action = body.get("action")
     bucket = body.get("bucket")
     value = _text(body.get("value"), 128)
-    if bucket not in ("ips", "users", "vpns") or action not in ("add", "remove") or not value:
+    if bucket not in ("ips", "users", "vpns", "own") or action not in ("add", "remove") or not value:
         return jsonify({"ok": False, "error": "bad request"}), 400
     if bucket == "vpns" and not VPN_ID.fullmatch(str(body.get("value"))):
         # Only ids of the shape vpn.detect() produces, exactly as sent: an id
@@ -385,17 +572,38 @@ def api_allowlist():
             return jsonify({"ok": False, "error":
                             f"{value} is this PC's own address; it never raises an alert"}), 400
 
-    data = load_allowlist()
-    items = data.setdefault(bucket, [])
-    if action == "add" and value not in items:
-        if len(items) >= 500:
-            return jsonify({"ok": False, "error": "the allowlist is full"}), 400
-        items.append(value)
-    elif action == "remove" and value in items:
-        items.remove(value)
-    save_allowlist(data)
+    with _trust_lock:
+        try:
+            _state_file(core.ALLOWLIST, "the trusted list")
+        except TrustUnknown as exc:
+            # Saving now would replace the whole list with this one entry
+            return jsonify({"ok": False, "error":
+                            f"{exc}, so it was not changed. Try again; if it stays like this, "
+                            f"repair or delete {core.ALLOWLIST}"}), 409
+        data = load_allowlist()
+        if "cannot read the trusted list" in (storage_error() or ""):      # busy since the line above
+            return jsonify({"ok": False, "error": "the trusted list could not be read, so it was not changed"}), 409
+        if bucket == "own" and action == "add" and value not in {
+                f"{row['account']}|{row['ip']}" for row in _account_addresses(data)}:
+            return jsonify({"ok": False, "error": "no trusted account has signed in from there"}), 400
+        items = data.setdefault(bucket, [])
+        if action == "add" and value not in items:
+            if len(items) >= 500:
+                return jsonify({"ok": False, "error": "the allowlist is full"}), 400
+            items.append(value)
+        elif action == "remove" and value in items:
+            items.remove(value)
+        if bucket == "users":           # what was confirmed for an account goes with it
+            names = {u.lower() for u in data["users"]}
+            data["own"] = [entry for entry in data["own"] if entry.rpartition("|")[0].lower() in names]
+        try:
+            save_allowlist(data)
+        except OSError as exc:
+            return jsonify({"ok": False, "error":
+                            f"the trusted list could not be saved: {exc.strerror or exc.__class__.__name__}"}), 500
     # Allowlisting should take effect immediately, not after the entry ages out.
-    detector.seen.clear()
+    # Only for this entry: every other finding on the page was already reported.
+    detector.forget(value)
     return jsonify({"ok": True, "allowlist": load_allowlist()})
 
 
@@ -408,15 +616,16 @@ def api_blocks():
 def api_block():
     """Add or remove a Windows Firewall inbound block for one address.
 
-    Only ever invoked by an explicit click in the dashboard - the sentinel
-    never blocks on its own, so a false positive cannot cut off a peer you
-    depend on.
+    Only ever invoked by an explicit click in the dashboard. What the sentinel
+    may do by itself is in respond.py: temporary blocks, never these rules.
     """
     body = _json_body()
     action = body.get("action")
     ip = body.get("ip")
     if action not in ("block", "unblock"):
         return jsonify({"ok": False, "error": "action must be 'block' or 'unblock'"}), 400
+    if trial:
+        return jsonify({"ok": False, "error": IN_TRIAL}), 409
     try:
         if action == "block":
             blocker.validate(ip)          # a malformed address is refused as such
@@ -488,6 +697,8 @@ def api_firewall():
     name = body.get("name")
     if action not in ("off", "on"):
         return jsonify({"ok": False, "error": "action must be 'off' or 'on'"}), 400
+    if trial:
+        return jsonify({"ok": False, "error": IN_TRIAL}), 409
     if not isinstance(name, str) or not name:
         return jsonify({"ok": False, "error": "no rule named"}), 400
     try:
@@ -564,12 +775,15 @@ def api_ask():
 @app.route("/api/advisor/choose", methods=["POST"])
 def api_advisor_choose():
     """Ask the advisor to switch to one of its built-in setups, by name."""
-    global _advisor_wanted
-    preset = _json_body().get("preset")
+    global _advisor_wanted, _advisor_backup
+    body = _json_body()
+    preset, backup = body.get("preset"), body.get("backup", "none")
     if preset not in ADVISOR_PRESETS:
         return jsonify({"ok": False, "error": f"choose one of {', '.join(ADVISOR_PRESETS)}"}), 400
+    if backup not in ADVISOR_BACKUPS:
+        return jsonify({"ok": False, "error": f"the stand-in is one of {', '.join(ADVISOR_BACKUPS)}"}), 400
     with _ai_lock:
-        _advisor_wanted = preset
+        _advisor_wanted, _advisor_backup = preset, backup if preset == "claude-api" else "none"
     return jsonify({"ok": True, "advisor": _advisor_view()})
 
 
@@ -578,6 +792,8 @@ def api_advisor_poll():
     """The advisor checking in: its status in; waiting questions and any new choice out."""
     global _advisor_wanted
     body = _json_body()
+    backup = body.get("backup") if body.get("backup") in ADVISOR_BACKUPS else "none"
+    ready = body.get("enabled") is True and body.get("ready") is not False
     preset = body.get("preset") if body.get("preset") in (*ADVISOR_PRESETS, "custom") else None
     error = body.get("error")
     with _ai_lock:
@@ -585,13 +801,127 @@ def api_advisor_poll():
             "at": time.time(), "enabled": body.get("enabled") is True, "preset": preset,
             "provider": _text(body.get("provider"), 40) or None,
             "error": _text(error, 300) or None,
+            "backup": backup, "standin": _text(body.get("standin"), 300) or None,
+            "spend": _spend(body.get("spend")),
         })
-        if _advisor_wanted and preset == _advisor_wanted:
+        if _advisor_wanted and preset == _advisor_wanted and backup == _advisor_backup:
             _advisor_wanted = None                  # it has switched
         # a check-in from an advisor busy answering only says it is alive
         waiting = [] if body.get("busy") is True else [
             {"id": q["id"], "key": q["key"]} for q in _questions.values() if q["state"] == "waiting"]
-        return jsonify({"ok": True, "wanted": _advisor_wanted, "questions": waiting})
+        wanted, wanted_backup = _advisor_wanted, _advisor_backup
+    # one threat at a time, and only for an AI that is switched on, usable and
+    # free: while a spending limit is reached, cases wait instead of failing
+    case = (None if body.get("busy") is True or not ready or waiting
+            else responder.next_case())
+    # connections to judge come last: nobody is waiting for those
+    batch = (None if body.get("busy") is True or not ready or waiting or case
+             else connections.next_batch())
+    return jsonify({"ok": True, "wanted": wanted, "backup": wanted_backup, "questions": waiting,
+                    "case": case, "connections": batch})
+
+
+def _spend(value) -> dict | None:
+    """What the advisor says was spent, in millionths of a dollar: four whole numbers or nothing."""
+    names = ("day", "dayLimit", "month", "monthLimit")
+    if not isinstance(value, dict) or not all(type(value.get(n)) is int and 0 <= value[n] < 10**13 for n in names):
+        return None
+    return {n: value[n] for n in names}
+
+
+@app.route("/api/connections")
+def api_connections():
+    """Every connection seen, grouped, with a verdict beside each group."""
+    return jsonify({"ok": True, "live": listener.problem is None, "problem": listener.problem,
+                    "skipped": listener.skipped, **connections.view()})
+
+
+@app.route("/api/advisor/connections", methods=["POST"])
+def api_advisor_connections():
+    """The AI's verdicts on one batch of connections. They are shown and do nothing else."""
+    body = _json_body()
+    if body.get("state") == "failed":
+        connections.failed(body.get("id"))
+        return jsonify({"ok": True})
+    try:
+        said = body.get("verdicts")
+        stored = connections.answered(body.get("id"), body.get("verdicts"), _text(body.get("provider"), 40))
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 409
+    if trial and isinstance(said, list):
+        for row in said:
+            if isinstance(row, dict) and row.get("verdict") in flows.VERDICTS:
+                trial.count(f"cx:{row['verdict']}")
+    return jsonify({"ok": True, "stored": stored})
+
+
+@app.route("/api/advisor/decision", methods=["POST"])
+def api_advisor_decision():
+    """The advisor's progress on one threat, ending in one word from a fixed list.
+
+    Nothing else in the answer is acted on: not an address, not a time. The
+    reason is shown as text.
+    """
+    body = _json_body()
+    state = body.get("state")
+    if state not in ("asking", "decided", "failed"):
+        return jsonify({"ok": False, "error": "state must be asking, decided or failed"}), 400
+    snap = poller.snapshot
+    try:
+        if state == "asking":
+            responder.taken(body.get("id"))
+        elif state == "failed":
+            responder.failed(body.get("id"), _text(body.get("error"), 200))
+            if trial:
+                trial.count("ai:failed")
+        else:
+            responder.decide(body.get("id"), body.get("choice"), _text(body.get("reason"), 400),
+                             _text(body.get("provider"), 40), _refusal(snap),
+                             responder.auto_problem(fwcheck.first_layer(snap)))
+            if trial and body.get("choice") in tuple(respond.CHOICES):
+                trial.count(f"ai:{body['choice']}")
+    except respond.RespondError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 409
+    return jsonify({"ok": True})
+
+
+@app.route("/api/respond", methods=["POST"])
+def api_respond():
+    """The owner's side: choose the mode, approve or dismiss a suggested
+    block, lift one, or stop everything."""
+    body = _json_body()
+    action = body.get("action")
+    snap = poller.snapshot
+    first = fwcheck.first_layer(snap)
+    try:
+        if action == "mode":
+            responder.set_mode(body.get("mode"), first)
+        elif action == "approve":
+            responder.approve(body.get("id"), _refusal(snap))
+        elif action == "dismiss":
+            responder.dismiss(body.get("id"))
+        elif action == "lift":
+            responder.lift(body.get("ip"))
+        elif action == "stop":
+            proof.cancel()
+            responder.stop()
+        elif action == "test":
+            address = body.get("address")
+            if address not in _test_addresses(snap):
+                raise respond.RespondError("choose one of this PC's addresses")
+            try:
+                proof.start(address)
+            except ValueError as exc:
+                raise respond.RespondError(str(exc)) from exc
+        elif action == "test-stop":
+            proof.cancel()
+        else:
+            return jsonify({"ok": False, "error": "unknown action"}), 400
+    except respond.RespondError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    if trial and action in ("approve", "dismiss"):
+        trial.count(f"you:{action}")
+    return jsonify({"ok": True, "response": responder.view(first)})
 
 
 @app.route("/api/advisor/answer", methods=["POST"])
@@ -654,8 +984,11 @@ def main() -> None:
     # Watching matters more than the page: the collector and the notifications
     # run whether or not the port can be had.
     poller.start()
+    listener.name = f"ZeroTierSentinel-connections-{args.port}"
+    listener.start()                # says on the page why, if it cannot
     sock = _claim_port(args.port)
     if sock is None:
+        listener.stop()
         return
     # For running by hand. The link signs one browser in, once, within a minute.
     print(f"ZeroTier Sentinel: {web.ticket_url(key, args.port)}", flush=True)

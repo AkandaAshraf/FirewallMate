@@ -257,7 +257,7 @@ try {
     $dataDir = Join-Path $Work 'planted'
     New-Item -ItemType Directory $dataDir | Out-Null
     'attacker-key' | Set-Content (Join-Path $dataDir 'api.key')
-    'old history'  | Set-Content (Join-Path $dataDir 'events.jsonl')
+    '{"ts": "old history", "kind": "note", "severity": "info"}' | Set-Content (Join-Path $dataDir 'events.jsonl')
     'everything'   | Set-Content (Join-Path $dataDir 'allowlist.json')
     'any rule'     | Set-Content (Join-Path $dataDir 'harden-log.json')
     New-Item -ItemType Junction -Path (Join-Path $dataDir 'link') -Target $outside | Out-Null

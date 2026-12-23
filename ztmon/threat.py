@@ -9,8 +9,9 @@ import time
 from collections import Counter
 from datetime import datetime, timezone
 
-from . import core, vpn
+from . import core, novelty, vpn
 from .core import append_event, clean_text, load_allowlist, norm_ip, run_powershell
+from .novelty import Baseline
 
 SEVERITY_RANK = {"critical": 3, "warning": 2, "info": 1}
 
@@ -297,6 +298,13 @@ def _local_ips(snap: dict) -> set[str]:
     ips |= _own_ips(snap.get("ztInterfaces") or [])
     ips |= _LOOPBACK
     return ips
+
+
+def _is_address(value: str) -> bool:
+    try:
+        return not ipaddress.ip_address(value).is_unspecified
+    except ValueError:
+        return False
 
 
 def _beyond_lan(remote: str, mine: set[str]) -> bool:
@@ -752,23 +760,46 @@ class KnownSources:
     the addresses the account has already used; a sign-in from a new one is
     reported once and then remembered. The trusted list itself keeps its
     format - this is a separate file beside it.
+
+    Remembered means quiet, no more. Whether such an address may be blocked is
+    not decided by this file: only one the owner confirmed (`own` in the
+    trusted list) is safe from that, or one sign-in with a stolen password
+    would protect the thief.
     """
 
     MAX_PER_ACCOUNT = 64
 
-    def __init__(self) -> None:
+    def __init__(self, own: list[str] | tuple = (), last: dict[str, list[str]] | None = None) -> None:
+        """`own` is the owner's confirmed "account|address" list, `last` what was read before."""
         self.path = core.DATA / "trusted_sources.json"
-        self.accounts: dict[str, list[str]] = {}
+        self.own = {(account.lower(), ip) for account, _, ip in (entry.rpartition("|") for entry in own)}
         self._dirty = False
-        try:
-            loaded = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            loaded = {}
-        found = loaded.get("accounts") if isinstance(loaded, dict) else None
-        if isinstance(found, dict):
-            for account, sources in found.items():
-                if isinstance(account, str) and isinstance(sources, list):
-                    self.accounts[account] = [s for s in sources if isinstance(s, str)]
+        found = self._read()
+        # A file that is busy or damaged is not an empty one. Taking it for one
+        # would make every address of the last day a known one, and save that.
+        self.readable = found is not None
+        self.accounts: dict[str, list[str]] = (found if found is not None
+                                               else {k: list(v) for k, v in (last or {}).items()})
+
+    def _read(self) -> dict[str, list[str]] | None:
+        for wait in (0.05, 0.2, 0.0):
+            try:
+                loaded = json.loads(self.path.read_text(encoding="utf-8"))
+                found = loaded.get("accounts") if isinstance(loaded, dict) else None
+                if not isinstance(found, dict) or not all(isinstance(v, list) for v in found.values()):
+                    raise ValueError("not a list of accounts")
+                core._storage("cannot read the trusted-addresses file", None)
+                return {k: [s for s in v if isinstance(s, str)] for k, v in found.items()}
+            except FileNotFoundError:
+                core._storage("cannot read the trusted-addresses file", None)
+                return {}
+            except ValueError:
+                core._storage("cannot read the trusted-addresses file", OSError(f"{self.path} is damaged; delete it"))
+                return None
+            except OSError as exc:
+                core._storage("cannot read the trusted-addresses file", exc)
+                time.sleep(wait)                # held for a moment by a scanner or a backup, say
+        return None
 
     def known(self, account: str, source: str, current: set[str]) -> bool:
         """Has `account` used `source` before?
@@ -777,20 +808,28 @@ class KnownSources:
         from right now is taken as known: those are the sign-ins the owner
         was looking at when they chose to trust it.
         """
+        if (account, source) in self.own:
+            return True
         if account not in self.accounts:
+            if not self.readable:
+                return False
             self.accounts[account] = sorted(current)[: self.MAX_PER_ACCOUNT]
             self._dirty = True
         return source in self.accounts[account]
 
     def learn(self, account: str, source: str) -> None:
         sources = self.accounts.setdefault(account, [])
-        if source not in sources:
-            sources.append(source)
-            del sources[: -self.MAX_PER_ACCOUNT]
-            self._dirty = True
+        if source in sources:
+            return
+        sources.append(source)
+        while len(sources) > self.MAX_PER_ACCOUNT:      # new ones never push out a confirmed one
+            sources.remove(next((s for s in sources if (account, s) not in self.own), sources[0]))
+        self._dirty = True
 
     def save(self, trusted: set[str]) -> None:
         """Write changes; forget accounts that are no longer trusted."""
+        if not self.readable:
+            return
         for account in [a for a in self.accounts if a not in trusted]:
             del self.accounts[account]
             self._dirty = True
@@ -806,7 +845,7 @@ class KnownSources:
 class _Context:
     """What every rule needs to know about one snapshot."""
 
-    def __init__(self, snap: dict):
+    def __init__(self, snap: dict, last_sources: dict[str, list[str]] | None = None):
         self.snap = snap
         self.allow = load_allowlist()
         self.allow_ips = {norm_ip(ip) for ip in (self.allow.get("ips") or [])}
@@ -821,7 +860,7 @@ class _Context:
         self._zt_neighbours = {
             norm_ip(n.get("ip")): (n.get("nwid") or "zerotier")
             for n in (snap.get("ztNeighbors") or []) if n.get("ip")}
-        self.known = KnownSources()
+        self.known = KnownSources(self.allow.get("own") or [], last_sources)
         # every address each account is signed in or connected from right now
         self.present: dict[str, set[str]] = {}
         for row in snap.get("netLogons") or []:
@@ -885,6 +924,8 @@ class Detector:
         self._fresh: list[dict] = []
         self._listened: dict[int, int] = {}
         self._introduced: dict[tuple[str, str], float] = {}
+        self._sources: dict[str, list[str]] = {}        # where trusted accounts were known from, last time
+        self.baseline = Baseline()
         self._passes = 0
 
     # -- helpers ----------------------------------------------------------
@@ -934,13 +975,27 @@ class Detector:
             mark[2] = now
         return again
 
+    def forget(self, value: str) -> None:
+        """Findings about this address, account or VPN may alert again."""
+        for key in [k for k in list(self.seen) if value.lower() in k.lower()]:
+            self.seen.pop(key, None)
+
     def _forget_stale(self) -> None:
-        cutoff = time.time() - self.REARM_AFTER
-        for key in [k for k, last in self.seen.items() if last < cutoff]:
-            del self.seen[key]
-        for key in [k for k in self._marks if k not in self.seen]:
-            del self._marks[key]
-        shown = time.time() - self.NEW_SOURCE_SHOWN
+        # A clock that was set back would leave times from the future here, and
+        # the same thing happening again would stay silent until it caught up.
+        now = time.time()
+        for key in [k for k, last in list(self.seen.items()) if last > now]:
+            self.seen[key] = now
+        for mark in list(self._marks.values()):
+            mark[2] = min(mark[2], now)
+        cutoff = now - self.REARM_AFTER
+        for key in [k for k, last in list(self.seen.items()) if last < cutoff]:
+            self.seen.pop(key, None)
+        for key in [k for k in list(self._marks) if k not in self.seen]:
+            self._marks.pop(key, None)
+        for pair in [p for p, since in self._introduced.items() if since > now]:
+            self._introduced[pair] = now
+        shown = now - self.NEW_SOURCE_SHOWN
         for pair in [p for p, since in self._introduced.items() if since < shown]:
             del self._introduced[pair]
 
@@ -1036,7 +1091,7 @@ class Detector:
             return out
         self._fresh = []
         self._passes += 1
-        ctx = _Context(snap)
+        ctx = _Context(snap, self._sources)
 
         self._connections(out, ctx)
         self._failed_sign_ins(out, ctx)
@@ -1048,13 +1103,37 @@ class Detector:
         self._other_vpns(out, ctx)
         self._vpn_configs(out, ctx)
         self._posture(out, ctx)
+        self._unusual(out, ctx)
 
         ctx.known.save(ctx.allow_users)
+        self._sources = ctx.known.accounts
         self._forget_stale()
         self._record(self._fresh)
         self._notify(self._fresh)
         out.sort(key=lambda e: -SEVERITY_RANK.get(e["severity"], 0))
         return out
+
+    # 0. What does not fit this PC -----------------------------------------
+    def _unusual(self, out: list[dict], ctx: _Context) -> None:
+        """What the baseline has not seen before (see novelty.py)."""
+        snap = ctx.snap
+        listening = listening_ports(snap) | set(self._listened)
+        classes, start = vpn.interface_classes(snap), dynamic_port_start(snap)
+        rows = []
+        for c in snap.get("tcp") or []:
+            if c.get("state") != "Established" or c.get("lport") in CHATTER_PORTS:
+                continue
+            how = classify_connection(c, listening, classes, start)
+            if how["direction"] == "inbound" and how["via"] in ("zt", "vpn", "lan"):
+                rows.append({**c, "via": how["via"]})
+        failed: dict[str, set[int]] = {}
+        for r in snap.get("failedLogons") or []:
+            ip, when = norm_ip(r.get("srcIp")), event_epoch(r.get("time"))
+            if _is_address(ip):
+                failed.setdefault(ip, set()).add(int((time.time() if when is None else when) // 86400))
+        for event in self.baseline.look(novelty.inbound_rows(rows), novelty.listener_rows(snap), set(failed),
+                                        ctx.mine | ctx.allow_ips, CONTROL_PORTS, start, failed):
+            self._emit(out, **event)
 
     # 1. Inbound connections ------------------------------------------------
     def _connections(self, out: list[dict], ctx: _Context) -> None:
@@ -1432,7 +1511,8 @@ class Detector:
                 self._introduced.setdefault(pair, time.time())
                 title = f"Trusted account {name} signed in from a new address"
                 note = (" The account is trusted from the addresses it has used before; this "
-                        "one is new, and is remembered from now on.")
+                        "one is new, and is remembered from now on. It can be blocked like any "
+                        "other until you say, under Trusted, that it is yours.")
 
             key = f"logon:{where}:{user}:{ltype}"
             self._emit(
@@ -1481,7 +1561,8 @@ class Detector:
                 detail=(f"{user} has an SMB session with {opens} open file(s)"
                         + (f" over ZeroTier ({zt_nwid})" if zt_nwid else "")
                         + (". The account is trusted from the addresses it has used before; "
-                           "this one is new, and is remembered from now on" if new_address
+                           "this one is new, and is remembered from now on. It can be blocked "
+                           "like any other until you say, under Trusted, that it is yours" if new_address
                            else "")),
                 source=client if client != "?" else None,
                 meta={"user": user, "numOpens": opens, "ztNwid": zt_nwid},

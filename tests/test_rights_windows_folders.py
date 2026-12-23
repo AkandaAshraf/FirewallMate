@@ -1,0 +1,53 @@
+"""Where Windows and its programs are is asked of Windows, never of variables
+that an ordinary program can set: the collector and restart.ps1 run elevated,
+and which folder a program is in decides whether the AI is asked about it.
+"""
+import re
+from pathlib import Path
+
+import pytest
+
+from ztmon import core, etw, flows
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def code(name):
+    """A script without its comments."""
+    lines = (ROOT / name).read_text(encoding="ascii").splitlines()
+    return "\n".join(line for line in lines if not line.lstrip().startswith("#"))
+
+
+@pytest.mark.parametrize("name", ["ztmon/collect.ps1", "restart.ps1"])
+def test_elevated_scripts_do_not_ask_a_variable_where_windows_is(name):
+    assert not re.search(r"\$\{?env:(SystemRoot|windir)\b", code(name), re.I)
+
+
+def test_the_collector_starts_windows_programs_by_full_path():
+    text = code("ztmon/collect.ps1")
+    assert not re.search(r"[(@{;|]\s*(netsh|auditpol)(\.exe)?\s", text)
+    assert text.count("& $netshExe ") == 2 and text.count("& $auditpolExe ") == 1
+    assert re.search(r"\$sys32 = \[Environment\]::GetFolderPath\('System'\)", text)
+
+
+@pytest.mark.parametrize("name", ["APPDOMAIN_MANAGER_ASM", "APPDOMAIN_MANAGER_TYPE", "PSModuleAnalysisCachePath"])
+def test_powershell_is_not_handed_more_variables_that_load_or_write(monkeypatch, name):
+    monkeypatch.setenv(name, "planted")
+    assert name.upper() not in {key.upper() for key in core.powershell_env()}
+
+
+def test_a_folder_does_not_become_windows_by_setting_a_variable(monkeypatch):
+    for name in ("SystemRoot", "windir", "ProgramFiles"):
+        monkeypatch.setenv(name, "D:\\planted")
+    assert etw.describe("D:\\planted\\svchost.exe") == ("svchost", "another folder")
+    assert etw.describe("C:\\Windows\\System32\\svchost.exe") == ("svchost", "windows")
+
+
+@pytest.mark.parametrize("folder", ["Temp", "Tasks", "tracing", "System32\\spool\\drivers\\color",
+                                    "SysWOW64\\Tasks", "System32\\Microsoft\\Crypto\\RSA\\MachineKeys"])
+def test_a_copy_in_a_windows_folder_anybody_can_write_is_not_windows_own(folder):
+    name, kind = etw.describe(f"C:\\Windows\\{folder}\\svchost.exe")
+    assert (name, kind) == ("svchost", "user-writable folder")
+    group = {"program": name, "folder": kind, "direction": "out", "protocol": "udp", "port": 53, "network": "internet"}
+    assert flows.by_rule(group) == ""                       # so the AI is asked about it
+    assert flows.by_rule({**group, "folder": "windows"})    # which it is not for Windows' own

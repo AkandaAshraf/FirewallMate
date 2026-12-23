@@ -1,5 +1,11 @@
 """State files and collector-output handling."""
 import json
+import os
+import subprocess
+import sys
+import time
+
+import pytest
 
 from ztmon import core
 
@@ -150,32 +156,59 @@ class _Proc:
 def test_powershell_gets_values_through_the_environment_only(monkeypatch):
     seen = {}
 
-    def fake_run(cmd, **kwargs):
-        seen["cmd"], seen["kwargs"] = cmd, kwargs
+    def fake_run(cmd, timeout, env):
+        seen.update(cmd=cmd, timeout=timeout, env=env)
         return _Proc("ok")
 
-    monkeypatch.setattr(core.subprocess, "run", fake_run)
+    monkeypatch.setattr(core, "_run", fake_run)
     hostile = '$(calc); `whoami`\x00\x07 "x"\ttab'
     core.run_powershell("'constant script'", {"ZTS_VALUE": hostile, "ZTS_NUM": 7}, timeout=5)
     # the script is untouched; in front of it go two constants
     assert seen["cmd"][-2:] == ["-Command",
                                 core.PS_MODULE_PATH + "; " + core.UTF8_OUTPUT + "; 'constant script'"]
-    assert seen["kwargs"]["encoding"] == "utf-8" and seen["kwargs"]["errors"] == "replace"
     assert core.PS_MODULE_PATH.startswith("$env:PSModulePath = ") and "$env:" not in core.PS_MODULE_PATH[5:]
     assert hostile not in " ".join(seen["cmd"])
-    assert seen["kwargs"]["env"]["ZTS_VALUE"] == '$(calc); `whoami` "x"\ttab'   # NUL and BEL dropped
-    assert seen["kwargs"]["env"]["ZTS_NUM"] == "7" and seen["kwargs"]["timeout"] == 5
-    assert "shell" not in seen["kwargs"] and "-NonInteractive" in seen["cmd"]
+    assert seen["env"]["ZTS_VALUE"] == '$(calc); `whoami` "x"\ttab'   # NUL and BEL dropped
+    assert seen["env"]["ZTS_NUM"] == "7" and seen["timeout"] == 5
+    assert "-NonInteractive" in seen["cmd"]
+
+
+def test_a_run_gives_back_what_was_said_as_utf8():
+    code = ("import sys; sys.stdout.buffer.write('Zo\u00eb\\r\\nx'.encode() + b'\\xff'); "
+            "sys.stderr.write('e' * 200000); sys.exit(3)")
+    done = core._run([sys.executable, "-c", code], 30, dict(os.environ))
+    assert (done.stdout, len(done.stderr), done.returncode) == ("Zo\u00eb\nx\ufffd", 200000, 3)
+
+
+# A child that starts one of its own, which keeps the output open and outlives it
+_LEAVES_ONE = ("import subprocess, sys, time; "
+               "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(40)']); "
+               "print('said', flush=True); time.sleep(float(sys.argv[1]))")
+
+
+def test_a_time_limit_holds_although_something_keeps_the_output_open():
+    began = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired) as cut_off:
+        core._run([sys.executable, "-c", _LEAVES_ONE, "40"], 5, dict(os.environ))
+    assert time.monotonic() - began < 20
+    assert cut_off.value.output.strip() == b"said"          # what it had said by then is still of use
+
+
+def test_a_program_that_leaves_one_behind_is_not_waited_for(monkeypatch):
+    monkeypatch.setattr(core, "OUTPUT_CLOSES_WITHIN", 0.5)
+    began = time.monotonic()
+    done = core._run([sys.executable, "-c", _LEAVES_ONE, "0"], 30, dict(os.environ))
+    assert done.stdout.strip() == "said" and time.monotonic() - began < 20
 
 
 def test_collector_command_line_is_built_from_numbers_only(monkeypatch):
     seen = {}
 
-    def fake_run(cmd, **kwargs):
-        seen["cmd"], seen["timeout"] = cmd, kwargs["timeout"]
+    def fake_run(cmd, timeout, env):
+        seen["cmd"], seen["timeout"] = cmd, timeout
         return _Proc('{"ok": true, "tcp": {}}')
 
-    monkeypatch.setattr(core.subprocess, "run", fake_run)
+    monkeypatch.setattr(core, "_run", fake_run)
     snap = core.run_collector(lookback_minutes=30, max_events=50)
     assert snap["ok"] is True and snap["tcp"] == []                      # normalised
     assert seen["cmd"][seen["cmd"].index("-File") + 1] == str(core.COLLECT_PS1)
@@ -188,14 +221,12 @@ def test_collector_command_line_is_built_from_numbers_only(monkeypatch):
 
 
 def test_every_way_the_collector_can_fail_is_reported(monkeypatch):
-    import subprocess
-
     def collector(result):
-        def fake_run(cmd, **kwargs):
+        def fake_run(cmd, timeout, env):
             if isinstance(result, Exception):
                 raise result
             return result
-        monkeypatch.setattr(core.subprocess, "run", fake_run)
+        monkeypatch.setattr(core, "_run", fake_run)
         return core.run_collector()
 
     cases = [

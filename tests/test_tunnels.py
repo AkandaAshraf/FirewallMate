@@ -675,8 +675,8 @@ def test_the_collector_keeps_only_named_directives_and_never_a_block():
     assert "-ccontains $name -and -not $block" in reader
     folder = COLLECTOR.split("function Read-OvpnFolder", 1)[1].split("\n}\n", 1)[0]
     assert folder.count("ReparsePoint") == 2 and "$extensions -notcontains $entry.Extension" in folder
-    # and every file is checked for links again right before it is opened
-    assert folder.index("Test-NoLinkBetween $base $entry.FullName") < folder.index("Read-OvpnFile $entry.FullName")
+    # and every file is checked for links again right before it is opened, from the first folder the user can swap
+    assert folder.index("Test-NoLinkBetween $top $entry.FullName") < folder.index("Read-OvpnFile $entry.FullName")
 
 
 @windows

@@ -27,7 +27,8 @@ from .threat import _is_zt_subnet, _local_ips
 
 _KINDS = {"zt-inbound", "inbound", "failed-logon", "remote-logon", "smb-session",
           "exposure", "inbound-rule", "firewall", "other-vpn", "vpn-server", "vpn-config",
-          "vpn-unread", "conn-flood", "log-limit", "audit-policy", "port-proxy", "sentinel-blind", "summary"}
+          "vpn-unread", "conn-flood", "log-limit", "audit-policy", "port-proxy", "sentinel-blind", "summary",
+          "unusual", "response"}
 # Every kind above is written out field by field in _finding. A kind that is
 # not listed is sent as "other" with its severity and nothing else, so a new
 # finding cannot leak a field by being forgotten here.
@@ -38,6 +39,7 @@ _VPN_SOURCES = {"adapter", "service", "connection", "config"}
 _CLIENT_AUTH = {"certificate", "password", "shared key", "control port", "plugin", "none"}
 _UNREAD = set(vpn.UNREAD_REASONS)
 _VPN_PROBLEMS = {"management-exposed", "no-client-auth"}
+_UNUSUAL = {"new-peer", "new-port", "odd-hour", "slow-scan", "returns", "new-listener"}
 _SEVERITIES = {"critical", "warning", "info"}
 _SAFE_TOKEN = re.compile(r"[A-Za-z0-9 ._()/-]{1,40}")
 _PROC = re.compile(r"[A-Za-z0-9._-]{1,32}")
@@ -149,6 +151,11 @@ class Redactor:
                        and len(orig) >= 4 and orig.lower() in low})
 
 
+    def names_leaking(self, text: str) -> set[str]:
+        """Which of `leaks` are names a caller chose, not addresses."""
+        return {name for name in self.leaks(text) if ("host", name) in self._forward}
+
+
 def _finding(event: dict, red: Redactor) -> dict:
     found = event.get("meta")
     meta: dict = found if isinstance(found, dict) else {}
@@ -247,6 +254,17 @@ def _finding(event: dict, red: Redactor) -> dict:
         row["forwards_to_this_pc"] = meta.get("targetIsThisPc") is True
         if meta.get("service"):
             row["service"] = _token(meta.get("service"))
+    if kind == "unusual":
+        row["what"] = _vocab(meta.get("problem"), _UNUSUAL)
+        proc = str(meta.get("proc") or "")
+        if _PROC.fullmatch(proc):
+            row["process"] = proc
+        for field, name in (("port", "port"), ("ports", "different_ports_in_a_day"),
+                            ("days", "days_with_failed_sign_ins"), ("hour", "hour_of_day")):
+            if field in meta:
+                row[name] = _num(meta.get(field))
+        if "via" in meta:
+            row["arrived_over"] = _vocab(meta.get("via"), _VIA)
     if kind == "sentinel-blind":
         row["state"] = _vocab(meta.get("state"), {"blind", "recovered"})
         row["failed_passes"] = _num(meta.get("failedPasses"))
@@ -410,8 +428,17 @@ def _history(events: list[dict], red: Redactor, top: int = 25) -> list[dict]:
     return rows[:top]
 
 
-def build_digest(state: dict, history: list[dict]) -> tuple[dict, Redactor]:
-    """The pseudonymised summary sent to the advisor, and the key to undo it."""
+def build_digest(state: dict, history: list[dict],
+                 leave_out: set[str] | frozenset[str] = frozenset()) -> tuple[dict, Redactor]:
+    """The pseudonymised summary sent to the advisor, and the key to undo it.
+
+    Findings from a source in `leave_out` are only counted. A caller may give
+    any name as its own, also a word this summary uses: `leaks` could then not
+    tell the two apart, and nothing would be sent any more.
+    """
+    def kept(rows) -> list[dict]:
+        return [e for e in rows or [] if isinstance(e, dict) and norm_ip(e.get("source")) not in leave_out]
+    events = kept(state.get("events"))
     found = state.get("zt")
     zt: dict = found if isinstance(found, dict) else {}
     networks = [n for n in (zt.get("networks") or []) if isinstance(n, dict)]
@@ -465,13 +492,13 @@ def build_digest(state: dict, history: list[dict]) -> tuple[dict, Redactor]:
             "port": _num(c.get("lport")),
             "process": c.get("proc") if _PROC.fullmatch(str(c.get("proc") or "")) else None,
         } for c in (state.get("inboundElsewhere") or [])[:40] if isinstance(c, dict)],
-        "current_findings": [_finding(e, red) for e in (state.get("events") or [])[:60]
-                             if isinstance(e, dict)],
+        "current_findings": [_finding(e, red) for e in events[:60]],
+        "findings_left_out": sum(isinstance(e, dict) for e in state.get("events") or []) - len(events),
         "other_vpns": [dict(_vpn(v, red), marked_expected=v.get("expected") is True)
                        for v in (state.get("vpns") or [])[:32] if isinstance(v, dict)],
         "blocked_addresses": len(state.get("blocked") or []),
         "trusted_entries": sum(len((state.get("allowlist") or {}).get(k) or [])
                                for k in ("ips", "users")),
-        "alert_history": _history(history, red),
+        "alert_history": _history(kept(history), red),
     }
     return digest, red

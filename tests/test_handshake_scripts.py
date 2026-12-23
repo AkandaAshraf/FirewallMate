@@ -8,6 +8,7 @@ import os
 import re
 import socket
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -61,6 +62,38 @@ def test_a_listener_that_proves_it_holds_the_key_is_accepted(stranger):
         assert re.fullmatch(r"[0-9a-f]{32}", nonce_of(request))
         assert f"Host: 127.0.0.1:{listener.port}".encode() in request
     assert nonce_of(asked[0]) != nonce_of(asked[1])
+
+
+@pytest.mark.parametrize("start", [b"HTTP/1.1 200 OK\r\nX-Slow: ",
+                                   b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\n"], ids=["headers", "body"])
+def test_an_answer_that_never_ends_is_given_up_on_in_time(start):
+    door, over = socket.create_server(("127.0.0.1", 0)), threading.Event()
+
+    def drip(conn):
+        with conn:
+            try:
+                conn.recv(4096)
+                conn.sendall(start)
+                while not over.wait(0.3):
+                    conn.sendall(b"a")
+            except OSError:
+                pass
+
+    def run():
+        while True:
+            try:
+                threading.Thread(target=drip, args=(door.accept()[0],), daemon=True).start()
+            except OSError:
+                return
+    threading.Thread(target=run, daemon=True).start()
+    began = time.monotonic()
+    try:
+        result = handshake(door.getsockname()[1])
+    finally:
+        over.set()
+        door.close()
+    # two scripts, each within its limit; before, the body alone took 64 bytes at 0.3 seconds, twice
+    assert {result[s]["state"] for s in SCRIPTS} == {"stranger"} and time.monotonic() - began < 25
 
 
 @pytest.mark.parametrize("name", ["a fixed answer", "the nonce echoed back", "the right key for another port",
