@@ -2,6 +2,7 @@
 import json
 import re
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -46,6 +47,16 @@ def test_the_sessions_page_is_told_that_a_reading_is_old(sessions, snap, monkeyp
     monkeypatch.setattr(sessions_app.poller, "_last_good", time.time() - 300)
     old = sessions(dict(snap, stale=True, staleReason="collector timed out after 90s"))
     assert old["stale"] is True and "timed out" in old["staleReason"] and 299 <= old["ageSeconds"] <= 330
+
+
+@pytest.mark.parametrize("module,view", [("sentinel_app", "api_state"), ("sessions_app", "api_sessions")])
+def test_a_program_that_has_just_started_says_so_on_both_pages(module, view):
+    """In a process of its own: what the other tests put in place would hide what is really there."""
+    code = (f"import json, {module} as m\nwith m.app.test_request_context():\n"
+            f"    d = m.{view}().get_json()\nprint(json.dumps([d['starting'], d.get('threatLevel')]))")
+    got = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True,
+                         timeout=120, check=True)
+    assert json.loads(got.stdout.splitlines()[-1]) in ([True, "info"], [True, None])
 
 
 @pytest.mark.parametrize("local,exposed", [
@@ -108,6 +119,29 @@ def test_the_sessions_page_says_that_a_reading_is_old_or_partial(sessions, snap,
     dom = shown("sessions.html", {"/api/sessions": old}, tmp_path, monkeypatch)
     assert 'id="foot-live">stale<' in dom and "collector timed out after 90s" in dom
     assert "<strong>smb</strong> (access denied)" in dom
+
+
+@pytest.mark.integration
+def test_the_sessions_page_is_not_green_when_connections_could_not_be_read(sessions, snap, tmp_path, monkeypatch):
+    failed = sessions(dict(snap, elevated=False, errors={"tcp": "access denied"}))
+    dom = shown("sessions.html", {"/api/sessions": failed}, tmp_path, monkeypatch)
+    assert "Could not read the network connections" in dom and 'data-threat="warning"' in dom
+    assert "<strong>tcp</strong> (access denied)" in dom        # also without administrator rights
+
+
+@pytest.mark.integration
+def test_the_page_names_what_it_could_not_check_and_a_notification_that_failed(sentinel, snap, tmp_path, monkeypatch):
+    client, headers = sentinel
+    snap.update(elevated=False, errors={"tcp": "access denied"})
+    monkeypatch.setattr(sentinel_app.threat, "toast", lambda title, message: False)
+    sentinel_app.threat._toast_report("t", "m")
+    sentinel_app._on_snapshot(snap)
+    monkeypatch.setattr(sentinel_app.poller, "_snapshot", snap)
+    state = client.get("/api/state", headers=headers).get_json()
+    dom = shown("sentinel.html", {"/api/state": state}, tmp_path, monkeypatch)
+    assert "Could not check network connections, sign-ins and file sharing" in dom and 'data-threat="warning"' in dom
+    assert "Partial" in dom and "not an all-clear" in dom and "Nothing suspicious is reaching" not in dom
+    assert "Windows notification could not be" in dom
 
 
 @pytest.mark.integration

@@ -194,9 +194,17 @@ class _Attributes(ctypes.Structure):
     _fields_ = [("length", wintypes.DWORD), ("descriptor", ctypes.c_void_p), ("inherit", wintypes.BOOL)]
 
 
+# Administrators, SYSTEM and whoever makes the folder: everything. Nobody else.
+PRIVATE = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)"
+
+
 def make_locked(path: Path, sid: str) -> None:
+    make_folder(path, locked_sddl(sid))
+
+
+def make_folder(path: Path, sddl: str) -> None:
     """Create `path` with its permissions in one step. Fails if it is there."""
-    descriptor = _descriptor(locked_sddl(sid))
+    descriptor = _descriptor(sddl)
     try:
         attributes = _Attributes(ctypes.sizeof(_Attributes), descriptor, False)
         if not _dll("kernel32").CreateDirectoryW(ctypes.c_wchar_p(str(path)), ctypes.byref(attributes)):

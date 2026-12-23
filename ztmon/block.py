@@ -68,6 +68,9 @@ foreach ($name in $env:ZTS_RULE, $env:ZTS_OLD_RULE) {
 """
 
 
+NO_POWERSHELL = "Windows PowerShell could not be started"
+
+
 class BlockError(Exception):
     """A block/unblock could not be carried out; the message is user-facing."""
 
@@ -119,6 +122,8 @@ def list_blocks() -> list[dict]:
         proc = run_powershell(_LIST, {"ZTS_PREFIX": RULE_PREFIX, "ZTS_OLD_PREFIX": OLD_RULE_PREFIX}, timeout=40)
     except subprocess.TimeoutExpired:
         raise BlockError("listing firewall rules timed out") from None
+    except OSError as exc:
+        raise BlockError(f"{NO_POWERSHELL} ({exc.strerror or 'a Windows error'})") from None
     if proc.returncode != 0:
         raise BlockError(_fail(proc))
     try:
@@ -137,6 +142,8 @@ def _apply(script: str, values: dict[str, str]) -> None:
         proc = run_powershell(script, values)
     except subprocess.TimeoutExpired:
         raise BlockError("the firewall command timed out") from None
+    except OSError as exc:
+        raise BlockError(f"{NO_POWERSHELL}, so nothing was changed ({exc.strerror or 'a Windows error'})") from None
     if proc.returncode != 0 or "ok" not in (proc.stdout or ""):
         raise BlockError(_fail(proc))
 

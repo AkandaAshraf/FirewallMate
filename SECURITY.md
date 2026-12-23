@@ -9,8 +9,16 @@ Please do not open a public issue for a security problem. Use **Report a
 vulnerability** under the repository's *Security* tab (GitHub private
 vulnerability reporting). If that button is not there, open an issue that says
 only that you have a security report, with no details, and wait to be
-contacted. Include the version, what you did, and what happened. You will get a reply as soon as the maintainer can manage; this is a
-volunteer project with no guaranteed response time.
+contacted. Include the version, what you did, and what happened. This is a
+volunteer project: no time for an answer can be promised.
+
+**Researchers are welcome.** Test your own installation, on computers and networks
+you own or may test, and never other people's PCs or this project's accounts and
+websites. Report what you find privately first, and publish the details after the
+fix or after 90 days, whichever comes first. There is no payment. Public or
+non-profit universities, schools and research groups need no permission for this;
+section 5A of the [licence](LICENSE) has the exact rules. Companies ask first.
+[REWARDS.md](REWARDS.md) says how we thank people for a report we can confirm.
 
 ## What runs, and with what rights
 
@@ -249,6 +257,15 @@ output being trusted.
   the program acts on it, except one word for the AI firewall (section 6);
 - the advisor process is unelevated, and the provider's tool is started
   directly with an argument list, never through a shell;
+- the advisor has a key of its own (`helper.key`). It opens eight requests:
+  reading the findings and the history, checking in, and posting answers. The
+  dashboard refuses it everywhere else, so with that key nobody can choose
+  Automatic, approve a suggestion, block, trust, or switch a rule. The advisor
+  no longer reads the owner's key. What this stops: a mistake in the advisor, or
+  text that misleads it, reaching those actions. What it does not stop: a
+  program running as you, an AI tool included, that goes and reads the owner's
+  key file itself. Both files belong to the same Windows account, because the
+  desktop shortcut needs the owner's key without an administrator prompt;
 - the dashboard never runs a model. "Ask AI" and the fixed questions only
   queue a question (at most 12 are kept, and one already waiting is not asked
   twice); the advisor checks in, answers, and posts plain text back. A
@@ -263,7 +280,9 @@ output being trusted.
   run a program of its choosing;
 - the command-line tools it can call (`agy`, `claude`, `codex`, `gemini`) are
   agents that can write files and run commands as you. They are started in an
-  empty temporary folder that is deleted afterwards, and the `agy`, `claude`
+  empty folder that is deleted afterwards. It is made in `C:\ProgramData`, so its
+  path does not hold your account's name, and only administrators and your
+  account can open it. If it cannot be made, the AI is not asked. The `agy`, `claude`
   and `codex` presets limit their tools (`--sandbox --mode plan`,
   `--tools ""`, `--sandbox read-only`). In testing, `agy` without plan mode
   did create a file when asked to, even with `--sandbox`; with plan mode it
@@ -275,7 +294,11 @@ can queue questions, and each answer uses your account with that AI's
 provider; the queue is short and the advisor answers one at a time. What keeps this safe either way is
 that the prompt is built here from numbers and labels, so nothing an attacker
 controls can ask the agent to do anything. The `gemini` preset sets no such
-switch. The tools also keep their own local history of prompts and replies.
+switch. The tools also keep their own local history of prompts and replies, and
+may add details of their own to what they send: the folder they run in, the
+version of Windows, a file with your personal instructions, your sign-in. We
+cannot see or limit that, also not for a Test. The Claude API and Ollama are
+called directly, with nothing in between.
 
 *A Claude API key* (`ztmon/claude_api.py`, only if you store one): it is typed
 at a hidden prompt, never taken from a file, a pipe or the command line, and
@@ -375,8 +398,10 @@ receives who, where and which port for each TCP and UDP flow, and no content.
 
 - **Software already running under your own account.** It can read the access
   key and call the API, as it can read your other files. It could add or
-  remove this app's own block rules, edit the trusted list, or read sign-in
-  history. It cannot use the API to run commands.
+  remove this app's own block rules, switch off inbound Allow rules of Windows
+  Firewall (or switch those back on), change the AI firewall's mode, edit the
+  trusted list, or read sign-in history. It cannot use the API to run commands,
+  add an Allow rule, or switch the firewall off.
 - **An administrator or anything already elevated.** They own the machine.
 - **Tampering with the Windows logs** this tool reads.
 - **Attacks that leave no trace in what is collected** — see *Known limits* in

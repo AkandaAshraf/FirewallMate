@@ -19,3 +19,5 @@ for a company or any other organisation, please ask for permission first.
 
 The next page is the licence. Private use on your own computer is free. Every
 company, public office and other organisation needs written permission first.
+The one exception: public or non-profit universities, schools and research
+groups may test it for security holes and teach with it.

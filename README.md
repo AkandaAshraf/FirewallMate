@@ -19,7 +19,9 @@ ZeroTier to use it.
 >
 > **How you can help:** review the code, [report what is
 > wrong](https://github.com/AkandaAshraf/FirewallMate/issues), or send a fix.
-> Companies and other organisations [ask first](CONTRIBUTING.md#companies-and-other-organisations).
+> Companies and other organisations [ask first](CONTRIBUTING.md#companies-and-other-organisations);
+> public or non-profit universities, schools and research groups may test it for
+> security holes without asking.
 
 *FirewallMate was called ZeroTier Sentinel up to version 1.6.0.
 [Updating from it](#updating-from-zerotier-sentinel) keeps your data.*
@@ -45,8 +47,10 @@ Windows 10 and 11 only. This is an independent project and is not affiliated
 with ZeroTier, Inc.
 
 Private use on your own computer is free under
-[The Robot Shrug License 1.1](LICENSE). Every company, public office or other
-organisation needs written permission first, whatever the purpose.
+[The Robot Shrug License 1.2](LICENSE). Every company, public office or other
+organisation needs written permission first. The one exception: public or
+non-profit universities, schools and research groups may test it for security
+holes and teach with it (section 5A).
 
 ---
 
@@ -151,8 +155,10 @@ copy runs. What changes for you:
   new ones: the old ones point to a folder that is gone.
 - The dashboard window has a new browser profile. The old one stays in
   `%LOCALAPPDATA%\ZeroTierSentinel`; you can delete it.
-- The licence changed: every organisation now has to ask, and there is no free
-  trial for them. Copies up to 1.6.0 stay under version 1.0 of the licence.
+- The licence changed: organisations now have to ask, and there is no free trial
+  for them. Only public or non-profit universities, schools and research groups
+  may test it for security holes and teach with it without asking. Copies up to
+  1.6.0 stay under version 1.0 of the licence.
 
 **Going back:** uninstall FirewallMate *without* deleting the history, then
 install ZeroTier Sentinel 1.6.0 again. Its state folder was left as it was on
@@ -635,14 +641,28 @@ It is **off by default**:
   your PC. What does leave: counts, ports, service names, severity, dates and
   hours of alerts, firewall profile state (and whether its service is
   stopped, it is off for an adapter, or another product has taken over and
-  says it is on, never which adapter or product), and the names of local
-  processes that own a connection.
-- **Text chosen by an attacker never reaches the model.** Account and
-  workstation names in the Security log are picked by whoever is knocking. As
-  they are replaced by labels, nobody can write instructions into the prompt
-  by failing a sign-in with a crafted name.
-- **It runs without administrator rights**, as a separate process, so the
-  model's command-line tool is never elevated. The dashboard never runs a
+  says it is on, never which adapter or product), the names of local programs
+  that own a connection (yours too, if you gave one a personal name), and for
+  other VPNs such as WireGuard, OpenVPN and Tailscale the product's name, whether
+  it is connected, and settings like ports and the number of peers, never their
+  names, servers, keys or addresses.
+- **The AI's own program may add more.** Antigravity, Claude Code, Codex and
+  Gemini CLI are separate programs that talk to their maker under your account.
+  What they send along with our text is up to them: it can be the folder they
+  run in, the version of Windows, or a file with your personal instructions.
+  FirewallMate starts them in an empty folder without your account's name in it,
+  and cannot see or limit the rest. The Claude API and Ollama have no such
+  program in between.
+- **What somebody else may write into the prompt is one thing: a program's file
+  name.** Account and workstation names in the Security log are picked by
+  whoever is knocking; they are replaced by labels, so nobody can write
+  instructions by failing a sign-in with a crafted name. The file name of a
+  program on this PC is passed on, if it is short and made of letters, digits,
+  dots, dashes and underscores.
+- **It runs without administrator rights**, as a separate process with a key of
+  its own, so the model's command-line tool is never elevated. With that key it
+  can read the findings and post answers; blocking, approving, trusting and
+  switching rules or modes are refused. The dashboard never runs a
   model: it keeps the questions asked on the page, and the AI helper checks in
   every few seconds to answer them. Choosing an AI on the page passes the
   helper only the name of one of its built-in setups below, never a command.
@@ -677,7 +697,7 @@ python\python.exe -E -s advisor.py --once
 `agy`, `claude`, `codex` and `gemini` are coding agents, not plain chat
 programs: on their own they can read and write files and run commands under
 your account. The advisor only wants text back, so it starts them in an empty
-temporary folder, and the `agy`, `claude` and `codex` presets also limit their
+folder that is deleted afterwards, and the `agy`, `claude` and `codex` presets also limit their
 tools (plan mode and the sandbox for `agy`, no tools for `claude`, the
 read-only sandbox for `codex`). The `gemini` preset has no such switch set;
 check that tool's own settings before using it. These tools keep their own
@@ -693,9 +713,13 @@ other tool that takes a prompt as an argument (`{prompt}`) or on standard
 input. To keep it running in the background, run the installer again and tick
 the AI helper, or, if you installed from the zip, run
 `powershell -ExecutionPolicy Bypass -File "C:\Program Files\FirewallMate\setup.ps1" -Advisor`;
-after that you can choose or change the AI from the dashboard. On its own it asks the model only when the findings change, and
-at most once per `interval_minutes` (default 30); questions you ask on the
-page are answered straight away.
+after that you can choose or change the AI from the dashboard.
+
+While an AI is switched on, it is asked without a click in three cases: a review
+of all findings when they change, at most once per `interval_minutes` (default
+30); the [AI firewall](#the-ai-firewall)'s threats, at most 6 an hour and 30 a
+day; and new groups of connections, at most every 10 minutes and 12 times a day.
+Questions you ask on the page are answered straight away.
 
 ### Using the Claude API with your own key
 
@@ -943,10 +967,11 @@ include it and license it onward. If you do it for a company or another
 organisation, ask for a contributor permission first: see
 [CONTRIBUTING.md](CONTRIBUTING.md#companies-and-other-organisations). Report
 security problems privately, as described in [SECURITY.md](SECURITY.md).
+[REWARDS.md](REWARDS.md) is about the thank-you for people who help.
 
 ## License
 
-[The Robot Shrug License 1.1](LICENSE). The source is public, but this is not
+[The Robot Shrug License 1.2](LICENSE). The source is public, but this is not
 an open-source license in the formal sense, because its use is restricted. In
 short:
 
@@ -956,9 +981,11 @@ short:
 - If you accept that, you may use, read, change and share it for private,
   non-commercial purposes, free of charge, under the same license.
 - Every company, public office, school, charity, club or other organisation
-  needs written permission first, whatever the purpose. There is no free trial
-  for them; reading the source to decide whether to ask is allowed. So does
-  every commercial use.
+  needs written permission first, and so does every commercial use. There is no
+  free trial for them; reading the source to decide whether to ask is allowed.
+- The one exception: public or non-profit universities, schools and research
+  groups may test it for security holes and teach with it without asking.
+  Companies ask first. Section 5A of the license has the rules.
 - An organisation that wants to help build it can ask for a contributor
   permission.
 - Anything the license does not clearly allow needs permission. To ask, open

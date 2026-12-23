@@ -29,6 +29,30 @@ says what a ClamAV scan of these files gave; one scan cannot prove that a file i
   fits a narrow window.
 - The commands for the AI helper were wrong for everybody who used the installer.
 - Uninstall says that blocks you keep stay active, and where a Claude API key stays.
+- **No more all-clear after a check that failed.** If anything could not be read, or
+  the last look failed, the top of the page is not green and says what is missing.
+- **Stop holds**, also when the disk is full: a restart no longer goes back to
+  Automatic. Temporary blocks also end on time after the PC slept, and one that
+  Windows refuses to lift stays listed.
+- Block refuses every address while this PC's router and DNS servers are unknown.
+- A damaged list of switched-off rules is kept and reported, not overwritten.
+- Choosing an AI with a full disk no longer empties its settings.
+
+## Safer
+
+The first rule for this program is that it must not become a way into your PC.
+
+- **The AI helper has a key of its own.** With it, blocking, approving, trusting and
+  switching rules or modes are refused. SECURITY.md says what that cannot stop.
+- AI programs start in an empty folder without your account's name in it. The page
+  says what they may still add by themselves.
+- PowerShell gets a small environment built from what Windows says.
+
+## Licence
+
+- Version 1.2: public or non-profit universities, schools and research groups may
+  test FirewallMate for security holes and teach with it without asking. Companies
+  and all other organisations still ask first.
 
 ## New
 
@@ -43,7 +67,7 @@ says what a ClamAV scan of these files gave; one scan cannot prove that a file i
 
 ## Known limits
 
-The installer was tried on Windows Server 2022 and 2025, over 1.5.0 and 1.6.0.
+The installer was tried on Windows Server 2022 and 2025, over 1.5.0, 1.6.0 and 2.0.0.
 It has not been tried on Windows 10 or on a PC with an ARM processor.
 
 The firewall check reads settings. It cannot try a port from outside: only

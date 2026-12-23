@@ -175,7 +175,7 @@ def test_it_listens_on_loopback_only(sentinel):
 
 def test_state_folder_holds_the_key_and_nothing_unexpected(sentinel):
     names = {p.name for p in sentinel.data.iterdir()}
-    assert "api.key" in names and names <= {"api.key", "events.jsonl", "events.jsonl.1", "allowlist.json",
+    assert "api.key" in names and names <= {"api.key", "helper.key", "events.jsonl", "events.jsonl.1", "allowlist.json",
                                                     "baseline.json", "flows.json"}
     assert re.fullmatch(r"[A-Za-z0-9_-]{32,}", sentinel.key)
     assert ROOT not in sentinel.data.parents                 # never the checkout's own state folder
@@ -511,12 +511,15 @@ def test_the_shortcut_and_restart_scripts_accept_the_real_dashboard(sentinel, tm
     """The scripts' own handshake, run against the dashboard itself, and the
     launcher's own ticket opened in a real browser."""
     from test_handshake_scripts import handshake
-    result = handshake(sentinel.port, sentinel.key)
-    assert result["launch.ps1"]["state"] == "ours" and result["restart.ps1"]["state"] == "ours"
     wrong = handshake(sentinel.port, "not-the-key-" + "x" * 31)
     assert wrong["launch.ps1"]["state"] == "stranger" and wrong["restart.ps1"]["state"] == "stranger"
-
+    # The ticket lives a minute. Everything slow comes before it is made: trying out
+    # the browsers alone can take longer on a build machine.
+    find_browser()
     before = sentinel.json("/api/state")[1]["headline"]
+    result = handshake(sentinel.port, sentinel.key)
+    assert result["launch.ps1"]["state"] == "ours" and result["restart.ps1"]["state"] == "ours"
+
     dom, log = render(f"{sentinel.base}/?t={result['launch.ps1']['ticket']}", tmp_path / "profile")
     assert "This dashboard is locked" not in dom
     # a pass may finish while the page loads, so either headline is right
@@ -840,7 +843,7 @@ sentinel_app.blocker.list_blocks = list
 sentinel_app.detector.notify = False
 sentinel_app.poller._snapshot = snap
 sentinel_app._on_snapshot(snap)
-web.protect(sentinel_app.app, port)
+web.protect(sentinel_app.app, port, helper_key=web.load_or_create_key(web.helper_key_path()))
 web.serve(sentinel_app.app, port)
 """
 

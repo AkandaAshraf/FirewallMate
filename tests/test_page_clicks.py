@@ -44,7 +44,7 @@ def line(sentinel, snap, tmp_path, monkeypatch):
             return Response("gone", 502)
         if request.method == "POST":
             line.posts.append((path, request.get_json(silent=True)))
-        got = client.open("/api/" + path, method=request.method, query_string=request.query_string,
+        got = client.open("/api/" + path, method=request.method, query_string=request.query_string.decode(),
                           data=request.get_data(), content_type=request.content_type, headers=headers)
         return Response(got.data, got.status_code, content_type=got.content_type)
 
@@ -204,3 +204,112 @@ def test_the_test_of_a_block_can_be_stopped(line, monkeypatch):
     line.page.click("#test-stop")
     line.page.until("document.getElementById('test-stop').hidden")
     assert stopped == [1]
+
+
+FOCUS = "(() => { const a = document.activeElement; return a && a !== document.body ? a.tagName : ''; })()"
+
+
+def press_with_the_keyboard(page, selector):
+    page.until(f"document.querySelector({json.dumps(selector)})?.disabled === false")
+    time.sleep(0.7)
+    page.value(f"document.querySelector({json.dumps(selector)}).focus()")
+    for kind in ("keyDown", "keyUp"):
+        page.call("Input.dispatchKeyEvent", type=kind, key="Enter", code="Enter", windowsVirtualKeyCode=13, text="\r")
+
+
+def helper_is_here(line):
+    rows = [{"name": name, "state": {"agy": "ready", "claude": "ready", "ollama": "setup"}.get(name, "missing"),
+             "why": "", "test": None} for name in sentinel_app.ADVISOR_PRESETS]
+    line.post("/api/advisor/poll", {"enabled": True, "preset": "agy", "ready": True, "choices": rows})
+    line.page.until("!document.querySelector('[data-fixed=\"ask:wrong\"]').disabled")
+    line.page.click("#ai-setup > summary")
+
+
+@pytest.mark.parametrize("button,done", [
+    (f'[data-trust="{BAD}"]', "allowlist"), (f'[data-block="{BAD}"]', "block"),
+    ('[data-ai-test="agy"]', "advisor/test"), ('[data-ai-use="claude"]', "advisor/choose"),
+    ('[data-fixed="ask:wrong"]', "ask"), ("#fw-reload", None)])
+def test_the_keyboard_keeps_its_place_after_a_button(line, monkeypatch, button, done):
+    page = line.page
+    monkeypatch.setattr(sentinel_app.blocker, "block", lambda ip, **more: {"ip": ip, "rule": "x"})
+    helper_is_here(line)
+    press_with_the_keyboard(page, button)
+    if done:
+        end = time.monotonic() + 10
+        while not line.posts and time.monotonic() < end:
+            page.value("1")
+            time.sleep(0.05)
+        assert [path for path, _ in line.posts] == [done]
+    for _ in range(12):                                 # over at least one redraw
+        time.sleep(0.5)
+        assert page.value(FOCUS), "the keyboard was sent back to the top of the page"
+
+
+def test_reading_the_rules_again_says_how_it_went(line):
+    page = line.page
+    page.click("#fw-reload")
+    page.until("document.getElementById('notice').textContent.includes('The list is up to date')")
+    line.down = True
+    page.click("#fw-reload")
+    page.until("document.getElementById('notice').textContent.includes('were not read again')")
+
+
+def test_an_ai_that_is_not_ready_can_be_set_up_but_not_chosen(line):
+    helper_is_here(line)
+    page = line.page
+    off = {name: page.value(f"document.querySelector('[data-ai-use=\"{name}\"]').disabled")
+           for name in ("claude", "ollama", "codex")}
+    assert off == {"claude": False, "ollama": True, "codex": True}
+    page.click('[data-ai-how="codex"]')
+    assert "To open PowerShell, press the Windows key" in page.text('[data-ai-steps="codex"]')
+
+
+def test_a_damaged_list_of_switched_off_rules_is_said_on_the_page(line):
+    (core.DATA / "firewall-off.json").write_text('{"off": [{"na', encoding="utf-8")
+    sentinel_app.firewall._cache["at"] = 0.0
+    line.page.click("#fw-reload")
+    line.page.until("document.querySelector('.fw-status').textContent.includes('is damaged')")
+
+
+CONTRAST = """(() => {
+  const parse = (c) => { const m = c.match(/[\\d.]+/g).map(Number);
+    return [m[0], m[1], m[2], m[3] ?? 1]; };
+  const over = (a, b) => [0, 1, 2].map((i) => a[i] * a[3] + b[i] * (1 - a[3])).concat(1);
+  const light = (c) => {
+    const [r, g, b] = c.map((v) => v / 255).map((v) => v <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4);
+    return .2126 * r + .7152 * g + .0722 * b; };
+  let least = 99; const bad = [];
+  for (const el of document.querySelectorAll(".wrap *, .notice, .notice *")) {
+    if (!el.offsetParent || el.closest("svg, :disabled")) continue;
+    if (![...el.childNodes].some((n) => n.nodeType === 3 && n.data.trim())) continue;
+    const chain = []; let see = 1;
+    for (let e = el; e; e = e.parentElement) {
+      const style = getComputedStyle(e);
+      chain.unshift(parse(style.backgroundColor)); see *= +style.opacity;
+    }
+    const back = chain.reduce((under, c) => over(c, under), [255, 255, 255, 1]);
+    const ink = parse(getComputedStyle(el).color); ink[3] *= see;
+    const [a, b] = [light(over(ink, back)), light(back)].sort((x, y) => y - x), ratio = (a + .05) / (b + .05);
+    least = Math.min(least, ratio);
+    if (ratio >= 4.5) continue;
+    bad.push(`${el.tagName}.${el.className} ${ratio.toFixed(2)} ${el.textContent.trim()}`.slice(0, 90));
+  }
+  return { least, bad: [...new Set(bad)], seen: least < 99 };
+})()"""
+
+
+def test_all_text_stands_out_from_what_is_behind_it(line, snap):
+    """4.5 to 1 is what the accessibility guidelines ask of text this small."""
+    core.save_allowlist({"users": ["dana"], "ips": ["203.0.113.60"], "vpns": ["wireguard:old"]})
+    snap["errors"] = {"smbShares": "x", "notifications": "the last Windows notification could not be shown"}
+    sentinel_app._latest_events += [finding("203.0.113.48", severity="warning"),
+                                    finding("203.0.113.49", severity="info")]
+    suggest(BAD)
+    helper_is_here(line)
+    page = line.page
+    page.until("document.querySelectorAll('.alert').length === 4 && !!document.querySelector('.banner.err')")
+    page.value("document.querySelectorAll('details').forEach((d) => { d.open = true; })")
+    time.sleep(1.5)                                     # colours fade in
+    got = page.value(CONTRAST)
+    print("least contrast:", round(got["least"], 2))
+    assert got["seen"] and got["bad"] == []

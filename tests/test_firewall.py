@@ -213,20 +213,37 @@ def test_a_changed_rule_has_a_different_fingerprint():
 
 
 # ------------------------------------------------------------------- record
-def test_a_damaged_record_is_read_as_far_as_it_can_be():
+GOOD_ROW = {"name": "A-In", "displayName": "A", "fingerprint": "{}"}
+
+
+@pytest.mark.parametrize("raw", [
+    "", "not json", '{"off": [{"name": "A-In", "fing', "\0" * 200, '["not", "a", "record"]', "{}",
+    *(json.dumps({"off": [GOOD_ROW, bad]}) for bad in (
+        "junk", {"name": "No-Print"}, {"name": "bad\tname", "fingerprint": "{}"},
+        {"name": "x" * 500, "fingerprint": "{}"}))])
+def test_a_damaged_record_is_kept_said_and_never_overwritten(rules, raw):
+    """What it held may still be switched off: writing a new one would make everybody forget it."""
     path = core.DATA / "firewall-off.json"
-    path.write_text("not json", encoding="utf-8")
-    assert fw.load_record() == []
-    path.write_text(json.dumps({"off": [
-        {"name": "A-In", "displayName": "A", "fingerprint": "{}"},
-        {"name": "A-In", "displayName": "again", "fingerprint": "{}"},   # twice
-        {"name": "bad\tname", "fingerprint": "{}"},
-        {"name": "x" * 500, "fingerprint": "{}"},
-        {"name": "No-Print"},                                            # no fingerprint
-        "junk"]}), encoding="utf-8")
+    path.write_text(raw, encoding="utf-8")
+    before = path.read_bytes()
+    rules.add(rule())
+    with pytest.raises(fw.RecordDamaged, match="damaged"):
+        fw.load_record()
+    for switch in (fw.switch_off, fw.switch_on):
+        with pytest.raises(fw.FirewallError):
+            switch("Demo-In")
+    assert rules.switched == [] and path.read_bytes() == before
+    view = fw.snapshot(force=True)
+    assert "damaged" in view["recordError"] and [r["name"] for r in view["rules"]] == ["Demo-In"]
+    assert view["error"] is None and path.read_bytes() == before
+    path.write_text(json.dumps({"off": []}), encoding="utf-8")       # settled by hand: it goes on
+    fw._cache["at"] = 0.0
+    assert fw.snapshot()["recordError"] is None
+
+
+def test_a_rule_recorded_twice_is_one_rule():
+    (core.DATA / "firewall-off.json").write_text(json.dumps({"off": [GOOD_ROW, GOOD_ROW]}), encoding="utf-8")
     assert [r["name"] for r in fw.load_record()] == ["A-In"]
-    path.write_text(json.dumps(["not", "a", "record"]), encoding="utf-8")
-    assert fw.load_record() == []
 
 
 # ---------------------------------------------------------------- switching

@@ -6,7 +6,7 @@ class PretendBlocks:
     """Temporary blocks that never leave this process (see ztmon/wfp.py)."""
 
     def __init__(self):
-        self.held, self.error = {}, None
+        self.held, self.error, self.problem = {}, None, ""
 
     def add(self, ip, seconds):
         if self.error:

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import json
 import os
 import shutil
 import subprocess
@@ -490,6 +491,33 @@ DEMO_PROGRAMS = {1: ("browser", "program files"), 2: ("svchost", "windows"),
                  4: ("zerotier-one_x64", "user-writable folder"), 5: ("python", "another folder")}
 
 
+class DemoProof:
+    """Stands in for ztmon/prove.py, which would open a page on the network."""
+
+    def __init__(self) -> None:
+        self._now = {"state": "idle", "text": "", "url": ""}
+
+    def view(self) -> dict:
+        return dict(self._now)
+
+    def start(self, address: str) -> str:
+        url = f"http://{address}:50123/demo-only"
+        self._now = {"state": "waiting", "text": "Open this address on your phone, or on another computer.", "url": url}
+        return url
+
+    def cancel(self) -> None:
+        if self._now["url"]:
+            self._now = {"state": "idle", "text": "The test was stopped.", "url": ""}
+
+
+def demo_trust() -> None:
+    """A trusted account with the addresses it used, and an expected VPN that is not there."""
+    from ztmon import core
+    core.save_allowlist({**core.load_allowlist(), "users": ["casey"], "vpns": ["nordvpn"]})
+    core._atomic_write(core.DATA / "trusted_sources.json",
+                       json.dumps({"accounts": {"casey": ["192.168.77.52", "10.147.20.64"]}}))
+
+
 def demo_connections(app_module) -> None:
     """Put invented connections on the page."""
     app_module.connections._programs = lambda pid: DEMO_PROGRAMS.get(pid, ("unknown", "unknown"))
@@ -538,6 +566,7 @@ def patches(echo_toasts: bool = True) -> list[tuple[object, str, object]]:
         (rules_module, "_read_rules", rules.read),
         (rules_module, "_switch_rule", rules.switch),
         (sentinel_app.responder, "blocks", PretendBlocks()),
+        (sentinel_app, "proof", DemoProof()),
         (wfp, "_library", refuse_powershell),
         (etw, "_library", no_events),
         (threat, "toast", toasts),
@@ -655,10 +684,11 @@ def main() -> None:
 
     for event in history_events():
         core.append_event(event)
+    demo_trust()
 
     print("Demo server: invented data only. Nothing is read from or changed on this PC.")
     print(f"State folder: {data}")
-    key = web.protect(sentinel_app.app, args.port)
+    key = web.protect(sentinel_app.app, args.port, helper_key=web.load_or_create_key(web.helper_key_path()))
     web.protect(sessions_app.app, args.sessions_port, key=key)
 
     def print_links() -> None:

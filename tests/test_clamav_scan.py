@@ -74,7 +74,8 @@ def test_a_clean_scan_is_written_down_with_what_it_rests_on(bench):
     assert last.endswith("No threat was found. One scan cannot prove that a file is safe.")
     assert not re.search(r"certif|verif|virus[- ]free|approved", text, re.I)
     scans = [call for call in clam.calls if any(a.startswith("--file-list=") for a in call)]
-    assert len(scans) == 2 and all("--alert-exceeds-max=yes" in call for call in scans)
+    assert len(scans) == 2 and all(
+        {"--alert-exceeds-max=yes", "--alert-encrypted=yes"} <= set(call) for call in scans)
 
 
 @pytest.mark.parametrize("name", ["FirewallMate-Setup-9.9.9.exe", "FirewallMate-9.9.9.zip", "app.py"])

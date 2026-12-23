@@ -44,6 +44,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -74,7 +75,7 @@ _NO_WINDOW = 0x08000000 if os.name == "nt" else 0   # Windows: no console window
 # presets switch that off where the tool allows it - plan mode and the sandbox
 # for agy (in plan mode it proposes instead of acting), no tools at all for
 # claude, the read-only sandbox for codex - and every command runs in an empty
-# temporary folder.
+# folder made for it (see _workplace).
 PRESETS: dict[str, dict] = {
     "agy":    {"provider": "command",
                "command": ["agy", "--sandbox", "--mode", "plan", "--print-timeout", "150s",
@@ -95,7 +96,8 @@ PRESETS: dict[str, dict] = {
 BACKUPS = ("agy", "codex", "gemini", "ollama")
 OFF = "none"                        # chosen on the page like a setup: no AI at all
 
-# What a Test sends: this sentence and nothing else, so nothing about the PC.
+# What a Test sends: this sentence, which says nothing about the PC. What the
+# AI's own program adds to it is that program's doing (SECURITY.md, section 5).
 TEST = ("This is a connection test from FirewallMate. "
         "Reply with exactly these two words and nothing else: it works")
 TEST_SECONDS = 90
@@ -281,19 +283,23 @@ def switch_off(cfg: dict) -> dict:
 
 def _save(cfg: dict) -> dict:
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    try:
+        core._atomic_write(CONFIG_PATH, json.dumps(cfg, indent=2))
+    except OSError as exc:
+        raise AdvisorError(f"the choice of AI could not be saved: {exc.strerror or 'disk error'}") from None
     return cfg
 
 
 # ------------------------------------------------------------------ dashboard
 def _api(port: int, path: str, payload: dict | None = None, method: str | None = None):
     try:
-        key = (core.DATA / "api.key").read_text(encoding="ascii").strip()
+        # its own key: with it the dashboard answers, but takes no orders
+        key = web.helper_key_path().read_text(encoding="ascii").strip()
     except OSError:
-        raise AdvisorError("no access key yet - start the FirewallMate dashboard first") from None
+        raise AdvisorError("no key for the AI helper yet - start the FirewallMate dashboard first") from None
     # Whatever listens on the port must first prove it holds the key. Until it
     # has, nothing is sent to it but a random number.
-    listener = web.challenge(int(port), key)
+    listener = web.challenge(int(port), key, helper=True)
     if listener == web.FREE:
         raise AdvisorError(f"the dashboard on port {port} did not answer: nothing is listening there")
     if listener != web.OURS:
@@ -343,10 +349,15 @@ def _picture(port: int, key: str | None = None, past: bool = False) -> tuple[dic
     if event is None:
         raise FindingGone("that finding is no longer on the dashboard")
     digest, red = redact.build_digest(state, history)
+    own = redact.finding(event, red)
     # A caller that names itself after a word in the text would keep all of it from being sent
-    names = red.names_leaking(json.dumps(_question(redact.finding(event, red), digest)) + json.dumps(KIND_NOTES))
+    names = red.names_leaking(json.dumps(_question(own, digest)) + json.dumps(KIND_NOTES))
     if names:
         digest, red = redact.build_digest(state, history, names)
+        # What is still there with every trace of that caller taken out is this
+        # program's own word ("info", "network"), and no name leaves with it.
+        words = json.dumps(_question(redact.finding({**event, "source": None}, red), digest)) + json.dumps(KIND_NOTES)
+        red.ordinary = {name for name in names if name.lower() in words.lower()}
     return redact.finding(event, red), digest, red
 
 
@@ -441,6 +452,43 @@ def _find_tool(name: str) -> str | None:
     return None
 
 
+WORKPLACE = "FirewallMate-ai-"
+
+
+@contextlib.contextmanager
+def _workplace():
+    """An empty folder to start an AI tool in, deleted afterwards.
+
+    These tools tend to tell their AI which folder they run in, so it must not
+    be one with the account's name in it, as the temporary folder has. It is
+    made in ProgramData, where Windows would let every account write: its
+    permissions are its own, set as it is made.
+    """
+    base = core._known_folder("ProgramData")
+    if base is None:                        # not Windows
+        with tempfile.TemporaryDirectory(prefix=WORKPLACE, ignore_cleanup_errors=True) as work:
+            yield work
+        return
+    from ztmon import install
+    for old in base.glob(f"{WORKPLACE}*"):      # left by one that was cut off
+        with contextlib.suppress(OSError):
+            if time.time() - old.stat().st_mtime > 86400:
+                shutil.rmtree(old, ignore_errors=True)
+    folder = base / f"{WORKPLACE}{secrets.token_hex(8)}"
+    try:
+        install.make_folder(folder, install.PRIVATE)
+    except (install.SetupError, OSError) as exc:
+        raise AdvisorError(f"no safe folder could be made to start the AI in, so it was not asked: {exc}") from None
+    try:
+        yield str(folder)
+    finally:
+        for _ in range(20):             # Windows can keep it for a moment after a program in it was ended
+            shutil.rmtree(folder, ignore_errors=True)
+            if not folder.exists():
+                break
+            time.sleep(0.1)
+
+
 def _run_command(cfg: dict, prompt: str) -> str:
     argv = cfg.get("command")
     if not (isinstance(argv, list) and argv and all(isinstance(a, str) for a in argv)):
@@ -456,15 +504,13 @@ def _run_command(cfg: dict, prompt: str) -> str:
                            "the prompt from standard input (leave out {prompt})")
     # The prompt is passed as one argument (or on stdin), never through a shell.
     args = [exe] + [a.replace("{prompt}", prompt) for a in argv[1:]]
-    feed = {"stdin": subprocess.DEVNULL} if inline else {"input": prompt}
     # An empty, throwaway working folder: an agent that looks around finds
     # nothing, and anything it writes is deleted when it finishes.
     try:
-        with tempfile.TemporaryDirectory(prefix="zts-advisor-", ignore_cleanup_errors=True) as work:
-            proc = subprocess.run(
-                args, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                timeout=int(cfg.get("timeout_seconds") or 180), creationflags=_NO_WINDOW,
-                cwd=work, check=False, **feed)
+        with _workplace() as work:
+            # the time limit also ends what the tool started itself
+            proc = core._run(args, int(cfg.get("timeout_seconds") or 180), None, cwd=work,
+                             feed=None if inline else prompt)
     except subprocess.TimeoutExpired:
         raise AdvisorError(f"{argv[0]} did not answer in time") from None
     except OSError as exc:
@@ -718,7 +764,7 @@ class Loop:
         path = _tests_path()
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps({**past_tests(), name: result}), encoding="utf-8")
+            core._atomic_write(path, json.dumps({**past_tests(), name: result}))
         except OSError as exc:
             print(f"advisor: the result of the test could not be kept: {exc}", file=sys.stderr)
         self._choices_at = float("-inf")
@@ -769,12 +815,20 @@ class Loop:
         if isinstance(wanted, str) and wanted in PRESETS and (
                 wanted != preset_of(self.cfg) or backup != self.cfg.get("backup")):
             # Only names from our own table: the commands come from PRESETS.
-            self.cfg = write_config(wanted, keep=self.cfg, backup=backup)
+            try:
+                self.cfg = write_config(wanted, keep=self.cfg, backup=backup)
+            except (AdvisorError, OSError) as exc:
+                self.error = str(exc)
+                return RETRY_SECONDS
             self.error, self.last_print, self.next_look = None, None, 0.0
             return 0.0
         if wanted == OFF and self.cfg.get("enabled"):
-            self.cfg = switch_off(self.cfg)
-            self.error = None
+            try:
+                self.cfg = switch_off(self.cfg)
+                self.error = None
+            except (AdvisorError, OSError) as exc:      # off now in any case
+                self.cfg = dict(self.cfg, enabled=False)
+                self.error = f"{exc}. It is off now, but could be on again after a restart"
             return 0.0
         job = reply.get("test")
         if isinstance(job, dict) and isinstance(job.get("id"), str) and job.get("preset") in PRESETS:

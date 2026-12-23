@@ -52,6 +52,8 @@ administrator, two more tests each make one firewall rule of their own (named
 | `test_wfp.py` | unit | temporary blocks, against a stand-in for Windows' filtering library: scope, deadlines, failures. `live_block.py` tries one real block by hand; it is not part of the suite |
 | `test_core.py`, `test_core_edges.py`, `test_poller.py` | unit | state files, the PowerShell bridge, every way the collector can fail, the background loop |
 | `test_web.py`, `test_web_plumbing.py` | unit | the access key, host and origin checks, security headers |
+| `test_failures.py` | unit | what happens when something fails: no all-clear after a failed check, Stop with a full disk, a PC that slept, blocks Windows will not lift, no PowerShell, a clock set back, a silent AI, thousands of connections |
+| `test_helper_key.py` | unit | the AI helper's own key: every route of the dashboard is tried with it, and all but eight refuse it |
 | `test_web_signin.py` | unit | signing in without sending the key: the `/hello` proof, one-time tickets (wrong port, expired, replayed, altered), the session cookie |
 | `test_web_server.py` | unit, real sockets | the real server on a socket nothing else can share; idle connections; a stand-in program on the port (`stand_in.py`) that is asked to prove itself and is sent nothing |
 | `test_handshake_scripts.py` | Windows | `launch.ps1` and `restart.ps1` run their own check against the stand-in: a right answer is accepted, a wrong one refused, and the key never sent |

@@ -6,6 +6,10 @@ or a pull request.
 This is not a finished product, and most of it was written with the help of AI.
 A careful look at the code is worth as much as a fix.
 
+Anyone whose first contribution is accepted, or who reports a real security
+weakness, gets at least one free work licence as a thank-you, even for one
+line. [REWARDS.md](REWARDS.md) says how it works.
+
 ## Companies and other organisations
 
 A private person can contribute in their own name and time without asking. If
@@ -23,6 +27,11 @@ far as needed to prepare that contribution, and nothing else: not to use it for
 the organisation's own work, sell it or share it elsewhere. Only the copyright
 holder can give it, in writing. No answer is not a yes. Issues are public, so
 leave out anything that should not be.
+
+The one exception: public or non-profit universities, schools and research groups
+may test the program for security holes, and teach with it, without asking.
+Section 5A of the licence has the rules, and [SECURITY.md](SECURITY.md) says how
+to report what you find. Companies ask first.
 
 ## Setting up
 
@@ -120,7 +129,7 @@ the checks above first.
 
 ## License
 
-This project is under [The Robot Shrug License 1.1](LICENSE). Contributions
+This project is under [The Robot Shrug License 1.2](LICENSE). Contributions
 are covered by its section 6. By sending a change for inclusion you confirm
 that you have the right to send it (and, if you act for an organisation, that it
 has agreed), and you give the copyright holder a

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import os
 import secrets
 import threading
 import time
@@ -49,6 +50,10 @@ _OPEN = ("waiting", "asking", "suggested")
 _RANK = {"info": 0, "warning": 1, "critical": 2}
 MUCH_MORE = 10                  # this many times the wrong passwords is a new question
 _LIVE = {"zt-inbound", "inbound", "smb-session"}        # on the page only while it is happening
+
+
+NOT_KEPT = ("Automatic is off now, but that could not be saved, so it could be on again after a restart. "
+            "Make room on the disk, then press the button again.")
 
 
 class RespondError(Exception):
@@ -105,6 +110,7 @@ class Responder:
         self._auto: list[float] = []
         self._spared: dict[str, float] = {}
         self._why: dict[str, str] = {}          # blocked address -> what for
+        self._unsaved = False                   # the file says something else than this does
         self._load()
 
     # ------------------------------------------------------------- settings
@@ -136,16 +142,49 @@ class Responder:
             self._spared = ({norm_ip(ip): t for ip, t in spared.items() if lately(t, SPARE_SECONDS)}
                             if isinstance(spared, dict) else {})
 
-    def _save(self) -> None:
+    def _save(self) -> bool:
+        """Whether a restart will find what is so now, or something safer."""
+        now = self._clock()
+        text = json.dumps({
+            "mode": self.mode, "proven": self.proven, "provenWith": self.proven_with,
+            "asked": self._asked, "auto": self._auto,
+            "spared": {ip: t for ip, t in self._spared.items() if now - t < SPARE_SECONDS}})
         try:
-            now = self._clock()
-            core._atomic_write(self.path, json.dumps({
-                "mode": self.mode, "proven": self.proven, "provenWith": self.proven_with,
-                "asked": self._asked, "auto": self._auto,
-                "spared": {ip: t for ip, t in self._spared.items() if now - t < SPARE_SECONDS}}))
-            core._storage("cannot write the response settings", None)
+            core._atomic_write(self.path, text)
         except OSError as exc:
+            self._unsaved = True                # tried again at every pass
             core._storage("cannot write the response settings", exc)
+            return self.mode == "auto" or self._disarm()
+        self._unsaved = False
+        core._storage("cannot write the response settings", None)
+        return True
+
+    def _disarm(self) -> bool:
+        """The file could not be replaced, and may still say "auto". It must not.
+
+        Writing over the start of it needs no room on a full disk, and deleting
+        it needs none either. Without a file nothing is blocked by itself.
+        """
+        try:
+            size = self.path.stat().st_size
+            short = json.dumps({"mode": self.mode, "proven": self.proven}).encode()
+            if len(short) <= size:
+                with self.path.open("r+b") as fh:
+                    fh.write(short.ljust(size))
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                return True
+        except FileNotFoundError:
+            return True
+        except OSError:
+            pass
+        try:
+            self.path.unlink()
+            return True
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
 
     def auto_problem(self, first_layer: tuple[bool, str]) -> str:
         """Why automatic blocking cannot be offered, or ''."""
@@ -175,10 +214,14 @@ class Responder:
         if problem:
             raise RespondError(problem)
         with self._lock:
-            if mode != self.mode:
-                self.mode = mode
-                self._save()
+            if mode == self.mode and not self._unsaved:
+                return
+            changed, self.mode = mode != self.mode, mode
+            saved = self._save()
+            if changed:
                 self._log(f"Response mode set to {mode}", "Chosen on the dashboard.")
+            if not saved:
+                raise RespondError(NOT_KEPT)
 
     def settled(self, ip) -> None:
         """The owner blocked this address for good: nothing is left to decide about it."""
@@ -188,18 +231,28 @@ class Responder:
                     case.update(state="closed", note="you blocked this address")
 
     def stop(self) -> int:
-        """The big red button: no automation, no suggestions pending, no blocks."""
+        """The big red button: no automation, no suggestions pending, no blocks.
+
+        All of it is done before anything that went wrong is reported.
+        """
         with self._lock:
             self.mode = "advise"
-            self._save()
+            saved = self._save()
             for case in self._cases.values():
                 if case["state"] in _OPEN:
                     case.update(state="closed", note="stopped by you")
-            lifted = len(self.blocks.active())
-            self.blocks.close()
-            self._why.clear()
+            lifted, stuck = len(self.blocks.active()), ""
+            try:
+                self.blocks.close()
+            except WfpError as exc:
+                lifted, stuck = 0, str(exc)
+            else:
+                self._why.clear()
             self._was_blocked.clear()
-            self._log("All automatic responses stopped", f"{lifted} temporary block(s) lifted.")
+            self._log("All automatic responses stopped", stuck or f"{lifted} temporary block(s) lifted.")
+            wrong = " ".join(filter(None, (stuck, "" if saved else NOT_KEPT)))
+            if wrong:
+                raise RespondError(wrong)
             return lifted
 
     # ---------------------------------------------------------------- cases
@@ -211,6 +264,9 @@ class Responder:
         """
         now = self._clock()
         with self._lock:
+            self.blocks.active()                # lifts what is past its time, also after this PC slept
+            if self._unsaved:
+                self._save()
             self._expire(now)
             for event in events:
                 key, source = event.get("key"), norm_ip(event.get("source"))
@@ -250,6 +306,8 @@ class Responder:
                         "title": title, "opened": now, "since": now, "tries": 0, "not_before": 0.0,
                         "state": "waiting", "choice": None, "reason": "", "provider": "", "note": ""}
                 self._cases[case["id"]] = case
+                if len(self._cases) > 4 * CASES_KEPT:
+                    self._make_room()           # thousands at once would make each one slower than the last
             self._make_room()
 
     def _much_more(self, key: str, event: dict) -> bool:
@@ -459,7 +517,7 @@ class Responder:
                     case.update(state="closed", note="the block has ended")
             fields = ("id", "key", "title", "source", "state", "choice", "reason", "provider", "note")
             return {
-                "mode": self.mode, "modes": list(MODES), "proven": self.proven,
+                "blockProblem": self.blocks.problem, "mode": self.mode, "modes": list(MODES), "proven": self.proven,
                 "firstLayer": {"ok": first_layer[0], "text": first_layer[1]},
                 "autoProblem": self.auto_problem(first_layer),
                 "cases": [{f: c[f] for f in fields} for c in reversed(self._cases.values())],

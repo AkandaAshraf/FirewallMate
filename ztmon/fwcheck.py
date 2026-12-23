@@ -482,6 +482,50 @@ def check(snap: dict, rules: list[dict], rules_error: str | None = None,
             "listeners": ports[:LISTENERS_SHOWN], "listenersTotal": len(ports)}
 
 
+# What a finding can rest on, by the name the collector reports a failure under.
+_CHECKS = {
+    "tcp": "network connections", "udp": "UDP ports", "processes": "which programs are connected",
+    "securityLog": "sign-ins", "failedLogons": "sign-ins", "netLogons": "sign-ins", "rdpLog": "Remote Desktop",
+    "logonSessions": "who is signed in", "smbSessions": "file sharing", "smbOpenFiles": "file sharing",
+    "smbShares": "file sharing", "zt": "ZeroTier", "ztInterfaces": "ZeroTier", "ztNeighbors": "ZeroTier",
+    "firewall": "the firewall", "netshFirewall": "the firewall", "firewallOwners": "the firewall",
+    "firewallOwnerState": "the firewall", "firewallServices": "the firewall",
+    "firewallActiveProfiles": "the firewall", "lifelines": "the router and DNS servers",
+    "portProxies": "port forwarders", "dynamicPorts": "temporary ports", "auditPolicy": "whether sign-ins are recorded",
+    "vpnConnections": "other VPNs", "netAdapters": "network adapters", "netRoutes": "network routes",
+    "localIps": "this PC's addresses", "runningServices": "Windows services", "wgShow": "WireGuard",
+    "wireguardTunnels": "WireGuard", "openvpnConfigs": "OpenVPN", "openvpnProcesses": "OpenVPN",
+    "elevated": "its own rights", "detector": "what was found",
+}
+# Written into the same list, but not about looking at this PC.
+_NOT_A_CHECK = {"notifications", "health"}
+
+
+def _nothing_to_check(name: str, why: str) -> bool:
+    """The collector also notes what is simply not there."""
+    return ((name == "vpnConnections" and "has no built-in VPN client" in why)
+            or (name == "zt" and "so there is no mesh to watch" in why))
+
+
+def unchecked(snap: dict) -> list[str]:
+    """What the last look could not see, in plain words. While there is any, nobody may say all is well."""
+    if not snap.get("ok"):
+        return ["this PC"]
+    missing = [_CHECKS.get(name, "the firewall rules" if name.startswith("firewall") else clean_text(name, 40))
+               for name, why in (snap.get("errors") or {}).items()
+               if name not in _NOT_A_CHECK and not _nothing_to_check(name, str(why))]
+    if snap.get("elevated") is not True:
+        missing += ["sign-ins", "file sharing"]
+    if not isinstance(snap.get("tcp"), list):
+        missing.append("network connections")
+    if not snap.get("firewall"):
+        missing.append("the firewall")
+    if snap.get("firewallRulesScanned") is not True:
+        missing.append("the firewall rules")
+    order = ["this PC", "network connections", "sign-ins", "the firewall", "the firewall rules", "file sharing"]
+    return sorted(set(missing), key=lambda w: (order.index(w) if w in order else len(order), w))
+
+
 def first_layer(snap: dict) -> tuple[bool, str]:
     """Is a firewall known to be working underneath? (yes or no, in words)
 

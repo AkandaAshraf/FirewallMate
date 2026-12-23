@@ -69,6 +69,7 @@ class Redactor:
         self._forward: dict[tuple[str, str], str] = {}
         self._reverse: dict[str, str] = {}
         self._counts: Counter = Counter()
+        self.ordinary: set[str] = set()     # callers' names that are also words of our own
         ctx = snap_like or {}
         self._mine = _local_ips(ctx)
         self._ifaces = ctx.get("ztInterfaces") or []
@@ -148,7 +149,8 @@ class Redactor:
         return sorted({orig for (family, orig) in self._forward
                        if family in ("zt-peer", "lan-host", "internet-host", "host", "network",
                                      "withheld")
-                       and len(orig) >= 4 and orig.lower() in low})
+                       and len(orig) >= 4 and orig.lower() in low
+                       and not (family == "host" and orig in self.ordinary)})
 
 
     def names_leaking(self, text: str) -> set[str]:
@@ -493,7 +495,8 @@ def build_digest(state: dict, history: list[dict],
             "process": c.get("proc") if _PROC.fullmatch(str(c.get("proc") or "")) else None,
         } for c in (state.get("inboundElsewhere") or [])[:40] if isinstance(c, dict)],
         "current_findings": [_finding(e, red) for e in events[:60]],
-        "findings_left_out": sum(isinstance(e, dict) for e in state.get("events") or []) - len(events),
+        "findings_left_out": (sum(isinstance(e, dict) for e in state.get("events") or []) - len(events)
+                              + (_num(state.get("eventsLeftOut")) or 0)),
         "other_vpns": [dict(_vpn(v, red), marked_expected=v.get("expected") is True)
                        for v in (state.get("vpns") or [])[:32] if isinstance(v, dict)],
         "blocked_addresses": len(state.get("blocked") or []),

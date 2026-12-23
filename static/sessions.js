@@ -176,7 +176,7 @@
       </span></div>`);
     }
     const errs = Object.entries(d.errors || {});
-    if (errs.length && d.elevated) {
+    if (errs.length) {
       out.push(`<div class="banner"><span class="banner-k">Partial</span><span>
         Some parts could not be read: ${errs.map(([k, v]) =>
           `<strong>${esc(k)}</strong> (${esc(String(v).slice(0, 220))})`).join(", ")}
@@ -230,8 +230,11 @@
     const ztIn = (d.established || []).filter(
       (c) => c.scope === "zerotier" && c.direction === "inbound").length;
 
-    document.body.dataset.threat = ztIn > 0 ? "warning" : "clear";
-    $("headline").textContent = ztIn
+    const unread = Boolean((d.errors || {}).tcp || d.stale);
+    document.body.dataset.threat = ztIn > 0 || unread ? "warning" : "clear";
+    $("headline").textContent = unread
+      ? (d.stale ? "The last look at this PC failed" : "Could not read the network connections")
+      : ztIn
       ? `${ztIn} ZeroTier peer${ztIn === 1 ? "" : "s"} connected in`
       : zt
         ? `${zt} outbound ZeroTier session${zt === 1 ? "" : "s"}, nothing reaching in`

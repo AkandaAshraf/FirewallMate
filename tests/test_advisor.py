@@ -23,10 +23,11 @@ class Stub(BaseHTTPRequestHandler):
         if self.path.startswith("/hello?n="):
             # As the dashboard does: prove it holds the key before being sent it.
             # Recorded apart, with what had been asked of it by then.
-            nonce = self.path.split("=", 1)[1]
+            nonce, _, which = self.path.split("=", 1)[1].partition("&")
+            assert which == "k=helper"
             type(self).challenges.append(len(type(self).seen))
-            proof = web.hello_answer(web.key_path().read_text(encoding="ascii"),
-                                     self.server.server_address[1], nonce).encode()
+            proof = web.hello_answer(web.helper_key_path().read_text(encoding="ascii"),
+                                     self.server.server_address[1], nonce, helper=True).encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(proof)))
             self.end_headers()
@@ -62,9 +63,9 @@ def server():
 @pytest.fixture
 def key():
     value = "advisor-test-key-" + "x" * 30
-    web.key_path().write_text(value, encoding="ascii")
+    web.helper_key_path().write_text(value, encoding="ascii")
     yield value
-    web.key_path().unlink(missing_ok=True)
+    web.helper_key_path().unlink(missing_ok=True)
 
 
 def state_with(findings=1):
@@ -140,7 +141,7 @@ def test_dashboard_problems_are_explained(server, key):
 
 
 def test_no_key_means_start_the_dashboard_first():
-    web.key_path().unlink(missing_ok=True)
+    web.helper_key_path().unlink(missing_ok=True)
     with pytest.raises(advisor.AdvisorError, match="start the FirewallMate dashboard"):
         advisor._api(5055, "/api/state")
 
@@ -206,12 +207,12 @@ class Done:
 
 
 def with_tool(monkeypatch, result):
-    def fake_run(args, **kwargs):
+    def fake_run(args, timeout, env, **kwargs):
         if isinstance(result, Exception):
             raise result
         return result
     monkeypatch.setattr(advisor.shutil, "which", lambda name: f"C:\\tools\\{name}.exe")
-    monkeypatch.setattr(advisor.subprocess, "run", fake_run)
+    monkeypatch.setattr(advisor.core, "_run", fake_run)
 
 
 def test_reply_is_tidied_and_bounded(monkeypatch):

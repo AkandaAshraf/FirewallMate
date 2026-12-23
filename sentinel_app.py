@@ -55,6 +55,9 @@ _latest_events: list[dict] = []
 # note here. It is plain text, shown as text, and never acted on.
 _advice: dict | None = None
 ADVICE_MAX_CHARS = 4000
+# Rows of one kind sent to the page. Thousands of connections at once would take
+# it seconds to draw, every few seconds; how many were left out is always said.
+ROWS_SHOWN = 300
 
 # Questions asked on the page ("Ask AI" on a finding, or "Review everything")
 # wait here until the advisor checks in, asks its AI and posts the answer.
@@ -66,6 +69,7 @@ SETUP_STATES = ("ready", "missing", "key", "setup")
 # A Test asks the AI for real, so it is handed out once and never repeated.
 TEST_SECONDS = 300
 _advisor_test: dict | None = None
+_unanswered: dict[str, dict] = {}   # setup -> the test of it that nobody answered
 # The questions that can always be asked. Only these names go to the advisor,
 # which holds the words; nothing typed on the page is ever sent to an AI.
 FIXED_QUESTIONS = {"summary": "Everything on this page",
@@ -178,13 +182,25 @@ def _tested(held: bool) -> None:
 proof = prove.Proof(responder.blocks, _not_for_the_test, _tested)
 
 
-def _threat_level(events: list[dict]) -> tuple[str, str]:
+def _list(words: list[str], most: int = 3) -> str:
+    shown = words[:most]
+    if len(words) > most:
+        return f"{', '.join(shown)} and {len(words) - most} more"
+    return " and ".join(filter(None, (", ".join(shown[:-1]), shown[-1])))
+
+
+def _threat_level(events: list[dict], unchecked: list[str] | None = None, stale: bool = False) -> tuple[str, str]:
+    """The verdict at the top of the page. It is only green when everything was looked at just now."""
     if any(e.get("kind") == "sentinel-blind" and e["severity"] == "critical" for e in events):
         return "critical", "FirewallMate cannot see right now"
     if any(e["severity"] == "critical" for e in events):
         return "critical", "Something needs your attention now"
     if any(e["severity"] == "warning" for e in events):
         return "warning", "Something is worth a look"
+    if unchecked:
+        return "warning", f"Could not check {_list(unchecked)}"
+    if stale:
+        return "warning", "The last look at this PC failed"
     if any(e["severity"] == "info" for e in events):
         return "info", "Only notes, nothing urgent"
     return "clear", "Nothing needs your attention"
@@ -295,22 +311,22 @@ def _live_connections(snap: dict) -> list[dict]:
     return rows
 
 
-def _zt_connections(snap: dict) -> list[dict]:
-    """Live ZeroTier connections, tagged inbound vs outbound.
+def _zt_connections(live: list[dict]) -> list[dict]:
+    """Of the live connections, those over ZeroTier, tagged inbound vs outbound.
 
     Outbound sessions are shown for context but never treated as intrusions.
     """
-    return [c for c in _live_connections(snap) if c["via"] == "zt"]
+    return [c for c in live if c["via"] == "zt"]
 
 
-def _inbound_elsewhere(snap: dict) -> list[dict]:
+def _inbound_elsewhere(live: list[dict]) -> list[dict]:
     """Connections reaching in through a door other than ZeroTier.
 
     Over another VPN, all of them. From the local network, only those to
     remote-control and administration ports: the rest is neighbours being
     neighbours, and belongs on the sessions dashboard.
     """
-    return [c for c in _live_connections(snap)
+    return [c for c in live
             if c["direction"] == "inbound"
             and (c["via"] == "vpn" or (c["via"] == "lan" and c.get("lport") in CONTROL_PORTS))]
 
@@ -327,14 +343,20 @@ _blocks_lock = threading.Lock()
 _blocks_reader: threading.Thread | None = None
 
 
+def _within(at: float, seconds: float) -> bool:
+    """Whether `at` is at most that long ago. A clock that was set back makes it a no, not a yes for hours."""
+    return 0 <= time.time() - at <= seconds
+
+
 def _read_blocks(listing: Callable[[], list[dict]]) -> None:
     """Read the permanent blocks. Called with _blocks_lock held."""
     global _blocks, _blocks_at, _blocks_known, _blocks_problem
     try:
         _blocks, _blocks_problem = listing(), ""
         _blocks_known = True
-    except blocker.BlockError as exc:
-        _blocks_problem = str(exc)      # keep the last known list rather than claiming nothing is blocked
+    except Exception as exc:            # keep the last known list rather than claiming nothing is blocked
+        known = isinstance(exc, blocker.BlockError)
+        _blocks_problem = str(exc) if known else f"unexpected error ({type(exc).__name__})"
     _blocks_at = time.time()
 
 
@@ -349,7 +371,7 @@ def _blocked_cache(force: bool = False) -> list[dict]:
     if force:
         with _blocks_lock:
             _read_blocks(blocker.list_blocks)
-    elif (time.time() - _blocks_at) > _BLOCKS_TTL and _blocks_lock.acquire(blocking=False):
+    elif not _within(_blocks_at, _BLOCKS_TTL) and _blocks_lock.acquire(blocking=False):
         listing = blocker.list_blocks
 
         def read() -> None:
@@ -472,8 +494,10 @@ def api_state():
     events, hidden = _split_hidden(list(_latest_events))
     if _health_event and snap.get("blind"):
         events.insert(0, _health_event)     # nothing below it is current
-    level, headline = _threat_level(events)
-    if not events and not snap.get("ok"):
+    starting = not snap.get("ok") and not snap.get("pollCount") and not snap.get("blind")
+    unchecked = [] if starting else fwcheck.unchecked(snap)
+    level, headline = _threat_level(events, unchecked, bool(snap.get("stale")))
+    if not events and starting:
         # nothing was found because nothing has been looked at: no all-clear
         level, headline = "info", "Not checked yet"
     allowlist = load_allowlist()
@@ -487,9 +511,12 @@ def api_state():
     blocked = _blocked_cache()
     if _blocks_problem:
         errors["blocks"] = f"the block rules could not be listed, so those shown can be out of date: {_blocks_problem}"
+    live = _live_connections(snap)
+    over_zt, elsewhere = _zt_connections(live), _inbound_elsewhere(live)
     return jsonify({
         "ok": bool(snap.get("ok")),
-        "starting": not snap.get("ok") and "pollCount" not in snap,
+        "starting": starting,
+        "unchecked": unchecked,
         "fatal": snap.get("fatal"),
         "stale": bool(snap.get("stale")),
         "staleReason": snap.get("staleReason"),
@@ -500,7 +527,7 @@ def api_state():
         "pollDurationMs": snap.get("pollDurationMs"),
         "blind": bool(snap.get("blind")),
         "failedPasses": snap.get("failedPasses") or 0,
-        "findingsAgeSeconds": (int(time.time() - _findings_at)
+        "findingsAgeSeconds": (max(0, int(time.time() - _findings_at))
                                if _findings_at is not None else None),
         "errors": errors,
         "threatLevel": level,
@@ -510,10 +537,12 @@ def api_state():
             "warning": sum(1 for e in events if e["severity"] == "warning"),
             "info": sum(1 for e in events if e["severity"] == "info"),
         },
-        "events": events,
+        "events": events[:ROWS_SHOWN],          # the most serious come first
+        "eventsLeftOut": max(0, len(events) - ROWS_SHOWN),
         "zt": _summarise_zt(snap),
-        "ztConnections": _zt_connections(snap),
-        "inboundElsewhere": _inbound_elsewhere(snap),
+        "ztConnections": over_zt[:ROWS_SHOWN],
+        "inboundElsewhere": elsewhere[:ROWS_SHOWN],
+        "connectionsLeftOut": max(0, len(over_zt) - ROWS_SHOWN) + max(0, len(elsewhere) - ROWS_SHOWN),
         "sensitivePorts": sorted(CONTROL_PORTS),
         "failedLogonCount": len(snap.get("failedLogons") or []),
         "smbSessions": snap.get("smbSessions") or [],
@@ -576,9 +605,12 @@ def _advisor_view() -> dict:
         wanted = _advisor_wanted
         open_test = _test_now()
         testing = open_test["preset"] if open_test else None
+        # a test nobody answered counts until a newer one did: not the good result from before it
+        choices = [{**row, "test": lost} if (lost := _unanswered.get(row["name"]))
+                   and (row.get("test") or {"at": 0})["at"] <= lost["at"] else row for row in seen.get("choices") or []]
     at = seen.get("at")
     return {
-        "running": isinstance(at, float) and time.time() - at < ADVISOR_FRESH_SECONDS,
+        "running": isinstance(at, float) and _within(at, ADVISOR_FRESH_SECONDS),
         "everSeen": isinstance(at, float),
         "enabled": seen.get("enabled") is True,
         "preset": seen.get("preset"),
@@ -588,7 +620,7 @@ def _advisor_view() -> dict:
         "backup": seen.get("backup"),
         "standin": seen.get("standin"),
         "spend": seen.get("spend"),
-        "choices": seen.get("choices") or [],
+        "choices": choices,
         "testing": testing,
         "commands": {"key": core.helper_command("--set-key"), "limits": core.helper_command("--limits", "5", "150"),
                      "forget": core.helper_command("--forget-key"), "preview": core.helper_command("--preview")},
@@ -598,7 +630,9 @@ def _advisor_view() -> dict:
 def _test_now() -> dict | None:
     """The Test that is still open, if any. Called with _ai_lock held."""
     global _advisor_test
-    if _advisor_test and time.time() - _advisor_test["at"] > TEST_SECONDS:
+    if _advisor_test and not _within(_advisor_test["at"], TEST_SECONDS):
+        _unanswered[_advisor_test["preset"]] = {
+            "ok": False, "at": int(time.time()), "error": f"no answer came within {TEST_SECONDS // 60} minutes"}
         _advisor_test = None
     return _advisor_test
 
@@ -738,6 +772,10 @@ def api_block():
             blocker.validate(ip)          # a malformed address is refused as such
             if not _own_addresses_known():
                 return jsonify({"ok": False, "error": NOT_READY}), 409
+            if poller.snapshot.get("lifelinesRead") is not True:
+                return jsonify({"ok": False, "error": "this PC's router and DNS servers could not be read, and "
+                                f"{norm_ip(ip)} might be one of them: without it this PC could lose its network. "
+                                "Nothing was blocked. Try again in a minute."}), 409
             if norm_ip(ip) in {norm_ip(a) for a in poller.snapshot.get("lifelines") or []}:
                 return jsonify({"ok": False, "error": f"{norm_ip(ip)} is this PC's router, DNS or DHCP server, and "
                                 "without it this PC could lose its network. Nothing was blocked."}), 400
@@ -790,6 +828,7 @@ def _firewall_view(force: bool = False) -> dict:
     rules.sort(key=lambda r: not r["concerns"])
     check = fwcheck.check(poller.snapshot, view["rules"], view["error"], bool(view["readAt"]))
     return {"ok": view["error"] is None, "error": view["error"], "readAt": view["readAt"],
+            "recordError": view["recordError"],
             "busy": view["busy"], "checking": view["checking"], "rules": rules, "off": view["off"], "check": check}
 
 
@@ -933,6 +972,7 @@ def api_advisor_tested():
         if job is None or body.get("id") != job["id"] or body.get("preset") != job["preset"]:
             return jsonify({"ok": False, "error": "no such test"}), 404
         _advisor_test = None
+        _unanswered.pop(job["preset"], None)
         # shown at once; the advisor's next check-in says the same
         for row in _advisor_seen.get("choices") or []:
             if row["name"] == job["preset"]:
@@ -1171,8 +1211,10 @@ def api_advisor_answer():
 
 @app.route("/api/test-toast", methods=["POST"])
 def api_test_toast():
-    ok = toast("🔔 FirewallMate", "Test alert - notifications are working.")
-    return jsonify({"ok": ok})
+    if toast("🔔 FirewallMate", "Test alert - notifications are working."):
+        return jsonify({"ok": True})
+    return jsonify({"ok": False, "error": "Windows did not show the notification, "
+                    "so alerts are only visible on this page"})
 
 
 @app.route("/api/acknowledge", methods=["POST"])
@@ -1198,7 +1240,7 @@ def main() -> None:
               "- not starting a second collector.")
         return
 
-    key = web.protect(app, args.port)
+    key = web.protect(app, args.port, helper_key=web.load_or_create_key(web.helper_key_path()))
     # Watching matters more than the page: the collector and the notifications
     # run whether or not the port can be had.
     poller.start()

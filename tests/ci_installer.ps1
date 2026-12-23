@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
   The one-file installer for real, on a throwaway machine: over ZeroTier
-  Sentinel 1.5.0 and 1.6.0, an update in place, the way back, and uninstall.
+  Sentinel 1.5.0 and 1.6.0 and FirewallMate 2.0.0, an update in place, the way back, and uninstall.
 
 .DESCRIPTION
   Run by the "installer" job in .github/workflows/tests.yml. It needs
@@ -344,6 +344,50 @@ Stop-Ours
 Test-Replaced $before
 & $psExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repo 'setup.ps1') -Uninstall -Purge -NoPause | ForEach-Object { Write-Host "    | $_" }
 Check 'everything is gone' (-not (Test-Path $new.Program) -and -not (Test-Path $new.State) -and -not (Test-Path $old.State))
+
+# ------------------------------------- the published FirewallMate 2.0.0, updated
+Write-Host '== FirewallMate 2.0.0 as it was published'
+$published = Join-Path $work 'FirewallMate-Setup-2.0.0.exe'
+Invoke-WebRequest -UseBasicParsing -OutFile $published `
+    -Uri 'https://github.com/AkandaAshraf/FirewallMate/releases/download/v2.0.0/FirewallMate-Setup-2.0.0.exe'
+if ((Get-FileHash $published).Hash -ne 'C8C50C796926604E3F43D57C3DE2329202FFED2812DB1074DC3D1C4F67D272BB') {
+    throw 'the published 2.0.0 is not the file it was'
+}
+$keep = $env:OPENSSL_CONF, $env:PYTHONHOME, $env:PYTHONPATH      # 2.0.0 is not on trial here
+$env:OPENSSL_CONF = $null; $env:PYTHONHOME = $null; $env:PYTHONPATH = $null
+$run = Start-Process $published -Wait -PassThru -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+$env:OPENSSL_CONF, $env:PYTHONHOME, $env:PYTHONPATH = $keep
+Check '2.0.0 installs' ($run.ExitCode -eq 0)
+foreach ($name in $tasks) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
+Start-Sleep 2; Stop-Ours
+$versionFile = Join-Path $new.Program 'ztmon\__init__.py'
+Check 'it is 2.0.0' ((Get-Content $versionFile -Raw) -match '2\.0\.0')
+$values = @{
+    'api.key' = ('ci-key-' + ('m' * 40)); 'allowlist.json' = '{"ips": ["203.0.113.79"], "users": ["dana"]}'
+    'alerts.jsonl' = '{"ts": "2026-01-02T00:00:00+00:00", "kind": "note", "severity": "warning", "title": "ci-200-alert"}'
+    'firewall-off.json' = '{"off": []}'; 'respond.json' = '{"mode": "advise"}'; 'settings.json' = '{"notify": false, "hidden": {}}'
+}
+foreach ($name in $values.Keys) { [IO.File]::WriteAllText((Join-Path $new.State $name), $values[$name] + "`n") }
+$before = Get-Hashes $new.State
+Check '2.0.0 had no key for the AI helper' (-not (Test-Path (Join-Path $new.State 'helper.key')))
+$code = Invoke-Installer @()
+Check 'the update from 2.0.0 exits 0' ($code -eq 0)
+foreach ($name in $tasks) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
+Stop-Ours
+foreach ($name in 'api.key', 'allowlist.json', 'firewall-off.json', 'respond.json', 'settings.json') {
+    Check "$name is as it was in 2.0.0" ((Get-FileHash (Join-Path $new.State $name)).Hash -eq $before[$name])
+}
+Check 'the history of 2.0.0 is still there' ((Get-Content (Join-Path $new.State 'alerts.jsonl') -Raw) -match 'ci-200-alert')
+Check 'the program is the new one' ((Get-Content $versionFile -Raw) -notmatch '2\.0\.0')
+Test-Running "$($new.Program)\python\python.exe" $new.Program $new.State
+$helper = Join-Path $new.State 'helper.key'
+Check 'the AI helper has a key of its own now' ((Test-Path $helper) -and (Get-FileHash $helper).Hash -ne $before['api.key'])
+$acl = Get-Acl -LiteralPath $helper
+$readers = @($acl.Access | Where-Object { $_.AccessControlType -eq 'Allow' } | ForEach-Object {
+    $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } | Sort-Object -Unique)
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+Check 'only administrators and the owner can open it' (-not @($readers | Where-Object { $_ -notin 'S-1-5-32-544', 'S-1-5-18', $me }).Count)
+Uninstall-New @('/PURGE')
 
 Write-Host ''
 if ($failed.Count) {

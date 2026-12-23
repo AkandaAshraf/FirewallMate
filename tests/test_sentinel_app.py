@@ -67,7 +67,7 @@ def test_only_live_zerotier_sessions_are_listed_inbound_first(snap):
         {"local": LAN_IP, "lport": 445, "remote": "192.168.50.9", "rport": 53000,
          "state": "Established", "onZt": False},                                 # not ZeroTier
     ]
-    rows = sentinel_app._zt_connections(snap)
+    rows = sentinel_app._zt_connections(sentinel_app._live_connections(snap))
     assert [(r["remote"], r["direction"]) for r in rows] == [(PEER, "inbound"), ("10.10.10.9", "outbound")]
 
 
@@ -237,7 +237,7 @@ def test_test_notification_and_acknowledge(sentinel, monkeypatch):
     client, h = sentinel
     sent = []
     monkeypatch.setattr(sentinel_app, "toast", lambda title, body: sent.append(title) or False)
-    assert client.post("/api/test-toast", headers=h).get_json() == {"ok": False}
+    assert client.post("/api/test-toast", headers=h).get_json()["ok"] is False
     assert len(sent) == 1
     sentinel_app.detector.seen = {"a": 1.0}
     assert client.post("/api/acknowledge", headers=h).get_json() == {"ok": True}
@@ -277,7 +277,7 @@ def test_start_serves_on_loopback_and_honours_its_options(monkeypatch, capsys):
     started = []
     monkeypatch.setattr("sys.argv", ["sentinel_app.py", "--port", "5958", "--interval", "1", "--no-notify"])
     monkeypatch.setattr(web, "already_serving", lambda port: web.FREE)
-    monkeypatch.setattr(web, "protect", lambda app, port: "the-key-" + "k" * 40)
+    monkeypatch.setattr(web, "protect", lambda app, port, **keys: "the-key-" + "k" * 40)
     monkeypatch.setattr(web, "listen_socket", lambda port: f"socket-for-{port}")
     monkeypatch.setattr(sentinel_app.poller, "start", lambda: started.append("poller"))
     monkeypatch.setattr(web, "serve", lambda app, port, sock=None: started.append(("serve", port, sock)))
@@ -322,7 +322,7 @@ def test_a_stranger_on_the_port_is_reported_once_and_the_watch_goes_on(monkeypat
     started = []
     seen = stranger_on_the_port(monkeypatch, binds_after=6)
     monkeypatch.setattr("sys.argv", ["sentinel_app.py", "--port", "5959"])
-    monkeypatch.setattr(web, "protect", lambda app, port: "k" * 43)
+    monkeypatch.setattr(web, "protect", lambda app, port, **keys: "k" * 43)
     monkeypatch.setattr(sentinel_app.poller, "start", lambda: started.append("poller"))
     monkeypatch.setattr(web, "serve", lambda app, port, sock=None: started.append(("serve", port, sock)))
     monkeypatch.setattr(sentinel_app.detector, "notify", True)
@@ -361,7 +361,7 @@ def test_a_second_copy_that_wins_the_port_makes_this_one_stop(monkeypatch, capsy
     started = []
     seen = stranger_on_the_port(monkeypatch, becomes_ours_after=2)
     monkeypatch.setattr("sys.argv", ["sentinel_app.py", "--port", "5959"])
-    monkeypatch.setattr(web, "protect", lambda app, port: "k" * 43)
+    monkeypatch.setattr(web, "protect", lambda app, port, **keys: "k" * 43)
     monkeypatch.setattr(sentinel_app.poller, "start", lambda: started.append("poller"))
     monkeypatch.setattr(web, "serve", lambda app, port, sock=None: started.append("serve"))
     sentinel_app.main()

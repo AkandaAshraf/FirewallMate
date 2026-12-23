@@ -17,9 +17,10 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-# ClamAV calls a file it gave up on "OK" unless told otherwise. The limits are
+# ClamAV calls a file it gave up on, or could not decrypt, "OK" unless told otherwise. The limits are
 # far above these files, and going over one is reported as a finding.
-LIMITS = ["--alert-exceeds-max=yes", "--max-filesize=1900M", "--max-scansize=1900M", "--max-files=200000",
+LIMITS = ["--alert-exceeds-max=yes", "--alert-encrypted=yes", "--max-filesize=1900M",
+          "--max-scansize=1900M", "--max-files=200000",
           "--max-recursion=50", "--max-scantime=0", "--fail-if-cvd-older-than=3"]
 # The test text every scanner knows, https://www.eicar.org - backwards here,
 # so that no antivirus takes this source file for the test file.

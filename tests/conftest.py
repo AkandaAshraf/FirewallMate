@@ -4,6 +4,7 @@ Every test runs against a throwaway state folder. The fixtures are synthetic,
 and must never land in a real alert history, allowlist or access key.
 """
 import os
+import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -35,7 +36,7 @@ LAN_IP = "192.168.50.20"
 PEER = "10.10.10.55"
 
 BASE = {
-    "ok": True,
+    "ok": True, "elevated": True, "lifelines": [], "lifelinesRead": True,
     "host": "TESTPC",
     "localIps": [LAN_IP, ZT_IP, "127.0.0.1"],
     "ztInterfaces": [{"name": "ZT", "ifIndex": 77, "nwid": NWID, "ips": [ZT_IP],
@@ -57,7 +58,7 @@ def clean_state():
     """Start every test with an empty allowlist and history, and working notifications."""
     from ztmon import firewall, threat
     threat._toast_state["failed"] = 0
-    firewall._cache.update(at=0.0, rules=[], off=[], error=None)
+    firewall._cache.update(at=0.0, rules=[], off=[], error=None, recordError=None)
     for path in (core.ALLOWLIST, core.EVENTS_LOG, core.ALERTS_LOG,
                  core.DATA / "trusted_sources.json", core.DATA / "baseline.json",
                  core.DATA / "respond.json", core.DATA / "flows.json", core.DATA / "firewall-off.json", core.SETTINGS):
@@ -68,6 +69,7 @@ def clean_state():
 
 
 SENTINEL_KEY = "k" * 43
+HELPER_KEY = "h" * 43
 
 
 @pytest.fixture
@@ -101,6 +103,7 @@ def sentinel(monkeypatch):
     monkeypatch.setattr(sentinel_app, "connections", sentinel_app.flows.Flows())
     monkeypatch.setattr(sentinel_app, "_advisor_seen", {})
     monkeypatch.setattr(sentinel_app, "_advisor_test", None)
+    monkeypatch.setattr(sentinel_app, "_unanswered", {})
     monkeypatch.setattr(sentinel_app, "_advisor_wanted", None)
     monkeypatch.setattr(sentinel_app, "_advisor_backup", "none")
     monkeypatch.setattr(sentinel_app, "_latest_events", [])
@@ -109,7 +112,7 @@ def sentinel(monkeypatch):
     monkeypatch.setattr(sentinel_app.detector, "notify", True)
     monkeypatch.setattr(sentinel_app.poller, "_snapshot", {"ok": False, "fatal": "starting up", "errors": {}})
     if not sentinel_app.app.config.get("_ZTS_PROTECTED"):
-        web.protect(sentinel_app.app, 5055, key=SENTINEL_KEY)
+        web.protect(sentinel_app.app, 5055, key=SENTINEL_KEY, helper_key=HELPER_KEY)
         sentinel_app.app.config["_ZTS_PROTECTED"] = True
     client = sentinel_app.app.test_client()
     headers = {"Host": "127.0.0.1:5055", web.HEADER: SENTINEL_KEY}
@@ -146,6 +149,7 @@ def _no_ai_from_this_pc(request, monkeypatch):
     """
     if not request.node.get_closest_marker("integration"):
         monkeypatch.setattr(advisor, "shutil", SimpleNamespace(
+            rmtree=shutil.rmtree,
             which=lambda name: name if Path(name).is_absolute() and Path(name).is_file() else None))
         monkeypatch.setattr(advisor, "_TOOL_DIRS", {})
         if "real_ollama" not in request.fixturenames:

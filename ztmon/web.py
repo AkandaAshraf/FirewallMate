@@ -30,6 +30,7 @@ The key itself never goes into an address or a cookie:
   a random value made when the process started. It is not the key and says
   nothing about it; restarting the dashboard ends every browser session.
 * Scripts send the key in the X-ZTS-Key header, after the /hello check.
+* The AI helper has a second key, which opens only HELPER_ROUTES.
 
 What this does not stop: software already running as you can read the key
 file, exactly as it can read anything else of yours.
@@ -55,12 +56,21 @@ from flask import Flask, jsonify, make_response, redirect, request
 from . import core
 
 KEY_FILE_NAME = "api.key"
+# The AI helper has a key of its own. It opens what the helper needs to do its
+# work and nothing else: with it nobody can choose Automatic, approve a
+# suggestion, block, trust, or switch a rule.
+HELPER_KEY_FILE_NAME = "helper.key"
+HELPER_ROUTES = frozenset({
+    ("GET", "/api/state"), ("GET", "/api/events"), ("POST", "/api/advice"), ("POST", "/api/advisor/poll"),
+    ("POST", "/api/advisor/answer"), ("POST", "/api/advisor/connections"), ("POST", "/api/advisor/decision"),
+    ("POST", "/api/advisor/tested")})
 HEADER = "X-ZTS-Key"
 MAX_BODY = 16 * 1024
 
 # One prefix per purpose. A MAC made for one can never be presented as the
 # other, so the unauthenticated /hello cannot be used to mint a ticket.
 HELLO_PREFIX = "zts-hello"
+HELPER_PREFIX = "zts-hello-helper"
 TICKET_PREFIX = "zts-ticket"
 TICKET_SECONDS = 60
 
@@ -106,6 +116,10 @@ def key_path() -> Path:
     return core.DATA / KEY_FILE_NAME
 
 
+def helper_key_path() -> Path:
+    return core.DATA / HELPER_KEY_FILE_NAME
+
+
 def _stored_key(path: Path) -> str | None:
     """The key on disk; "" if the file holds none, None if there is no file."""
     for wait in (0.05, 0.1, 0.2, 0.4, 0.0):
@@ -121,8 +135,8 @@ def _stored_key(path: Path) -> str | None:
     return ""
 
 
-def load_or_create_key() -> str:
-    """The access key, created on first use.
+def load_or_create_key(path: Path | None = None) -> str:
+    """The access key (or the one at `path`), created on first use.
 
     It lives in the data folder. Installed, that folder is readable only by
     administrators and the account that ran setup; in a checkout it sits in
@@ -132,7 +146,7 @@ def load_or_create_key() -> str:
     appears complete or not at all, and only once, so they agree on one: a
     dashboard holding any other key could not be opened until it restarted.
     """
-    path = key_path()
+    path = path or key_path()
     stored = _stored_key(path)
     if stored:
         return stored
@@ -164,9 +178,11 @@ def _mac(key: str, *parts: object) -> str:
     return hmac.new(key.encode(), message.encode(), hashlib.sha256).hexdigest()
 
 
-def hello_answer(key: str, port: int, nonce: str) -> str:
-    """What a dashboard holding `key` on `port` answers to GET /hello?n=<nonce>."""
-    return _mac(key, HELLO_PREFIX, int(port), nonce)
+def hello_answer(key: str, port: int, nonce: str, helper: bool = False) -> str:
+    """What a dashboard holding `key` on `port` answers to GET /hello?n=<nonce>.
+
+    With `&k=helper` it proves that it holds the helper's key instead."""
+    return _mac(key, HELPER_PREFIX if helper else HELLO_PREFIX, int(port), nonce)
 
 
 def make_ticket(key: str, port: int, now: float | None = None) -> str:
@@ -181,7 +197,7 @@ def ticket_url(key: str, port: int) -> str:
     return f"http://127.0.0.1:{int(port)}/?t={make_ticket(key, port)}"
 
 
-def challenge(port: int, key: str, timeout: float = 4.0) -> str:
+def challenge(port: int, key: str, timeout: float = 4.0, helper: bool = False) -> str:
     """Ask whatever listens on `port` to prove it holds `key`.
 
     Returns FREE, OURS or STRANGER. Nothing secret is sent: only a random
@@ -196,11 +212,11 @@ def challenge(port: int, key: str, timeout: float = 4.0) -> str:
         return FREE
     with sock:
         try:
-            resp = _ask(sock, f"/hello?n={nonce}", port, time.monotonic() + timeout)
+            resp = _ask(sock, f"/hello?n={nonce}{'&k=helper' if helper else ''}", port, time.monotonic() + timeout)
             answer = resp.read(65)
         except (OSError, http.client.HTTPException):
             return STRANGER
-    good = resp.status == 200 and hmac.compare_digest(answer, hello_answer(key, port, nonce).encode())
+    good = resp.status == 200 and hmac.compare_digest(answer, hello_answer(key, port, nonce, helper).encode())
     return OURS if good else STRANGER
 
 
@@ -318,8 +334,10 @@ def _cookie_values(header: str | None, name: str) -> list[str]:
     return values
 
 
-def protect(app: Flask, port: int, key: str | None = None) -> str:
-    """Install host, origin and key checks plus security headers on `app`."""
+def protect(app: Flask, port: int, key: str | None = None, helper_key: str | None = None) -> str:
+    """Install host, origin and key checks plus security headers on `app`.
+
+    `helper_key` opens HELPER_ROUTES only; without one there is no helper."""
     key = key or load_or_create_key()
     port = int(port)
     cookie = f"zts_{port}"
@@ -368,6 +386,11 @@ def protect(app: Flask, port: int, key: str | None = None) -> str:
         if not _NONCE.fullmatch(nonce):
             return make_response("n must be 32 to 64 lower-case hex characters", 400,
                                  {"Content-Type": "text/plain; charset=utf-8"})
+        if request.args.get("k") == "helper":
+            if not helper_key:
+                return make_response("no helper here", 404, {"Content-Type": "text/plain; charset=utf-8"})
+            return make_response(hello_answer(helper_key, port, nonce, True), 200,
+                                 {"Content-Type": "text/plain; charset=utf-8"})
         return make_response(hello_answer(key, port, nonce), 200,
                              {"Content-Type": "text/plain; charset=utf-8"})
 
@@ -413,6 +436,10 @@ def protect(app: Flask, port: int, key: str | None = None) -> str:
             return None
         if _matches(request.headers.get(HEADER), key):
             return None
+        if helper_key and _matches(request.headers.get(HEADER), helper_key):
+            if (request.method, request.path) in HELPER_ROUTES:
+                return None
+            return _refuse(403, "the AI helper may not do that")
         return _refuse(401, "not signed in - open the dashboard from its shortcut")
 
     @app.after_request

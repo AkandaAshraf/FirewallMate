@@ -1,5 +1,5 @@
 THE ROBOT SHRUG LICENSE
-Version 1.1
+Version 1.2
 
 Copyright (c) 2026 Akanda Wahid-Ul-Ashraf
 
@@ -16,8 +16,12 @@ THE SHORT VERSION (not the license; the numbered terms below are)
   - If you accept that, you may use it, read it, change it and build on it
     for non-commercial purposes, free of charge. Your own PC at home is fine.
   - If you want to use it commercially, ask first. The same goes for every
-    company, public office or other organisation, whatever the purpose.
+    company, public office or other organisation, whatever the purpose. The
+    only exception is security research and teaching, below.
   - If your company wants to help build it, ask too. There is a way.
+  - Universities, schools and research institutes that are public or not for
+    profit may test it for security holes and teach with it without asking.
+    Companies may not. Section 5A has the rules.
   - Anything this license does not clearly allow, ask first.
   - Found something wrong, or something to make better? Please help.
 
@@ -70,13 +74,14 @@ sometimes also work on it, as long as You use it mainly for private purposes,
 no Organisation provides or manages it or asks You to run the Software, and
 nothing in (a) to (c), (e) or (f) is going on as well.
 
-There is no free trial for Organisations. Looking at the published source code
-in order to decide whether to ask for permission is allowed. Keeping a private
-person's copy or fork on a code-hosting website is not Commercial Use by that
-person or by the website. The same goes for a private person who builds or
-tests the Software on such a website's computers, or on a computer rented for
-that purpose, in order to prepare a contribution or a Modified Version for
-private use.
+There is no free trial for Organisations. The only use an Organisation may
+make without asking is the one in section 5A. Looking at the published source
+code in order to decide whether to ask for permission is allowed. Keeping a
+private person's copy or fork on a code-hosting website is not Commercial Use
+by that person or by the website. The same goes for a private person who
+builds or tests the Software on such a website's computers, or on a computer
+rented for that purpose, in order to prepare a contribution or a Modified
+Version for private use.
 
 
 2. THE UNDERSTANDING
@@ -149,7 +154,7 @@ charge and for any purpose that is not Commercial Use:
 
 You need the Copyright Holder's written permission, in advance, for:
 
-  (a) any Commercial Use;
+  (a) any Commercial Use, except what section 5A allows;
   (b) sharing the Software or a Modified Version under any other terms;
   (c) anything else that this license does not expressly allow and that the
       law does not already let You do without permission.
@@ -173,6 +178,72 @@ need this permission to contribute in their own name and time.
 
 A permission of any kind does not change sections 2, 8 and 9. Nobody takes
 responsibility then either.
+
+
+5A. SECURITY RESEARCH AND TEACHING
+
+This section lets some Organisations look for weaknesses in the Software
+without asking first. A private person acting for private purposes does not
+need it: section 3 already allows that.
+
+Who. A "Research Body" is a university, college, school or research
+institute that is run by the public or not for profit, and whose main work is
+research or teaching. This includes a non-profit group whose main work is
+security research. Its staff and students are included while they work, study
+or do research there, but not while they work for someone else. A business
+run for profit is not a Research Body, whatever it calls itself. Nor is a
+body controlled by such businesses, a company that belongs to a Research
+Body, or a public office whose main work is something else.
+
+What. A Research Body that accepts section 2 and keeps to section 4 may, free
+of charge, copy, run, read, test and change the Software as far as needed to:
+
+  (a) find, study, confirm or fix weaknesses in the Software;
+  (b) teach students how to do that, or how software like this works;
+  (c) publish what it learned, with short parts of the code and examples
+      that show the weakness. Section 4(a), (b) and (d) do not apply to
+      those short parts.
+
+This is allowed only if:
+
+  (d) the Software runs on computers and networks set up for the research or
+      teaching, which the Research Body, its staff or its students own or
+      have permission to test. Rented cloud computers are fine if the
+      provider's rules allow it;
+  (e) it is not used to protect, watch or run the Research Body's everyday
+      systems;
+  (f) the work is not ordered by, or done as a service for, a company or
+      other Organisation that is not a Research Body, and gives none of them
+      a product or early results. Paid training for companies is such a
+      service. A grant, gift or funded study place is fine if the Research
+      Body decides what it finds and publishes;
+  (g) nobody touches another person's installation, account, computer or
+      data, or the websites and accounts of the Copyright Holder.
+
+Sharing. A Research Body may share copies and test versions with its own staff
+and students and with other Research Bodies for this work. Section 4(h) does
+not forbid a test version that shows a weakness, if it is clearly marked as
+unsafe and shared only with them or the Copyright Holder.
+
+Telling us. A Research Body that finds a weakness reports it privately to the
+Copyright Holder first, in the way the public repository describes. It does
+not publish the details until the weakness is fixed or 90 days have passed
+since the report, whichever comes first. It may publish earlier if the
+weakness is already being used against people, or if the law requires it.
+Everyone else is asked to do the same.
+
+What this does not give. Finding or reporting a weakness gives no right to any
+other Commercial Use, and no right to payment. This section covers only the
+Copyright Holder's own rights in the Software. It cannot allow anything that
+the law forbids, or anything that needs somebody else's permission. As long as
+a Research Body keeps to this license, the Copyright Holder will not make a
+claim against it, its staff or its students for that research. If a member of
+staff or a student breaks this license against the Research Body's rules, only
+that person's rights end, as long as the Research Body acts to stop it once it
+knows.
+
+Everyone else, including a company that sells security testing, asks first as
+section 5 describes.
 
 
 6. CONTRIBUTIONS
@@ -273,8 +344,8 @@ license, the written permission comes first.
 
 The Copyright Holder may publish the Software under a later version of this
 license or under other terms. A copy You already received stays under the
-terms it came with. If You have a copy under version 1.0, You may choose to
-use and share it, and Your Modified Versions of it, under this version
-instead.
+terms it came with. If You have a copy under version 1.0 or 1.1, You may
+choose to use and share it, and Your Modified Versions of it, under this
+version instead.
 
 Not exercising a right under this license is not giving it up.

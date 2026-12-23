@@ -65,7 +65,7 @@ def test_the_watch_starts_whatever_is_on_the_port(dripping, monkeypatch):
     real = web.challenge
     monkeypatch.setattr(web, "challenge", lambda port, key: real(port, key, timeout=0.5))
     monkeypatch.setattr("sys.argv", ["sentinel_app.py", "--port", str(dripping), "--no-notify"])
-    monkeypatch.setattr(web, "protect", lambda app, port: KEY)
+    monkeypatch.setattr(web, "protect", lambda app, port, **keys: KEY)
     monkeypatch.setattr(sentinel_app.poller, "start", lambda: started.append("watching"))
     monkeypatch.setattr(sentinel_app.listener, "start", lambda: None)
     monkeypatch.setattr(sentinel_app.listener, "stop", lambda: None)

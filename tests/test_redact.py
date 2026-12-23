@@ -134,12 +134,12 @@ def test_command_provider_passes_the_prompt_as_one_argument(monkeypatch):
     class Done:
         returncode, stdout, stderr = 0, "\x1b[32mFIRST: all quiet\x1b[0m\r\n", ""
 
-    def fake_run(args, **kwargs):
+    def fake_run(args, timeout, env, **kwargs):
         seen["args"], seen["kwargs"] = args, kwargs
         return Done()
 
     monkeypatch.setattr(advisor.shutil, "which", lambda name: f"C:\\tools\\{name}.exe")
-    monkeypatch.setattr(advisor.subprocess, "run", fake_run)
+    monkeypatch.setattr(advisor.core, "_run", fake_run)
     prompt = 'summary with "quotes" & pipes | and $(things)'
     reply = advisor.ask({"provider": "command", "command": ["agy", "-p", "{prompt}"]}, prompt)
     assert reply == "FIRST: all quiet"               # colour codes stripped
@@ -147,7 +147,7 @@ def test_command_provider_passes_the_prompt_as_one_argument(monkeypatch):
     assert "shell" not in seen["kwargs"]             # never through a shell
 
     advisor.ask({"provider": "command", "command": ["claude", "-p"]}, prompt)
-    assert seen["args"] == ["C:\\tools\\claude.exe", "-p"] and seen["kwargs"]["input"] == prompt
+    assert seen["args"] == ["C:\\tools\\claude.exe", "-p"] and seen["kwargs"]["feed"] == prompt
 
 
 def test_agent_tools_run_read_only_in_an_empty_folder(monkeypatch):
@@ -159,13 +159,13 @@ def test_agent_tools_run_read_only_in_an_empty_folder(monkeypatch):
     class Done:
         returncode, stdout, stderr = 0, "ok", ""
 
-    def fake_run(args, **kwargs):
+    def fake_run(args, timeout, env, **kwargs):
         seen["args"], seen["cwd"] = args, kwargs.get("cwd")
         seen["empty"] = os.path.isdir(kwargs["cwd"]) and os.listdir(kwargs["cwd"]) == []
         return Done()
 
     monkeypatch.setattr(advisor.shutil, "which", lambda name: f"C:\\tools\\{name}.exe")
-    monkeypatch.setattr(advisor.subprocess, "run", fake_run)
+    monkeypatch.setattr(advisor.core, "_run", fake_run)
 
     advisor.ask(advisor.PRESETS["agy"], "x")
     assert seen["args"][1:5] == ["--sandbox", "--mode", "plan", "--print-timeout"]

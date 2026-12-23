@@ -2,6 +2,8 @@
 import json
 import os
 
+import pytest
+
 from ztmon import core
 
 
@@ -53,4 +55,19 @@ def test_powershell_children_do_not_inherit_a_module_path(monkeypatch):
     assert [name for name in env if name.upper() == "PSMODULEPATH"] == []
     assert [name for name in env if name.upper().startswith(("COR_", "CORECLR_", "COMPLUS_", "DOTNET_"))] == []
     assert env["ZTS_VALUE"] == "ab\tc"                    # control characters dropped, tab kept
-    assert env.get("PATH") == os.environ.get("PATH")      # everything else is passed on
+
+
+@pytest.mark.skipif(os.name != "nt", reason="needs Windows")
+def test_an_elevated_powershell_gets_an_environment_of_its_own(monkeypatch):
+    """Built from a list, with the folders Windows names: nothing an ordinary program set comes along."""
+    planted = "D:\\planted"
+    for name in ("SystemRoot", "windir", "SystemDrive", "ComSpec", "ProgramFiles", "ProgramData", "USERPROFILE",
+                 "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "PATH", "PATHEXT", "NEW_VARIABLE", "OPENSSL_CONF",
+                 "__COMPAT_LAYER"):
+        monkeypatch.setenv(name, planted)
+    env = core.powershell_env()
+    assert planted not in ";".join(env.values()) and not {"NEW_VARIABLE", "OPENSSL_CONF", "__COMPAT_LAYER"} & set(env)
+    system = core._system_directory()
+    assert env["SystemRoot"].lower() == str(system.parent).lower() and env["Path"].startswith(str(system))
+    assert os.path.isdir(env["TEMP"]) and os.path.isdir(env["USERPROFILE"])
+    assert core.run_powershell("(Get-Item env:SystemRoot).Value").stdout.strip().lower() == str(system.parent).lower()

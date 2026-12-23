@@ -20,6 +20,7 @@ A connection already open is judged again at its next packet.
 """
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import ipaddress
 import os
@@ -35,6 +36,9 @@ NAME = "FirewallMate temporary block"
 
 _ACCESS_DENIED = 5
 _NOT_FOUND = 0x80320003              # FWP_E_FILTER_NOT_FOUND
+# The filtering service went away or was restarted: its dynamic filters are gone with it.
+_GONE = frozenset({6, 1702, 1722, 1723, 1726, 1753, 1775, 0x80320010})
+WATCH_SECONDS = 30.0
 _AUTHN_WINNT = 10
 _SESSION_DYNAMIC = 0x1
 _ACTION_BLOCK = 0x1001               # FWP_ACTION_BLOCK | FWP_ACTION_FLAG_TERMINATING
@@ -163,6 +167,8 @@ class Blocks:
         self._engine: Any = None
         self._sublayer: Any = None
         self._held: dict[str, tuple[int, float]] = {}      # address -> (filter id, deadline)
+        self._timer: threading.Timer | None = None
+        self.problem = ""                                  # why something is still blocked that should not be
 
     def __enter__(self) -> Blocks:
         return self
@@ -205,10 +211,30 @@ class Blocks:
                     raise WfpError("too many temporary blocks already")
                 self._open()
                 self._held[text] = (self._add(addr), deadline)
-            timer = threading.Timer(seconds + 0.05, self.expire)
-            timer.daemon = True
-            timer.start()
+            self._watch()
             return seconds
+
+    def _watch(self) -> None:
+        """Look again at the next deadline, and at least every half minute.
+
+        A timer does not count the time this PC sleeps, the clock does: one long
+        wait would keep an hour's block for an hour after waking up.
+        """
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+        if not self._held:
+            return
+        left = min(deadline for _, deadline in self._held.values()) - self._clock()
+        self._timer = threading.Timer(min(max(left, 0.0) + 0.05, WATCH_SECONDS) if left > 0 else WATCH_SECONDS,
+                                      self._again)
+        self._timer.daemon = True
+        self._timer.start()
+
+    def _again(self) -> None:
+        with self._lock:
+            self.expire()
+            self._watch()
 
     def _add(self, addr) -> int:
         conditions = (_Condition * 2)()
@@ -249,6 +275,8 @@ class Blocks:
             if code != _NOT_FOUND:
                 _check(code, "lifting the temporary block")
             del self._held[text]
+            if not self._held:
+                self.problem = ""
             return True
 
     def expire(self) -> None:
@@ -261,19 +289,28 @@ class Blocks:
                 for ip in late:
                     self.remove(ip)
             except WfpError:
-                self.close()
+                with contextlib.suppress(WfpError):     # it is tried again, and `problem` says so
+                    self.close()
 
     def active(self) -> dict[str, float]:
         """The blocked addresses and the seconds each has left."""
         with self._lock:
             self.expire()
             now = self._clock()
-            return {ip: deadline - now for ip, (_, deadline) in self._held.items()}
+            return {ip: max(0.0, deadline - now) for ip, (_, deadline) in self._held.items()}
 
     def close(self) -> None:
-        """Lift every block at once by ending the session."""
+        """Lift every block at once by ending the session.
+
+        If Windows refuses, the blocks are still there and stay listed.
+        """
         with self._lock:
-            engine, self._engine = self._engine, None
+            if self._engine is not None and self._dll is not None:
+                code = self._dll.FwpmEngineClose0(self._engine)
+                if code and code not in _GONE:
+                    self.problem = ("Windows refused to lift temporary blocks, so what is listed is still blocked. "
+                                    "Restarting this PC lifts them.")
+                    raise WfpError(f"{self.problem} (Windows error 0x{code:08X})")
+            self._engine = None
             self._held.clear()
-            if engine is not None and self._dll is not None:
-                self._dll.FwpmEngineClose0(engine)
+            self.problem = ""

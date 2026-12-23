@@ -1,6 +1,7 @@
 """Shared plumbing: paths, PowerShell bridge, background poller, event log."""
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import ipaddress
 import json
@@ -41,6 +42,10 @@ _KNOWN_FOLDERS = {
     "ProgramFilesX64": "6d809377-6af0-444b-8957-a3773f02200e",
     "LocalAppData": "f1b32785-6fba-4fcf-9d55-7b8e7f157091",
     "ProgramData": "62ab5d82-fdc1-4dc3-a9dd-070d1d495d97",
+    "Windows": "f38bf404-1d43-42f2-9305-67de0b28fc23",
+    "Profile": "5e6c858f-0e22-4760-9afe-ea3317b67173",
+    "RoamingAppData": "3eb685db-65f9-4cf6-a03a-e3ef65729f3d",
+    "CommonFiles": "f7f1ed05-9f6d-47a2-aaae-29d317c6f066",
 }
 
 
@@ -152,11 +157,34 @@ PS_MODULE_PATH = ("$env:PSModulePath = $PSHOME + '\\Modules;' + "
 UTF8_OUTPUT = ("try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false } "
                "catch { }")
 
-# Variables that make the .NET runtime inside PowerShell load code of the
-# caller's choosing (a profiler DLL, another runtime, start-up hooks, an
-# application domain manager), and the one that says which file PowerShell
-# keeps its list of modules in, which it would then write with our rights.
-_DOTNET_HOOKS = ("COR_", "CORECLR_", "COMPLUS_", "DOTNET_", "APPDOMAIN_MANAGER_", "PSMODULEANALYSISCACHEPATH")
+# What a PowerShell we start may keep of our own environment: names and numbers,
+# never a place to load something from. Everything else is left out.
+_KEPT = ("COMPUTERNAME", "USERNAME", "USERDOMAIN", "NUMBER_OF_PROCESSORS", "OS",
+         "PROCESSOR_ARCHITECTURE", "PROCESSOR_ARCHITEW6432", "PROCESSOR_IDENTIFIER",
+         "PROCESSOR_LEVEL", "PROCESSOR_REVISION", "SESSIONNAME", "LOGONSERVER")
+# Its folders, by the name Windows knows them under.
+_FOLDER_VARIABLES = {
+    "ProgramFiles": "ProgramFiles", "ProgramW6432": "ProgramFilesX64", "ProgramFiles(x86)": "ProgramFilesX86",
+    "CommonProgramFiles": "CommonFiles", "ProgramData": "ProgramData", "ALLUSERSPROFILE": "ProgramData",
+    "SystemRoot": "Windows", "windir": "Windows", "USERPROFILE": "Profile",
+    "LOCALAPPDATA": "LocalAppData", "APPDATA": "RoamingAppData",
+}
+
+
+def _windows_env() -> dict[str, str]:
+    """A small environment whose folders come from Windows, not from ours."""
+    env = {name: value for name, value in os.environ.items() if name.upper() in _KEPT}
+    system = _system_directory()
+    if system is None:
+        return env                      # not Windows: nothing is started there
+    folders = {folder: _known_folder(folder) for folder in dict.fromkeys(_FOLDER_VARIABLES.values())}
+    env.update({name: str(folders[folder]) for name, folder in _FOLDER_VARIABLES.items() if folders[folder]})
+    env.update({"SystemDrive": system.drive, "ComSpec": str(system / "cmd.exe"), "PATHEXT": ".COM;.EXE;.BAT;.CMD",
+                "Path": ";".join(map(str, (system, system.parent, system / "Wbem",
+                                           system / "WindowsPowerShell" / "v1.0")))})
+    if folders["LocalAppData"]:
+        env["TEMP"] = env["TMP"] = str(folders["LocalAppData"] / "Temp")
+    return env
 
 # Windows: don't flash a console window for each poll. (The flag does not
 # exist elsewhere, and passing it there is an error.)
@@ -183,14 +211,16 @@ def _end(proc: subprocess.Popen) -> None:
         pass                                        # nothing more can be done about it here
 
 
-def _run(cmd: list[str], timeout: float, env: dict[str, str]) -> subprocess.CompletedProcess:
+def _run(cmd: list[str], timeout: float, env: dict[str, str] | None, cwd: str | None = None,
+         feed: str | None = None) -> subprocess.CompletedProcess:
     """subprocess.run() with a time limit that holds.
 
     After its limit, that function ends the program it started and then waits
     for the output to close. What that program had started in turn can keep it
     open, for ever if need be, and the watch would stand still meanwhile.
     """
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, creationflags=_NO_WINDOW)
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL if feed is None else subprocess.PIPE, cwd=cwd,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, creationflags=_NO_WINDOW)
     said: tuple[list[bytes], list[bytes]] = ([], [])
 
     def read(stream, into: list[bytes]) -> None:
@@ -199,6 +229,11 @@ def _run(cmd: list[str], timeout: float, env: dict[str, str]) -> subprocess.Comp
                 into.append(part)
     readers = [threading.Thread(target=read, args=pair, daemon=True)
                for pair in zip((proc.stdout, proc.stderr), said, strict=True)]
+    if feed is not None:
+        def write(stream, data: bytes) -> None:
+            with contextlib.suppress(OSError, ValueError), stream:      # it may end without reading it all
+                stream.write(data)
+        threading.Thread(target=write, args=(proc.stdin, feed.encode("utf-8")), daemon=True).start()
     for reader in readers:
         reader.start()
     try:
@@ -241,19 +276,17 @@ def run_powershell(script: str, values: dict[str, str] | None = None,
 def powershell_env(values: dict[str, str] | None = None) -> dict[str, str]:
     """The environment for a Windows PowerShell child process.
 
-    PSModulePath is left out: a program started from PowerShell 7 (a
-    terminal, a build server) inherits PowerShell 7's module folders, and
-    Windows PowerShell then finds its own built-in modules there first and
-    cannot load them. What it works out for itself is still not safe to load
-    from, which is why every script begins with PS_MODULE_PATH.
+    It is built from a short list. An ordinary program can set variables for
+    this account, and we run elevated: one could make the .NET runtime inside
+    PowerShell load a profiler or another runtime, name the file PowerShell
+    writes its list of modules to, lead a program name to another folder, or
+    look like the values our scripts read (ZTS_...). None of them is passed on.
 
-    The variables that tell the .NET runtime to load a profiler or start-up
-    hook are left out too; PowerShell is a .NET program. So are any that look
-    like the values our scripts read (ZTS_...): an ordinary program can set
-    variables for this account, and must not be able to add to our data.
+    PSModulePath is not on the list either. What PowerShell works out for
+    itself is still not safe to load from, which is why every script begins
+    with PS_MODULE_PATH.
     """
-    env = {name: value for name, value in os.environ.items()
-           if name.upper() != "PSMODULEPATH" and not name.upper().startswith((*_DOTNET_HOOKS, "ZTS_"))}
+    env = _windows_env()
     for name, value in (values or {}).items():
         # Environment values cannot hold NUL; other control characters only
         # garble what is shown, so drop them too.
@@ -440,12 +473,15 @@ class Poller:
     # regular one: often enough for one bad pass, never on every pass.
     RESCAN_TRIES = 3
     # What an audit pass collects and the plain passes in between reuse. The
-    # first group is only valid once the rules were really read.
+    # first group is only valid once the rules were really read. What it could
+    # not read stays unread until the next one, so that is kept as well.
     _RULE_KEYS = ("firewallAllowPorts", "firewallWideAllows", "firewallAllowPrograms",
                   "firewallAllowOther", "firewallUnclassified", "firewallOwnedProfiles",
                   "firewallUdpAllowPorts", "firewallUdpAllowPrograms", "firewallUdpAllowOther",
                   "firewallUdpOwnedProfiles", "firewallRulesTotal")
     _POSTURE_KEYS = ("portProxies", "auditPolicy", "dynamicPortStart")
+    _AUDIT_ERRORS = ("firewallPolicyStore", "firewallPortFilters", "firewallWideAllows", "firewallAppFilters",
+                     "firewallAddressFilters", "firewallRules", "portProxies", "dynamicPorts", "auditPolicy")
 
     def __init__(self, interval: float = 6.0, lookback_minutes: int = 1440,
                  on_snapshot=None, firewall_rules_every: int = 15, on_health=None):
@@ -462,6 +498,7 @@ class Poller:
         self.firewall_rules_every = firewall_rules_every
         self._fw_carry: dict = {}
         self._posture_carry: dict = {}
+        self._audit_errors: dict = {}
         self._fw_rules_seen = False
         self._fw_last_try = -1
         self._fw_asked = False
@@ -607,10 +644,12 @@ class Poller:
             snap["firewallRulesScanned"] = True
         if snap.get("auditPass"):
             self._posture_carry = {key: snap[key] for key in self._POSTURE_KEYS if key in snap}
+            self._audit_errors = {k: v for k, v in (snap.get("errors") or {}).items() if k in self._AUDIT_ERRORS}
         elif snap.get("ok"):
             # a plain pass does not read these (normalising gives it an empty
             # port-forwarder list): the last audit's answer stands until the next
             snap.update(self._posture_carry)
+            snap["errors"] = {**self._audit_errors, **(snap.get("errors") or {})}
         snap["pollDurationMs"] = int((time.time() - started) * 1000)
         if self.on_snapshot:
             try:
@@ -681,10 +720,18 @@ def storage_error() -> str | None:
 
 
 def _atomic_write(path: Path, text: str) -> None:
-    """Replace `path` in one step so a crash never leaves half a file."""
+    """Replace `path` in one step so a crash or a full disk never leaves half a file."""
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    try:
+        with tmp.open("w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())       # or a power cut could leave the new name on empty content
+        os.replace(tmp, path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp.unlink()                # it takes room on a disk that may be full
+        raise
 
 
 def load_allowlist() -> dict:

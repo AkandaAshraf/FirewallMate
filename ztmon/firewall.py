@@ -286,6 +286,10 @@ class FirewallError(Exception):
         self.uncertain = uncertain
 
 
+class RecordDamaged(FirewallError):
+    """The list of switched-off rules cannot be understood. It is never overwritten."""
+
+
 # Is the program a rule names there, and could an ordinary program replace it?
 PROGRAM_STATES = frozenset({"ok", "replaceable", "missing", "missing-plantable", "unknown"})
 
@@ -319,30 +323,40 @@ def _good_name(value) -> bool:
             and value.isprintable())
 
 
+def _damaged() -> str:
+    return (f"the list of rules you switched off here is damaged, so rules may be off that are not shown. It was kept, "
+            f"and no rule is switched from here until that is settled: look for disabled rules in Windows Defender "
+            f"Firewall, then move {_record_path()} away")
+
+
 def load_record() -> list[dict]:
-    """The rules switched off from the dashboard, with anything malformed dropped.
+    """The rules switched off from the dashboard.
 
     A record that is there but cannot be opened (another program is holding
-    it) is an error, not an empty record: the next save would wipe it.
+    it) or understood is an error, not an empty record: the next save would
+    wipe it, and the rules in it would stay off with nobody knowing.
     """
     for last in (False, False, True):
         try:
             data = json.loads(_record_path().read_text(encoding="utf-8"))
             break
-        except (FileNotFoundError, ValueError):
+        except FileNotFoundError:
             return []
+        except ValueError:
+            raise RecordDamaged(_damaged()) from None
         except OSError as exc:
             if last:
                 raise FirewallError(
                     f"the list of switched-off rules could not be read: {exc.strerror or 'disk error'}") from None
             time.sleep(0.2)
     rows = data.get("off") if isinstance(data, dict) else None
+    if not isinstance(rows, list) or not all(isinstance(row, dict) and _good_name(row.get("name"))
+                                             and isinstance(row.get("fingerprint"), str) for row in rows):
+        raise RecordDamaged(_damaged())
     out: list[dict] = []
     seen: set[str] = set()
-    for row in rows if isinstance(rows, list) else []:
-        if not isinstance(row, dict) or not _good_name(row.get("name")):
-            continue
-        if row["name"] in seen or not isinstance(row.get("fingerprint"), str):
+    for row in rows:
+        if row["name"] in seen:
             continue
         seen.add(row["name"])
         out.append({"name": row["name"],
@@ -478,6 +492,8 @@ def _read_rules(names: list[str]) -> list[dict]:
         proc = run_powershell(_LIST, _in_parts("ZTS_NAMES", names), timeout=90)
     except subprocess.TimeoutExpired:
         raise FirewallError("reading the firewall rules timed out") from None
+    except OSError as exc:
+        raise FirewallError(f"Windows PowerShell could not be started ({exc.strerror or 'a Windows error'})") from None
     if proc.returncode != 0:
         raise FirewallError(_fail(proc, "reading the firewall rules"))
     try:
@@ -621,13 +637,17 @@ def _twins(raw: list[dict]) -> frozenset[str]:
     return frozenset(twice)
 
 
-_cache: dict = {"at": 0.0, "rules": [], "off": [], "error": None, "raw": ([], frozenset())}
+_cache: dict = {"at": 0.0, "rules": [], "off": [], "error": None, "recordError": None, "raw": ([], frozenset())}
 _cache_lock = threading.Lock()
 
 
 def _refresh() -> dict:
+    damaged = None
     try:
-        record = load_record()
+        try:
+            record = load_record()
+        except RecordDamaged as exc:
+            record, damaged = [], str(exc)      # the rules that are on can still be shown
         raw = _read_rules([r["name"] for r in record])
     except FirewallError as exc:
         _cache.update(at=time.time(), error=str(exc))
@@ -653,7 +673,9 @@ def _refresh() -> dict:
                 pass      # tried again next time; the listing is still right
     on = [r for r in raw if r.get("enabled")]
     _publish(on, twins)
-    _cache.update(at=time.time(), off=off, error=None)
+    _cache.update(at=time.time(), error=None, recordError=damaged)
+    if not damaged:
+        _cache["off"] = off                     # else the last good list stays
     _look_at_programs(on)
     return _cache
 
@@ -669,7 +691,7 @@ def snapshot(force: bool = False) -> dict:
         return _view(busy=True)
     try:
         age = time.time() - _cache["at"]
-        if age > CACHE_SECONDS or (force and age > FRESH_SECONDS):
+        if not 0 <= age <= CACHE_SECONDS or (force and age > FRESH_SECONDS):       # below 0: the clock was set back
             _refresh()
         return _view()
     finally:
@@ -678,7 +700,8 @@ def snapshot(force: bool = False) -> dict:
 
 def _view(busy: bool = False) -> dict:
     return {"rules": list(_cache["rules"]), "off": list(_cache["off"]),
-            "error": _cache["error"], "readAt": _cache["at"] or None, "busy": busy,
+            "error": _cache["error"], "recordError": _cache["recordError"],
+            "readAt": _cache["at"] or None, "busy": busy,
             "checking": bool(_looker and _looker.is_alive())}
 
 
@@ -689,6 +712,9 @@ def _switch_rule(name: str, on: bool) -> None:
     except subprocess.TimeoutExpired:
         raise FirewallError("the firewall command timed out - read the rules again to see "
                             "whether it was switched", uncertain=True) from None
+    except OSError as exc:
+        raise FirewallError("Windows PowerShell could not be started, so nothing was changed "
+                            f"({exc.strerror or 'a Windows error'})") from None
     if proc.returncode != 0 or "ok" not in (proc.stdout or ""):
         raise FirewallError(_fail(proc, "changing a firewall rule"))
 
