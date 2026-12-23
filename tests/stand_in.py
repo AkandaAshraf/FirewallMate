@@ -12,6 +12,7 @@ import time
 from ztmon import web
 
 KEY = "live-server-test-key-" + "q" * 30
+HELPER_KEY = "helper-of-the-test-key-" + "w" * 30
 
 
 class Stranger:
@@ -80,7 +81,7 @@ def http(status: str, body: str) -> bytes:
 
 
 def nonce_of(request: bytes) -> str:
-    return request.split(b"/hello?n=", 1)[1].split(b" ", 1)[0].decode()
+    return request.split(b"/hello?n=", 1)[1].split(b" ", 1)[0].split(b"&", 1)[0].decode()
 
 
 # Ways a program on the port might answer the challenge. None holds the key.
@@ -89,6 +90,8 @@ IMPOSTORS = {
     "the nonce echoed back": lambda req: http("200 OK", nonce_of(req).ljust(64, "0")),
     "a hash without the key": lambda req: http("200 OK", web.hello_answer("", 0, nonce_of(req))),
     "the right key for another port": lambda req: http("200 OK", web.hello_answer(KEY, 5056, nonce_of(req))),
+    "the helper's key for another port": lambda req: http("200 OK", web.hello_answer(
+        HELPER_KEY, 5056, nonce_of(req), helper=True)),
     "another key": lambda req: http("200 OK", web.hello_answer("z" * 43, 0, nonce_of(req))),
     "an empty page": lambda req: http("200 OK", ""),
     "a login page": lambda req: http("200 OK", "<html>please send your key</html>"),
@@ -102,7 +105,7 @@ IMPOSTORS = {
 
 def assert_nothing_secret_reached(listener: Stranger, *more: bytes) -> None:
     seen = listener.everything
-    assert KEY.encode() not in seen
+    assert KEY.encode() not in seen and HELPER_KEY.encode() not in seen
     lowered = seen.lower()
     assert b"x-zts-key" not in lowered and b"cookie" not in lowered and b"?t=" not in lowered
     assert b"authorization" not in lowered

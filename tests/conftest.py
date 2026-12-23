@@ -55,13 +55,15 @@ def snap():
 
 @pytest.fixture(autouse=True)
 def clean_state():
-    """Start every test with an empty allowlist and history, and working notifications."""
-    from ztmon import firewall, threat
+    """Start every test with an empty allowlist and history, no keys on file, and working notifications."""
+    from ztmon import firewall, threat, web
     threat._toast_state["failed"] = 0
     firewall._cache.update(at=0.0, rules=[], off=[], error=None, recordError=None)
     for path in (core.ALLOWLIST, core.EVENTS_LOG, core.ALERTS_LOG,
                  core.DATA / "trusted_sources.json", core.DATA / "baseline.json",
-                 core.DATA / "respond.json", core.DATA / "flows.json", core.DATA / "firewall-off.json", core.SETTINGS):
+                 core.DATA / "respond.json", core.DATA / "flows.json", core.DATA / "firewall-off.json", core.SETTINGS,
+                 # a key left behind would let a test pass that forgot to make one
+                 web.key_path(), web.helper_key_path()):
         try:
             path.unlink()
         except OSError:

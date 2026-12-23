@@ -14,7 +14,7 @@ import urllib.request
 
 import pytest
 from flask import Flask, jsonify
-from stand_in import IMPOSTORS, KEY, Stranger, assert_nothing_secret_reached, http, nonce_of
+from stand_in import HELPER_KEY, IMPOSTORS, KEY, Stranger, assert_nothing_secret_reached, http, nonce_of
 
 import advisor
 from ztmon import web
@@ -35,8 +35,10 @@ def stranger():
 @pytest.fixture
 def key_on_disk():
     web.key_path().write_text(KEY, encoding="ascii")
+    web.helper_key_path().write_text(HELPER_KEY, encoding="ascii")
     yield KEY
-    web.key_path().unlink(missing_ok=True)
+    for path in (web.key_path(), web.helper_key_path()):
+        path.unlink(missing_ok=True)
 
 
 @pytest.mark.parametrize("name", sorted(IMPOSTORS))
@@ -56,7 +58,8 @@ def test_the_stand_in_would_pass_if_it_had_the_key(stranger):
     assert web.challenge(listener.port, "another-key-" + "x" * 31) == web.STRANGER
 
 
-@pytest.mark.parametrize("name", ["a fixed answer", "a login page", "a refusal", "the right key for another port"])
+@pytest.mark.parametrize("name", ["a fixed answer", "a login page", "a refusal", "the right key for another port",
+                                  "the helper's key for another port"])
 def test_the_advisor_sends_a_stranger_nothing(stranger, key_on_disk, name):
     listener = stranger(IMPOSTORS[name])
     with pytest.raises(advisor.AdvisorError, match="was not sent"):
@@ -68,6 +71,17 @@ def test_the_advisor_sends_a_stranger_nothing(stranger, key_on_disk, name):
     listener.wait_for(3)
     assert len(listener.received) == 3
     assert_nothing_secret_reached(listener, b"PRIVATE-NOTE", b"/api/")
+
+
+def test_the_advisor_takes_only_the_proof_made_with_its_own_key(stranger, key_on_disk):
+    """The check on the check, and the right key used for another purpose."""
+    right = stranger(lambda req: http("200 OK", web.hello_answer(HELPER_KEY, right.port, nonce_of(req), helper=True)
+                                      if b"/hello" in req else "{}"))
+    assert advisor._api(right.port, "/api/state") == {}
+    wrong = stranger(lambda req: http("200 OK", web.hello_answer(KEY, wrong.port, nonce_of(req))))
+    with pytest.raises(advisor.AdvisorError, match="was not sent"):
+        advisor._api(wrong.port, "/api/state")
+    assert_nothing_secret_reached(wrong)
 
 
 def test_the_advisor_says_so_when_nothing_is_listening(key_on_disk):
