@@ -150,6 +150,8 @@ def _library() -> Any:
     """advapi32.dll from the Windows folder, with its signatures declared."""
     if os.name != "nt":
         raise OSError("connection events need Windows")
+    if ctypes.sizeof(ctypes.c_void_p) != 8:
+        raise OSError("connection events need a 64-bit Python")     # the structures above are laid out for it
     dll = ctypes.WinDLL("advapi32.dll", winmode=0x800)     # System32 only
     u32, u64, point = ctypes.c_uint32, ctypes.c_uint64, ctypes.POINTER
     for name, args, result in (
@@ -275,8 +277,11 @@ class Listener:
         if len(self._recent) >= MAX_RECENT:
             self._recent.clear()
         self._recent[same] = now
-        found = decode(ident, raw)
-        ends = found and sides(found[1], found[3], found[4], self._mine())
+        found, mine = decode(ident, raw), self._mine()
+        if found and not mine and found[:2] == ("udp", "in"):
+            del self._recent[same]          # which end is this PC is not known yet: said when it is
+            return
+        ends = found and sides(found[1], found[3], found[4], mine)
         if found and ends:
             (local, lport), (remote, rport) = ends
             self._on_flow(found[0], found[1], found[2], local, lport, remote, rport)

@@ -160,7 +160,7 @@ def test_firewall_scripts_only_touch_prefixed_inbound_rules():
     assert "$env:ZTS_PREFIX" in block._LIST and "$env:ZTS_OLD_PREFIX" in block._LIST
     assert "$env:ZTS_RULE" in block._UNBLOCK
     assert "-Direction Inbound" in block._BLOCK and "-Action Block" in block._BLOCK
-    assert "Remove-NetFirewallRule -DisplayName $name" in block._UNBLOCK
+    assert "Get-NetFirewallRule -DisplayName $name" in block._UNBLOCK
     for script in (block._LIST, block._BLOCK, block._UNBLOCK):
         # constants that read their inputs from the environment and never
         # build a command out of text

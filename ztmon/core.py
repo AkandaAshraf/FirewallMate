@@ -879,7 +879,7 @@ def _tail(path: Path, limit: int) -> list[dict]:
             continue
         try:
             row = json.loads(line)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             continue
         if isinstance(row, dict):
             out.append(row)
@@ -903,6 +903,9 @@ def read_events(limit: int = 500, severities=None) -> list[dict]:
             continue    # alerts only live in this file; nothing asked for is in it
         try:
             rows = _tail(path, limit)
+            if len(rows) < limit:       # just started afresh: the rest is in the file before it
+                with contextlib.suppress(FileNotFoundError):
+                    rows += _tail(path.with_name(path.name + ".1"), limit - len(rows))
         except FileNotFoundError:
             continue    # nothing written yet
         except OSError as exc:

@@ -509,6 +509,9 @@ def test_settings_made_under_the_old_name_are_still_used(tmp_path):
     new, old = tmp_path / "FirewallMate", tmp_path / "ZeroTierSentinel"
     assert api.settings_folder(tmp_path) == new
     old.mkdir()
+    (old / "advisor.json").write_text("{}", encoding="utf-8")
     assert api.settings_folder(tmp_path) == old
-    new.mkdir()
+    new.mkdir()                                 # an empty folder is no reason to forget them
+    assert api.settings_folder(tmp_path) == old
+    (new / "claude-key.bin").write_bytes(b"x")
     assert api.settings_folder(tmp_path) == new

@@ -478,6 +478,8 @@ def _processes(snap: dict) -> list[dict]:
             continue
         words = _words(line)
         config = ""
+        if len(words) == 2 and not words[1].startswith("--"):
+            config = words[1].replace("/", "\\").casefold()     # "openvpn file" is short for --config file
         management = None
         for at, word in enumerate(words):
             if word == "--config" and at + 1 < len(words):
@@ -631,7 +633,8 @@ def _config(row: dict, procs: list[dict], snap: dict) -> dict | None:
     for args in remotes[:4]:
         host = clean_text(args[0], 64) if args else ""
         if host:
-            where = f"{host}:{_port(args[1]) or args[1][:5]}" if len(args) > 1 else host
+            shown = f"[{host}]" if ":" in host and not host.startswith("[") else host
+            where = f"{shown}:{_port(args[1]) or args[1][:5]}" if len(args) > 1 else host
             shown_remotes.append(clean_text(where, 80))
     out.update({
         "remotes": shown_remotes,

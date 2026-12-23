@@ -25,6 +25,11 @@ $env:PSModuleAnalysisCachePath = 'nul'
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 
+# A 32-bit PowerShell is told other folders than the 64-bit programs use.
+if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+  throw 'This is the 32-bit PowerShell. Please use "Windows PowerShell" without "(x86)" in its name.'
+}
+
 $id = [Security.Principal.WindowsIdentity]::GetCurrent()
 if (-not (New-Object Security.Principal.WindowsPrincipal $id).IsInRole(
       [Security.Principal.WindowsBuiltInRole]::Administrator)) {

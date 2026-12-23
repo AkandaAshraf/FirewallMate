@@ -59,7 +59,8 @@ def clean_state():
     from ztmon import firewall, threat, web
     threat._toast_state.update(failed=0, off="")
     firewall._cache.update(at=0.0, rules=[], off=[], error=None, recordError=None)
-    for path in (core.ALLOWLIST, core.EVENTS_LOG, core.ALERTS_LOG,
+    older = [log.with_name(log.name + ".1") for log in (core.EVENTS_LOG, core.ALERTS_LOG)]
+    for path in (core.ALLOWLIST, core.EVENTS_LOG, core.ALERTS_LOG, *older,
                  core.DATA / "trusted_sources.json", core.DATA / "baseline.json",
                  core.DATA / "respond.json", core.DATA / "flows.json", core.DATA / "firewall-off.json", core.SETTINGS,
                  # a key left behind would let a test pass that forgot to make one

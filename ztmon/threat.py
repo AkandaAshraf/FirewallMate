@@ -92,8 +92,7 @@ _WINDOW_MANAGER = re.compile(r"(DWM|UMFD)-\d+", re.I)
 
 _LOOPBACK = frozenset({"127.0.0.1", "::1"})
 _LOCAL_V4 = tuple(ipaddress.ip_network(n) for n in (
-    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10",
-    "127.0.0.0/8"))
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "127.0.0.0/8"))
 _LOCAL_V6 = tuple(ipaddress.ip_network(n) for n in ("fc00::/7", "fe80::/10", "::1/128"))
 
 
@@ -518,6 +517,26 @@ def _program(value) -> str:
     return "" if text in ("any", "*") else text
 
 
+def _same_program(rule: str, owner: str) -> bool | None:
+    """Whether two paths from `_program` name one file. None: cannot be told.
+
+    Windows sometimes gives the short form of a path (c:\\progra~1\\...) or one
+    that does not start with a drive. Such a path is not simply another file.
+    """
+    if rule == owner:
+        return True
+    if all(re.match(r"[a-z]:\\", p) and not re.search(r"~\d", p) for p in (rule, owner)):
+        return False
+    one, two = (p.rsplit("\\", 1)[-1] for p in (rule, owner))
+    if one == two:
+        return None
+    for short, other in ((one, two), (two, one)):
+        found = re.match(r"([^~]+)~\d", short)
+        if found and re.sub(r"[ .]", "", other).startswith(found[1]):
+            return None
+    return False
+
+
 def _rule_name(rule: dict) -> str:
     return clean_text(rule.get("rule") or "unnamed rule", 80)
 
@@ -534,6 +553,7 @@ def _profile_verdict(port: int, profile: str, snap: dict,
     """
     owner = _program((listener or {}).get("path"))
     doubts: list[str] = []
+    narrow: str | None = None       # open, but only to certain addresses: another rule may open it to all
 
     def doubt(text: str) -> None:
         if text not in doubts:
@@ -550,13 +570,15 @@ def _profile_verdict(port: int, profile: str, snap: dict,
                 doubt(f'the rule "{_rule_name(r)}" opens this port for one app, and the '
                       "program that owns the listener could not be matched to it")
             continue
-        if program and program != owner:
-            if not owner:
+        if program and not (owner and _same_program(program, owner)):
+            if not owner or _same_program(program, owner) is None:
                 doubt(f'the rule "{_rule_name(r)}" opens this port for one program, and the '
                       "program that owns the listener could not be identified")
             continue
         restricted, who = remote_scope(r, snap)
-        return (f"{label} ({who})" if restricted else label), doubts
+        if not restricted:
+            return label, doubts
+        narrow = narrow or f"{label} ({who})"
 
     for r in snap.get("firewallAllowPrograms") or []:
         if not _on_profile(r, profile):
@@ -565,6 +587,9 @@ def _profile_verdict(port: int, profile: str, snap: dict,
         if not owner:
             doubt("rules on this profile allow whole programs, and the program that owns "
                   "the listener could not be identified")
+        elif _same_program(program, owner) is None:
+            doubt(f'the rule "{_rule_name(r)}" may be for the program that owns the listener; '
+                  "Windows gave their paths in different forms")
         elif program == owner:
             service = r.get("service")
             one_service = (owner.endswith("\\svchost.exe") if service is None
@@ -577,7 +602,9 @@ def _profile_verdict(port: int, profile: str, snap: dict,
                 continue
             restricted, who = remote_scope(r, snap)
             label = f'{profile}: "{_rule_name(r)}" allows the program that owns the listener'
-            return (f"{label} ({who})" if restricted else label), doubts
+            if not restricted:
+                return label, doubts
+            narrow = narrow or f"{label} ({who})"
 
     if profile in (snap.get("firewallOwnedProfiles") or []) and (
             not owner or "\\windowsapps\\" in owner):
@@ -590,7 +617,7 @@ def _profile_verdict(port: int, profile: str, snap: dict,
         if not _on_profile(r, profile):
             continue
         program = _program(r.get("program"))
-        if program and owner and program != owner:
+        if program and owner and _same_program(program, owner) is False:
             continue
         doubt(f'the rule "{_rule_name(r)}" opens ports chosen at run time '
               f'({clean_text(r.get("keyword") or "keyword", 24)})')
@@ -598,7 +625,7 @@ def _profile_verdict(port: int, profile: str, snap: dict,
     for r in snap.get("firewallUnclassified") or []:
         if _on_profile(r, profile):
             doubt(f'the rule "{_rule_name(r)}" could not be read')
-    return None, doubts
+    return narrow, doubts
 
 
 # Where the collector keeps the rules for UDP, under the names the checks
@@ -1080,8 +1107,17 @@ class Detector:
         return again
 
     def forget(self, value: str) -> None:
-        """Findings about this address, account or VPN may alert again."""
-        for key in [k for k in list(self.seen) if value.lower() in k.lower()]:
+        """Findings about this address, account or VPN may alert again.
+
+        Only the whole of it: 10.0.0.1 is not 10.0.0.10. The colon stands
+        between the parts of a key and inside an IPv6 address; where the two
+        cannot be told apart, one alert too many is the better mistake.
+        """
+        text = re.escape(value.lower())
+        whole = re.compile(rf"(?<![\w.-]){text}(?![\w.-])")
+        if ":" in value:        # after the address: a port or an account, and for a sign-in its type
+            whole = re.compile(rf"(?:^logon:(?:.*\W)?{text}(?::[^:]*){{0,2}}$)|(?:^|\W){text}(?::[^:]*)?$")
+        for key in [k for k in list(self.seen) if whole.search(k.lower())]:
             self.seen.pop(key, None)
 
     def _forget_stale(self) -> None:

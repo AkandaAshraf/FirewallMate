@@ -957,6 +957,8 @@ class Loop:
                 prompt, red = question or build_question(self.cfg["port"], case["key"], DECIDE)
                 reply, who = answer(self.cfg, prompt, hard=True, check=unclear)
                 choice, why = parse_choice(reply)
+                if choice.startswith("block") and unclear(reply):
+                    choice = "notify"       # it says itself that it is unsure: tell the owner, block nobody
         except AdvisorError as exc:
             self.error = str(exc)
             post("failed", error=str(exc))
@@ -1103,7 +1105,12 @@ def main() -> int:
         if args.limits:
             if not all(0 < n < 1_000_000 for n in args.limits):
                 raise AdvisorError("the limits must be amounts in dollars, above zero")
-            claude_api.Ledger().set_limits(*(round(n * claude_api.DOLLAR) for n in args.limits))
+            limits = [round(n * claude_api.DOLLAR) for n in args.limits]
+            if min(limits) < claude_api.one_question():
+                raise claude_api.ApiError("one question about a threat can cost up to "
+                                          f"{claude_api.dollars(claude_api.one_question())}, so with a lower limit "
+                                          "Claude would never be asked")
+            claude_api.Ledger().set_limits(*limits)
             print(f"Limits: ${args.limits[0]:.2f} in 24 hours, ${args.limits[1]:.2f} in 31 days.")
     except (AdvisorError, claude_api.ApiError) as exc:
         print(f"advisor: {exc}", file=sys.stderr)

@@ -81,6 +81,11 @@ trap {
     exit 1
 }
 
+# A 32-bit PowerShell is told other folders than the 64-bit programs use.
+if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+    throw 'This is the 32-bit PowerShell. Please use "Windows PowerShell" without "(x86)" in its name.'
+}
+
 # Where Windows keeps its own folders is asked of Windows. %SystemRoot%,
 # %ProgramFiles% and %ProgramData% are environment variables, and an ordinary
 # program running as you can set those for the programs you start.
@@ -367,7 +372,7 @@ function Test-PythonRuns($exe) {
     # not look for modules in the current folder.
     $ErrorActionPreference = 'Continue'      # here only: anything on stderr must not count as a failure
     try {
-        & $exe -I -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" 2>$null | Out-Null
+        & $exe -I -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) and sys.maxsize > 2**32 else 1)" 2>$null | Out-Null
         return ($LASTEXITCODE -eq 0)
     } catch { return $false }
 }
@@ -807,9 +812,9 @@ if (-not $basePython) {
         Say 'The dashboards run with administrator rights and load Python from there,' 'Yellow'
         Say 'so a program running as you could tamper with it to gain those rights.' 'Yellow'
         Write-Host ''
-        throw 'No Python that only administrators can change was found. Install Python 3.10 or newer from https://www.python.org/downloads/ and choose "Install for all users" (it then lives under C:\Program Files), then run setup again. To use the Python above regardless, run setup with -AllowUserPython.'
+        throw 'No 64-bit Python that only administrators can change was found. Install Python 3.10 or newer (64-bit) from https://www.python.org/downloads/ and choose "Install for all users" (it then lives under C:\Program Files), then run setup again. To use the Python above regardless, run setup with -AllowUserPython.'
     }
-    throw 'Python 3.10 or newer, installed for all users, was not found. Install it from https://www.python.org/downloads/ and choose "Install for all users", then run setup again.'
+    throw 'Python 3.10 or newer (64-bit), installed for all users, was not found. Install it from https://www.python.org/downloads/ and choose "Install for all users", then run setup again.'
 }
 Say "python      : $basePython"
 if ($userPython) {

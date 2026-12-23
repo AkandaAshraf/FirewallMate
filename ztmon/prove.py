@@ -146,7 +146,8 @@ class Proof:
                     conn.sendall(_answer("text/html", _PAGE))
                     return
                 with self._lock:
-                    if not self._device:
+                    # This PC opening its own page is not the device to be tested.
+                    if not self._device and ip != norm_ip(conn.getsockname()[0]):
                         self._device = ip
                     if ip == self._device and len(self._knocks) < 5000:
                         self._knocks.append((time.monotonic(), int(asked[2])))

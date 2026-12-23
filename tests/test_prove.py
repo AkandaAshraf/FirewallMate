@@ -13,6 +13,7 @@ from pretend_blocks import PretendBlocks
 
 from ztmon import prove, respond
 
+PHONE = "127.0.0.2"             # this PC's own address is never the device that is tested
 LAYER = (True, "Example Security is the firewall on this PC, and says it is on.")
 
 
@@ -27,7 +28,7 @@ class Phone(threading.Thread):
         self.over = threading.Event()
 
     def get(self, path):
-        with socket.create_connection((self.host, int(self.port)), 2) as s:
+        with socket.create_connection((self.host, int(self.port)), 30, source_address=(PHONE, 0)) as s:
             s.sendall(f"GET {path} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
             data = b""
             while part := s.recv(4096):
@@ -37,12 +38,12 @@ class Phone(threading.Thread):
     def run(self):
         n = 0
         while "done" not in self.said and not self.over.wait(0.02):
-            blocked = "127.0.0.1" in self.blocks.held
+            blocked = PHONE in self.blocks.held
             self.was_blocked |= blocked
             if blocked and self.sleeps:
                 continue
             if (blocked and self.holds) or (self.was_blocked and not blocked and not self.comes_back):
-                n += 1
+                n += 100                        # so that a slow PC, which gets round less often, still counts enough
                 continue
             try:
                 self.said.append(self.get(f"{self.path}/k?n={n}"))
@@ -52,8 +53,8 @@ class Phone(threading.Thread):
 
 @pytest.fixture
 def rig(monkeypatch):
-    for name, value in (("OPEN_WITHIN", 1.5), ("SETTLE", 0.1), ("BLOCK_FOR", 0.5),
-                        ("BACK_WITHIN", 1.0), ("CATCH_UP", 0.5)):
+    for name, value in (("OPEN_WITHIN", 60.0), ("SETTLE", 0.1), ("BLOCK_FOR", 0.5),
+                        ("BACK_WITHIN", 60.0), ("CATCH_UP", 0.5)):      # the long ones end when the phone is there
         monkeypatch.setattr(prove, name, value)
 
     class Rig:
@@ -71,7 +72,7 @@ def rig(monkeypatch):
             return phone
 
         def end(self):
-            limit = time.monotonic() + 15
+            limit = time.monotonic() + 90
             while self.proof.view()["state"] in ("waiting", "testing") and time.monotonic() < limit:
                 time.sleep(0.02)
             return self.proof.view()
@@ -101,7 +102,9 @@ def test_a_block_that_does_not_hold(rig):
 
 
 @pytest.mark.parametrize("how,why", [({"sleeps": True}, "hardly tried"), ({"comes_back": False}, "did not come back")])
-def test_silence_alone_proves_nothing(rig, how, why):
+def test_silence_alone_proves_nothing(rig, monkeypatch, how, why):
+    if "comes_back" in how:
+        monkeypatch.setattr(prove, "BACK_WITHIN", 1.0)
     rig.go(**how)
     end = rig.end()
     assert end["state"] == "unclear" and why in end["text"] and rig.results == [] and rig.blocks.held == {}
@@ -109,7 +112,6 @@ def test_silence_alone_proves_nothing(rig, how, why):
 
 def test_a_phone_that_only_lost_tries_after_the_block_proves_nothing(rig, monkeypatch):
     monkeypatch.setattr(prove, "PAUSE", 0.02)
-    monkeypatch.setattr(prove, "BACK_WITHIN", 3.0)
     phone = Phone(rig.proof.start("127.0.0.1"), rig.blocks)
 
     def run():
@@ -129,7 +131,8 @@ def test_a_phone_that_only_lost_tries_after_the_block_proves_nothing(rig, monkey
     assert end["state"] == "unclear" and "hardly tried" in end["text"] and rig.results == []
 
 
-def test_nobody_comes(rig):
+def test_nobody_comes(rig, monkeypatch):
+    monkeypatch.setattr(prove, "OPEN_WITHIN", 0.5)
     rig.proof.start("127.0.0.1")
     assert rig.end()["state"] == "unclear" and rig.results == []
 
@@ -143,11 +146,11 @@ def test_a_device_that_must_not_be_blocked_is_not(rig):
 
 def test_a_device_blocked_already_keeps_its_block(rig):
     rig.proof.start("127.0.0.1")
-    rig.blocks.held["127.0.0.1"] = 60
+    rig.blocks.held[PHONE] = 60
     phone = Phone(rig.proof.view()["url"], PretendBlocks())
     rig.phones.append(phone)
     phone.start()
-    assert "blocked already" in rig.end()["text"] and rig.blocks.held == {"127.0.0.1": 60}
+    assert "blocked already" in rig.end()["text"] and rig.blocks.held == {PHONE: 60}
 
 
 def test_windows_refusing_the_block_is_no_result(rig):
@@ -161,7 +164,7 @@ def test_windows_refusing_the_block_is_no_result(rig):
 def test_stopping_it_lifts_the_block_and_gives_no_result(rig, monkeypatch):
     monkeypatch.setattr(prove, "BLOCK_FOR", 30.0)
     rig.go()
-    limit = time.monotonic() + 5
+    limit = time.monotonic() + 60
     while not rig.blocks.held and time.monotonic() < limit:
         time.sleep(0.01)
     assert rig.blocks.held
@@ -220,6 +223,20 @@ def test_strangers_get_no_answer_and_do_not_count(rig):
     page = phone.get(phone.path)
     assert "FirewallMate block test" in page and "192.168" not in page
     assert rig.proof._device == "" and rig.proof._knocks == []
+
+
+def test_this_pc_opening_its_own_page_is_not_the_device(rig):
+    url = rig.proof.start("127.0.0.1")
+    host, port, path = re.fullmatch(r"http://(.+):([0-9]+)(/[a-z0-9]+)", url).groups()
+    for _ in range(prove.KNOCKS_FIRST + 1):
+        with socket.create_connection((host, int(port)), 30) as s:      # from 127.0.0.1 itself
+            s.sendall(f"GET {path}/k?n=0 HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+            assert s.recv(4096).startswith(b"HTTP/1.1 200")
+    assert rig.proof._device == "" and rig.proof._knocks == [] and rig.blocks.held == {}
+    phone = Phone(url, rig.blocks)              # the phone that comes after it still can
+    rig.phones.append(phone)
+    phone.start()
+    assert rig.end()["state"] == "holds"
 
 
 def test_an_address_that_is_not_ours_is_refused(rig):

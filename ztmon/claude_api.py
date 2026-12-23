@@ -63,7 +63,10 @@ def settings_folder(roaming: Path) -> Path:
     and the older version still finds them.
     """
     new, old = roaming / "FirewallMate", roaming / "ZeroTierSentinel"
-    return old if old.is_dir() and not new.is_dir() else new
+
+    def used(folder: Path) -> bool:
+        return any((folder / name).is_file() for name in ("advisor.json", "claude-key.bin", "claude-spend.json"))
+    return old if used(old) and not used(new) else new
 
 
 FOLDER = settings_folder(Path(os.environ.get("APPDATA") or Path.home()))
@@ -365,6 +368,11 @@ def has_key() -> bool:
         return False
 
 
+def one_question() -> int:
+    """The most that one question about a threat can cost."""
+    return _price(SONNET, 25_000, MAX_OUTPUT_TOKENS)
+
+
 def problem() -> str | None:
     """Why this cannot be used right now, if that is so. Costs nothing."""
     try:
@@ -373,7 +381,7 @@ def problem() -> str | None:
     except ApiError as exc:
         return str(exc)
     # "Reached" means: a question about a threat no longer fits
-    need = _price(SONNET, 25_000, MAX_OUTPUT_TOKENS)
+    need = one_question()
     for spent, limit, name in ((now["day"], now["dayLimit"], "24 hours"),
                                (now["month"], now["monthLimit"], "31 days")):
         if spent + need > limit:

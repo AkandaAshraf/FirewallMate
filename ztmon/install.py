@@ -372,7 +372,7 @@ def copy_old_state(old: Path, new: Path) -> int:
     Both must be locked down. The key goes last: a copy that was cut short has
     none, which is how the next run knows to finish it.
     """
-    if not locked(old) or not locked(new):
+    if is_link(old) or not locked(old) or not locked(new):
         return 0
     copied = 0
     files = [f for f in old.iterdir() if f.is_file() and not is_link(f)]
@@ -390,16 +390,25 @@ def copy_old_state(old: Path, new: Path) -> int:
 _ALERT = re.compile(r'\{(?=.*"ts": ?")(?=.*"kind": ?")(?=.*"severity": ?"(critical|warning|info)").*\}')
 
 
+def _is_row(line: str) -> bool:
+    try:
+        return isinstance(json.loads(line), dict)
+    except (ValueError, RecursionError):        # RecursionError: brackets inside brackets, thousands deep
+        return False
+
+
 def copy_history(old: Path, new: Path) -> bool:
     """Only the alerts, as data, from a folder that others could write."""
     copied = False
+    if is_link(old):
+        return copied
     for name in ("events.jsonl", "alerts.jsonl"):
         source, target = old / name, new / name
         with contextlib.suppress(OSError):
             if target.exists() or is_link(source) or source.stat().st_size > 16 * 2**20:
                 continue
             lines = source.read_text(encoding="utf-8", errors="replace").splitlines()
-            kept = [line for line in lines if _ALERT.fullmatch(line)]
+            kept = [line for line in lines if _ALERT.fullmatch(line) and _is_row(line)]
             if kept:
                 target.write_text("\n".join(kept) + "\n", encoding="utf-8", newline="\n")
                 copied = True

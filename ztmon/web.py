@@ -103,8 +103,8 @@ _UNAUTHORISED_PAGE = """<!doctype html><meta charset="utf-8">
 <title>FirewallMate - locked</title>
 <body style="font:14px Segoe UI,sans-serif;background:#0E161D;color:#C9D6DF;padding:48px;max-width:640px">
 <h1 style="font-size:18px">This dashboard is locked</h1>
-<p>Open it from the <strong>FirewallMate</strong> desktop shortcut, or run
-<code>launch.ps1</code>. That signs the browser in with a one-time ticket made
+<p>Open it from the <strong>FirewallMate</strong> desktop shortcut.
+That signs the browser in with a one-time ticket made
 from the access key, which only your Windows account can read.</p>
 <p style="color:#7B93A6">The dashboard reads sign-in history and can change
 firewall rules, so it does not answer requests that are not signed in. If this

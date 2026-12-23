@@ -19,7 +19,9 @@
   Only rules that apply on the **Public** profile are touched, because that is
   the profile the ZeroTier adapter sits on - the untrusted perimeter. Rules
   scoped to Domain/Private only are left alone, as are every port-specific and
-  program-specific rule (so an app's real, narrow rules keep working).
+  program-specific rule (so an app's real, narrow rules keep working). A rule
+  confined to one Store app or one user is left alone too, and so is a rule
+  whose program or port could not be read; the script says how many there are.
 
   Nothing is deleted. Rules are *disabled*, and their names are written to
   harden-log.json so -Undo re-enables exactly what was changed and nothing
@@ -171,6 +173,28 @@ function Test-OpenToPublic($ruleProfile, $program, $localPort) {
     if ($program -and $program -ne 'Any') { return $false }
     if ($localPort -and $localPort -ne 'Any') { return $false }
     return ($ruleProfile -match 'Public' -or $ruleProfile -eq 'Any')
+}
+
+function Select-Targets($rules, $apps, $ports, $from, $withPing) {
+    # Which of the enabled inbound Allow rules to switch off. The filters are
+    # looked up by the rule's InstanceID.
+    $targets = @(); $unread = @(); $confined = 0
+    foreach ($r in $rules) {
+        $key = [string]$r.InstanceID
+        $prof = [string]$r.Profile
+        if (-not (Test-OpenToPublic $prof ([string]$apps[$key].Program) ([string]$ports[$key].LocalPort))) { continue }
+        # No filter was returned: that is "not known", not "anything".
+        if (-not $apps.ContainsKey($key) -or -not $ports.ContainsKey($key)) { $unread += [string]$r.DisplayName; continue }
+        if ([string]$r.Owner -or [string]$apps[$key].Package) { $confined++; continue }
+        $proto = [string]$ports[$key].Protocol
+        if (-not $withPing -and $proto -match 'ICMP') { continue }
+        $targets += [PSCustomObject]@{
+            name = $r.Name; displayName = $r.DisplayName; profile = $prof
+            proto = $(if ($proto) { $proto } else { 'Any' })
+            from = $(if ($from.ContainsKey($key)) { @($from[$key].RemoteAddress) -join ', ' } else { 'not known' })
+        }
+    }
+    @{ targets = $targets; unread = $unread; confined = $confined }
 }
 
 function Get-UndoRefusal($rule, $program, $localPort) {
@@ -357,28 +381,15 @@ if ($Undo) {
 Write-Host "Surveying enabled inbound Allow rules (this takes a minute)..." -ForegroundColor Cyan
 
 $rules = @(Get-NetFirewallRule -Direction Inbound -Action Allow -Enabled True)
-$apps = @{}; $ports = @{}
+$apps = @{}; $ports = @{}; $from = @{}
 foreach ($a in @($rules | Get-NetFirewallApplicationFilter)) { $apps[[string]$a.InstanceID] = $a }
 foreach ($p in @($rules | Get-NetFirewallPortFilter))        { $ports[[string]$p.InstanceID] = $p }
+foreach ($a in @($rules | Get-NetFirewallAddressFilter))     { $from[[string]$a.InstanceID] = $a }
 
-$targets = @()
-foreach ($r in $rules) {
-  $id2 = [string]$r.InstanceID
-  $prog = [string]$apps[$id2].Program
-  $port = [string]$ports[$id2].LocalPort
-  $proto = [string]$ports[$id2].Protocol
-  $prof = [string]$r.Profile
-
-  if (-not (Test-OpenToPublic $prof $prog $port)) { continue }
-
-  if (-not $IncludePing -and $proto -match 'ICMP') { continue }
-
-  $targets += [PSCustomObject]@{
-    name = $r.Name; displayName = $r.DisplayName; profile = $prof
-    proto = $(if ($proto) { $proto } else { 'Any' })
-    owner = [string]$r.Owner
-  }
-}
+$found = Select-Targets $rules $apps $ports $from ([bool]$IncludePing)
+$targets = @($found.targets)
+if ($found.confined) { Write-Host "Left alone: $($found.confined) rule(s) for one Store app or one user only." -ForegroundColor Gray }
+foreach ($name in $found.unread) { Write-Host "Left alone, because its program or port could not be read: $name" -ForegroundColor Yellow }
 
 if (-not $targets.Count) {
   Write-Host "`nNothing to close: no unrestricted inbound Allow rule applies on Public." -ForegroundColor Green
@@ -390,7 +401,8 @@ if (-not $targets.Count) {
 Write-Host "`n$($targets.Count) rule(s) let unsolicited traffic in on the Public profile:" -ForegroundColor Yellow
 $targets | Sort-Object displayName |
   Format-Table @{n='Rule';e={$_.displayName.Substring(0, [Math]::Min(52, $_.displayName.Length))}},
-               proto, profile -AutoSize | Out-Host
+               proto, profile,
+               @{n='From';e={$_.from.Substring(0, [Math]::Min(40, $_.from.Length))}} -AutoSize | Out-Host
 
 if ($List) {
   Write-Host "-List given: nothing was changed. Re-run without -List to disable these." -ForegroundColor Cyan

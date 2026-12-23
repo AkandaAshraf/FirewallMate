@@ -88,6 +88,9 @@ def rule_name(ip: str) -> str:
     return f"{RULE_PREFIX} {ip}"
 
 
+_RESERVED_V4 = ipaddress.ip_network("240.0.0.0/4")
+
+
 def validate(ip, protected: set[str] | None = None) -> str:
     """Normalise `ip` and refuse addresses that must never be blocked.
 
@@ -160,6 +163,8 @@ def _apply(script: str, values: dict[str, str]) -> None:
 def block(ip, reason: str = "", protected: set[str] | None = None) -> dict:
     """Add an inbound Block rule for `ip`. Idempotent."""
     ip = validate(ip, protected)
+    if ipaddress.ip_address(ip) in _RESERVED_V4:        # 255.255.255.255, everybody at once, is one of them
+        raise BlockError(f"{ip} is not the address of a device")
     name = rule_name(ip)
     note = reason if isinstance(reason, str) else ""
     note = " ".join(note.split())[:200] or "blocked from the FirewallMate dashboard"

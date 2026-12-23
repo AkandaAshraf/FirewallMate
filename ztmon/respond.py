@@ -39,6 +39,7 @@ CHOICES: dict[str, int] = {"nothing": 0, "notify": 0, "block_hour": 3600, "block
 KINDS = {"zt-inbound", "inbound", "failed-logon", "remote-logon", "smb-session", "unusual"}
 ASKS_PER_HOUR = 6               # what the AI is asked, so that a noisy night does not use up a plan
 ASKS_PER_DAY = 30
+KEPT_PER_HOUR, KEPT_PER_DAY = 3, 10     # of those, kept for alerts: notes alone may not use them up
 AUTO_BLOCKS_PER_HOUR = 5
 CASES_KEPT = 30
 ANSWER_WITHIN = 600.0           # after this the AI's answer no longer counts
@@ -378,14 +379,17 @@ class Responder:
         with self._lock:
             self._expire(now)
             self._asked = [t for t in self._asked if 0 <= now - t < 86400]
-            if (len(self._asked) >= ASKS_PER_DAY
-                    or sum(1 for t in self._asked if now - t < 3600) >= ASKS_PER_HOUR
+            day = ASKS_PER_DAY - len(self._asked)
+            hour = ASKS_PER_HOUR - sum(1 for t in self._asked if now - t < 3600)
+            if (day <= 0 or hour <= 0
                     or any(c["state"] == "asking" for c in self._cases.values())):
                 return None
             waiting = [c for c in self._cases.values() if c["state"] == "waiting" and now >= c["not_before"]]
             if not waiting:
                 return None
             case = max(waiting, key=lambda c: (c["rank"], -c["opened"]))      # the oldest of the most serious
+            if case["rank"] <= _RANK["info"] and (day <= KEPT_PER_DAY or hour <= KEPT_PER_HOUR):
+                return None
             return {"id": case["id"], "key": case["key"]}
 
     def taken(self, case_id) -> None:
