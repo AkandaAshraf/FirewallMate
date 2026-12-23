@@ -173,8 +173,10 @@ class Proof:
         try:                                    # whatever happens, the page is closed at the end
             try:
                 held, state, text = self._test()
-            except (WfpError, OSError) as exc:
+            except WfpError as exc:
                 text = f"The test could not be done: {exc}"
+            except OSError as exc:
+                text = f"The test could not be done: {exc.strerror or 'a Windows error'}"
             if self._stop.is_set():
                 held, state, text = None, "idle", "The test was stopped."
             with self._lock:

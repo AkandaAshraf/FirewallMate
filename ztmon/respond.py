@@ -180,6 +180,13 @@ class Responder:
                 self._save()
                 self._log(f"Response mode set to {mode}", "Chosen on the dashboard.")
 
+    def settled(self, ip) -> None:
+        """The owner blocked this address for good: nothing is left to decide about it."""
+        with self._lock:
+            for case in self._cases.values():
+                if case["source"] == norm_ip(ip) and case["state"] in _OPEN:
+                    case.update(state="closed", note="you blocked this address")
+
     def stop(self) -> int:
         """The big red button: no automation, no suggestions pending, no blocks."""
         with self._lock:

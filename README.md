@@ -83,7 +83,11 @@ organisation needs written permission first, whatever the purpose.
 
 New critical and warning findings raise a Windows notification. Each finding
 that names a remote address gets a **Trust** button (stop alerting about it)
-and a **Block** button (add an inbound Windows Firewall block for it).
+and a **Block until I undo it** button (add an inbound Windows Firewall block for
+it). A sign-in you recognise gets **This was me, hide it**: it leaves the page
+until it happens again or gets worse, while the history, the notifications and the
+AI firewall carry on as before. **What happened** lists the last seven days.
+Notifications can be switched off and on at the bottom of the page.
 
 ---
 
@@ -105,6 +109,8 @@ switch either of them off for this. The warning is right that Windows cannot
 tell who made the file, so check that yourself: it must have the SHA-256 that
 the release page shows, and GitHub can confirm that it was built from this
 source. If the file does not match, or you are not sure, do not run it.
+From 2.0.1 on, each release is also scanned with ClamAV before it is published;
+the result is a text file beside it. One scan cannot prove that a file is safe.
 
 ```powershell
 Get-FileHash FirewallMate-Setup-<version>.exe -Algorithm SHA256
@@ -119,7 +125,10 @@ watching in the background; open a dashboard from its shortcut.
 
 To update, run the newer installer. To uninstall, use **Installed apps** in
 Windows Settings. It asks whether to delete the alert history, the trusted
-list and the blocks you added as well.
+list and the blocks you added as well. If you say no, the blocks go on working in
+Windows Firewall without FirewallMate. Your settings for the AI, and the Claude API
+key if you stored one, always stay in `%APPDATA%\FirewallMate`; delete that folder
+yourself if you want them gone.
 
 ### Updating from ZeroTier Sentinel
 
@@ -286,14 +295,14 @@ adapter, not an assumed /24.
 A finding alerts once while it stays present, and is forgotten ten minutes
 after it goes. Sign-ins are tracked by event record: a new sign-in after ten
 quiet minutes, or more failed attempts ten minutes after the last alert,
-alerts again. **Re-arm alerts** clears that memory at once. When several
+alerts again. **Remind me again** clears that memory at once. When several
 findings are new in one pass, critical ones are notified first and are never
 dropped in favour of lesser ones. Alerts are appended to `alerts.jsonl` and
 notes to `events.jsonl` in the state folder (about 10 MB each), so a flood of
 notes cannot push alerts out. Addresses a trusted account has signed in from
 are kept in `trusted_sources.json`.
 
-**Trust has limits.** A trusted address still warns if it produces a burst of
+**Trust has limits.** It opens nothing in the firewall. A trusted address still warns if it produces a burst of
 failed sign-ins, and a trusted account is quiet only from addresses it has
 used before; trust never covers a Remote Desktop sign-in. The **Trusted** card
 lists where your trusted accounts signed in from. Press **This is mine** for
@@ -318,7 +327,7 @@ NetBird, Twingate and Windows' own VPN profiles, plus any adapter in use that
 describes itself as a VPN or tunnel.
 
 A connected VPN raises a warning; one that is only installed raises a note.
-Click **Not expected** on a row to mark it as expected; it then raises nothing
+Click **Mark as expected** on a row to mark it as expected; it then raises nothing
 until you click again. Marking a VPN as expected does not silence inbound
 connections that arrive over it: those are reported like ZeroTier ones.
 Detection is by adapter, service and profile names, so a VPN that runs
@@ -388,7 +397,7 @@ app) is shown under that product, without these details.
 
 ### Blocking an address
 
-**Block** adds an inbound Windows Firewall rule named `FirewallMate Block <ip>`
+**Block until I undo it** adds an inbound Windows Firewall rule named `FirewallMate Block <ip>`
 on all profiles. The **Blocked** card lists every rule the app created, with
 an ✕ to remove it. If Windows Firewall is not filtering (another product has
 taken over, or it is off), the dashboard says that the block has no effect.
@@ -437,7 +446,7 @@ carry on.
 
 A block is **inbound only and temporary**. It ends after its hour or day, when
 you press **Unblock now**, or when FirewallMate stops or the PC restarts. Windows
-removes it then, even after a crash. **Stop everything** lifts all of them and
+removes it then, even after a crash. **Lift all blocks and stop blocking** (two clicks) lifts all of them and
 goes back to advice only.
 
 **Automatic is only offered** where a working firewall was found underneath
@@ -598,12 +607,20 @@ On the dashboard you can also:
   FirewallMate sees as context (the other findings, the alert history, what is
   exposed). It answers in four parts: what it means, how worried to be, what
   to check and what to do. The answer appears under the finding;
-- press **Review everything now** for a fresh overall review;
-- choose which AI answers (agy, Claude Code, the Claude API, Codex, Gemini CLI
-  or Ollama) and
-  press **Use this AI**. The card shows whether the AI helper is running,
-  which AI it uses, and what went wrong if it cannot answer (for example, a
-  tool that is not installed).
+- press one of the fixed questions, also when nothing is wrong: **Is anything
+  wrong right now?**, **What should I improve first?**, **Explain the newest
+  finding** and **Review everything now**. There is no box to type in: the page
+  only ever sends the name of a question, so nothing you or a web page types can
+  reach an AI;
+- open **Set up the AI**. It has one row for each choice: what it is, what it
+  costs, where the data goes, the steps to set it up, and whether it is on this
+  PC. **Test** asks it one fixed sentence that says nothing about your PC; only
+  a test that came back right is shown as *Works*. **Use this** switches to it,
+  and **Use no AI** switches all of them off.
+
+**No AI is a full choice.** Watching, alerts, blocking and the firewall check
+never need one. If you already use one of these AIs, take that one; if nothing may
+leave your PC, take Ollama; otherwise stay without.
 
 It is **off by default**:
 
@@ -634,14 +651,18 @@ Check what would be sent before you send anything:
 
 ```powershell
 cd "C:\Program Files\FirewallMate"
-.venv\Scripts\python.exe advisor.py --preview    # prints the exact prompt, sends nothing
+python\python.exe -E -s advisor.py --preview    # prints the exact prompt, sends nothing
 ```
 
-Choose a provider, then try one review:
+That is for the installer, which brings its own Python. **If you installed from
+the zip**, write `.venv\Scripts\python.exe` instead of `python\python.exe`, here
+and in every command below.
+
+You can choose an AI on the dashboard, or here, and try one review:
 
 ```powershell
-.venv\Scripts\python.exe advisor.py --init agy   # or: claude, claude-api, codex, gemini, ollama
-.venv\Scripts\python.exe advisor.py --once
+python\python.exe -E -s advisor.py --init agy   # or: claude, claude-api, codex, gemini, ollama
+python\python.exe -E -s advisor.py --once
 ```
 
 | Provider | What it runs | Data goes to |
@@ -661,7 +682,8 @@ tools (plan mode and the sandbox for `agy`, no tools for `claude`, the
 read-only sandbox for `codex`). The `gemini` preset has no such switch set;
 check that tool's own settings before using it. These tools keep their own
 local history of what they were asked. The `codex` preset follows OpenAI's
-documentation and has not been tried against a real install.
+documentation. `agy` and `claude` have been tried for real; `codex`, `gemini`,
+`ollama` and `claude-api` only against stand-ins, so test those first.
 
 The tool you choose must already be installed and signed in (`agy` is also
 found in the folder its installer uses, even when that is not on your PATH,
@@ -689,10 +711,13 @@ call**. It is off until you store a key and choose it.
 
    ```powershell
    cd "C:\Program Files\FirewallMate"
-   .venv\Scripts\python.exe advisor.py --set-key
-   .venv\Scripts\python.exe advisor.py --limits 5 150   # optional: change the limits
+   python\python.exe -E -s advisor.py --set-key
+   python\python.exe -E -s advisor.py --limits 5 150   # optional: change the limits
    ```
-3. On the dashboard choose **Claude API** and press **Use this AI**.
+   Use an ordinary PowerShell window, not one opened as administrator. The
+   dashboard shows the same commands, with a button to copy each.
+3. On the dashboard, under **Set up the AI**, press **Test** in the Claude API row,
+   then **Use this**.
 
 **What it asks which model.** Routine looks and lists of connections go to
 Haiku 5.5, threats and your own questions to Sonnet 5.6, and Opus 5.6 is asked
@@ -722,7 +747,7 @@ by Windows for your account. No command shows it again, and it is not in the
 dashboard, the logs or any message. That protects it in a copied file or a
 backup. It does **not** protect it from a program already running under your
 Windows account, which can ask Windows to decrypt it just as FirewallMate does.
-`advisor.py --forget-key` deletes it; if you think it has leaked, delete it in
+`python\python.exe -E -s advisor.py --forget-key` deletes it; if you think it has leaked, delete it in
 the Console at once. Anthropic's own terms decide how long it keeps what it is
 sent; Opus 5.6 needs an account that allows 30 days.
 

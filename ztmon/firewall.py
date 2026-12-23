@@ -334,7 +334,7 @@ def load_record() -> list[dict]:
         except OSError as exc:
             if last:
                 raise FirewallError(
-                    f"the list of switched-off rules could not be read: {exc}") from None
+                    f"the list of switched-off rules could not be read: {exc.strerror or 'disk error'}") from None
             time.sleep(0.2)
     rows = data.get("off") if isinstance(data, dict) else None
     out: list[dict] = []
@@ -361,7 +361,7 @@ def _save_record(rows: list[dict]) -> None:
     try:
         core._atomic_write(_record_path(), text)
     except OSError as exc:
-        raise FirewallError(f"could not save the list of switched-off rules: {exc}") from None
+        raise FirewallError(f"could not save the list of switched-off rules: {exc.strerror or 'disk error'}") from None
 
 
 # ----------------------------------------------------------------- reading

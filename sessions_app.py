@@ -138,6 +138,7 @@ def api_sessions():
 
     return jsonify({
         "ok": bool(snap.get("ok")),
+        "starting": not snap.get("ok") and "pollCount" not in snap,
         "fatal": snap.get("fatal"),
         "stale": bool(snap.get("stale")),
         "staleReason": snap.get("staleReason"),

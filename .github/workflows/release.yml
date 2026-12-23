@@ -41,13 +41,22 @@ jobs:
         with:
           name: packages
           path: dist
-      - name: The files must match their checksums and the tag
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: antivirus-scan
+          path: dist
+      - name: The files must match their checksums and the tag, and be the ones that were scanned
         shell: bash
         run: |
           cd dist
           sha256sum --check -- *.sha256
           test -f "FirewallMate-Setup-${GITHUB_REF_NAME#v}.exe"
           test -f "FirewallMate-${GITHUB_REF_NAME#v}.zip"
+          scan="FirewallMate-${GITHUB_REF_NAME#v}-clamav.txt"
+          for file in *.exe *.zip; do
+            grep -qxF "$(sha256sum "$file" | cut -d' ' -f1)  $file" "$scan"
+          done
+          { cat ../docs/release-notes.md; printf '\n## Antivirus scan\n\n'; tail -n 1 "$scan"; } > ../notes.md
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
         with:
           subject-path: |
@@ -58,6 +67,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/*.exe dist/*.zip dist/*.sha256 \
+          gh release create "$GITHUB_REF_NAME" dist/*.exe dist/*.zip dist/*.sha256 dist/*-clamav.txt \
             --title "FirewallMate ${GITHUB_REF_NAME#v}" \
-            --notes-file docs/release-notes.md --verify-tag
+            --notes-file notes.md --verify-tag

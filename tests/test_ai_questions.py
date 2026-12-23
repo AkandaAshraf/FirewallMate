@@ -27,8 +27,15 @@ def page(sentinel, monkeypatch):
     return post, state
 
 
-def test_only_a_finding_on_the_page_or_everything_can_be_asked_about(page):
-    post, state = page
+@pytest.fixture
+def asking(page):
+    """The same with an AI helper that is there and switched on."""
+    page[0]("/api/advisor/poll", {"enabled": True, "preset": "agy", "ready": True})
+    return page
+
+
+def test_only_a_finding_on_the_page_or_everything_can_be_asked_about(asking):
+    post, state = asking
     for key in ("nope", None, 5, ["summary"], {"key": FINDING["key"]}):
         res = post("/api/ask", {"key": key})
         assert res.status_code == 400 and res.get_json()["error"] == "that finding is no longer on the page"
@@ -39,8 +46,8 @@ def test_only_a_finding_on_the_page_or_everything_can_be_asked_about(page):
     assert [q["key"] for q in state()["questions"]] == [FINDING["key"], "summary"]
 
 
-def test_a_question_waiting_is_not_asked_twice_and_an_answered_one_can_be(page):
-    post, state = page
+def test_a_question_waiting_is_not_asked_twice_and_an_answered_one_can_be(asking):
+    post, state = asking
     first = post("/api/ask", {"key": "summary"}).get_json()["question"]
     assert post("/api/ask", {"key": "summary"}).get_json()["question"]["id"] == first["id"]
     post("/api/advisor/answer", {"id": first["id"], "state": "working"})
@@ -51,9 +58,9 @@ def test_a_question_waiting_is_not_asked_twice_and_an_answered_one_can_be(page):
     assert len(state()["questions"]) == 1
 
 
-def test_the_list_of_questions_is_bounded(page, monkeypatch):
+def test_the_list_of_questions_is_bounded(asking, monkeypatch):
     import sentinel_app
-    post, state = page
+    post, state = asking
     events = [dict(FINDING, key=f"k{n}", title=f"finding {n}") for n in range(20)]
     monkeypatch.setattr(sentinel_app, "_latest_events", events)
     for event in events:
@@ -65,15 +72,16 @@ def test_the_list_of_questions_is_bounded(page, monkeypatch):
 def test_the_advisor_checks_in_and_gets_the_waiting_questions(page):
     post, state = page
     assert state()["advisor"]["running"] is False and state()["advisor"]["everSeen"] is False
+    post("/api/advisor/poll", {"enabled": True, "preset": "claude"})
     asked = post("/api/ask", {"key": FINDING["key"]}).get_json()["question"]
     res = post("/api/advisor/poll", {"enabled": True, "preset": "claude", "provider": "claude",
                                      "error": None}).get_json()
     assert res == {"ok": True, "wanted": None, "backup": "none",
-                   "questions": [{"id": asked["id"], "key": FINDING["key"]}],
-                   "case": None, "connections": None}
+                   "questions": [{"id": asked["id"], "key": FINDING["key"], "past": False}],
+                   "test": None, "case": None, "connections": None}
     advisor = state()["advisor"]
     assert advisor["running"] and advisor["enabled"] and advisor["preset"] == "claude"
-    assert advisor["choices"] == ["agy", "claude", "claude-api", "codex", "gemini", "ollama"]
+    assert advisor["choices"] == []                                          # it did not say what is here
     post("/api/advisor/answer", {"id": asked["id"], "state": "working"})
     assert post("/api/advisor/poll", {}).get_json()["questions"] == []       # taken
 
@@ -112,8 +120,8 @@ def test_the_page_can_only_choose_one_of_the_built_in_setups(page):
     assert state()["advisor"]["wanted"] is None                              # it switched
 
 
-def test_answers_are_plain_bounded_text_for_a_known_question(page):
-    post, state = page
+def test_answers_are_plain_bounded_text_for_a_known_question(asking):
+    post, state = asking
     qid = post("/api/ask", {"key": FINDING["key"]}).get_json()["question"]["id"]
     assert post("/api/advisor/answer", {"id": qid, "state": "done"}).status_code == 400
     assert post("/api/advisor/answer", {"id": qid, "state": "answered", "text": "  "}).status_code == 400
@@ -135,7 +143,9 @@ def test_answers_are_plain_bounded_text_for_a_known_question(page):
 def test_another_site_cannot_ask_or_choose(page):
     post, _ = page
     for path, body in (("/api/ask", {"key": "summary"}), ("/api/advisor/choose", {"preset": "agy"}),
-                       ("/api/advisor/poll", {}), ("/api/advisor/answer", {"id": "x", "state": "working"})):
+                       ("/api/advisor/poll", {}), ("/api/advisor/answer", {"id": "x", "state": "working"}),
+                       ("/api/advisor/test", {"preset": "agy"}), ("/api/advisor/tested", {"id": "x"}),
+                       ("/api/hide", {"key": FINDING["key"], "hide": True}), ("/api/notify", {"on": False})):
         assert post(path, body, Origin="https://evil.example").status_code == 403
         assert post(path, body, **{"Sec-Fetch-Site": "cross-site"}).status_code == 403
 
@@ -143,26 +153,28 @@ def test_another_site_cannot_ask_or_choose(page):
 def test_without_the_key_nothing_is_answered(sentinel):
     client, headers = sentinel
     bare = {"Host": headers["Host"]}
-    for path in ("/api/ask", "/api/advisor/choose", "/api/advisor/poll", "/api/advisor/answer"):
+    for path in ("/api/ask", "/api/advisor/choose", "/api/advisor/poll", "/api/advisor/answer", "/api/advisor/test",
+                 "/api/advisor/tested", "/api/hide", "/api/notify"):
         assert client.post(path, json={}, headers=bare).status_code == 401
 
 
-def test_a_busy_check_in_takes_no_new_work(page):
-    post, state = page
+def test_a_busy_check_in_takes_no_new_work(asking):
+    post, state = asking
     post("/api/ask", {"key": "summary"})
     assert post("/api/advisor/poll", {"enabled": True, "preset": "agy", "busy": True}).get_json()["questions"] == []
     assert state()["advisor"]["running"]
     assert len(post("/api/advisor/poll", {"enabled": True, "preset": "agy"}).get_json()["questions"]) == 1
 
 
-def test_a_question_left_working_can_be_asked_again_later(page, monkeypatch):
+def test_a_question_left_working_can_be_asked_again_later(asking, monkeypatch):
     import sentinel_app
-    post, _ = page
+    post, _ = asking
     first = post("/api/ask", {"key": "summary"}).get_json()["question"]
     post("/api/advisor/answer", {"id": first["id"], "state": "working"})
     assert post("/api/ask", {"key": "summary"}).get_json()["question"]["id"] == first["id"]
     later = time.time() + sentinel_app.STUCK_SECONDS + 1
     monkeypatch.setattr(sentinel_app.time, "time", lambda: later)
+    post("/api/advisor/poll", {"enabled": True, "preset": "agy"})
     again = post("/api/ask", {"key": "summary"}).get_json()["question"]
     assert again["id"] != first["id"] and again["state"] == "waiting"
 

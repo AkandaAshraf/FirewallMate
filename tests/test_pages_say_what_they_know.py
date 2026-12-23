@@ -37,7 +37,7 @@ def test_no_all_clear_before_the_first_look(sentinel, snap, monkeypatch):
     assert state["threatLevel"] == "info" and state["headline"] == "Not checked yet"
     monkeypatch.setattr(sentinel_app.poller, "_snapshot", snap)
     state = client.get("/api/state", headers=headers).get_json()
-    assert state["threatLevel"] == "clear" and state["headline"] == "No access attempts detected"
+    assert state["threatLevel"] == "clear" and state["headline"] == "Nothing needs your attention"
 
 
 def test_the_sessions_page_is_told_that_a_reading_is_old(sessions, snap, monkeypatch):
@@ -82,7 +82,7 @@ def test_the_sentinel_page_before_the_first_look(sentinel, tmp_path, monkeypatch
     state = client.get("/api/state", headers=headers).get_json()
     dom = shown("sentinel.html", {"/api/state": state}, tmp_path, monkeypatch)
     assert "Not checked yet" in dom and "has not been checked yet" in dom
-    assert "Nothing suspicious is reaching into this PC" not in dom and "No access attempts" not in dom
+    assert "Nothing suspicious is reaching into this PC" not in dom and "Nothing needs your attention" not in dom
     assert state["vpns"] == [] and "No other VPN detected on this PC." in dom
 
 

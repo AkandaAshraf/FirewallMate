@@ -581,7 +581,8 @@ def test_a_port_open_only_in_windows_firewall_warns_again_once_that_counts(snap)
 
 
 @pytest.mark.parametrize("state,severity,says", [
-    (None, "warning", "harden.ps1"), ("on", "info", "not being applied now"), ("off", "info", "not being applied now")])
+    (None, "warning", "Switch it off in the Firewall card"), ("on", "info", "not being applied now"),
+    ("off", "info", "not being applied now")])
 def test_a_wide_rule_that_is_not_applied_is_only_noted(analyse, snap, state, severity, says):
     snap["firewallWideAllows"] = [{"rule": "Example wide", "name": "Example-Wide", "protocol": "Any",
                                    "profiles": ["Public"], "remoteAddresses": ["Any"], "owner": ""}]

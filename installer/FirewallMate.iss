@@ -65,6 +65,11 @@ Name: "{group}\FirewallMate"; Filename: "{app}\python\pythonw.exe"; Parameters: 
 Name: "{group}\Active Sessions"; Filename: "{app}\python\pythonw.exe"; Parameters: "-E -s -m ztmon.open sessions"; WorkingDir: "{app}"; IconFilename: "{app}\static\sessions.ico"
 Name: "{group}\Licences"; Filename: "{app}\licenses"
 
+[Registry]
+; The name and picture Windows shows on the notifications
+Root: HKLM64; Subkey: "SOFTWARE\Classes\AppUserModelId\FirewallMate"; ValueType: string; ValueName: "DisplayName"; ValueData: "FirewallMate"; Flags: uninsdeletekey
+Root: HKLM64; Subkey: "SOFTWARE\Classes\AppUserModelId\FirewallMate"; ValueType: string; ValueName: "IconUri"; ValueData: "{app}\static\sentinel.ico"
+
 [Run]
 Filename: "{app}\python\pythonw.exe"; Parameters: "-E -s -m ztmon.open sentinel"; WorkingDir: "{app}"; Description: "Open FirewallMate"; Flags: postinstall nowait skipifsilent runasoriginaluser; Check: Worked
 
@@ -166,7 +171,7 @@ begin
   if PurgeAsked then
     What := What + ' --purge'
   else if not UninstallSilent and (MsgBox('Also delete the alert history, the trusted list and the blocks you added?' + #13#10#13#10 +
-      'This cannot be undone. Choose No to keep them for a later install.', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES) then
+      'This cannot be undone. If you choose No they are kept for a later install, and the blocks go on working in Windows Firewall without FirewallMate.', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES) then
     What := What + ' --purge';
   if not Steps(What) then begin
     SuppressibleMsgBox('FirewallMate could not be removed:' + #13#10#13#10 + Output, mbCriticalError, MB_OK, IDOK);

@@ -21,8 +21,8 @@ from pathlib import Path
 
 from flask import Flask, jsonify, render_template, request
 
+from ztmon import __version__, core, etw, firewall, flows, fwcheck, measure, prove, respond, threat, vpn, web
 from ztmon import block as blocker
-from ztmon import core, etw, firewall, flows, fwcheck, measure, prove, respond, threat, vpn, web
 from ztmon.core import (
     VPN_ID,
     Poller,
@@ -61,6 +61,17 @@ ADVICE_MAX_CHARS = 4000
 # This process never runs an AI tool, and the only thing it ever passes the
 # advisor is the name of one of the advisor's own built-in setups.
 ADVISOR_PRESETS = ("agy", "claude", "claude-api", "codex", "gemini", "ollama")
+ADVISOR_OFF = "none"                # as good a choice as the others
+SETUP_STATES = ("ready", "missing", "key", "setup")
+# A Test asks the AI for real, so it is handed out once and never repeated.
+TEST_SECONDS = 300
+_advisor_test: dict | None = None
+# The questions that can always be asked. Only these names go to the advisor,
+# which holds the words; nothing typed on the page is ever sent to an AI.
+FIXED_QUESTIONS = {"summary": "Everything on this page",
+                   "ask:wrong": "Is anything wrong right now?",
+                   "ask:improve": "What should I improve first?",
+                   "ask:newest": "Explain the newest finding"}
 # What may stand in for the Claude API. Not "claude": see BACKUPS in advisor.py.
 ADVISOR_BACKUPS = ("none", "agy", "codex", "gemini", "ollama")
 QUESTION_LIMIT = 12
@@ -168,13 +179,44 @@ proof = prove.Proof(responder.blocks, _not_for_the_test, _tested)
 
 
 def _threat_level(events: list[dict]) -> tuple[str, str]:
+    if any(e.get("kind") == "sentinel-blind" and e["severity"] == "critical" for e in events):
+        return "critical", "FirewallMate cannot see right now"
     if any(e["severity"] == "critical" for e in events):
-        return "critical", "Active intrusion indicators detected"
+        return "critical", "Something needs your attention now"
     if any(e["severity"] == "warning" for e in events):
-        return "warning", "Suspicious activity worth reviewing"
+        return "warning", "Something is worth a look"
     if any(e["severity"] == "info" for e in events):
-        return "info", "Exposure notes - nothing hostile detected"
-    return "clear", "No access attempts detected"
+        return "info", "Only notes, nothing urgent"
+    return "clear", "Nothing needs your attention"
+
+
+# "This was me": sign-ins the owner knows. Only these kinds can be hidden, and
+# only until the same thing happens again or gets worse. Hiding changes the page
+# and nothing else: the history, the notifications and the AI firewall go on.
+HIDEABLE = ("remote-logon", "failed-logon")
+
+
+def _mark(event: dict) -> dict | None:
+    """What a finding rests on now: its newest log entry, and how bad it is."""
+    if event.get("kind") not in HIDEABLE:
+        return None
+    mark = detector._marks.get(event.get("key") or "")
+    if not mark or mark[0] is None:
+        return None
+    return {"mark": mark[0], "rank": threat.SEVERITY_RANK.get(event["severity"], 0)}
+
+
+def _split_hidden(events: list[dict]) -> tuple[list[dict], list[dict]]:
+    """(findings to show, findings the owner hid)."""
+    hidden = core.load_settings()["hidden"]
+    shown: list[dict] = []
+    away: list[dict] = []
+    for event in events:
+        now, then = _mark(event), hidden.get(event.get("key") or "")
+        same = bool(now and then and now["mark"] == then.get("mark")
+                    and isinstance(then.get("rank"), int) and now["rank"] <= then["rank"])
+        (away if same else shown).append({**event, "hideable": now is not None})
+    return shown, away
 
 
 def _summarise_zt(snap: dict) -> dict:
@@ -427,7 +469,7 @@ def index():
 @app.route("/api/state")
 def api_state():
     snap = poller.snapshot
-    events = list(_latest_events)
+    events, hidden = _split_hidden(list(_latest_events))
     if _health_event and snap.get("blind"):
         events.insert(0, _health_event)     # nothing below it is current
     level, headline = _threat_level(events)
@@ -447,6 +489,7 @@ def api_state():
         errors["blocks"] = f"the block rules could not be listed, so those shown can be out of date: {_blocks_problem}"
     return jsonify({
         "ok": bool(snap.get("ok")),
+        "starting": not snap.get("ok") and "pollCount" not in snap,
         "fatal": snap.get("fatal"),
         "stale": bool(snap.get("stale")),
         "staleReason": snap.get("staleReason"),
@@ -481,6 +524,12 @@ def api_state():
         "accountAddresses": _account_addresses(allowlist),
         "blocked": blocked,
         "blockedKnown": _blocks_known,
+        # said for as long as it is true, not once: a block that does nothing
+        # must not look like one that works
+        "blockProblem": fwcheck.not_in_force(snap) if any(b.get("enabled") for b in blocked) else "",
+        "hidden": hidden,
+        "notify": detector.notify,
+        "version": __version__,
         "response": {**responder.view(fwcheck.first_layer(snap)), "baseline": detector.baseline.view(),
                      "lifelinesRead": snap.get("lifelinesRead") is True,
                      "test": {**proof.view(), "addresses": _test_addresses(snap)}},
@@ -525,6 +574,8 @@ def _advisor_view() -> dict:
     with _ai_lock:
         seen = dict(_advisor_seen)
         wanted = _advisor_wanted
+        open_test = _test_now()
+        testing = open_test["preset"] if open_test else None
     at = seen.get("at")
     return {
         "running": isinstance(at, float) and time.time() - at < ADVISOR_FRESH_SECONDS,
@@ -537,13 +588,51 @@ def _advisor_view() -> dict:
         "backup": seen.get("backup"),
         "standin": seen.get("standin"),
         "spend": seen.get("spend"),
-        "choices": list(ADVISOR_PRESETS),
+        "choices": seen.get("choices") or [],
+        "testing": testing,
+        "commands": {"key": core.helper_command("--set-key"), "limits": core.helper_command("--limits", "5", "150"),
+                     "forget": core.helper_command("--forget-key"), "preview": core.helper_command("--preview")},
     }
+
+
+def _test_now() -> dict | None:
+    """The Test that is still open, if any. Called with _ai_lock held."""
+    global _advisor_test
+    if _advisor_test and time.time() - _advisor_test["at"] > TEST_SECONDS:
+        _advisor_test = None
+    return _advisor_test
+
+
+def _setup_rows(value) -> list[dict]:
+    """What the advisor says about each built-in setup, bounded; anything else is left out."""
+    rows = []
+    for row in value[:20] if isinstance(value, list) else []:
+        if not isinstance(row, dict) or row.get("name") not in ADVISOR_PRESETS or row.get("state") not in SETUP_STATES:
+            continue
+        test = row.get("test")
+        if not (isinstance(test, dict) and isinstance(test.get("ok"), bool) and type(test.get("at")) is int):
+            test = None
+        rows.append({"name": row["name"], "state": row["state"], "why": _text(row.get("why"), 300),
+                     "test": test and {"ok": test["ok"], "at": test["at"], "error": _text(test.get("error"), 300)}})
+    return rows
+
+
+def _ai_on(view: dict) -> bool:
+    """Whether a question asked now would find somebody to answer it."""
+    return bool(view["running"] and (view["wanted"] or ("" if view["enabled"] else ADVISOR_OFF)) != ADVISOR_OFF)
 
 
 def _questions_view() -> list[dict]:
     fields = ("id", "key", "title", "state", "asked", "answered", "text", "provider", "error")
+    helper = _advisor_view()
     with _ai_lock:
+        for q in _questions.values():
+            waited = time.time() - q["since"]
+            if q["state"] == "waiting" and waited > ADVISOR_FRESH_SECONDS and not _ai_on(helper):
+                q.update(state="failed", answered=_stamp(), error="the AI helper stopped or was switched off "
+                         "before it took this question")
+            elif q["state"] == "working" and waited > STUCK_SECONDS:
+                q.update(state="failed", answered=_stamp(), error="the AI helper stopped before it answered")
         return [{f: q.get(f) for f in fields} for q in _questions.values()]
 
 
@@ -649,6 +738,9 @@ def api_block():
             blocker.validate(ip)          # a malformed address is refused as such
             if not _own_addresses_known():
                 return jsonify({"ok": False, "error": NOT_READY}), 409
+            if norm_ip(ip) in {norm_ip(a) for a in poller.snapshot.get("lifelines") or []}:
+                return jsonify({"ok": False, "error": f"{norm_ip(ip)} is this PC's router, DNS or DHCP server, and "
+                                "without it this PC could lose its network. Nothing was blocked."}), 400
             res = blocker.block(ip, reason=_text(body.get("reason"), 200),
                                 protected=_protected_ips())
         else:
@@ -657,6 +749,7 @@ def api_block():
         return jsonify({"ok": False, "error": str(exc)}), 400
     blocked = _blocked_cache(force=True)
     if action == "block":
+        responder.settled(res["ip"])            # no need to ask about that one any more
         warning = fwcheck.not_in_force(poller.snapshot)
         if warning:
             toast("⚠️ Block added, but it may not be in force", f"{res['ip']}: {warning}")
@@ -759,14 +852,25 @@ def api_advice():
 
 @app.route("/api/ask", methods=["POST"])
 def api_ask():
-    """Ask the AI about one finding on the page, or ("summary") about all of them.
+    """Ask the AI about one finding on the page, or one of the fixed questions.
 
     Only a finding that is on the page now can be asked about, and a question
     already waiting is not asked twice.
     """
     key = _json_body().get("key")
-    if key == "summary":
-        title = "Everything on this page"
+    view = _advisor_view()
+    if not _ai_on(view):
+        return jsonify({"ok": False, "error": "no AI is switched on, so there is nobody to ask - "
+                        "see Set up the AI on this page"}), 409
+    about = None
+    if isinstance(key, str) and key in FIXED_QUESTIONS:
+        title = FIXED_QUESTIONS[key]
+        if key == "ask:newest":
+            event = _newest_finding()
+            if event is None:
+                return jsonify({"ok": False, "error": "nothing has been found yet to explain"}), 400
+            about = event["key"]
+            title += f": {clean_text(event.get('title'), 200)}"
     else:
         shown = list(_latest_events) + ([_health_event] if _health_event else [])
         event = next((e for e in shown if isinstance(key, str) and e.get("key") == key), None)
@@ -782,22 +886,109 @@ def api_ask():
         if current:
             del _questions[current["id"]]           # asked again: a fresh answer
         qid = secrets.token_hex(8)
-        question: dict = {"id": qid, "key": key, "title": title, "state": "waiting",
-                    "asked": _stamp(), "answered": None, "text": None, "provider": None, "error": None}
+        question: dict = {"id": qid, "key": key, "about": about, "title": title, "state": "waiting",
+                    "asked": _stamp(), "since": time.time(), "answered": None,
+                    "text": None, "provider": None, "error": None}
         _questions[qid] = question
         while len(_questions) > QUESTION_LIMIT:
             del _questions[next(iter(_questions))]
     return jsonify({"ok": True, "question": dict(question)})
 
 
+def _newest_finding() -> dict | None:
+    """The last thing that was found: on the page if it still is, else in the history."""
+    shown = {e.get("key"): e for e in _latest_events}
+    past = [e for e in read_events(limit=500) if isinstance(e.get("key"), str)
+            and e.get("kind") not in ("response", "sentinel-blind")]
+    return (next((shown[e["key"]] for e in past if e["key"] in shown), None)
+            or next(iter(shown.values()), None) or next(iter(past), None))
+
+
+@app.route("/api/advisor/test", methods=["POST"])
+def api_advisor_test():
+    """Ask one built-in setup one fixed sentence, by name. Never started by the page itself."""
+    global _advisor_test
+    preset = _json_body().get("preset")
+    if preset not in ADVISOR_PRESETS:
+        return jsonify({"ok": False, "error": f"choose one of {', '.join(ADVISOR_PRESETS)}"}), 400
+    if not _advisor_view()["running"]:
+        return jsonify({"ok": False, "error": "the AI helper is not running, so nothing can be tested"}), 409
+    with _ai_lock:
+        if _test_now():
+            return jsonify({"ok": False, "error": "another test is still running"}), 409
+        _advisor_test = {"id": secrets.token_hex(8), "preset": preset, "at": time.time(), "given": False}
+    return jsonify({"ok": True, "advisor": _advisor_view()})
+
+
+@app.route("/api/advisor/tested", methods=["POST"])
+def api_advisor_tested():
+    """The advisor's word on how a Test went."""
+    global _advisor_test
+    body = _json_body()
+    ok, at = body.get("ok"), body.get("at")
+    if not isinstance(ok, bool) or type(at) is not int:
+        return jsonify({"ok": False, "error": "bad request"}), 400
+    with _ai_lock:
+        job = _test_now()
+        if job is None or body.get("id") != job["id"] or body.get("preset") != job["preset"]:
+            return jsonify({"ok": False, "error": "no such test"}), 404
+        _advisor_test = None
+        # shown at once; the advisor's next check-in says the same
+        for row in _advisor_seen.get("choices") or []:
+            if row["name"] == job["preset"]:
+                row["test"] = {"ok": ok, "at": at, "error": _text(body.get("error"), 300)}
+    return jsonify({"ok": True})
+
+
+@app.route("/api/hide", methods=["POST"])
+def api_hide():
+    """"This was me": take one known sign-in off the page, or put it back."""
+    body = _json_body()
+    key, hide = body.get("key"), body.get("hide")
+    if not isinstance(key, str) or not isinstance(hide, bool):
+        return jsonify({"ok": False, "error": "bad request"}), 400
+    events = list(_latest_events)
+    now = next((_mark(e) for e in events if e.get("key") == key), None)
+    if hide and now is None:
+        return jsonify({"ok": False, "error": "that finding cannot be hidden, or is no longer on the page"}), 400
+
+    def change(data: dict) -> None:
+        shown_now = {e.get("key") for e in events}
+        # a finding that is gone needs no entry any more
+        data["hidden"] = {k: v for k, v in data["hidden"].items() if k in shown_now and k != key}
+        if hide:
+            data["hidden"][key] = {**(now or {}), "at": int(time.time())}
+    try:
+        core.change_settings(change)
+    except OSError as exc:
+        return jsonify({"ok": False, "error": f"could not be saved: {exc.strerror or 'disk error'}"}), 500
+    return jsonify({"ok": True})
+
+
+@app.route("/api/notify", methods=["POST"])
+def api_notify():
+    """Windows notifications on or off. The page and the history go on either way."""
+    on = _json_body().get("on")
+    if not isinstance(on, bool):
+        return jsonify({"ok": False, "error": "on must be true or false"}), 400
+    if trial:
+        return jsonify({"ok": False, "error": "a trial copy shows no notifications"}), 409
+    try:
+        core.change_settings(lambda data: data.update(notify=on))
+    except OSError as exc:
+        return jsonify({"ok": False, "error": f"could not be saved: {exc.strerror or 'disk error'}"}), 500
+    detector.notify = on
+    return jsonify({"ok": True, "notify": on})
+
+
 @app.route("/api/advisor/choose", methods=["POST"])
 def api_advisor_choose():
-    """Ask the advisor to switch to one of its built-in setups, by name."""
+    """Ask the advisor to switch to one of its built-in setups, by name, or to none."""
     global _advisor_wanted, _advisor_backup
     body = _json_body()
     preset, backup = body.get("preset"), body.get("backup", "none")
-    if preset not in ADVISOR_PRESETS:
-        return jsonify({"ok": False, "error": f"choose one of {', '.join(ADVISOR_PRESETS)}"}), 400
+    if preset not in (*ADVISOR_PRESETS, ADVISOR_OFF):
+        return jsonify({"ok": False, "error": f"choose one of {', '.join(ADVISOR_PRESETS)}, or {ADVISOR_OFF}"}), 400
     if backup not in ADVISOR_BACKUPS:
         return jsonify({"ok": False, "error": f"the stand-in is one of {', '.join(ADVISOR_BACKUPS)}"}), 400
     with _ai_lock:
@@ -822,20 +1013,29 @@ def api_advisor_poll():
             "backup": backup, "standin": _text(body.get("standin"), 300) or None,
             "spend": _spend(body.get("spend")),
         })
+        if "choices" in body:
+            _advisor_seen["choices"] = _setup_rows(body["choices"])
         if _advisor_wanted and preset == _advisor_wanted and backup == _advisor_backup:
             _advisor_wanted = None                  # it has switched
+        elif _advisor_wanted == ADVISOR_OFF and body.get("enabled") is not True:
+            _advisor_wanted = None
+        job = _test_now()
+        test = None
+        if job and not job["given"] and body.get("busy") is not True:
+            job["given"], test = True, {"id": job["id"], "preset": job["preset"]}
         # a check-in from an advisor busy answering only says it is alive
         waiting = [] if body.get("busy") is True else [
-            {"id": q["id"], "key": q["key"]} for q in _questions.values() if q["state"] == "waiting"]
+            {"id": q["id"], "key": q.get("about") or q["key"], "past": bool(q.get("about"))}
+            for q in _questions.values() if q["state"] == "waiting"]
         wanted, wanted_backup = _advisor_wanted, _advisor_backup
     # one threat at a time, and only for an AI that is switched on, usable and
     # free: while a spending limit is reached, cases wait instead of failing
-    case = (None if body.get("busy") is True or not ready or waiting
+    case = (None if body.get("busy") is True or not ready or waiting or test
             else responder.next_case())
     # connections to judge come last: nobody is waiting for those
-    batch = (None if body.get("busy") is True or not ready or waiting or case
+    batch = (None if body.get("busy") is True or not ready or waiting or test or case
              else connections.next_batch())
-    return jsonify({"ok": True, "wanted": wanted, "backup": wanted_backup, "questions": waiting,
+    return jsonify({"ok": True, "wanted": wanted, "backup": wanted_backup, "questions": waiting, "test": test,
                     "case": case, "connections": batch})
 
 
@@ -990,7 +1190,7 @@ def main() -> None:
     ap.add_argument("--no-notify", action="store_true", help="disable Windows toasts")
     args = ap.parse_args()
 
-    detector.notify = not args.no_notify
+    detector.notify = not args.no_notify and core.load_settings()["notify"]
     poller.interval = max(args.interval, 5.0)
     # Only a listener that proves it holds the access key is another copy.
     if web.already_serving(args.port) == web.OURS:

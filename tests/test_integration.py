@@ -793,7 +793,7 @@ def test_sentinel_page_shows_the_vpn_card(sentinel, tmp_path):
     elif [v["id"] for v in before["vpns"]] == [v["id"] for v in after["vpns"]]:
         assert "No other VPN detected" not in card
         assert re.findall(r'data-vpn="([^"]*)"', card) == [v["id"] for v in after["vpns"]]
-        assert card.count("Not expected</button>") == len(after["vpns"])
+        assert card.count("Mark as expected</button>") == len(after["vpns"])
         for row in after["vpns"]:
             assert row["product"] in card
         assert card.count(">connected</span>") == sum(v["status"] == "connected" for v in after["vpns"])
@@ -943,7 +943,7 @@ def test_hostile_vpn_names_are_shown_as_text_and_never_run(tmp_path):
     assert "&lt;img src=x onerror=" in card                         # there as visible text
     assert "&lt;script&gt;document.title=" in card and "PWNED-ATTR" in card
     assert re.findall(r'data-vpn="([^"]*)"', card) == [r["id"] for r in rows]
-    assert card.count("Not expected</button>") == 3 and card.count(">Expected</button>") == 1
+    assert card.count("Mark as expected</button>") == 3 and card.count("Expected: undo</button>") == 1
     assert card.count(">full tunnel</span>") == 1 and card.count(">connected</span>") == 2
     assert "&lt;img src=x onerror=" in re.search(r'id="alerts">(.*?)</section>', dom, re.S).group(1)
     assert "Refused to" not in log and "Content Security Policy" not in log and "Uncaught" not in log

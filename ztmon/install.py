@@ -231,6 +231,14 @@ def inherit(path: Path) -> None:
         kernel.LocalFree(descriptor)
 
 
+def _own_account() -> str:
+    """DOMAIN\\name of the account this runs as, from Windows and not from variables."""
+    buffer, size = ctypes.create_unicode_buffer(512), wintypes.ULONG(512)
+    if not _dll("secur32").GetUserNameExW(2, buffer, ctypes.byref(size)):       # NameSamCompatible
+        raise _failed("could not ask Windows which account this is")
+    return buffer.value
+
+
 def desktop_account() -> tuple[str, str]:
     """(name, SID) of whoever is signed in at this desktop.
 
@@ -247,7 +255,7 @@ def desktop_account() -> tuple[str, str]:
         wts.WTSFreeMemory(text)
     name = "\\".join(part for part in parts if part)
     if not parts[1]:                                      # no desktop, as in a scripted install
-        name = f"{os.environ.get('USERDOMAIN', '.')}\\{os.environ.get('USERNAME', '')}"
+        name = _own_account()
     sid = ctypes.create_string_buffer(256)
     size, domain_size, kind = wintypes.DWORD(256), wintypes.DWORD(256), wintypes.DWORD()
     domain = ctypes.create_unicode_buffer(256)
@@ -677,7 +685,15 @@ def uninstall(folder: Path, purge: bool) -> None:
             raise SetupError(f"could not remove the task {app.task}")
     for line in switched_off(data / NAME):
         say(line)
+    say("If you used the AI helper: its settings, and the Claude API key if you stored one, stay in "
+        rf"%APPDATA%\{NAME} (before 2.0: %APPDATA%\{OLD_NAME}) of your Windows account. Delete that folder "
+        "if you want them gone, and delete the key in the Claude Console as well.")
     if not purge:
+        blocks = block_rules(_firewall_rules())
+        if blocks:
+            say(f"{len(blocks)} block(s) you added stay ACTIVE in Windows Firewall. To lift them, delete the rules "
+                "called 'FirewallMate Block' or 'ZTSentinel Block' in Windows Defender Firewall.")
+        say(f"The alert history and the trusted list stay in {data / NAME}.")
         return
     for state in (data / NAME, data / OLD_NAME):
         if state.name == OLD_NAME and old.is_dir():

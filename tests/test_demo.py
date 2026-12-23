@@ -216,6 +216,7 @@ def test_the_pretend_ai_helper_answers_and_takes_a_choice(sentinel, monkeypatch)
         monkeypatch.setattr(module, name, replacement)
     poller._pass()
     key = client.get("/api/state", headers=headers).get_json()["events"][0]["key"]
+    assert client.post("/api/advisor/poll", headers=headers, json={"enabled": True, "preset": "agy"}).status_code == 200
     assert client.post("/api/ask", headers=headers, json={"key": key}).status_code == 200
     assert client.post("/api/ask", headers=headers, json={"key": "summary"}).status_code == 200
     assert client.post("/api/advisor/choose", headers=headers, json={"preset": "codex"}).status_code == 200

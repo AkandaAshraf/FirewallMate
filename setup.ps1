@@ -689,6 +689,7 @@ if ($Uninstall) {
         $lnk = Join-Path $DesktopDir $a.Link
         if (Test-Path -LiteralPath $lnk) { Remove-Item -LiteralPath $lnk -Force; Say "removed shortcut  $($a.Link)" 'DarkGray' }
     }
+    Remove-Item -LiteralPath 'HKLM:\SOFTWARE\Classes\AppUserModelId\FirewallMate' -Recurse -Force -ErrorAction SilentlyContinue
     if ((Test-Path -LiteralPath $menuDir) -and (Test-AdminOnlyPath $menuDir)) {
         Remove-Tree $menuDir
         Say 'removed the Start menu folder' 'DarkGray'
@@ -724,7 +725,7 @@ if ($Uninstall) {
     } else {
         Say ''
         Say "Kept your alert history and trusted list in $dataDir"
-        Say 'Kept any firewall blocks you added. Use -Uninstall -Purge to remove those too.'
+        Say 'The firewall blocks you added stay ACTIVE. Use -Uninstall -Purge to remove those too.'
         $off = @(Get-SwitchedOffRules).Count
         if ($off) {
             Say "$off firewall rule(s) you switched off on the dashboard stay off. Reinstall to"
@@ -970,10 +971,16 @@ if ($Advisor) {
         -Settings $settings -Trigger $trigger -Force `
         -Description 'Optional AI second opinion on FirewallMate findings (runs without admin rights)' | Out-Null
     Say "task      $($advisorTask.PadRight(26)) (unelevated, starts at sign-in)" 'Green'
-    Say '          choose a provider first:  advisor.py --init agy   (see README)' 'DarkGray'
+    Say '          choose an AI on the dashboard, under Set up the AI' 'DarkGray'
 } elseif (Get-ScheduledTask -TaskName $advisorTask -ErrorAction SilentlyContinue) {
     Say "task      $advisorTask left as it was" 'DarkGray'
 }
+
+# The name and picture Windows shows on the notifications
+$toastKey = 'HKLM:\SOFTWARE\Classes\AppUserModelId\FirewallMate'
+New-Item -Path $toastKey -Force | Out-Null
+Set-ItemProperty -LiteralPath $toastKey -Name DisplayName -Value 'FirewallMate'
+Set-ItemProperty -LiteralPath $toastKey -Name IconUri -Value (Join-Path $dest 'static\sentinel.ico')
 
 if ($oldInstalled) {
     Remove-OldProgram

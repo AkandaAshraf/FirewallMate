@@ -46,7 +46,7 @@ NO_REPLY = {"noreply@anthropic.com", "noreply@github.com", "git@github.com"}
 
 # State the program writes at run time. It describes a real machine.
 FILES = re.compile(r"""(?:^|/)(?:data/.*|\.env(?:\..*)?|.*\.(?:key|pem|pfx|jsonl(?:\..*)?)
-    |(?:allowlist|trusted_sources|firewall-off|baseline|respond|flows|trial|harden-log|advisor|claude-spend)\.json(?:\..*)?
+    |(?:allowlist|trusted_sources|firewall-off|baseline|respond|flows|settings|trial|harden-log|advisor(?:-tests)?|claude-spend)\.json(?:\..*)?
     |claude-key\..*|private-words\.txt)$""", re.I | re.X)
 
 

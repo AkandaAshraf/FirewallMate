@@ -53,6 +53,8 @@ $code = Invoke-Setup @('-NoPause')
 Check 'setup exits 0' ($code -eq 0)
 Check 'program copied' (Test-Path (Join-Path $dest 'sentinel_app.py'))
 Check 'collector copied' (Test-Path (Join-Path $dest 'ztmon\collect.ps1'))
+$toast = 'HKLM:\SOFTWARE\Classes\AppUserModelId\FirewallMate'
+Check 'Windows knows the name for its notifications' ((Get-ItemProperty $toast -ErrorAction SilentlyContinue).DisplayName -eq 'FirewallMate')
 $venvPython = Join-Path $dest '.venv\Scripts\python.exe'
 Check 'python environment built' (Test-Path $venvPython)
 Check 'planted Python code did not run during setup' (-not (Test-Path $marker))
@@ -150,6 +152,7 @@ Write-Host '== uninstall'
 $code = Invoke-Setup @('-Uninstall', '-Purge', '-NoPause')
 Check 'uninstall exits 0' ($code -eq 0)
 Check 'install folder removed' (-not (Test-Path $dest))
+Check 'the name for its notifications is gone' (-not (Test-Path $toast))
 Check 'state folder removed' (-not (Test-Path $dataDir))
 foreach ($name in $tasks) {
     Check "task '$name' removed" ($null -eq (Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue))

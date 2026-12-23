@@ -47,6 +47,8 @@ EXTRA_TOKENS = 1_000            # what the service may add around the prompt
 MAX_OUTPUT_TOKENS = 8_000       # the model's thinking counts too
 MAX_BODY = 2_000_000
 
+SETUP = "the steps are on the dashboard, under Set up the AI"
+
 DOLLAR = 1_000_000              # amounts are kept in millionths of a dollar
 DAY_LIMIT, MONTH_LIMIT = 5 * DOLLAR, 150 * DOLLAR
 DAY_HOURS, MONTH_HOURS = 24, 31 * 24
@@ -141,13 +143,13 @@ def _key() -> str:
     try:
         stored = _key_path().read_bytes()
     except OSError:
-        raise ApiError("no Claude API key is stored yet - run: advisor.py --set-key") from None
+        raise ApiError(f"no Claude API key is stored yet - {SETUP}") from None
     try:
         key = _dpapi("CryptUnprotectData", base64.b64decode(stored, validate=True)).decode("ascii")
     except ValueError:
         key = ""
     if not _KEY_SHAPE.fullmatch(key):
-        raise ApiError("the stored Claude API key is damaged - run: advisor.py --set-key")
+        raise ApiError(f"the stored Claude API key is damaged; store it again - {SETUP}")
     return key
 
 
@@ -195,8 +197,8 @@ class Ledger:
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
         except FileNotFoundError:
-            raise ApiError("there is no spending record, so nothing is sent - "
-                           "run: advisor.py --limits 5 150") from None
+            raise ApiError("there is no spending record, so nothing is sent; set "
+                           f"the limits again - {SETUP}") from None
         except OSError as exc:
             raise ApiError("the spending record cannot be read just now, so nothing is sent") from exc
         except ValueError:
@@ -205,8 +207,8 @@ class Ledger:
         if (not isinstance(data, dict) or not isinstance(hours, dict)
                 or not all(_whole(data.get(k)) for k in ("dayLimit", "monthLimit"))
                 or not all(h.isdecimal() and _whole(v) for h, v in hours.items())):
-            raise ApiError(f"the spending record is damaged, so nothing is sent - delete {self.path.name} "
-                           "and run: advisor.py --limits 5 150")
+            raise ApiError(f"the spending record is damaged, so nothing is sent; delete {self.path.name} "
+                           f"and set the limits again - {SETUP}")
         return data
 
     def _write(self, data: dict) -> None:
@@ -293,7 +295,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 _REFUSED = {
     400: "Claude refused the request (400); one reason can be that the API credit is used up",
-    401: "Claude did not accept the API key - run: advisor.py --set-key",
+    401: f"Claude did not accept the API key; store the right one - {SETUP}",
     402: "there is a billing problem with the Claude API account",
     403: "this API key is not allowed to use that Claude model",
     404: "this API key has no access to that Claude model",
@@ -354,6 +356,13 @@ def _text_of(answer) -> str:
     if not text.strip():
         raise Declined("Claude returned an empty answer")
     return text
+
+
+def has_key() -> bool:
+    try:
+        return _key_path().is_file()
+    except (ApiError, OSError):
+        return False
 
 
 def problem() -> str | None:

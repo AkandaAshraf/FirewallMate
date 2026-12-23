@@ -249,6 +249,8 @@ Test-Running "$($new.Program)\python\python.exe" $new.Program $new.State
 Check 'nothing planted was loaded by the dashboard' (-not (Test-Path $marker))
 $entry = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object { $_.PSObject.Properties['DisplayName'] -and $_.DisplayName -eq 'FirewallMate' }
 Check 'it is in the list of installed apps' ($null -ne $entry)
+$toast = 'HKLM:\SOFTWARE\Classes\AppUserModelId\FirewallMate'
+Check 'Windows knows the name for its notifications' ((Get-ItemProperty $toast -ErrorAction SilentlyContinue).DisplayName -eq 'FirewallMate')
 foreach ($folder in [Environment]::GetFolderPath('CommonDesktopDirectory'), (Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'FirewallMate')) {
     Check "shortcuts are in $folder" ((Test-Path "$folder\FirewallMate.lnk") -and (Test-Path "$folder\Active Sessions.lnk"))
 }
@@ -287,6 +289,7 @@ function Uninstall-New([string[]]$more) {
     Check 'the uninstaller exits 0' ($run.ExitCode -eq 0)
     for ($i = 0; $i -lt 60 -and (Test-Path $new.Program); $i++) { Start-Sleep -Milliseconds 500 }
     Check 'the program folder is gone' (-not (Test-Path $new.Program))
+    Check 'the name for its notifications is gone' (-not (Test-Path $toast))
     foreach ($name in $tasks + 'FirewallMate Advisor') { Check "task '$name' is gone" (-not (Test-Task $name)) }
     Check 'nothing of it is running' (@(Get-Ours).Count -eq 0)
     Check 'the shortcuts are gone' (-not (Test-Path (Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) 'FirewallMate.lnk')))

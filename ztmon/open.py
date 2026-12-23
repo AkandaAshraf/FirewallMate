@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import argparse
 import ctypes
-import os
 import subprocess
 import sys
 import time
@@ -49,12 +48,25 @@ def listening(port: int, key: str) -> str:
 
 
 def find_browser() -> Path | None:
-    for variable in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+    """A browser that can show the page as a window of its own.
+
+    Where to look is asked of Windows, not of variables that any program can
+    set. Somebody may start the shortcut as administrator: then a browser in
+    the account's own folder, which any program of theirs can replace, is not used.
+    """
+    places = ["ProgramFiles", "ProgramFilesX86"] + ([] if elevated() else ["LocalAppData"])
+    for folder in filter(None, map(core._known_folder, places)):
         for program in BROWSERS:
-            found = Path(os.environ.get(variable) or "C:\\nowhere") / program
-            if found.is_file():
-                return found
+            if (folder / program).is_file():
+                return folder / program
     return None
+
+
+def elevated() -> bool:
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())      # type: ignore[attr-defined,unused-ignore]
+    except (AttributeError, OSError):
+        return True
 
 
 def show(url: str) -> None:
@@ -62,7 +74,7 @@ def show(url: str) -> None:
     if browser is None:
         webbrowser.open(url)            # the ticket in it is spent by this first visit
         return
-    profile = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "FirewallMate" / "browser"
+    profile = (core._known_folder("LocalAppData") or Path.home()) / "FirewallMate" / "browser"
     subprocess.Popen([str(browser), f"--user-data-dir={profile}", f"--app={url}", "--no-first-run",
                       "--no-default-browser-check", "--disable-background-networking", "--window-size=1500,980"],
                      close_fds=True, cwd=str(browser.parent))       # not in our folder: it could not be deleted

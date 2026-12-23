@@ -51,6 +51,7 @@ def test_ordinary_text_passes(text):
 
 @pytest.mark.parametrize("name", [
     "api.key", "data/allowlist.json", "x/alerts.jsonl", "events.jsonl.1", "respond.json", "advisor.json.bak",
+    "advisor-tests.json", "settings.json",
     "claude-key.bin", "claude-spend.json", ".env", ".env.local", "private-words.txt", "cert.pem"])
 def test_private_files_are_refused_by_name(name):
     assert list(check_private.name_problems(name))

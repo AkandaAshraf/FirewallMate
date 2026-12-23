@@ -11,6 +11,8 @@ from pathlib import Path
 
 import pytest
 
+from ztmon import core
+
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = (ROOT / "installer" / "FirewallMate.iss").read_text(encoding="ascii")
 
@@ -160,8 +162,8 @@ def test_the_browser_gets_a_profile_of_its_own(monkeypatch, tmp_path):
     started, opened = [], []
     monkeypatch.setattr(opener.subprocess, "Popen", lambda args, **k: started.append(args))
     monkeypatch.setattr(opener.webbrowser, "open", opened.append)
-    for name in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
-        monkeypatch.setenv(name, str(tmp_path / name))
+    monkeypatch.setattr(core, "_known_folder", lambda name: tmp_path / name)
+    monkeypatch.setattr(opener, "elevated", lambda: False)
     opener.show("http://127.0.0.1:5055/?t=x")
     assert opened == ["http://127.0.0.1:5055/?t=x"] and not started
     browser = (tmp_path / "ProgramFiles").joinpath(*opener.BROWSERS[3].split("\\"))
@@ -170,7 +172,21 @@ def test_the_browser_gets_a_profile_of_its_own(monkeypatch, tmp_path):
     monkeypatch.setattr(opener, "BROWSERS", ("/".join(opener.BROWSERS[3].split("\\")),))
     opener.show("http://127.0.0.1:5055/?t=x")
     assert started[0][0] == str(browser) and "--app=http://127.0.0.1:5055/?t=x" in started[0]
-    assert f"--user-data-dir={tmp_path / 'LOCALAPPDATA' / 'FirewallMate' / 'browser'}" in started[0]
+    assert f"--user-data-dir={tmp_path / 'LocalAppData' / 'FirewallMate' / 'browser'}" in started[0]
+
+
+def test_an_administrator_never_starts_a_browser_that_anybody_can_replace(monkeypatch, tmp_path):
+    from ztmon import open as opener
+    monkeypatch.setattr(core, "_known_folder", lambda name: tmp_path / name)
+    for name in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):      # nor one a variable names
+        monkeypatch.setenv(name, str(tmp_path / "LocalAppData"))
+    own = tmp_path.joinpath("LocalAppData", *opener.BROWSERS[0].split("\\"))
+    own.parent.mkdir(parents=True)
+    own.write_text("x", encoding="ascii")
+    monkeypatch.setattr(opener, "elevated", lambda: True)
+    assert opener.find_browser() is None
+    monkeypatch.setattr(opener, "elevated", lambda: False)
+    assert opener.find_browser() == own
 
 
 def test_the_key_the_task_and_the_answer_come_from_the_right_places(monkeypatch, tmp_path):

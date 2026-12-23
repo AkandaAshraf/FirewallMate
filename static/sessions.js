@@ -49,7 +49,7 @@
             <td class="faint">${esc(s.logonId)}</td>
           </tr>`;
         }).join("")
-      : `<tr><td colspan="4"><div class="empty">No sign-in sessions readable. Launch elevated to see them.</div></td></tr>`;
+      : `<tr><td colspan="4"><div class="empty">No sign-in sessions readable. That needs administrator rights: open this page from its shortcut.</div></td></tr>`;
   }
 
   function renderProcs(d) {
@@ -73,7 +73,8 @@
     if (filter) {
       const f = filter.toLowerCase();
       rows = rows.filter((r) =>
-        [r.remote, r.local, r.proc, String(r.rport), String(r.lport)]
+        [r.remote, r.local, r.proc, String(r.rport), String(r.lport), r.service, r.direction, r.scope, VIA[r.via],
+          r.unlistened ? "no listener" : ""]
           .some((v) => String(v || "").toLowerCase().includes(f)));
     }
     $("c-conns").textContent = (d.established || []).length;
@@ -106,7 +107,7 @@
           <td>${r.service ? `<span class="chip c-warn">${esc(r.service)}</span>` : `<span class="faint">—</span>`}</td>
           <td class="dim">${esc(r.proc)}</td>
           <td>${r.exposed
-            ? `<span class="chip c-warn">reachable</span>`
+            ? `<span class="chip c-warn" title="Not only for this PC. Whether the firewall lets anyone in is on the FirewallMate page.">listening</span>`
             : `<span class="chip c-good">local only</span>`}</td>
         </tr>`).join("")
       : `<tr><td colspan="5"><div class="empty">Nothing is listening.</div></td></tr>`;
@@ -158,6 +159,7 @@
 
   function renderBanners(d) {
     const out = [];
+    if (d.starting) { $("banners").innerHTML = ""; return; }     // nothing has been read yet
     if (!d.elevated) {
       out.push(`<div class="banner err"><span class="banner-k">Blind spot</span><span>
         Without admin rights this view can only show network connections — sign-in sessions,
@@ -169,7 +171,7 @@
       const age = Number.isFinite(d.ageSeconds)
         ? (d.ageSeconds < 120 ? `${d.ageSeconds} seconds` : `${Math.round(d.ageSeconds / 60)} minutes`) : null;
       out.push(`<div class="banner err"><span class="banner-k">Stale</span><span>
-        Showing the last good reading${age ? `, ${esc(age)} old` : ""}: the most recent pass did not
+        Showing the last good reading${age ? `, ${esc(age)} old` : ""}: the most recent look did not
         complete (${esc(d.staleReason || "unknown")}). Newer sign-ins and connections are not shown.
       </span></div>`);
     }
@@ -180,7 +182,7 @@
           `<strong>${esc(k)}</strong> (${esc(String(v).slice(0, 220))})`).join(", ")}
       </span></div>`);
     }
-    if (d.fatal) out.push(`<div class="banner err"><span class="banner-k">Collector</span><span>${esc(d.fatal)}</span></div>`);
+    if (d.fatal) out.push(`<div class="banner err"><span class="banner-k">Cannot look</span><span>${esc(d.fatal)}</span></div>`);
     $("banners").innerHTML = out.join("");
   }
 
@@ -188,7 +190,7 @@
   async function refresh() {
     let d;
     try {
-      const resp = await fetch("/api/sessions", { cache: "no-store" });
+      const resp = await fetch("/api/sessions", { cache: "no-store", signal: AbortSignal.timeout(20000) });
       if (resp.status === 401 || resp.status === 403) {
         // The dashboard was restarted (a session lasts as long as its
         // process) or the page was opened without the shortcut. What is on
@@ -204,12 +206,20 @@
            Reopen it from the Active Sessions desktop shortcut.</span></div>`;
         return;
       }
+      if (!resp.ok) throw new Error("no answer");
       d = await resp.json();
     } catch {
+      // What is on screen may no longer be true, so it must not look current.
+      if (document.body.dataset.locked) return;
+      document.body.dataset.threat = "clear";
+      document.body.dataset.offline = "1";
+      $("headline").textContent = "Not connected";
+      $("note").textContent = "FirewallMate does not answer. This page is out of date.";
       $("foot-live").textContent = "reconnecting…";
       return;
     }
     latest = d;
+    delete document.body.dataset.offline;
     delete document.body.dataset.locked;
 
     const zt = d.counts.byScope.zerotier || 0;
@@ -241,7 +251,7 @@
     $("c-logons").textContent = logons;
     $("mast-sub").textContent = d.consoleUser || "who is on this PC";
     $("foot-host").textContent =
-      `${d.host || "?"} · ${d.elevated ? "elevated" : "limited"} · poll ${d.pollDurationMs ?? "?"}ms`;
+      `${d.host || "?"} · ${d.elevated ? "" : "without administrator rights · "}one look takes ${Number.isFinite(d.pollDurationMs) ? (d.pollDurationMs / 1000).toFixed(1) : "?"} s`;
     $("foot-user").textContent = d.currentUser ? `running as ${d.currentUser}` : "";
     $("foot-live").textContent = d.stale ? "stale" : "live";
 

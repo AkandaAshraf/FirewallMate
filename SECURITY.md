@@ -243,12 +243,13 @@ output being trusted.
   choose is the file name of a program on this PC (section 7), and only names
   of a plain shape are passed on;
 - a final check refuses to send if a real address or network id is still
-  present; `advisor.py --preview` shows the exact prompt;
+  present; the `--preview` option of `advisor.py` shows the exact prompt (the
+  README has the command);
 - the reply is stored as bounded plain text and rendered as text. Nothing in
   the program acts on it, except one word for the AI firewall (section 6);
 - the advisor process is unelevated, and the provider's tool is started
   directly with an argument list, never through a shell;
-- the dashboard never runs a model. "Ask AI" and "Review everything now" only
+- the dashboard never runs a model. "Ask AI" and the fixed questions only
   queue a question (at most 12 are kept, and one already waiting is not asked
   twice); the advisor checks in, answers, and posts plain text back. A
   question about one finding sends that finding the same way as the digest,

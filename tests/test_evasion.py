@@ -518,9 +518,13 @@ def test_trusting_an_account_does_not_cover_remote_desktop(snap, analyse):
     assert "does not cover Remote Desktop" in kinds(analyse(snap), "remote-logon")[0]["detail"]
 
 
-def test_a_trusted_address_still_silences_its_own_sign_ins(snap, analyse):
+def test_a_trusted_address_silences_its_sign_ins_but_not_remote_desktop(snap, analyse):
     core.save_allowlist({"ips": ["192.168.50.9"], "users": []})
     snap["netLogons"] = [logon("192.168.50.9", ltype="10"), logon("192.168.50.9")]
+    [event] = kinds(analyse(snap), "remote-logon")
+    assert event["severity"] == "critical" and event["key"].endswith(":10")
+    assert "address is trusted, but that does not cover Remote Desktop" in event["detail"]
+    snap["netLogons"] = [logon("192.168.50.9")]
     snap["tcp"] = [listen(3389, local=LAN_IP), conn(LAN_IP, 3389, "192.168.50.9")]
     assert not kinds(analyse(snap), "remote-logon") and not kinds(analyse(snap), "inbound")
 

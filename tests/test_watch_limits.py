@@ -120,7 +120,7 @@ def test_blind_and_recovered_are_notified_and_kept(monkeypatch):
     assert blind["severity"] == "critical" and blind["kind"] == "sentinel-blind"
     assert blind["title"] == "FirewallMate cannot see"
     assert "3 collector passes in a row failed (timed out)" in blind["detail"]
-    assert "for about 2 min" in blind["detail"] and "restart.ps1" in blind["detail"]
+    assert "for about 2 min" in blind["detail"] and "restart the PC" in blind["detail"]
     back = det.health("recovered", {"failedPasses": 7, "blindSeconds": None})
     assert back["severity"] == "info" and back["meta"]["state"] == "recovered"
     assert "after 7 failed ones" in back["detail"] and "for about" not in back["detail"]

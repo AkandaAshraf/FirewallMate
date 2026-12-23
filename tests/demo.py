@@ -553,6 +553,10 @@ def patches(echo_toasts: bool = True) -> list[tuple[object, str, object]]:
 
 # Invented answers for the demo's pretend AI helper. No model is asked.
 DEMO_ANSWERS = {
+    "ask:wrong": ("Yes. 203.0.113.45 is guessing passwords on this PC, and a ZeroTier device is signed in over "
+                  "Remote Desktop. Both are happening now. The rest is about settings, not about an attack."),
+    "ask:improve": ("First: let nobody but devices you know reach Remote Desktop, because it gives whole control of "
+                    "this PC. Then look at the Demo Media Server rule, which lets anyone in."),
     "summary": ("1. FIRST: 203.0.113.45 is guessing passwords for Administrator and admin, and a "
                 "ZeroTier peer is connected to Remote Desktop. Block the guesser and check who the "
                 "peer is.\n2. PATTERNS: the same address tried three times yesterday.\n"
@@ -567,18 +571,32 @@ DEMO_ANSWERS = {
 def demo_advisor(app_module, stop: threading.Event) -> None:
     """A pretend AI helper: checks in like the real one and answers with invented text."""
     preset, backup = "claude", "none"
+    tested = int(time.time()) - 86400
+    states = {"agy": ("ready", ""), "claude": ("ready", ""), "claude-api": ("key", "no API key is stored"),
+              "codex": ("missing", ""), "gemini": ("missing", ""),
+              "ollama": ("setup", "Ollama runs, but does not have the model llama3.2 yet")}
+    tests = {"claude": {"ok": True, "at": tested, "error": ""}}
     while not stop.wait(1.5):
         with app_module._ai_lock:
+            job = app_module._test_now()
+            if job and time.time() - job["at"] > 3:
+                tests[job["preset"]] = {"ok": True, "at": int(time.time()), "error": ""}
+                app_module._advisor_test = None
+            app_module._advisor_seen["choices"] = [
+                {"name": n, "state": s, "why": why, "test": tests.get(n)} for n, (s, why) in states.items()]
             if app_module._advisor_wanted:
                 preset, backup = app_module._advisor_wanted, app_module._advisor_backup
                 app_module._advisor_wanted = None
-            app_module._advisor_seen.update({"at": time.time(), "enabled": True, "preset": preset,
+            app_module._advisor_seen.update({"at": time.time(), "enabled": preset != "none",
+                                             "preset": preset if preset != "none" else None,
                                              "provider": preset, "error": None, "backup": backup,
                                              "standin": (f"{backup} answers for now: the Claude spending limit is "
                                                          "reached ($5.00 in 24 hours)") if backup != "none" else None,
                                              "spend": {"day": 4_930_000, "dayLimit": 5_000_000, "month": 21_400_000,
                                                        "monthLimit": 150_000_000} if preset == "claude-api" else None})
             waiting = [q for q in app_module._questions.values() if q["state"] == "waiting"]
+        if preset == "none":
+            continue
         case = app_module.responder.next_case()
         if case:
             app_module.responder.taken(case["id"])

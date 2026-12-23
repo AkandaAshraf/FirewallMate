@@ -1,9 +1,11 @@
 """Intrusion-detection rules over collector snapshots, plus Windows toasts."""
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import json
 import re
+import sys
 import threading
 import time
 from collections import Counter
@@ -152,7 +154,22 @@ def _recent(rows: list[dict], seconds: float) -> list[dict]:
 # log, which a remote peer chooses, and PowerShell expands `$(...)` inside a
 # double-quoted here-string - so splicing them in would let anyone who can fail
 # a sign-in run commands in this elevated process.
-_TOAST_APP_ID = r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe"
+# The name Windows shows on a notification comes from the registry, where only
+# setup, with administrator rights, writes it. Without that entry Windows would
+# show nothing at all, so the name of PowerShell is borrowed then.
+APP_ID = "FirewallMate"
+_POWERSHELL_ID = r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe"
+
+
+def _toast_app() -> str:
+    if sys.platform == "win32":
+        import winreg
+        with contextlib.suppress(OSError), winreg.OpenKey(
+                winreg.HKEY_LOCAL_MACHINE, rf"SOFTWARE\Classes\AppUserModelId\{APP_ID}"):
+            return APP_ID
+    return _POWERSHELL_ID
+
+
 _TOAST_SCRIPT = r"""
 $ErrorActionPreference='Stop'
 [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType=WindowsRuntime] | Out-Null
@@ -175,7 +192,7 @@ def toast(title: str, message: str) -> bool:
         proc = run_powershell(_TOAST_SCRIPT, {
             "ZTS_TOAST_TITLE": clean_text(title, 120),
             "ZTS_TOAST_BODY": clean_text(message, 400),
-            "ZTS_TOAST_APP": _TOAST_APP_ID,
+            "ZTS_TOAST_APP": _toast_app(),
         }, timeout=20)
         return proc.returncode == 0
     except Exception:
@@ -1066,7 +1083,7 @@ class Detector:
             severity, title, mark = "critical", "FirewallMate cannot see", "🚨"
             detail = (f"{failed} collector passes in a row failed ({reason}), so nothing new "
                       f"has been detected{age}. The dashboard is showing its last good "
-                      "reading. If this does not clear by itself, run restart.ps1.")
+                      "reading. If this does not clear by itself, restart the PC.")
         else:
             severity, title, mark = "info", "FirewallMate can see again", "✅"
             detail = (f"A collector pass succeeded after {failed} failed ones; nothing was "
@@ -1485,11 +1502,12 @@ class Detector:
                              "which the caller chooses" if names else "")
                           + f". At {when}{many}")
             else:
-                if where in ctx.allow_ips:
+                is_rdp = ltype == "10"
+                known_address = where in ctx.allow_ips
+                if known_address and not is_rdp:
                     continue
                 source = where
                 zt_nwid = ctx.zt_network(where)
-                is_rdp = ltype == "10"
                 sev = "critical" if (is_rdp or zt_nwid) else "warning"
                 title = f"Remote sign-in SUCCEEDED as {name}"
                 detail = (f"{type_name} logon from {where}"
@@ -1498,7 +1516,9 @@ class Detector:
                 if user.upper() == ctx.machine_account:
                     detail += (". That is this PC's own machine account, used from an address "
                                "that is not this PC's")
-                if trusted and is_rdp:
+                if known_address:
+                    note = " The address is trusted, but that does not cover Remote Desktop."
+                elif trusted and is_rdp:
                     note = " The account is trusted, but that does not cover Remote Desktop."
 
             if trusted and not note:
@@ -1671,9 +1691,8 @@ class Detector:
                 sev, scope = "warning", (
                     "it names no program and no port, so anything listening can "
                     "accept the traffic")
-            advice = ("Switch it off in the Firewall card if nothing here needs it, or run "
-                      "harden.ps1 to disable every rule like this (harden.ps1 -Undo restores "
-                      "them).")
+            advice = ("Switch it off in the Firewall card if nothing here needs it. "
+                      "You can switch it back on there.")
             names = {p.get("profile") for p in snap.get("firewall") or []}
             on = names if any(p.lower() == "any" for p in rule_profiles) else set(rule_profiles)
             idle = bool(other) or (bool(on) and on <= blocking_all(snap))
@@ -1695,7 +1714,8 @@ class Detector:
                 title=f'Inbound allowed without a request by "{name}"',
                 detail=(f'The firewall rule "{name}" permits unsolicited inbound '
                         f'{proto} traffic on the {"/".join(rule_profiles)} profile, which '
-                        f"covers your ZeroTier interface — {scope}. Connections you "
+                        f"{'covers your ZeroTier interface' if ctx.snap.get('ztInterfaces') else 'this PC can use'}"
+                        f" — {scope}. Connections you "
                         f"open are unaffected either way. {advice}"),
                 source=None,
                 meta={"rule": name, "name": r.get("name"), "profiles": rule_profiles,

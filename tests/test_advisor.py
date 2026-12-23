@@ -405,7 +405,7 @@ def test_a_round_reports_status_and_looks_at_the_picture_once_per_interval(monke
     loop = advisor.Loop(enabled())
     assert loop.tick(1000.0) == advisor.POLL_SECONDS
     assert dash.polls[0] == {"enabled": True, "preset": "claude", "provider": "claude", "error": None,
-                             "ready": True, "backup": "none", "standin": None}
+                             "ready": True, "backup": "none", "standin": None, "choices": loop.choices()}
     assert len(asked) == 1 and dash.advice[0]["text"] == "FIRST: quiet"
     loop.tick(1005.0)
     assert len(asked) == 1                                      # not again until the interval is up

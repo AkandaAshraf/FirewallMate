@@ -60,7 +60,7 @@ def clean_state():
     firewall._cache.update(at=0.0, rules=[], off=[], error=None)
     for path in (core.ALLOWLIST, core.EVENTS_LOG, core.ALERTS_LOG,
                  core.DATA / "trusted_sources.json", core.DATA / "baseline.json",
-                 core.DATA / "respond.json", core.DATA / "flows.json", core.DATA / "firewall-off.json"):
+                 core.DATA / "respond.json", core.DATA / "flows.json", core.DATA / "firewall-off.json", core.SETTINGS):
         try:
             path.unlink()
         except OSError:
@@ -98,11 +98,15 @@ def sentinel(monkeypatch):
     monkeypatch.setattr(sentinel_app, "_blocks_reader", None)
     monkeypatch.setattr(sentinel_app, "_advice", None)
     monkeypatch.setattr(sentinel_app, "_questions", {})
+    monkeypatch.setattr(sentinel_app, "connections", sentinel_app.flows.Flows())
     monkeypatch.setattr(sentinel_app, "_advisor_seen", {})
+    monkeypatch.setattr(sentinel_app, "_advisor_test", None)
     monkeypatch.setattr(sentinel_app, "_advisor_wanted", None)
     monkeypatch.setattr(sentinel_app, "_advisor_backup", "none")
     monkeypatch.setattr(sentinel_app, "_latest_events", [])
     monkeypatch.setattr(sentinel_app.detector, "seen", {})
+    monkeypatch.setattr(sentinel_app.detector, "_marks", {})
+    monkeypatch.setattr(sentinel_app.detector, "notify", True)
     monkeypatch.setattr(sentinel_app.poller, "_snapshot", {"ok": False, "fatal": "starting up", "errors": {}})
     if not sentinel_app.app.config.get("_ZTS_PROTECTED"):
         web.protect(sentinel_app.app, 5055, key=SENTINEL_KEY)
@@ -124,6 +128,11 @@ def analyse():
 
 
 @pytest.fixture
+def real_ollama():
+    """Ask for this to test advisor._ollama_models itself, with a stand-in for Ollama."""
+
+
+@pytest.fixture
 def real_program_states():
     """Ask for this to test firewall._program_states itself."""
     return firewall._program_states
@@ -139,6 +148,8 @@ def _no_ai_from_this_pc(request, monkeypatch):
         monkeypatch.setattr(advisor, "shutil", SimpleNamespace(
             which=lambda name: name if Path(name).is_absolute() and Path(name).is_file() else None))
         monkeypatch.setattr(advisor, "_TOOL_DIRS", {})
+        if "real_ollama" not in request.fixturenames:
+            monkeypatch.setattr(advisor, "_ollama_models", lambda: None)
 
 
 @pytest.fixture(autouse=True)

@@ -17,8 +17,8 @@
     </div>
 
     <div class="verdict">
-      <span class="verdict-lamp" id="lamp"></span>
-      <div class="verdict-text">
+      <span class="verdict-lamp" id="lamp" aria-hidden="true"></span>
+      <div class="verdict-text" role="status">
         <div class="verdict-headline" id="headline">Starting up…</div>
         <div class="verdict-note" id="note">Taking the first look at who is reaching into this PC.</div>
       </div>
@@ -33,8 +33,8 @@
         <div class="readout-k">Warning</div>
         <div class="readout-v is-zero" id="n-warn">0</div>
       </div>
-      <div class="readout">
-        <div class="readout-k">Peers</div>
+      <div class="readout zt-only" title="Other devices on your ZeroTier networks">
+        <div class="readout-k">ZeroTier devices</div>
         <div class="readout-v is-zero" id="n-peers">0</div>
       </div>
     </div>
@@ -42,9 +42,10 @@
 
   <div class="ai-help" id="trial-bar" hidden></div>
   <div id="banners"></div>
+  <div id="notice" role="alert" hidden></div>
 
   <!-- signature: live schematic of this PC's ZeroTier networks -->
-  <section class="schematic">
+  <section class="schematic zt-only">
     <div class="schematic-head">
       <span class="eyebrow">ZeroTier <em>each wire is a joined network; anything reaching in pulses toward you</em></span>
       <span class="eyebrow" id="schematic-legend"></span>
@@ -55,34 +56,28 @@
   <!-- the optional AI helper: a separate, unelevated process that answers here -->
   <section class="card" id="advice-card" style="margin-bottom:18px">
     <div class="card-head">
-      <span class="eyebrow">AI second opinion <em>it sees the findings with names and addresses replaced</em></span>
+      <span class="eyebrow">AI second opinion <em>optional; everything else here works without it</em></span>
       <span class="eyebrow" id="advice-meta"></span>
     </div>
     <div class="card-body pad">
       <div class="row ai-bar">
         <span class="chip" id="ai-status">AI helper: checking…</span>
-        <select class="inp" id="ai-choice" aria-label="Which AI answers">
-          <option value="agy">agy (Antigravity)</option>
-          <option value="claude">Claude Code (your Claude plan)</option>
-          <option value="claude-api">Claude API (your own key, paid per use)</option>
-          <option value="codex">Codex</option>
-          <option value="gemini">Gemini CLI</option>
-          <option value="ollama">Ollama (on this PC)</option>
-        </select>
-        <label class="ai-backup" id="ai-backup-row" hidden>if it cannot answer, use
-          <select class="inp" id="ai-backup">
-            <option value="none">no other AI</option>
-            <option value="agy">agy (sends to Google)</option>
-            <option value="codex">Codex (sends to OpenAI)</option>
-            <option value="gemini">Gemini CLI (sends to Google)</option>
-            <option value="ollama">Ollama (stays on this PC)</option>
-          </select>
-        </label>
-        <button class="btn" id="ai-use">Use this AI</button>
-        <button class="btn" id="ai-review">Review everything now</button>
+        <button class="btn" data-fixed="ask:wrong">Is anything wrong right now?</button>
+        <button class="btn" data-fixed="ask:improve">What should I improve first?</button>
+        <button class="btn" data-fixed="ask:newest">Explain the newest finding</button>
+        <button class="btn" data-fixed="summary">Review everything now</button>
       </div>
-      <div class="ai-help" id="ai-help"></div>
-      <div class="ai-help" id="ai-spend"></div>
+      <div class="ai-help" id="ai-help" role="status"></div>
+      <div id="ai-answers"></div>
+      <details class="ai-setup" id="ai-setup">
+        <summary>Set up the AI</summary>
+        <p class="ai-help">Already use one of these? Take that one. Nothing may leave this PC? Take Ollama. Otherwise
+          stay with No AI: watching, alerts, blocking and the firewall check do not need one.</p>
+        <p class="ai-help">An AI is sent what was found, how often and when, port numbers, and the names of programs. Addresses,
+          account names, this PC's name and network names are replaced by labels such as lan-host-2 first. Only Ollama
+          keeps all of it on this PC.</p>
+        <div id="ai-rows"></div>
+      </details>
       <div class="ai-text" id="advice-text"></div>
     </div>
   </section>
@@ -102,7 +97,7 @@
           <option value="auto">Automatic: block for a while by itself</option>
         </select>
         <button class="btn" id="resp-use">Use this mode</button>
-        <button class="btn danger" id="resp-stop">Stop everything</button>
+        <button class="btn danger" id="resp-stop">Lift all blocks and stop blocking</button>
       </div>
       <div class="ai-help" id="resp-help"></div>
       <div class="row ai-bar" id="test-bar">
@@ -117,6 +112,16 @@
   </section>
 
   <section class="alerts" id="alerts"></section>
+  <div id="hidden-alerts"></div>
+
+  <!-- the alert history, read when it is opened -->
+  <section class="card" id="past-card" style="margin-bottom:18px">
+    <details id="past">
+      <summary class="card-head"><span class="eyebrow">What happened <em>in the last 7 days; press to open</em></span>
+        <span class="eyebrow" id="past-count"></span></summary>
+      <div class="card-body pad scroll-y" id="past-rows"></div>
+    </details>
+  </section>
 
   <!-- every connection, in and out, with a verdict beside each group -->
   <section class="card" id="cx-card" style="margin-bottom:18px">
@@ -155,20 +160,20 @@
 
     <section class="card">
       <div class="card-head">
-        <span class="eyebrow">Connections <em>over ZeroTier, and reaching in by any other door</em></span>
+        <span class="eyebrow">Reaching in now <em>over ZeroTier, another VPN or the home network</em></span>
         <span class="eyebrow" id="conn-count"></span>
       </div>
       <div class="card-body scroll-y">
         <table class="tbl">
           <thead>
-            <tr><th>Remote peer</th><th>Reached</th><th>Service</th><th>Process</th></tr>
+            <tr><th>Other device</th><th>Reached</th><th>Service</th><th>Process</th></tr>
           </thead>
           <tbody id="conn-rows"></tbody>
         </table>
       </div>
     </section>
 
-    <section class="card">
+    <section class="card zt-only">
       <div class="card-head">
         <span class="eyebrow">ZeroTier networks</span>
         <span class="eyebrow" id="net-count"></span>
@@ -183,9 +188,9 @@
       </div>
     </section>
 
-    <section class="card">
+    <section class="card zt-only">
       <div class="card-head">
-        <span class="eyebrow">ZeroTier peers</span>
+        <span class="eyebrow">ZeroTier devices</span>
         <span class="eyebrow" id="peer-count"></span>
       </div>
       <div class="card-body scroll-y">
@@ -206,7 +211,7 @@
       <div class="card-body scroll-y">
         <table class="tbl">
           <thead>
-            <tr><th>VPN</th><th>Status</th><th>Address</th><th class="num">Expected?</th></tr>
+            <tr><th>VPN</th><th>Status</th><th>Address</th><th class="num">Meant to be here?</th></tr>
           </thead>
           <tbody id="vpn-rows"></tbody>
         </table>
@@ -216,16 +221,18 @@
 
     <section class="card">
       <div class="card-head">
-        <span class="eyebrow">Trusted <em>allowlisted sources raise no alert</em></span>
+        <span class="eyebrow">Trusted <em>these raise fewer alerts</em></span>
       </div>
       <div class="card-body pad">
+        <p class="fw-help">Trust stops alerts from an address or account. It opens nothing in the firewall, and a Remote
+          Desktop sign-in or a burst of wrong passwords is still reported. Undo it with the ✕.</p>
         <div class="row" style="margin-bottom:12px">
-          <select class="inp" id="allow-bucket" aria-label="Allowlist category">
+          <select class="inp" id="allow-bucket" aria-label="What to trust">
             <option value="ips">IP address</option>
             <option value="users">Account</option>
           </select>
           <input class="inp" id="allow-value" placeholder="10.10.10.50" style="flex:1" aria-label="Value to trust">
-          <button class="btn" id="allow-add">Trust</button>
+          <button class="btn" id="allow-add">Trust: fewer alerts</button>
         </div>
         <div id="allow-list"></div>
       </div>
@@ -233,14 +240,17 @@
 
     <section class="card">
       <div class="card-head">
-        <span class="eyebrow">Blocked <em>inbound firewall blocks added here</em></span>
+        <span class="eyebrow">Blocked <em>until you undo it</em></span>
         <span class="chip" id="block-count"></span>
       </div>
       <div class="card-body pad">
+        <p class="fw-help">A block here is a rule in Windows Firewall: that address can no longer connect to this PC, for good,
+          also after a restart. This PC can still connect to it. Undo it with the ✕.</p>
+        <div class="ai-help warn" id="block-problem"></div>
         <div class="row" style="margin-bottom:12px">
           <input class="inp" id="block-value" placeholder="10.10.10.50" style="flex:1"
                  aria-label="IP address to block">
-          <button class="btn danger" id="block-add">Block</button>
+          <button class="btn danger" id="block-add">Block until I undo it</button>
         </div>
         <div id="block-list"></div>
       </div>
@@ -281,8 +291,10 @@
     <span class="live"><span class="live-dot"></span><span id="foot-live">live</span></span>
     <span id="foot-host"></span>
     <span class="row">
-      <button class="btn" id="btn-toast">Test alert</button>
-      <button class="btn danger" id="btn-ack">Re-arm alerts</button>
+      <button class="btn" id="btn-notify" aria-pressed="true">Notifications: on</button>
+      <button class="btn" id="btn-toast">Show a test notification</button>
+      <button class="btn" id="btn-ack" title="Notify me again about what is on this page now, if it goes on">Remind me again</button>
+      <a class="btn" id="foot-version" href="https://github.com/AkandaAshraf/FirewallMate/releases" target="_blank" rel="noopener noreferrer">FirewallMate</a>
     </span>
   </footer>
 

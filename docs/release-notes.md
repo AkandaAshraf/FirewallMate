@@ -1,48 +1,45 @@
-## FirewallMate 2.0.0: a new name, and one file to install
+## FirewallMate 2.0.1: a page that says what it knows
 
 **Not a finished product: use it at your own risk, and review the code first.**
 
-ZeroTier Sentinel is now called **FirewallMate**. It does what it did, and it
-no longer needs ZeroTier: a PC without it is watched like any other.
-
-Download `FirewallMate-Setup-2.0.0.exe` below and double-click it. Python comes
-with it and nothing is downloaded during setup. It is **not signed**, so Windows
-warns about an unknown publisher. Do not switch off that warning or your
-antivirus; check the file instead:
+Download `FirewallMate-Setup-2.0.1.exe` below and double-click it, also to update.
+It is **not signed**, so Windows warns about an unknown publisher. Do not switch
+off that warning or your antivirus; check the file instead:
 
 ```powershell
-Get-FileHash FirewallMate-Setup-2.0.0.exe -Algorithm SHA256      # compare with the .sha256 file
-gh attestation verify FirewallMate-Setup-2.0.0.exe --repo AkandaAshraf/FirewallMate
+Get-FileHash FirewallMate-Setup-2.0.1.exe -Algorithm SHA256      # compare with the .sha256 file
+gh attestation verify FirewallMate-Setup-2.0.1.exe --repo AkandaAshraf/FirewallMate
 ```
 
-`FirewallMate-2.0.0.zip` holds the source, for those who bring their own
-Python 3.10 or newer, installed for all users.
+`FirewallMate-2.0.1.zip` holds the source, for those who bring their own
+Python 3.10 or newer, installed for all users. `FirewallMate-2.0.1-clamav.txt`
+says what a ClamAV scan of these files gave; one scan cannot prove that a file is safe.
 
-## If you have ZeroTier Sentinel
+## Fixed
 
-Run the installer. It replaces the old program and keeps the alert history,
-trusted list, access key, AI settings and blocks. What changes:
+- When the program stopped, an open page kept its last all-clear. It now says
+  *Not connected* and turns grey. Every button reports when it did not work.
+- A Remote Desktop sign-in from a **trusted address** raised no alert, although
+  the README said it would. It does now.
+- A block that Windows Firewall is not applying, because another product is in
+  charge, was shown as a working one. The page now says so for as long as it is true.
+- The Block box refuses this PC's router, DNS and DHCP server.
+- A second click just after the list moved could hit the next threat. It is ignored.
+- The page keeps the keyboard's place and selected text when it refreshes, and
+  fits a narrow window.
+- The commands for the AI helper were wrong for everybody who used the installer.
+- Uninstall says that blocks you keep stay active, and where a Claude API key stays.
 
-- folders, scheduled tasks and new firewall rules carry the new name; an
-  antivirus exception or a script of yours that names the old ones needs changing
-- the old state folder stays, so that you can go back; the README says how
-- the dashboard window starts with a new browser profile
+## New
 
-## A new licence
-
-[The Robot Shrug License 1.1](https://github.com/AkandaAshraf/FirewallMate/blob/main/LICENSE).
-Private use stays free. Every company, public office and other organisation has
-to ask first, whatever the purpose, and there is no free trial for them any
-more. Organisations that want to help build it can ask for a contributor
-permission. Versions up to 1.6.0 stay under version 1.0.
-
-## Also new
-
-- The dashboard no longer waits for Windows' list of block rules. On a slow PC
-  that could hold up the page for many seconds. Until the list has been read
-  the page says so, instead of saying that nothing is blocked.
-- Uninstall is in Windows Settings, under Installed apps.
-- From the installer, setup and the shortcuts start no PowerShell.
+- **Set up the AI**: a row for each choice with its cost, where the data goes, the
+  steps, and a **Test** button. *Works* is shown only after a real test. **No AI**
+  is the first choice, and a full one.
+- Fixed questions for the AI, also when nothing is wrong. There is no text box.
+- **This was me, hide it** for a sign-in you recognise; it comes back if it
+  happens again. **What happened** shows the last seven days.
+- Notifications carry the name FirewallMate, and can be switched off on the page.
+- Plainer words everywhere, and no empty ZeroTier parts on a PC without ZeroTier.
 
 ## Known limits
 
@@ -55,13 +52,12 @@ another firewall product, UDP ports, or Block rules.
 
 Switching a rule was tried on a test rule on the build machines and in the
 demo; the card reads this PC's own rules with administrator rights only, so
-it is empty when a dashboard runs without them. The Codex AI setup has still
-not been tried against a real Codex install. Connections
+it is empty when a dashboard runs without them. Of the AI choices,
+Codex, Gemini CLI, Ollama and the Claude API have not been tried for real. Connections
 shorter than about 20 seconds, and UDP traffic in general, raise no alert; the
 All connections card lists them. There, unasked UDP from port 443 can be shown
 as outgoing. Blocks have not been tried from a phone or another PC by us yet:
-the test on the dashboard does that for your own setup. The Claude API was
-tried against a stand-in only, never the real service. FirewallMate used about
+the test on the dashboard does that for your own setup. FirewallMate used about
 2% of a 16-thread PC in a trial of five and a half hours. Python 3.15 has not
 been tried on Windows.
 Remote-control tools that connect outward (TeamViewer, AnyDesk and similar)

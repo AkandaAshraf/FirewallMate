@@ -401,7 +401,7 @@ def test_the_status_says_what_was_spent_and_who_answers(service, monkeypatch):
 @windows
 def test_without_a_key_the_status_says_how_to_store_one(folder):
     status = advisor.Loop(chosen())._status()
-    assert status["ready"] is False and "--set-key" in status["error"]
+    assert status["ready"] is False and "under Set up the AI" in status["error"]
 
 
 @pytest.fixture

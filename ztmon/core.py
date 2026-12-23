@@ -7,14 +7,29 @@ import json
 import os
 import re
 import subprocess
+import sys
 import threading
 import time
 import unicodedata
 import uuid
+from collections.abc import Callable
 from heapq import merge
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def helper_command(*args: str) -> str:
+    """What to paste into PowerShell to run the AI helper of this very copy.
+
+    With full paths, because the installer brings its own Python and the zip
+    makes a .venv: no one short command is right for both.
+    """
+    def quoted(path: Path) -> str:
+        return "'" + str(path).replace("'", "''") + "'"
+    return " ".join(["&", quoted(Path(sys.executable).with_name("python.exe")), "-E", "-s",
+                     quoted(ROOT / "advisor.py"), *args])
+
 
 # The dashboards run elevated, in an environment an ordinary program running as
 # the same user can set (HKCU\Environment). Where Windows keeps its own folders
@@ -24,6 +39,7 @@ _KNOWN_FOLDERS = {
     "ProgramFiles": "905e63b6-c1bf-494e-b29c-65b732d3d21a",
     "ProgramFilesX86": "7c5a40ef-a0fb-4bfc-874a-c0f2e0b9fa8e",
     "ProgramFilesX64": "6d809377-6af0-444b-8957-a3773f02200e",
+    "LocalAppData": "f1b32785-6fba-4fcf-9d55-7b8e7f157091",
     "ProgramData": "62ab5d82-fdc1-4dc3-a9dd-070d1d495d97",
 }
 
@@ -706,6 +722,33 @@ def save_allowlist(data: dict) -> None:
     clean["vpns"] = [v for v in clean["vpns"] if VPN_ID.fullmatch(v)]
     with _allowlist_lock:
         _atomic_write(ALLOWLIST, json.dumps(clean, indent=2))
+
+
+# ------------------------------------------------------- choices made on the page
+# {"notify": bool, "hidden": {finding key: {"mark", "rank", "at"}}}. A file that
+# cannot be read means: notify, and hide nothing.
+SETTINGS = DATA / "settings.json"
+_settings_lock = threading.Lock()
+
+
+def load_settings() -> dict:
+    try:
+        data = json.loads(SETTINGS.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = None
+    data = data if isinstance(data, dict) else {}
+    hidden = data.get("hidden")
+    return {"notify": data.get("notify") is not False,
+            "hidden": {k: v for k, v in hidden.items() if isinstance(v, dict)} if isinstance(hidden, dict) else {}}
+
+
+def change_settings(change: Callable[[dict], None]) -> dict:
+    """Read, change and write in one step, so two clicks cannot undo each other."""
+    with _settings_lock:
+        data = load_settings()
+        change(data)
+        _atomic_write(SETTINGS, json.dumps(data))
+        return data
 
 
 # ------------------------------------------------------------------ event log

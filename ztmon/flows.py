@@ -322,7 +322,7 @@ class Flows:
         for group in told[:3]:
             way = "to" if group["direction"] == "out" else "from"
             self._tell("🔎 A connection looks suspicious", f"{group['program']}, {way} the {group['network']}. "
-                       "The Connections card on the dashboard says why. Nothing was blocked.")
+                       "The All connections card on the dashboard says why. Nothing was blocked.")
         return len(stored)
 
     def failed(self, batch_id) -> None:
