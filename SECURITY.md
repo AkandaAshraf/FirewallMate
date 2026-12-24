@@ -99,8 +99,10 @@ same-origin (DNS rebinding).
   `localhost:<port>` are refused, which defeats DNS rebinding;
 - requests marked cross-site by the browser, or whose `Origin`/`Referer` is
   not exactly the dashboard's own origin, are refused;
-- every request must be signed in, which a web page cannot arrange: it has
-  neither the access key nor a session;
+- every request for data or a change must be signed in, which a web page cannot
+  arrange: it has neither the access key nor a session. Answered without that are
+  only the page's own fixed files (`/static/`, the same in every copy) and
+  `/hello`, by which a shortcut checks that the dashboard holds the key;
 - the browser's session cookie is `HttpOnly` and `SameSite=Strict`, and holds
   a random value, not the key; responses carry `X-Frame-Options: DENY` and a
   strict Content-Security-Policy.
@@ -318,7 +320,10 @@ output being trusted.
   environment variables, because it needs your profile for its sign-in, so it
   can still see that name. Variables that are a key, token or password by their
   name are left out, so that a key kept there for other work is neither handed
-  over nor billed. The presets limit the tools (`--sandbox --mode plan` for
+  over nor billed. One exception: `claude`, and only `claude`, gets
+  `CLAUDE_CODE_OAUTH_TOKEN` if you have set it, because that is the sign-in of
+  your Claude plan. A command you wrote into `advisor.json` yourself gets all your
+  variables. The presets limit the tools (`--sandbox --mode plan` for
   `agy`; `--tools "" --strict-mcp-config --safe-mode` for `claude`, where
   `--tools ""` alone would leave your connected MCP servers and your hooks in
   place; `--sandbox read-only --ignore-user-config` for `codex`, which can
@@ -484,7 +489,9 @@ and never over the network.
 - **Turning it against you.** A program running as you could press the same button,
   or say "I use this myself" for a program. It could also close those programs itself.
 - **What is kept.** `remote-tools.json` holds what you said about which program, with the
-  folder or file it is in. An AI is told the program's name, never where it is.
+  folder or file it is in. An AI is told the product's name, whether it is installed
+  or a loose download, whether it has connected to the internet, and whether you said
+  that you use it yourself, never where it is.
 
 ## Not defended against
 
