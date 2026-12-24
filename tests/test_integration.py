@@ -176,7 +176,8 @@ def test_it_listens_on_loopback_only(sentinel):
 def test_state_folder_holds_the_key_and_nothing_unexpected(sentinel):
     names = {p.name for p in sentinel.data.iterdir()}
     assert "api.key" in names and names <= {"api.key", "helper.key", "events.jsonl", "events.jsonl.1", "allowlist.json",
-                                                    "baseline.json", "flows.json"}
+                                                    "baseline.json", "flows.json",
+                                                    "powershell-modules.cache"}     # see core.powershell_env
     assert re.fullmatch(r"[A-Za-z0-9_-]{32,}", sentinel.key)
     assert ROOT not in sentinel.data.parents                 # never the checkout's own state folder
 
