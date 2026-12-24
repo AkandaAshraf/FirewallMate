@@ -1305,7 +1305,9 @@
         + (c.everySeconds === null ? ". How often that makes one is being measured."
           : `, so there is one about every ${c.everySeconds} s.`)
         + (c.passSeconds > 2 * c.seconds ? " With this pause it is checking most of the time." : ""))
-      + " Checking more often finds things sooner and uses more of the processor. A connection that is over before the next check can still be missed.";
+      + " Checking more often finds things sooner and uses more of the processor. "
+      + (c.atOnce ? "Who connects to this PC is told within seconds, whatever you choose here."
+        : `A connection that is over before the next check can still be missed (${c.atOnceProblem || "not known why"}).`);
   }
 
   function fmtWhen(iso) {

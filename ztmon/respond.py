@@ -298,6 +298,8 @@ class Responder:
                 key, source = event.get("key"), norm_ip(event.get("source"))
                 if (not isinstance(key, str) or event.get("kind") not in KINDS or not source
                         or (event.get("severity") == "info" and event.get("kind") != "unusual")
+                        # anybody can write any sender on a UDP packet, also that of a friend
+                        or (event.get("meta") or {}).get("protocol") == "udp"
                         or refused(source)):
                     continue
                 if source in self.blocks.active():

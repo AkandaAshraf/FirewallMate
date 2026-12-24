@@ -221,6 +221,12 @@ def _finding(event: dict, red: Redactor) -> dict:
     if kind in ("zt-inbound", "inbound"):
         row["arrived_over"] = _vocab(meta.get("via"), _VIA, "zt" if kind == "zt-inbound" else "other")
         row["nothing_listening"] = meta.get("unlistened") is True
+        if meta.get("heard") is True:
+            row["may_have_ended"] = True
+        if meta.get("protocol") == "udp":
+            row["udp_packet_only"] = True
+        if meta.get("portCount"):
+            row["ports_reached_in_ten_minutes"] = _num(meta["portCount"])
     if kind == "exposure":
         row["reachable"] = _vocab(meta.get("reachable"), {"open", "blocked", "unknown"}, "unknown")
     if kind == "failed-logon":
@@ -285,8 +291,9 @@ def _finding(event: dict, red: Redactor) -> dict:
     if kind == "conn-flood":
         # which addresses hold the connections stays here; only the sizes go
         row["connections"] = _num(meta.get("count"))
-        row["remote_addresses"] = _num(meta.get("remotes"))
-        row["most_from_one_address"] = _num(meta.get("topCount"))
+        if meta.get("heard") is not True:       # of those that did not fit in the list only the number is known
+            row["remote_addresses"] = _num(meta.get("remotes"))
+            row["most_from_one_address"] = _num(meta.get("topCount"))
     if kind == "log-limit":
         row["which"] = _vocab(meta.get("which"), {"failed", "succeeded"})
         row["events_read"] = _num(meta.get("cap"))

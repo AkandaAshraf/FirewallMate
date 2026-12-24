@@ -433,6 +433,13 @@ receives who, where and which port for each TCP and UDP flow, and no content.
   high one was listed as outgoing. Now that is a guess for the first two minutes
   only, when an answer can belong to a question sent before the start. It is shown
   as a guess and never called safe by a rule.
+- **Alerts made from it.** Who came in is kept for ten minutes, at most 1,000
+  visitors over TCP and as many over UDP, so forged UDP packets cannot push out a
+  real connection. In a flood of ordinary ports a remote-control port still gets a
+  place. Between two checks there are at most four notifications for critical
+  findings and four for warnings in 30 seconds; the next check tells of the rest.
+  A UDP packet alone never leads to a question to the AI or to a block: somebody
+  could write a friend's address on it to have the friend blocked.
 - **Names chosen by an attacker.** A program's file name reaches the AI only if
   it is short and made of letters, digits, dots, dashes and underscores, and
   does not look like an address. The rules that skip the AI apply only to
@@ -455,7 +462,8 @@ receives who, where and which port for each TCP and UDP flow, and no content.
 - **An administrator or anything already elevated.** They own the machine.
 - **Tampering with the Windows logs** this tool reads.
 - **Attacks that leave no trace in what is collected** — see *Known limits* in
-  the README (polling interval, TCP only, no inspection of session content).
+  the README (most UDP, what happens between two checks if Windows reports no
+  connections, no inspection of session content).
 
 ## Supply chain
 

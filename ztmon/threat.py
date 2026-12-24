@@ -1107,6 +1107,8 @@ class Detector:
         self._dark_said: set[str] = set()               # and whether that was reported
         self._saw: set[str] = set()                     # senses that worked at least once
         self._sign_in_findings: list[dict] = []         # from the last pass that could read them
+        self._toasted: list[tuple[float, str]] = []     # notifications between two passes: when, how severe
+        self._untold: list[dict] = []                   # findings waiting for the next, when there were too many
 
     # -- helpers ----------------------------------------------------------
     def _emit(self, out: list[dict], *, key: str, severity: str, kind: str,
@@ -1274,6 +1276,28 @@ class Detector:
                              + ". Open the dashboard to see them all.")
             budget -= len(single) + (1 if rest else 0)
 
+    # At most MAX_TOASTS_PER_PASS of each severity in this time for who came in
+    # between two passes. There can be a look every second, and a flood must not
+    # turn into a notification a second.
+    TOASTS_WITHIN = 30.0
+
+    def _notify_between(self, fresh: list[dict]) -> None:
+        """Raise notifications for what was heard between two passes. What is too much
+        waits for a later look or the next pass, which tells of all of it."""
+        if not self.notify:
+            self._untold = []
+            return
+        now = time.monotonic()
+        self._toasted = [t for t in self._toasted if now - t[0] < self.TOASTS_WITHIN]
+        waiting, self._untold = [*self._untold, *fresh], []
+        for severity in ("critical", "warning"):
+            group = [e for e in waiting if e["severity"] == severity]
+            if sum(1 for _, s in self._toasted if s == severity) >= self.MAX_TOASTS_PER_PASS:
+                self._untold += group
+                continue
+            self._notify(group)
+            self._toasted += [(now, severity)] * min(len(group), self.MAX_TOASTS_PER_PASS)
+
     def health(self, change: str, info: dict | None = None) -> dict:
         """Tell the owner the watch went blind, or can see again.
 
@@ -1314,6 +1338,26 @@ class Detector:
         return event
 
     # -- main -------------------------------------------------------------
+    def arrived(self, snap: dict, before: list[dict]) -> list[dict]:
+        """The findings on the page, with who came in since the last pass.
+
+        Only the rule about connections runs, on the last pass's picture of
+        this PC. It uses the same keys as a pass, so the next one does not
+        alert a second time.
+        """
+        if not snap.get("ok"):
+            return before
+        with SOURCES_LOCK:
+            out: list[dict] = []
+            self._fresh = []
+            self._connections(out, _Context(snap, self._sources), only_heard=True)
+            self._record(self._fresh)
+            self._notify_between(self._fresh)
+        # all that was heard lately is in `out` again, perhaps grouped by now
+        both = [*(e for e in before if not (e.get("meta") or {}).get("heard")), *out]
+        both.sort(key=lambda e: -SEVERITY_RANK.get(e["severity"], 0))
+        return both
+
     def analyse(self, snap: dict) -> list[dict]:
         if not snap.get("ok"):
             return []
@@ -1342,7 +1386,8 @@ class Detector:
         self._sources = ctx.known.accounts
         self._forget_stale()
         self._record(self._fresh)
-        self._notify(self._fresh)
+        untold, self._untold = self._untold, []
+        self._notify([*untold, *self._fresh])
         out.sort(key=lambda e: -SEVERITY_RANK.get(e["severity"], 0))
         # what a finding rests on: its newest log entry, as it is in this pass
         return [{**e, "mark": self._marks[e["key"]][0]} if e.get("key") in self._marks else e for e in out]
@@ -1422,7 +1467,7 @@ class Detector:
             self._emit(out, **event)
 
     # 1. Inbound connections ------------------------------------------------
-    def _connections(self, out: list[dict], ctx: _Context) -> None:
+    def _connections(self, out: list[dict], ctx: _Context, only_heard: bool = False) -> None:
         """Somebody else's machine connected to a port on this one.
 
         Only genuine *inbound* traffic counts: a connection whose local port
@@ -1434,11 +1479,15 @@ class Detector:
         network only the remote-control ports are, as a warning: neighbours
         talk to each other all day, and a note for every one of those
         connections is how this tool earns being switched off.
+
+        `snap["heard"]` holds who came in lately by the word of Windows'
+        connection events (arrivals.py), also between two passes. With
+        `only_heard` nothing else is reported, and `snap` is the last pass's.
         """
         snap = ctx.snap
         now_listening = listening_ports(snap)
         for port in now_listening:
-            if isinstance(port, int):
+            if isinstance(port, int) and not only_heard:
                 self._listened[port] = time.monotonic()
         for port in [p for p, last in self._listened.items()
                      if time.monotonic() - last > self.LISTEN_MEMORY_SECONDS]:
@@ -1447,13 +1496,20 @@ class Detector:
         classes = vpn.interface_classes(snap)
         dynamic_start = dynamic_port_start(snap)
 
-        for c in snap.get("tcp") or []:
+        found: dict[str, dict] = {}
+        for c in [*(snap.get("tcp") or []), *(snap.get("heard") or [])]:
             if not is_live(c):
                 continue
             remote = norm_ip(c.get("remote"))
             if not remote or remote in ctx.allow_ips or to_itself(norm_ip(c.get("local")), remote, ctx.mine):
                 continue
+            heard, udp = c.get("heard") is True, c.get("protocol") == "udp"
+            told = found.get(f"conn:{remote}:{c.get('lport')}") if heard else None
+            if told and told["severity"] != "info":
+                continue                        # open during the pass, or the UDP half of the same visit
             how = classify_connection(c, listening, classes, dynamic_start)
+            if heard:                           # Windows said so: a program here took it
+                how.update(direction="inbound", unlistened=False, unsure=False)
             if (how["direction"] != "inbound" and not how["unsure"]) or how["via"] not in ("zt", "vpn", "lan"):
                 continue
             lport = c.get("lport")
@@ -1496,18 +1552,72 @@ class Detector:
                           f"{remote}. Nothing is listening on the port here now, and either side may have opened "
                           "it: a program here that asked for this port, or somebody who chose theirs to look "
                           "like a service.")
-            self._emit(
-                out,
-                key=f"conn:{remote}:{lport}",
-                severity=sev,
-                kind="zt-inbound" if via == "zt" else "inbound",
-                title=title,
-                detail=detail,
-                source=remote,
-                meta={"port": lport, "service": svc, "proc": proc, "via": via,
-                      "nwid": c.get("ztNwid"), "local": local,
-                      "unlistened": how["unlistened"]},
-            )
+            if heard:
+                when = time.strftime("%H:%M:%S", time.localtime(c["at"]))
+                if udp:
+                    sev, title = "warning", f"{who} sent something to {label} over UDP"
+                    detail = (f"{remote} sent something to your {label} on {where} over UDP (process: {proc}), last at "
+                              f"{when}. It may not have been answered, and the sender's address can be forged.")
+                else:
+                    detail = (f"{remote} connected to your {label} on {where} (process: {proc}), last at {when}. "
+                              "It may have ended already.")
+            # UDP has a key of its own: when the real connection follows, that must still alert
+            key = f"conn:{remote}:{'udp' if udp else ''}{lport}"
+            if key in found and SEVERITY_RANK[found[key]["severity"]] >= SEVERITY_RANK[sev]:
+                continue
+            found[key] = {
+                "key": key, "severity": sev, "kind": "zt-inbound" if via == "zt" else "inbound",
+                "title": title, "detail": detail, "source": remote,
+                "meta": {"port": lport, "service": svc, "proc": proc, "via": via,
+                         "nwid": c.get("ztNwid"), "local": local, "unlistened": how["unlistened"],
+                         **({"heard": True} if heard else {}), **({"protocol": "udp"} if udp else {})}}
+        lately = [e for e in found.values() if e["meta"].get("heard")]
+        for event in [*(e for e in found.values() if not (only_heard or e["meta"].get("heard"))),
+                      *self._grouped(lately, snap.get("heardLeftOut") or 0)]:
+            self._emit(out, **event)
+
+    # One visitor at more doors than this is trying doors: one alert, not one a door.
+    DOORS = 6
+    # Of those heard lately, more visitors than this are one line after the first ones.
+    VISITORS = 40
+
+    def _grouped(self, heard: list[dict], left_out: int) -> list[dict]:
+        """Findings about who came in lately, so that a scan or a flood is a few lines and not thousands."""
+        def rank(event: dict) -> int:
+            return SEVERITY_RANK[event["severity"]]
+        by_source: dict[str, list[dict]] = {}
+        for event in heard:
+            by_source.setdefault(event["source"], []).append(event)
+        rows: list[dict] = []
+        for source, events in by_source.items():
+            ports = sorted({e["meta"]["port"] for e in events}, key=lambda p: (p not in CONTROL_PORTS, p))
+            if len(ports) <= self.DOORS:
+                rows += events
+                continue
+            worst = max(events, key=rank)
+            named = ", ".join(f"{p} ({SENSITIVE_PORTS[p]})" if p in SENSITIVE_PORTS else str(p) for p in ports[:12])
+            udp = all(e["meta"].get("protocol") == "udp" for e in events)
+            rows.append({**worst, "key": f"doors:{source}",
+                         "title": f"One device reached {len(ports)} ports on this PC",
+                         "detail": f"{source} reached these ports within ten minutes: {named}"
+                                   + (f" and {len(ports) - 12} more" if len(ports) > 12 else "")
+                                   + ". A device that tries many ports is often looking for a way in."
+                                   + (" All of it came over UDP, where the sender's address can be forged."
+                                      if udp else ""),
+                         "meta": {**{k: v for k, v in worst["meta"].items() if k != "protocol"}, "ports": ports[:100],
+                                  "portCount": len(ports), **({"protocol": "udp"} if udp else {})}})
+        # the worst first, and of those the ones already told about, so that the list does not change by itself
+        rows.sort(key=lambda e: (-rank(e), e["key"] not in self.seen))
+        rows, rest = rows[:self.VISITORS], rows[self.VISITORS:]
+        if rest or left_out:
+            count = len(rest) + left_out
+            rows.append({"key": "conn:many", "severity": rest[0]["severity"] if rest else "warning",
+                         "kind": "conn-flood", "source": None,
+                         "title": "Many devices are reaching this PC at once",
+                         "detail": f"{count} more connection{'' if count == 1 else 's'} came in within ten minutes "
+                                   "than are listed one by one. This can be a flood or a scan from many addresses.",
+                         "meta": {"count": count, "heard": True}})
+        return rows
 
     @staticmethod
     def _relayed(own: str, recent: list[dict], ctx: _Context) -> bool:

@@ -268,6 +268,10 @@ the installer again.
 (20 seconds unless you chose otherwise); `ztmon/threat.py` applies rules to it. Every probe is guarded, so
 one permission failure never blanks the rest.
 
+Between two passes Windows tells FirewallMate of each connection as a program here
+accepts it. The same rules judge it at once, so a visit of half a second raises
+its alert too, and stays on the page for ten minutes.
+
 Three distinctions do most of the work. Each exists because without it the
 tool raised false alarms about the very PC it was watching.
 
@@ -876,15 +880,25 @@ Please report security problems privately — see [SECURITY.md](SECURITY.md).
 - **The AI firewall acts after the event.** It looks at what each check found
   and then waits for an AI, so whoever it blocks has been connected already.
   It may also not hold beside every firewall product (see above).
-- **Alerts look from time to time.** One check takes several seconds, then comes the
-  pause you chose; the page shows how often that makes one on your PC. The All connections card sees short
-  connections and UDP, but the alerts do not use it yet: they work from the
-  TCP connections found on each pass. A connection that opens and closes
-  between two passes raises no alert, though a sign-in it made still shows up
-  from the Security log.
+- **Who comes in is told within seconds only if Windows reports connections to
+  FirewallMate.** That needs administrator rights, which the installed version
+  has. Where it does not work, the bottom of the page says so. Then alerts see
+  only what is open during a check, and a connection that opens and closes
+  between two checks raises none, though a sign-in it made still shows up from
+  the Security log. Everything else on the page, such as sign-ins and shares,
+  always waits for the next check: one takes several seconds, then comes the
+  pause you chose.
+- **UDP is mostly not alerted on.** A UDP packet raises an alert only at the
+  ports of known services such as Remote Desktop, and never leads to a block by
+  itself, because its sender can be forged. The rest is on the All connections
+  card only.
+- **In a flood not every address is named.** One device that reached more than six
+  ports within ten minutes is one alert. Of many devices, 40 that came and went
+  are listed and the rest are counted.
 - **A listener that is gone.** Over ZeroTier or a VPN, a connection to a port
   nothing listens on any more is reported only below the temporary ports
-  (49152 on most PCs). Above that it looks like one your PC opened.
+  (49152 on most PCs), unless FirewallMate heard it being accepted. Above that it
+  looks like one your PC opened.
 - **Virtual switches.** A Hyper-V external switch on a second network card,
   one without a route to the internet, is still taken for a private one: of
   what arrives there only internet addresses are reported.
@@ -1024,6 +1038,7 @@ ztmon/novelty.py    learns what is normal on this PC and points out what is not
 ztmon/respond.py    the AI firewall: modes, limits, and who is never blocked
 ztmon/etw.py        hears of every TCP and UDP connection from Windows
 ztmon/flows.py      groups the connections and keeps the verdicts on them
+ztmon/arrivals.py   who came in between two checks, for the alerts
 ztmon/wfp.py        temporary blocks through the Windows Filtering Platform
 ztmon/vpn.py        which adapters are a VPN, a virtual switch or the local network
 ztmon/firewall.py   the Firewall card: inbound Allow rules, switching one off or on

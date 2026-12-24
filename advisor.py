@@ -224,8 +224,11 @@ VERDICTS = ("safe", "unusual", "suspicious")
 # question so the model knows what it is looking at; nothing in it comes from
 # the machine.
 KIND_NOTES: dict[str, str] = {
-    "zt-inbound": "Another machine on a ZeroTier network opened, or tried to open, a connection to a service on this PC.",
-    "inbound": "A machine on another network (the local network or another VPN) connected in to a service on this PC.",
+    "zt-inbound": ("Another machine on a ZeroTier network opened, or tried to open, a connection to a service on this "
+                   "PC. udp_packet_only: no more than a packet arrived, and its sender can be forged. "
+                   "ports_reached_in_ten_minutes: it reached that many different ports, as a scan does."),
+    "inbound": ("A machine on another network (the local network or another VPN) connected in to a service on this PC. "
+                "udp_packet_only and ports_reached_in_ten_minutes mean the same as for zt-inbound."),
     "failed-logon": ("Windows recorded failed sign-in attempts. origin says where they came from: remote (an "
                      "address on a network), self (this PC talking to itself), local (the sign-in or lock "
                      "screen), program (a program on this PC asked Windows to check a password), browser (a "

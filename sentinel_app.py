@@ -21,7 +21,7 @@ from pathlib import Path
 
 from flask import Flask, jsonify, render_template, request
 
-from ztmon import __version__, core, etw, firewall, flows, fwcheck, measure, prove, respond, threat, vpn, web
+from ztmon import __version__, arrivals, core, etw, firewall, flows, fwcheck, measure, prove, respond, threat, vpn, web
 from ztmon import block as blocker
 from ztmon.core import (
     VPN_ID,
@@ -104,8 +104,19 @@ responder = respond.Responder(tell=_tell)
 
 # Every connection, grouped. The events need administrator rights and are
 # switched on in main(); without them the list holds what each pass finds.
-connections = flows.Flows(tell=_tell)
-listener = etw.Listener(connections.add, connections.mine)
+programs = etw.Programs()
+connections = flows.Flows(programs, tell=_tell)
+# The same events for the alerts: who came in, also between two checks.
+visitors = arrivals.Arrivals(programs)
+
+
+def _heard(protocol: str, direction: str, pid: int, local: str, lport: int, remote: str, rport: int) -> None:
+    if not proof.own_door(lport):
+        visitors.add(protocol, direction, pid, local, lport, remote, rport)
+    connections.add(protocol, direction, pid, local, lport, remote, rport)
+
+
+listener = etw.Listener(_heard, connections.mine)
 LISTEN_AGAIN_AFTER = 300.0
 _listened_again = float("-inf")
 
@@ -147,14 +158,37 @@ def _look_at_notifications() -> None:
         threading.Thread(target=threat.check_notifications, name="notifications", daemon=True).start()
 
 
+# The regular check and the look for somebody who just came in take turns.
+_looking = threading.Lock()
+
+
 def _on_snapshot(snap: dict) -> None:
+    with _looking:
+        _look(snap)
+
+
+def _on_arrival() -> None:
+    """Somebody came in since the last check: judge that now, not at the next one."""
+    global _latest_events
+    with _looking:
+        snap = poller.snapshot
+        if not snap.get("ok"):
+            return                      # what this PC looks like is not known yet; the first check takes it in
+        rows, left_out = visitors.recent()
+        _latest_events = detector.arrived({**snap, "heard": rows, "heardLeftOut": left_out}, _latest_events)
+        responder.consider(_latest_events, _refusal(snap))
+
+
+def _look(snap: dict) -> None:
     global _latest_events, _findings_at
     if not snap.get("ok"):
         # A failed pass says nothing about the machine. Keep showing the last
         # findings (the page marks them stale) instead of an all-clear that
         # one slow or blocked collector run would otherwise produce.
         return
-    _latest_events = detector.analyse(snap)
+    visitors.learn(snap)
+    rows, left_out = visitors.recent()
+    _latest_events = detector.analyse({**snap, "heard": rows, "heardLeftOut": left_out})
     _findings_at = time.time()
     responder.release(_belongs(snap), snap.get("routers"))
     responder.consider(_latest_events, _refusal(snap))
@@ -569,7 +603,9 @@ def api_state():
         "pollCount": snap.get("pollCount"),
         "pollDurationMs": snap.get("pollDurationMs"),
         "checkAfter": {"seconds": poller.every(), "choices": core.CHECK_AFTER, "fixed": not callable(poller.interval),
-                       **poller.reached()},
+                       **poller.reached(),
+                       # whether who comes in between two checks is heard, and if not, why
+                       "atOnce": listener.problem is None, "atOnceProblem": listener.problem or ""},
         "blind": bool(snap.get("blind")),
         "failedPasses": snap.get("failedPasses") or 0,
         "findingsAgeSeconds": (max(0, int(time.time() - _findings_at))
@@ -1334,8 +1370,11 @@ def main() -> None:
     listener.name = f"FirewallMate-connections-{args.port}"
     if listener.start():            # says on the page why, if it cannot
         connections.began()
+    watcher = arrivals.Watcher(visitors, _on_arrival)
+    watcher.start()
     sock = _claim_port(args.port)
     if sock is None:
+        watcher.stop()
         listener.stop()
         return
     # For running by hand. The link signs one browser in, once, within a minute.

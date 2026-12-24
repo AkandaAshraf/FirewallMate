@@ -107,6 +107,7 @@ def sentinel(monkeypatch):
     monkeypatch.setattr(sentinel_app, "_advice", None)
     monkeypatch.setattr(sentinel_app, "_questions", {})
     monkeypatch.setattr(sentinel_app, "connections", sentinel_app.flows.Flows())
+    monkeypatch.setattr(sentinel_app, "visitors", sentinel_app.arrivals.Arrivals(lambda pid: ("unknown", "unknown")))
     monkeypatch.setattr(sentinel_app, "_advisor_seen", {})
     monkeypatch.setattr(sentinel_app, "_advisor_test", None)
     monkeypatch.setattr(sentinel_app, "_unanswered", {})
@@ -115,6 +116,8 @@ def sentinel(monkeypatch):
     monkeypatch.setattr(sentinel_app, "_latest_events", [])
     monkeypatch.setattr(sentinel_app.detector, "seen", {})
     monkeypatch.setattr(sentinel_app.detector, "_marks", {})
+    monkeypatch.setattr(sentinel_app.detector, "_toasted", [])
+    monkeypatch.setattr(sentinel_app.detector, "_untold", [])
     monkeypatch.setattr(sentinel_app.detector, "notify", True)
     monkeypatch.setattr(sentinel_app.poller, "_snapshot", {"ok": False, "fatal": "starting up", "errors": {}})
     if not sentinel_app.app.config.get("_ZTS_PROTECTED"):

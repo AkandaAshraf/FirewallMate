@@ -73,6 +73,17 @@ says what a ClamAV scan of these files gave; one scan cannot prove that a file i
 - The Active Sessions page follows it while it is open.
 - The firewall rules are read again every 30 minutes, whatever you choose.
 
+## Who comes in is told within seconds
+
+- A connection raises its alert as it is accepted, also when it is over before the next
+  check. It stays on the page for ten minutes. Before, only what was open during a check
+  was seen.
+- A UDP packet at the port of a known service, such as Remote Desktop, raises a warning.
+  Its sender can be forged, so the warning says that, and it never leads to a block.
+- One device that tries many ports is one alert, and a flood is counted, not listed.
+- It works from Windows' own connection events, as the All connections card does. If
+  Windows does not give them, the bottom of the page says so.
+
 ## It sees more, and says when it does not
 
 - Connections were not reported on a PC whose network card is shared with virtual
@@ -181,9 +192,9 @@ Switching a rule was tried on a test rule on the build machines and in the
 demo; the card reads this PC's own rules with administrator rights only, so
 it is empty when a dashboard runs without them. Of the AI choices,
 Codex, Ollama and the Claude API have not been tried for real, nor Claude Code with
-the two limits added in this version. Connections
-that is over before the next check, and UDP traffic in general, raise no alert; the
-All connections card lists them. There, what arrives in the first two minutes and
+the two limits added in this version. The alerts between two checks were tried with
+invented events, not yet with a real visitor. UDP at ports of no known service raises
+no alert; the All connections card lists it. There, what arrives in the first two minutes and
 looks like an answer is shown as probably outgoing. Blocks have not been tried from a phone or another PC by us yet:
 the test on the dashboard does that for your own setup. FirewallMate used about
 2% of a 16-thread PC in a trial of five and a half hours. Python 3.15 has not

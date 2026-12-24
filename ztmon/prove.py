@@ -96,6 +96,7 @@ class Proof:
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._busy = False
+        self._port, self._closed = 0, 0.0       # the door of the last test, and when it was shut
         self._state, self._text, self._url = "idle", "", ""
         self._name = ""
         self._device = ""               # the first to open the page; nobody else counts
@@ -107,6 +108,12 @@ class Proof:
     def view(self) -> dict:
         with self._lock:
             return {"state": self._state, "text": self._text, "url": self._url if self._busy else ""}
+
+    def own_door(self, port: int) -> bool:
+        """Whether this is the port of the test page: who knocks there was asked to.
+        Also for a moment after it was shut, because Windows tells of a connection a little later."""
+        with self._lock:
+            return port == self._port and (self._busy or time.monotonic() - self._closed < 10.0)
 
     def _say(self, state: str, text: str) -> None:
         with self._lock:
@@ -122,6 +129,7 @@ class Proof:
             except OSError:
                 raise ValueError("the test page could not be opened on that address") from None
             self._busy, self._over, self._device = True, False, ""
+            self._port = door.getsockname()[1]
             self._knocks, self._reached = [], []
             self._stop = threading.Event()
             self._name = "".join(secrets.choice(_ALPHABET) for _ in range(10))
@@ -215,7 +223,7 @@ class Proof:
             door.close()
         finally:
             with self._lock:
-                self._busy = False
+                self._busy, self._closed = False, time.monotonic()
 
     def _test(self) -> tuple[bool | None, str, str]:
         if not self._until(lambda: len(self._knocks) >= KNOCKS_FIRST, OPEN_WITHIN):
