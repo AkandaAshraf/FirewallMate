@@ -461,7 +461,9 @@ another), and sends it what "Ask AI" sends: labels, never addresses. The word
 is all that is used. The AI cannot name an address, choose a time or write a
 rule, and an answer that is not exactly one of the four words is ignored. It is
 asked about one threat at a time, at most 6 an hour and 30 a day. The last 3 of an
-hour and 10 of a day are kept for alerts, so that mere notes cannot use them up. An
+hour and 10 of a day are kept for alerts, so that mere notes cannot use them up.
+Somebody with many addresses can use up the rest; the page then says so, and when
+the AI is asked again. An
 answer that does not say, in so many words, that it is sure never blocks: you are
 told instead.
 
@@ -670,8 +672,11 @@ It is **off by default**:
   approve.
 - **Identities are removed before anything is sent.** Addresses, account
   names, host names, network ids and firewall rule names are replaced with
-  labels such as `zt-peer-1` and `account-2`. The reply is translated back on
-  your PC. What does leave: counts, ports, service names, severity, dates and
+  labels such as `zt-peer-1` and `account-2`. Before sending, FirewallMate looks once
+  more for anything with the form of an address, an id, an e-mail address or a path,
+  and sends nothing if it finds one. The reply is translated back on
+  your PC; names that a stranger may have chosen then stand in quotation marks.
+  What does leave: counts, ports, service names, severity, dates and
   hours of alerts, firewall profile state (and whether its service is
   stopped, it is off for an adapter, or another product has taken over and
   says it is on, never which adapter or product), the names of local programs
@@ -692,7 +697,7 @@ It is **off by default**:
   whoever is knocking; they are replaced by labels, so nobody can write
   instructions by failing a sign-in with a crafted name. The file name of a
   program on this PC is passed on, if it is short and made of letters, digits,
-  dots, dashes and underscores.
+  dots, dashes and underscores, and does not look like an address or an id.
 - **It runs without administrator rights**, as a separate process with a key of
   its own, so the model's command-line tool is never elevated. With that key it
   can read the findings and post answers; blocking, approving, trusting and

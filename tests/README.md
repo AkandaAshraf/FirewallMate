@@ -60,7 +60,7 @@ belongs to nobody (192.0.2.7) for a moment.
 | `test_web_server.py` | unit, real sockets | the real server on a socket nothing else can share; idle connections; a stand-in program on the port (`stand_in.py`) that is asked to prove itself and is sent nothing |
 | `test_handshake_scripts.py` | Windows | `launch.ps1` and `restart.ps1` run their own check against the stand-in: a right answer is accepted, a wrong one refused, and the key never sent |
 | `test_sentinel_app.py`, `test_sessions.py` | unit | both dashboards' APIs and start-up paths |
-| `test_redact.py`, `test_redact_edges.py` | unit | nothing identifying reaches the AI advisor, including planted canary values |
+| `test_redact.py`, `test_redact_edges.py` | unit | nothing identifying reaches the AI advisor, including planted canary values; what looks like an address or an id stops the sending; lists cut short are said; a name cannot pass for the AI's words |
 | `test_advisor.py` | unit + real child process | advisor configuration, providers (including Codex), the check-in loop: questions about one finding with the rest as context, reviews, switching to a built-in setup by name only, errors reported to the page |
 | `test_claude_api.py` | unit + a pretend service on this PC | the Claude API: the spending limit over 24 hours and 31 days, across restarts and at the same moment; every kind of failure; which model is asked; the stand-in; and that the key appears in nothing written, shown or stored. No test reaches the real service |
 | `test_ai_questions.py` | unit | the dashboard side of "Ask AI": only findings on the page, no question asked twice, a bounded list, plain bounded answers, only built-in setups can be chosen, other sites and callers without the key refused |

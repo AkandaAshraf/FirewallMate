@@ -55,7 +55,7 @@ SERVICES = {53: "DNS", 80: "web", 443: "web (encrypted)", 123: "time", 67: "DHCP
             51820: "WireGuard", 1194: "OpenVPN", 5228: "Google push", 7680: "Windows Update sharing"}
 _SEARCHES = {1900, 5353, 5355, 137, 138, 3702, 67, 68}
 _NAME = re.compile(r"[A-Za-z0-9._-]{1,32}")
-_LIKE_ADDRESS = re.compile(r"\d{1,3}(?:[._-]\d{1,3}){3}|[0-9a-fA-F]{10}")
+LIKE_ADDRESS = re.compile(r"\d{1,3}(?:[._-]\d{1,3}){3}|[0-9a-fA-F]{10}|S-1-\d", re.I)
 _KEPT = ("direction", "protocol", "program", "folder", "network", "port", "guessed", "first", "last", "times",
          "verdict")
 _DIRECTIONS, _PROTOCOLS = ("in", "out"), ("tcp", "udp")
@@ -346,7 +346,7 @@ class Flows:
         return {"n": number, "protocol": group["protocol"],
                 "direction": "probably out" if group["guessed"] else group["direction"],
                 "program": group["program"] if _NAME.fullmatch(group["program"])
-                and not _LIKE_ADDRESS.search(group["program"]) else "unnamed",
+                and not LIKE_ADDRESS.search(group["program"]) else "unnamed",
                 "program_folder": group["folder"], "network": group["network"],
                 "port": "many ports" if group["port"] == MANY else group["port"] or "random high port",
                 "usual_service": service(group["port"]) or "none known",

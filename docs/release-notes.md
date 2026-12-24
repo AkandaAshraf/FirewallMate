@@ -114,7 +114,14 @@ The first rule for this program is that it must not become a way into your PC.
   The built-in choices do not get variables that are a key or password by their name;
   a command you wrote yourself gets everything.
 - An answer from the AI blocks only if it says that it is sure; else you are told instead.
-  Part of the allowance of questions is kept for alerts.
+  Part of the allowance of questions is kept for alerts. When it is used up, the page
+  says so and when the AI is asked again.
+- The AI is told when a list it gets was cut short, and that this PC's other addresses
+  are this PC. Before, it took them for other machines.
+- Account names and the like stand in quotation marks in an answer: a stranger can use
+  a whole sentence as a name, and it must not read as the AI's own words.
+- One more look before anything is sent to an AI: nothing with the form of an address,
+  an id, an e-mail address or a path leaves.
 - Holding a key down no longer counts as the second click.
 - The tools used to build and test a release are locked by hash, and the files are
   compared with what the building job reported before they are published.

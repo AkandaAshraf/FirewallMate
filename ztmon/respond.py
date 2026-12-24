@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import math
 import os
 import secrets
 import threading
@@ -574,4 +575,17 @@ class Responder:
                            for ip, left in active.items()],
                 "asksLeft": max(0, min(ASKS_PER_DAY - sum(1 for t in self._asked if 0 <= now - t < 86400),
                                        ASKS_PER_HOUR - sum(1 for t in self._asked if 0 <= now - t < 3600))),
+                "askLimit": self._ask_limit(now),
             }
+
+    def _ask_limit(self, now: float) -> str:
+        """What the owner must know once the AI has had all the questions it may get, or ""."""
+        asked = sorted(t for t in self._asked if 0 <= now - t < 86400)
+        wait = max((asked[-most] + span - now for most, span in ((ASKS_PER_DAY, 86400), (ASKS_PER_HOUR, 3600))
+                    if len(asked) >= most), default=0)
+        if wait <= 0:
+            return ""
+        until = f"{math.ceil(wait / 60)} minute(s)" if wait < 5400 else f"{round(wait / 3600)} hours"
+        return (f"The AI has had all the questions it may get for now, {ASKS_PER_HOUR} an hour and {ASKS_PER_DAY} a "
+                f"day. Many addresses at once can use them up. It is asked again in about {until}. Until then it "
+                "judges no new threat, and no new one is blocked because of it. The alerts carry on.")

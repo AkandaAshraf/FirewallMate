@@ -264,11 +264,17 @@ output being trusted.
   firewall rule names are replaced with labels, and free-text fields (alert
   titles and details) are never copied in. The one text somebody else can
   choose is the file name of a program on this PC (section 7), and only names
-  of a plain shape are passed on;
+  of a plain shape are passed on, and none that looks like an address or an id;
 - a final check refuses to send if an address or network id that was replaced
-  or withheld is still present; the `--preview` option of `advisor.py` shows the exact prompt (the
+  or withheld is still present, or anything else with the form of an address, a
+  ZeroTier network id, an e-mail address, a Windows account id or a path; the `--preview` option of `advisor.py` shows the exact prompt (the
   README has the command);
-- the reply is stored as bounded plain text and rendered as text. Nothing in
+- the summary names the lists that were cut short, so that the AI does not take
+  what is missing for nothing found;
+- the reply is stored as bounded plain text and rendered as text. Account names,
+  names that callers give themselves and firewall rule names are put back in
+  quotation marks and shortened, because a stranger can choose a whole sentence as
+  the account it tries. Nothing in
   the program acts on it, except one word for the AI firewall (section 6);
 - the advisor process is unelevated, and the provider's tool is started
   directly with an argument list, never through a shell;
@@ -398,7 +404,10 @@ blocked; or blocks that were never made being believed.
 local network, or from a virtual machine on this PC, an attacker can borrow the address of a machine that is not
 trusted and get that one blocked. Software running as you can use the access
 key to approve a suggestion or answer in the AI's place, within the same
-limits. To fake the block test it would need a second device on the network
+limits. The AI is asked about 6 threats an hour and 30 a day, all addresses
+together: somebody with many addresses can use that up, and then the AI firewall
+judges and blocks nobody new until the page says it may ask again. The alerts do
+not depend on it. To fake the block test it would need a second device on the network
 that plays along.
 
 ### 7. The list of connections

@@ -23,7 +23,8 @@ from collections import Counter, defaultdict
 
 from . import vpn
 from .core import norm_ip
-from .threat import _is_zt_subnet, _local_ips
+from .flows import LIKE_ADDRESS, network_of
+from .threat import _LOOPBACK, _beyond_lan, _is_zt_subnet, _local_ips
 
 _KINDS = {"zt-inbound", "inbound", "failed-logon", "remote-logon", "smb-session",
           "exposure", "inbound-rule", "firewall", "other-vpn", "vpn-server", "vpn-config",
@@ -43,6 +44,18 @@ _UNUSUAL = {"new-peer", "new-port", "odd-hour", "slow-scan", "returns", "new-lis
 _SEVERITIES = {"critical", "warning", "info"}
 _SAFE_TOKEN = re.compile(r"[A-Za-z0-9 ._()/-]{1,40}")
 _PROC = re.compile(r"[A-Za-z0-9._-]{1,32}")
+# What an address, a ZeroTier network id, an e-mail address, a Windows account
+# id or a path looks like. Nothing in a digest has one of these forms.
+_IDENTIFIER = re.compile(
+    r"(?<![0-9.])[0-9]{1,3}(?:[.][0-9]{1,3}){3}(?![0-9.])"
+    r"|(?:[0-9a-fA-F]{1,4}:){2,}|[0-9a-fA-F]{1,4}::|::[0-9a-fA-F]{1,4}"
+    r"|(?<![0-9A-Za-z])[0-9a-fA-F]{16}(?![0-9A-Za-z])"
+    r"|[^\s\"@]@[^\s\"@]+[.][A-Za-z]{2}"
+    r"|S-1-[0-9]+-[0-9]"
+    r"|(?<![A-Za-z])[A-Za-z]:\\")
+_QUOTES = re.compile("[\"\u201c\u201d\u201e\u201f\u00ab\u00bb\u2033]")
+# Labels of names that somebody else may have chosen, and how much of one is shown.
+_CHOSEN = {"account": 32, "host": 32, "firewall-rule": 60}
 
 
 def _vocab(value, allowed: set[str], default: str = "other") -> str:
@@ -53,6 +66,21 @@ def _token(value, default: str = "unknown") -> str:
     """A short value from a fixed vocabulary (service or logon-type names)."""
     text = str(value) if value is not None else ""
     return text if _SAFE_TOKEN.fullmatch(text) else default
+
+
+def process_name(value) -> str | None:
+    """A program's name as it may be sent: of a plain shape, and not one that
+    is, or passes for, an address or an id. Such a name would be the one way
+    for those to get into the text, or to keep all of it from being sent."""
+    if not isinstance(value, str) or not _PROC.fullmatch(value):
+        return None
+    return "unnamed" if LIKE_ADDRESS.search(value) else value
+
+
+def identifying(text: str) -> bool:
+    """Whether anything in `text` has the form of an address or an id. Looked at
+    last, for what nobody thought of: `leaks` only knows what was replaced."""
+    return _IDENTIFIER.search(text) is not None
 
 
 def _num(value, default: int = 0) -> int:
@@ -73,6 +101,8 @@ class Redactor:
         ctx = snap_like or {}
         self._mine = _local_ips(ctx)
         self._ifaces = ctx.get("ztInterfaces") or []
+        for own in self._mine - _LOOPBACK:
+            self.withhold(own)
 
     def _label(self, family: str, original: str) -> str:
         key = (family, original)
@@ -97,9 +127,9 @@ class Redactor:
             return "all-interfaces"           # a wildcard bind, not a party
         if _is_zt_subnet(raw, self._ifaces):
             return self._label("zt-peer", raw)
-        if addr.is_private or addr.is_link_local:
-            return self._label("lan-host", raw)
-        return self._label("internet-host", raw)
+        if network_of(raw, []) == "Tailscale":
+            return self._label("vpn-host", raw)
+        return self._label("internet-host" if _beyond_lan(raw, self._mine) else "lan-host", raw)
 
     def account(self, value) -> str | None:
         raw = str(value or "").strip()
@@ -126,7 +156,12 @@ class Redactor:
             self._forward.setdefault(("withheld", raw), "")
 
     def restore(self, text: str) -> str:
-        """Put real names back into the model's reply, for local display only."""
+        """Put real names back into the model's reply, for local display only.
+
+        A caller chooses the account it tries and the name it gives itself. So
+        those stand in quotation marks, and not at full length: a sentence used
+        as a name must not read as the AI's own words.
+        """
         if not self._reverse:
             return text
         # Whole labels only: `zt-peer-1` must not be replaced inside
@@ -135,7 +170,17 @@ class Redactor:
         labels = sorted(self._reverse, key=len, reverse=True)
         pattern = re.compile(r"(?<![A-Za-z0-9-])(?:" + "|".join(re.escape(label) for label in labels)
                              + r")(?![0-9])")
-        return pattern.sub(lambda m: self._reverse.get(m.group(0), m.group(0)), text)
+        def real(found: re.Match) -> str:
+            name = self._reverse[found.group(0)]
+            most = _CHOSEN.get(found.group(0).rpartition("-")[0])
+            if most is None:
+                return name
+            name = _QUOTES.sub("", name)
+            name = name if len(name) <= most else name[:most - 1].rstrip() + "\u2026"
+            around = text[max(0, found.start() - 1):found.start()] + text[found.end():found.end() + 1]
+            return name if len(around) == 2 and all(map(_QUOTES.match, around)) else f'"{name}"'
+
+        return pattern.sub(real, text)
 
     def leaks(self, text: str) -> list[str]:
         """Real addresses, host names or network ids still present in `text`.
@@ -147,7 +192,7 @@ class Redactor:
         """
         low = text.lower()
         return sorted({orig for (family, orig) in self._forward
-                       if family in ("zt-peer", "lan-host", "internet-host", "host", "network",
+                       if family in ("zt-peer", "lan-host", "internet-host", "vpn-host", "host", "network",
                                      "withheld")
                        and len(orig) >= 4 and orig.lower() in low
                        and not (family == "host" and orig in self.ordinary)})
@@ -170,8 +215,8 @@ def _finding(event: dict, red: Redactor) -> dict:
         row["port"] = _num(meta.get("port"))
         if meta.get("service"):
             row["service"] = _token(meta.get("service"))
-        proc = str(meta.get("proc") or "")
-        if _PROC.fullmatch(proc):
+        proc = process_name(meta.get("proc"))
+        if proc:
             row["process"] = proc
     if kind in ("zt-inbound", "inbound"):
         row["arrived_over"] = _vocab(meta.get("via"), _VIA, "zt" if kind == "zt-inbound" else "other")
@@ -187,8 +232,7 @@ def _finding(event: dict, red: Redactor) -> dict:
             # the names themselves are chosen by the caller: only how many
             row["workstation_names_claimed"] = _num(meta.get("workstations"))
         if row["origin"] == "browser":
-            row["browsers"] = [p for p in (meta.get("process") or [])[:3]
-                               if isinstance(p, str) and _PROC.fullmatch(p)]
+            row["browsers"] = [p for p in map(process_name, (meta.get("process") or [])[:3]) if p]
         row["logon_type"] = _token(meta.get("logonType"))
         users = [red.account(u) for u in (meta.get("users") or [])[:6]]
         row["accounts_tried"] = [u for u in users if u]
@@ -258,8 +302,8 @@ def _finding(event: dict, red: Redactor) -> dict:
             row["service"] = _token(meta.get("service"))
     if kind == "unusual":
         row["what"] = _vocab(meta.get("problem"), _UNUSUAL)
-        proc = str(meta.get("proc") or "")
-        if _PROC.fullmatch(proc):
+        proc = process_name(meta.get("proc"))
+        if proc:
             row["process"] = proc
         for field, name in (("port", "port"), ("ports", "different_ports_in_a_day"),
                             ("days", "days_with_failed_sign_ins"), ("hour", "hour_of_day")):
@@ -402,7 +446,7 @@ def _vpn_details(details, red: Redactor) -> dict:
     return {}
 
 
-def _history(events: list[dict], red: Redactor, top: int = 25) -> list[dict]:
+def _history(events: list[dict], red: Redactor, top: int | None = 25) -> list[dict]:
     """Past alerts rolled up by kind, severity and source, with time-of-day."""
     groups: dict[tuple, dict] = defaultdict(lambda: {"count": 0, "days": set(), "hours": Counter()})
     for event in events:
@@ -446,15 +490,17 @@ def build_digest(state: dict, history: list[dict],
     networks = [n for n in (zt.get("networks") or []) if isinstance(n, dict)]
     # Rebuild just enough of a snapshot for "is this ours / is this ZeroTier".
     ctx = {
-        "localIps": [ip for n in networks for ip in (n.get("ips") or [])],
+        "localIps": [ip for n in networks for ip in (n.get("ips") or [])]
+                    + [ip for ip in state.get("ownAddresses") or [] if isinstance(ip, str)],
         "ztInterfaces": [{"nwid": n.get("nwid"), "ips": n.get("ips") or [],
                           "nets": n.get("cidrs") or []} for n in networks],
     }
     red = Redactor(ctx)
     conns = [c for c in (state.get("ztConnections") or []) if isinstance(c, dict)]
+    elsewhere = [c for c in (state.get("inboundElsewhere") or []) if isinstance(c, dict)]
     found = state.get("counts")
     counts: dict = found if isinstance(found, dict) else {}
-    digest = {
+    digest: dict = {
         "threat_level": _vocab(state.get("threatLevel"),
                                {"critical", "warning", "info", "clear"}, "unknown"),
         "counts": {k: _num(counts.get(k)) for k in ("critical", "warning", "info")},
@@ -486,22 +532,43 @@ def build_digest(state: dict, history: list[dict],
             "peer": red.address(c.get("remote")),
             "direction": _vocab(c.get("direction"), {"inbound", "outbound"}),
             "port": _num(c.get("lport") if c.get("direction") == "inbound" else c.get("rport")),
-            "process": c.get("proc") if _PROC.fullmatch(str(c.get("proc") or "")) else None,
+            "process": process_name(c.get("proc")),
         } for c in conns[:40]],
         "inbound_by_other_doors": [{
             "peer": red.address(c.get("remote")),
             "arrived_over": _vocab(c.get("via"), _VIA),
             "port": _num(c.get("lport")),
-            "process": c.get("proc") if _PROC.fullmatch(str(c.get("proc") or "")) else None,
-        } for c in (state.get("inboundElsewhere") or [])[:40] if isinstance(c, dict)],
+            "process": process_name(c.get("proc")),
+        } for c in elsewhere[:40]],
         "current_findings": [_finding(e, red) for e in events[:60]],
         "findings_left_out": (sum(isinstance(e, dict) for e in state.get("events") or []) - len(events)
-                              + (_num(state.get("eventsLeftOut")) or 0)),
+                              + _num(state.get("eventsLeftOut")) + len(events[60:])),
         "other_vpns": [dict(_vpn(v, red), marked_expected=v.get("expected") is True)
                        for v in (state.get("vpns") or [])[:32] if isinstance(v, dict)],
         "blocked_addresses": len(state.get("blocked") or []),
         "trusted_entries": sum(len((state.get("allowlist") or {}).get(k) or [])
                                for k in ("ips", "users")),
-        "alert_history": _history(kept(history), red),
+        "alert_history": _history(kept(history), red, None),
     }
+    cut = {
+        "current_findings": digest["findings_left_out"] > 0,
+        "live_zerotier_connections": len(conns) > 40 or _num(state.get("connectionsLeftOut")) > 0,
+        "inbound_by_other_doors": len(elsewhere) > 40 or _num(state.get("connectionsLeftOut")) > 0,
+        "alert_history": len(digest["alert_history"]) > 25
+                         or len(kept(history)) < sum(isinstance(e, dict) for e in history),
+        "other_vpns": len(state.get("vpns") or []) > 32,
+    }
+    digest["alert_history"] = digest["alert_history"][:25]
+    digest["not_complete"] = [name for name, short in cut.items() if short]
     return digest, red
+
+
+def shorten(digest: dict, most: dict[str, int]) -> None:
+    """Cut lists of a digest to `most` rows, and say in it which were cut."""
+    for name, rows in most.items():
+        over = len(digest[name]) - rows
+        if over > 0:
+            digest[name] = digest[name][:rows]
+            digest["not_complete"] = [*(n for n in digest["not_complete"] if n != name), name]
+            if name == "current_findings":
+                digest["findings_left_out"] += over

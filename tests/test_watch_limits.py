@@ -332,7 +332,7 @@ def test_the_newer_findings_reach_the_advisor_as_numbers_and_fixed_words(snap):
     assert rows["summary"] == [{"kind": "summary", "severity": "info", "notes": 12}]
     assert digest["collector"]["blind"] is True and digest["collector"]["failed_passes_in_a_row"] == 3
     doors = digest["inbound_by_other_doors"]
-    assert doors[0] == {"peer": "lan-host-1", "arrived_over": "lan", "port": 3389, "process": "svchost"}
+    assert doors[0] == {"peer": "internet-host-1", "arrived_over": "lan", "port": 3389, "process": "svchost"}
     assert doors[1]["arrived_over"] == "other" and doors[1]["process"] is None and len(doors) == 2
 
 

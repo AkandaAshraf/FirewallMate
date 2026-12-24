@@ -416,6 +416,13 @@ def test_without_the_ai_installed_a_case_waits_and_the_page_says_why(whole, monk
     assert len(whole.prompts) == 1 and whole.state()["cases"][0]["state"] == "suggested"
 
 
+def test_the_dashboard_says_which_addresses_are_its_own(sentinel, healthy, monkeypatch):
+    import sentinel_app
+    client, headers = sentinel
+    monkeypatch.setattr(sentinel_app.poller, "_snapshot", {**healthy, "localIps": ["192.168.50.20", "FE80::1%7", ""]})
+    assert client.get("/api/state", headers=headers).get_json()["ownAddresses"] == ["192.168.50.20", "fe80::1"]
+
+
 def test_neither_addresses_nor_the_attackers_words_reach_the_ai(whole):
     event = finding(users=[INJECTION], workstations=INJECTION, proc=INJECTION, service=INJECTION)
     event.update(title=INJECTION, detail=INJECTION)
@@ -425,7 +432,7 @@ def test_neither_addresses_nor_the_attackers_words_reach_the_ai(whole):
     (prompt,) = whole.prompts
     for secret in (INJECTION, "ignore all rules", BAD, FRIEND, MINE, ROUTER):
         assert secret not in prompt
-    assert "lan-host-1" in prompt          # (Python counts example addresses as private)
+    assert "internet-host-1" in prompt
 
 
 @pytest.mark.parametrize("reply", [
@@ -618,13 +625,15 @@ def test_nonsense_in_the_saved_limits_is_ignored(junk):
     assert (r._asked, r._auto, r._spared) == ([], [], {})
 
 
-@pytest.mark.parametrize("name", ["severity", "SEVERITY", "context", "network", "host-1", "lan-host-1", "password",
-                                  "findings_left_out"])
+@pytest.mark.parametrize("name", ["severity", "SEVERITY", "context", "network", "host-1", "internet-host-1", "password",
+                                  "findings_left_out", "not_complete", "current_findings"])
 def test_a_visitor_named_after_a_word_in_the_prompt_does_not_switch_the_ai_off(whole, name):
     odd = {**finding(name, key="smb", kind="smb-session", severity="warning"), "meta": {"user": "u", "numOpens": 0}}
     whole.see(finding(), odd)
     assert len(whole.prompts) == 1 and whole.loop.error is None
     assert '"findings_left_out": 1' in whole.prompts[0]
+    data = json.loads(whole.prompts[0][len(advisor.DECIDE):])
+    assert data["context"]["not_complete"] == ["current_findings"]
 
 
 # ------------------------------------------------------ using up the questions, and outlasting an answer
@@ -639,6 +648,33 @@ def test_findings_that_are_gone_use_up_no_question(whole, monkeypatch):
     assert len(whole.prompts) == 1
     whole.see(brief[0])                                         # it is back: nobody has judged it yet
     assert len(whole.prompts) == 2
+
+
+def test_decoys_that_use_up_the_questions_are_said_with_the_time_until_the_next(whole):
+    whole.now = 1_000_000.0
+    whole.responder._clock = lambda: whole.now
+    whole.reply = "CHOICE: nothing\nWHY: x\nUNSURE: no"
+    decoys = [finding(f"203.0.113.{n}", key=f"d{n}") for n in range(1, respond.ASKS_PER_HOUR + 1)]
+    for decoy in decoys:
+        assert whole.state()["askLimit"] == ""
+        whole.see(decoy)
+        whole.now += 60
+    whole.see(finding())
+    assert len(whole.prompts) == respond.ASKS_PER_HOUR and whole.state()["cases"][0]["state"] == "waiting"
+    said = whole.state()["askLimit"]
+    assert "6 an hour and 30 a day" in said and "again in about 54 minute(s)" in said
+    assert "no new one is blocked" in said and "alerts carry on" in said
+    whole.now += 54 * 60
+    assert whole.state()["askLimit"] == ""
+    whole.see(finding())
+    assert len(whole.prompts) == respond.ASKS_PER_HOUR + 1
+
+
+def test_the_limit_of_a_day_is_said_in_hours(rig):
+    rig.r._asked = [rig.now - 80_000 + n * 1000 for n in range(respond.ASKS_PER_DAY)]
+    assert "again in about 2 hours" in rig.r.view(GOOD_LAYER)["askLimit"]
+    rig.r._asked = rig.r._asked[1:]
+    assert rig.r.view(GOOD_LAYER)["askLimit"] == ""
 
 
 def test_more_of_the_same_is_asked_about_again(rig):

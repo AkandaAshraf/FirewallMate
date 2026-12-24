@@ -584,6 +584,8 @@ def api_state():
         "ztConnections": over_zt[:ROWS_SHOWN],
         "inboundElsewhere": elsewhere[:ROWS_SHOWN],
         "connectionsLeftOut": max(0, len(over_zt) - ROWS_SHOWN) + max(0, len(elsewhere) - ROWS_SHOWN),
+        # so that the summary for an AI can call them "this-pc" (redact.py)
+        "ownAddresses": sorted({norm_ip(ip) for ip in snap.get("localIps") or [] if ip}),
         "sensitivePorts": sorted(CONTROL_PORTS),
         "failedLogonCount": len(snap.get("failedLogons") or []),
         "smbSessions": snap.get("smbSessions") or [],

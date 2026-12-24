@@ -16,7 +16,7 @@ from test_pages_say_what_they_know import ROOT
 
 import sentinel_app
 import sessions_app
-from ztmon import block, core
+from ztmon import block, core, respond
 
 # ruff: noqa: F811 - `line` is the fixture from test_page_clicks
 pytestmark = pytest.mark.integration
@@ -161,6 +161,18 @@ def test_a_suggestion_is_approved_and_lifted(line):
     page.click("[data-approve]")
     says(page, "Not done:")
     assert blocks.held == {} and page.value("document.querySelectorAll('[data-lift]').length") == 0
+
+
+def test_used_up_questions_do_not_look_like_a_short_wait(line):
+    page, responder = line.page, sentinel_app.responder
+    rows = [{"name": n, "state": "ready", "why": "", "test": None} for n in sentinel_app.ADVISOR_PRESETS]
+    line.post("/api/advisor/poll", {"enabled": True, "preset": "agy", "ready": True, "choices": rows})
+    responder.consider([finding(BAD)], lambda ip: "")
+    page.until("document.getElementById('resp-cases').textContent.includes('waiting for the AI')")
+    assert "all the questions" not in page.text("#resp-help")
+    responder._asked = [responder._clock() - n for n in range(respond.ASKS_PER_HOUR)]
+    page.until("document.getElementById('resp-cases').textContent.includes('not judged yet, limit reached')")
+    assert "had all the questions it may get for now" in page.text("#resp-help")
 
 
 def test_the_mode_in_use_is_always_said(line, monkeypatch):

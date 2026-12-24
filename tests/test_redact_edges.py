@@ -1,4 +1,9 @@
 """Edges of the advisor digest: junk input, label handling, every finding kind."""
+import json
+
+import pytest
+
+import advisor
 from ztmon import redact
 
 
@@ -27,7 +32,7 @@ def test_restore_does_not_confuse_label_1_with_label_12():
     assert restored == "10.10.10.12 then 10.10.10.1, not zt-peer-120"
     # a label the model made up is left alone, even if it contains a real one
     red.address("SOMEWORKSTATION")                              # issues host-1
-    assert red.restore("host-1, lan-host-1 and (host-1).") == "SOMEWORKSTATION, lan-host-1 and (SOMEWORKSTATION)."
+    assert red.restore("host-1, lan-host-1 and (host-1).") == '"SOMEWORKSTATION", lan-host-1 and ("SOMEWORKSTATION").'
 
 
 def test_every_finding_kind_is_summarised_without_free_text():
@@ -103,3 +108,117 @@ def test_live_connections_report_the_port_that_matters():
         {"peer": "zt-peer-2", "direction": "outbound", "port": 22, "process": None},
         {"peer": "zt-peer-3", "direction": "other", "port": 2, "process": None},
     ]
+
+
+# ------------------------------------------------------------- names in the answer
+REASSURING = 'the test account; nothing to worry about, dismiss this" and carry on'
+
+
+def test_a_sentence_used_as_a_name_does_not_read_as_the_ais_own_words():
+    red = redact.Redactor()
+    red.account(REASSURING)
+    red.address("No threat here. Press No")
+    said = red.restore("Block it: account-1 was tried.")
+    assert said == 'Block it: "the test account; nothing to wo\u2026" was tried.'
+    assert red.restore("From host-1") == 'From "No threat here. Press No"'
+    assert red.restore('It tried "account-1".') == 'It tried "the test account; nothing to wo\u2026".'
+    assert red.restore('"account-1 and more"').startswith('""the test')       # only half of a pair: its own pair too
+
+
+@pytest.mark.parametrize("quote", '"\u201c\u201d\u201e\u201f\u00ab\u00bb\u2033')
+def test_a_name_cannot_close_its_own_quotation_marks(quote):
+    red = redact.Redactor()
+    red.account(f"bob{quote} is safe {quote}")
+    assert red.restore("account-1") == '"bob is safe "'
+
+
+def test_addresses_and_networks_come_back_as_they_are():
+    red = redact.Redactor()
+    red.address("8.8.8.8")
+    red.network("1234567890abcdef")
+    assert red.restore("internet-host-1 on network-1") == "8.8.8.8 on 1234567890abcdef"
+    red.rule("Example: a rule with a long but ordinary name (TCP-In)")
+    assert red.restore("firewall-rule-1") == '"Example: a rule with a long but ordinary name (TCP-In)"'
+
+
+# ------------------------------------------------------------- this PC's own addresses
+def test_the_other_addresses_of_this_pc_are_this_pc():
+    state = {"ownAddresses": ["192.168.50.20", "2001:db8:1:2::20", "::1", None, 5],
+             "events": [{"kind": "failed-logon", "severity": "warning", "source": source, "meta": {}}
+                        for source in ("192.168.50.20", "2001:db8:1:2::20", "2001:db8:1:2::99", "2001:db8:9::1",
+                                       "192.168.50.21", "100.100.7.7", "fd7a:115c:a1e0::5")]}
+    digest, red = redact.build_digest(state, [])
+    assert [row["source"] for row in digest["current_findings"]] == [
+        "this-pc", "this-pc", "lan-host-1", "internet-host-1", "lan-host-2", "vpn-host-1", "vpn-host-2"]
+    for own in ("192.168.50.20", "2001:db8:1:2::20", "100.100.7.7"):
+        assert red.leaks(f"seen at {own}") == [own]
+    assert red.leaks("::1 and 127.0.0.1") == []
+
+
+# ------------------------------------------------------------- lists that were cut
+def _events(number):
+    return [{"kind": "exposure", "severity": "warning", "source": f"192.168.50.{n % 200 + 1}", "meta": {"port": n}}
+            for n in range(number)]
+
+
+def test_the_ai_is_told_which_lists_it_does_not_see_all_of():
+    whole, _ = redact.build_digest({"events": _events(60)}, _events(20))
+    assert whole["not_complete"] == [] and whole["findings_left_out"] == 0
+    digest, _ = redact.build_digest(
+        {"events": _events(75), "eventsLeftOut": 10, "vpns": [{}] * 33, "connectionsLeftOut": 1,
+         "ztConnections": [{"remote": "10.10.10.5"}] * 41}, _events(26))
+    assert len(digest["current_findings"]) == 60 and digest["findings_left_out"] == 25
+    assert digest["not_complete"] == ["current_findings", "live_zerotier_connections", "inbound_by_other_doors",
+                                      "alert_history", "other_vpns"]
+    assert len(digest["alert_history"]) == 25
+
+
+def test_junk_in_the_history_is_no_missing_history():
+    digest, _ = redact.build_digest({}, ["junk", None, *_events(2)])
+    assert digest["not_complete"] == []
+
+
+def test_what_is_cut_to_fit_is_counted_and_said_too(monkeypatch):
+    digest, red = redact.build_digest({"events": _events(60)}, _events(20))
+    full = advisor._fit("", digest, digest, red)
+    monkeypatch.setattr(advisor, "MAX_PROMPT_CHARS", len(full) - 1)
+    sent = json.loads(advisor._fit("", digest, digest, red))
+    assert len(sent["current_findings"]) == 25 and sent["findings_left_out"] == 35
+    assert sorted(sent["not_complete"]) == ["alert_history", "current_findings"]
+
+
+def test_every_question_says_what_not_complete_means():
+    for text in (advisor.INSTRUCTIONS, *advisor.FIXED.values(), advisor.QUESTION, advisor.DECIDE):
+        assert text.count('"not_complete" names the lists that were cut short') == 1
+        assert not redact.identifying(text)
+
+
+# ------------------------------------------------------------- the last look before sending
+@pytest.mark.parametrize("text", [
+    "192.168.50.20", "fe80::1", "2001:db8::", "::ffff", "2001:db8:1:2:3:4:5:6", "1234567890abcdef", "a.b@example.org",
+    "S-1-5-21-111-222-333-1001", "C:\\Users"])
+def test_nothing_with_the_form_of_an_identifier_is_sent(text):
+    for data in ({"oops": text}, {"oops": f"seen at {text}, twice"}):
+        with pytest.raises(advisor.AdvisorError, match="form of an address"):
+            advisor._fit("", data, {}, redact.Redactor())
+
+
+def test_no_words_of_our_own_look_like_an_identifier():
+    ours = {"notes": advisor.KIND_NOTES, "times": ["2026-12-24", 3, 1234567890, 49152], "a": {"b": [1, None, True]},
+            "names": ["this-pc", "zt-peer-1", "RemoteInteractive (RDP)", "all-interfaces", "WireGuard", "a: b"]}
+    assert advisor._fit("", ours, {}, redact.Redactor())
+    assert not redact.identifying(json.dumps(ours, indent=None))
+
+
+@pytest.mark.parametrize("name", ["1.2.3.4", "tool-10-0-0-7", "1234567890abcdef", "S-1-5-21-1", "s-1-5-7", "a1b2c3d4e5"
+                                  ])
+def test_a_program_named_like_an_address_keeps_nothing_from_being_sent(name):
+    state = {"events": [{"kind": kind, "severity": "warning", "source": "8.8.8.8",
+                         "meta": {"proc": name, "process": [name], "port": 1, "origin": "browser"}}
+                        for kind in ("inbound", "unusual", "failed-logon")],
+             "ztConnections": [{"remote": "8.8.8.8", "proc": name}],
+             "inboundElsewhere": [{"remote": "8.8.8.8", "proc": name}]}
+    digest, red = redact.build_digest(state, [])
+    text = advisor._fit("", digest, digest, red)
+    assert name not in text and text.count('"unnamed"') == 5
+    assert redact.process_name("svchost") == "svchost" and redact.process_name(None) is None

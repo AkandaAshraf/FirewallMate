@@ -81,7 +81,7 @@ def test_the_digest_still_says_something_useful():
     assert failed["source"] == "zt-peer-1" and failed["count"] == 2 and failed["over_zerotier"]
     assert failed["accounts_tried"] == ["account-1", "account-2"]
     rdp = next(f for f in digest["current_findings"] if f["kind"] == "zt-inbound")
-    assert rdp["source"] in ("lan-host-1", "internet-host-1") and rdp["service"] == "RDP"
+    assert rdp["source"] == "internet-host-1" and rdp["service"] == "RDP"
     assert "process" not in rdp                      # an odd process name is dropped
     history = digest["alert_history"][0]
     assert history["source"] == "zt-peer-1" and history["alerts"] == 2
@@ -98,8 +98,8 @@ def test_reply_is_translated_back_locally():
     _, _, red = prompt_text()
     reply = "FIRST: zt-peer-1 tried account-2 and zt-peer-2 has a share open via firewall-rule-1."
     restored = red.restore(reply)
-    assert "10.10.10.55" in restored and "canary-user-alice" in restored
-    assert "10.10.10.56" in restored and "CANARY-RULE-NAME" in restored
+    assert restored == ('FIRST: 10.10.10.55 tried "canary-user-alice" and 10.10.10.56 has a share open '
+                        'via "CANARY-RULE-NAME".')
 
 
 def test_labels_do_not_half_match():

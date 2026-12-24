@@ -1144,6 +1144,7 @@
       help.push("Threats are not put to the AI now: this PC's router and DNS servers could not be read, " +
                 "and one of them must never be blocked.");
     }
+    if (r.askLimit && aiOn()) help.unshift(r.askLimit);
     if (r.baseline && r.baseline.learning) {
       help.push(`Still learning what is normal here, for about ${Math.ceil(r.baseline.secondsLeft / 86400)} more day(s). A quiet page does not prove a clean PC yet, `
         + "and whoever is inside already is learned as normal.");
@@ -1173,7 +1174,8 @@
     draw($("resp-cases"), (r.cases || []).filter((c) => c.state !== "blocked")
       .sort((a, b) => (b.state === "suggested") - (a.state === "suggested")).slice(0, Math.max(8, open)).map((c) => `
       <div class="resp-row">
-        <span class="chip ${RESP_CHIP[c.state] || ""}">${esc(c.state === "waiting" && !aiOn() ? "not judged, no AI" : RESP_STATE[c.state] || "closed")}</span>
+        <span class="chip ${RESP_CHIP[c.state] || ""}">${esc(c.state === "waiting" && !aiOn() ? "not judged, no AI" : c.state === "waiting" && r.askLimit ? "not judged yet, limit reached"
+          : RESP_STATE[c.state] || "closed")}</span>
         <span class="resp-why"><strong>${esc(c.title)}</strong>${c.source && !String(c.title).includes(c.source) ? ` <span class="ip">${esc(c.source)}</span>` : ""}${c.reason ? ` — ${esc(c.provider)}: ${esc(c.reason)}` : ""}
           ${c.note ? `<em>${esc(c.note)}</em>` : ""}</span>
         ${c.state === "suggested" ? `<button class="btn danger" data-approve="${esc(c.id)}">${esc(RESP_CHOICE[c.choice] || "Block")}</button>
