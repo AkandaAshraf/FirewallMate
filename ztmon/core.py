@@ -787,6 +787,18 @@ def read_kept(path: Path, what: str) -> tuple[dict | None, bool]:
     return None, False
 
 
+def swap_in(tmp: Path, path: Path) -> None:
+    """Put a finished file in the place of `path`. One that a scanner or a
+    backup holds for a moment is tried again for half a second, no longer."""
+    for wait in (0.05, 0.15, 0.3):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            time.sleep(wait)
+    os.replace(tmp, path)
+
+
 def _atomic_write(path: Path, text: str) -> None:
     """Replace `path` in one step so a crash or a full disk never leaves half a file."""
     tmp = path.with_name(path.name + ".tmp")
@@ -795,7 +807,7 @@ def _atomic_write(path: Path, text: str) -> None:
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())       # or a power cut could leave the new name on empty content
-        os.replace(tmp, path)
+        swap_in(tmp, path)
     except OSError:
         with contextlib.suppress(OSError):
             tmp.unlink()                # it takes room on a disk that may be full

@@ -59,6 +59,58 @@ def test_a_cost_that_cannot_be_written_down_is_not_spent(book, monkeypatch):
         book.reserve(1)
 
 
+KEPT = core.DATA / "respond.json"
+
+
+def write_state():
+    core._atomic_write(KEPT, "new")
+    return KEPT.read_text(encoding="utf-8") == "new"
+
+
+def write_spending(tmp_path):
+    ledger = claude_api.Ledger(tmp_path / "spend.json", clock=lambda: 1_800_000_000)
+    ledger.reserve(1)
+    return ledger.view()["day"] == 1
+
+
+def write_api_key():
+    claude_api.save_key("sk-ant-api03-" + "b" * 40)
+    return claude_api._key() == "sk-ant-api03-" + "b" * 40
+
+
+@windows
+@pytest.mark.parametrize("what", ["state", "spending", "key"])
+def test_a_file_held_for_a_moment_is_written_all_the_same(book, monkeypatch, tmp_path, what):
+    # As a virus scanner or a backup does. Windows refuses to put a file in the place of one that is open.
+    monkeypatch.setattr(claude_api, "FOLDER", tmp_path)
+    claude_api.save_key("sk-ant-api03-" + "a" * 40)
+    KEPT.write_text("old", encoding="utf-8")
+    path, write = {"state": (KEPT, write_state), "key": (claude_api._key_path(), write_api_key),
+                   "spending": (book.path, lambda: write_spending(tmp_path))}[what]
+    held, waits = path.open(encoding="utf-8"), []
+
+    def wait(seconds):
+        waits.append(seconds)
+        if len(waits) == 2:
+            held.close()
+    monkeypatch.setattr(core.time, "sleep", wait)
+    try:
+        assert write() and len(waits) == 2
+    finally:
+        held.close()
+    assert not list(path.parent.glob("*.tmp"))
+
+
+@windows
+def test_a_file_that_stays_held_is_given_up_after_half_a_second(monkeypatch):
+    KEPT.write_text("old", encoding="utf-8")
+    waits = []
+    monkeypatch.setattr(core.time, "sleep", waits.append)
+    with KEPT.open(encoding="utf-8"), pytest.raises(PermissionError):
+        core._atomic_write(KEPT, "new")
+    assert KEPT.read_text(encoding="utf-8") == "old" and 0.4 < sum(waits) < 0.6
+
+
 # ------------------------------------------- "Automatic" that could not be switched off on disk
 def saved_as_auto(rig):  # noqa: F811
     rig.auto()

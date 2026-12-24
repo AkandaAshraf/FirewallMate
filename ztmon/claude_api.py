@@ -32,6 +32,8 @@ import urllib.request
 from collections.abc import Iterator
 from pathlib import Path
 
+from . import core
+
 URL = "https://api.anthropic.com/v1/messages"
 API_VERSION = "2026-10-21"
 HAIKU, SONNET, OPUS = "claude-haiku-5-5", "claude-sonnet-5-6", "claude-opus-5-6"
@@ -131,7 +133,7 @@ def save_key(text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_bytes(base64.b64encode(_dpapi("CryptProtectData", key.encode("ascii"))))
-    os.replace(tmp, path)
+    core.swap_in(tmp, path)
 
 
 def forget_key() -> bool:
@@ -221,7 +223,7 @@ class Ledger:
         tmp = self.path.with_name(self.path.name + ".tmp")
         try:
             tmp.write_text(json.dumps(data), encoding="utf-8")
-            os.replace(tmp, self.path)
+            core.swap_in(tmp, self.path)
         except OSError as exc:
             raise ApiError("the spending record cannot be written, so nothing is sent") from exc
 

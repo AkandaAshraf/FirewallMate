@@ -50,6 +50,7 @@ def test_a_folder_does_not_become_windows_by_setting_a_variable(monkeypatch):
 def test_a_copy_in_a_windows_folder_anybody_can_write_is_not_windows_own(folder):
     name, kind = etw.describe(f"C:\\Windows\\{folder}\\svchost.exe")
     assert (name, kind) == ("svchost", "user-writable folder")
-    group = {"program": name, "folder": kind, "direction": "out", "protocol": "udp", "port": 53, "network": "internet"}
+    group = {"program": name, "folder": kind, "direction": "out", "protocol": "udp", "port": 53, "network": "internet",
+             "guessed": False}
     assert flows.by_rule(group) == ""                       # so the AI is asked about it
     assert flows.by_rule({**group, "folder": "windows"})    # which it is not for Windows' own

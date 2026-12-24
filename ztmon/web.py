@@ -170,7 +170,7 @@ def load_or_create_key(path: Path | None = None) -> str:
                 return _stored_key(path) or key
             except OSError:
                 pass                        # a file system without links
-        os.replace(tmp, path)
+        core.swap_in(tmp, path)
         return key
     finally:
         tmp.unlink(missing_ok=True)

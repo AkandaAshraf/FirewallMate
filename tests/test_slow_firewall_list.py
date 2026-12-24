@@ -76,7 +76,8 @@ def test_the_page_is_answered_while_the_rules_are_being_listed(slow):
     limit = time.monotonic() + 3
     for one in page:
         one.join(max(0.0, limit - time.monotonic()))
-    assert len(answers) == 6 and all(a["blocked"] == OLD for a in answers)     # the last list, meanwhile
+    last = [{**row, "conflict": ""} for row in OLD]                            # the last list, meanwhile
+    assert len(answers) == 6 and all(a["blocked"] == last for a in answers)
     finish.set()
     first.join(10)
     assert sentinel_app._blocked_cache() == NEW and reads == [1]               # read once, for everybody

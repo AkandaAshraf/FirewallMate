@@ -55,6 +55,8 @@ says what a ClamAV scan of these files gave; one scan cannot prove that a file i
 - A history file that another program holds open no longer grows without end, and the
   page says that it is held.
 - Choosing an AI with a full disk no longer empties its settings.
+- A file that a virus scanner or a backup holds for a moment is written a moment later.
+  Before, a question to the Claude API could fail for that reason alone.
 
 ## It sees more, and says when it does not
 
