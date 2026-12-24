@@ -104,8 +104,7 @@ def test_the_script_keeps_the_condition_of_a_line(pins):
 
 
 def test_the_oldest_python_is_the_same_everywhere_and_is_tested(pins):
-    # 3.10 stays out: others can get their code loaded as it starts, before any of ours runs.
-    # test_a_socket_opens_whatever_the_variable_says_windows_is fails on it.
+    # 3.10 stays out: it is not safe for a program that runs as administrator
     def text(*parts):
         return (ROOT.joinpath(*parts)).read_text(encoding="utf-8")
     [oldest] = re.findall(r"sys\.version_info >= \(3, (\d+)\)", text("setup.ps1"))
@@ -123,5 +122,5 @@ def test_started_by_hand_on_an_older_python_it_says_what_it_needs(program):
             f"sys.argv = [{program!r}, '--help']; "         # should the check be gone, nothing starts
             f"runpy.run_path({program!r}, run_name='__main__')")
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60, cwd=ROOT)
-    assert done.returncode == 1 and done.stderr.startswith("FirewallMate needs Python 3.11 or newer."), done.stderr[-400:]
-    assert "Traceback" not in done.stderr and not done.stdout
+    assert done.stderr.startswith("FirewallMate needs Python 3.11 or newer."), done.stderr[-400:]
+    assert done.returncode == 1 and "Traceback" not in done.stderr and not done.stdout

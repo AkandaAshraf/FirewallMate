@@ -1,4 +1,5 @@
 # Lint settings.  Run:  python -m ruff check .
+# One below the oldest that runs it, so that ztmon/__init__.py may ask for 3.11.
 target-version = "py310"
 line-length = 120
 extend-exclude = [".venv", "data"]
@@ -9,7 +10,7 @@ select = [
     "F",        # undefined names, unused code
     "B",        # likely bugs
     "S",        # security
-    "UP",       # outdated syntax for the oldest supported Python (3.10)
+    "UP",       # outdated syntax for that Python
     "PLE", "PLW", "PLC",
     "RUF", "SIM", "C4", "PIE", "RET", "A", "PT",
     "I",        # import order
