@@ -282,7 +282,11 @@ def test_setup_runs_no_python_it_has_not_checked():
     assert "'py'" not in SETUP and "& py " not in SETUP and "& python " not in SETUP
     # every Python that is started ignores the environment and the current folder
     started = re.findall(r"& \$(?:exe|basePython|venvPython) (\S+)", SETUP)
-    assert len(started) == 3 and set(started) == {"-I"}
+    assert len(started) == 4 and set(started) == {"-I"}
+    # pip asks which Windows this is, and only clean_start.py keeps cmd.exe out of the answer
+    steps = [SETUP.index(step) for step in ("-m venv --without-pip $venv", "'zts_clean_start.pth'), \"import",
+                                            "-m ensurepip", "-m pip install")]
+    assert steps == sorted(steps)
     # a per-user Python has to be asked for, and the request survives the elevation prompt
     assert "[switch]$AllowUserPython" in SETUP
     assert "if ($AllowUserPython) { $argList += '-AllowUserPython' }" in SETUP

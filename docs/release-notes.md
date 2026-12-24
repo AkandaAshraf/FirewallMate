@@ -19,6 +19,12 @@ says what a ClamAV scan of these files gave; one scan cannot prove that a file i
 
 ## Fixed
 
+- **A security fault, in every earlier version.** To learn which Windows it runs on,
+  Python can start `cmd.exe`, and that first runs a command that any program on your
+  account can plant. FirewallMate and its setup are administrators, so the command was
+  one too. With Python 3.10 or 3.11, which only an install from the zip can have, it
+  happened at every start; otherwise only when Windows gave no answer. Python is no
+  longer let start it. If you use the zip with 3.10 or 3.11, please update.
 - When the program stopped, an open page kept its last all-clear. It now says
   *Not connected* and turns grey. Every button reports when it did not work.
 - A Remote Desktop sign-in from a **trusted address** raised no alert, although

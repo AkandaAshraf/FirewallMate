@@ -889,7 +889,7 @@ try {
     if ($sameBase -and (Test-Path -LiteralPath $venvPython)) { $venvOk = Test-PythonRuns $venvPython }
     if (-not $venvOk) {
         if (Test-Path -LiteralPath $venv) { Remove-Item -LiteralPath $venv -Recurse -Force }
-        & $basePython -I -m venv $venv
+        & $basePython -I -m venv --without-pip $venv
         if ($LASTEXITCODE -ne 0) { throw 'could not create the Python environment' }
     }
     # Python runs the line in a .pth file at every start, before the program.
@@ -900,6 +900,12 @@ try {
     $sitePackages = Join-Path $venv 'Lib\site-packages'
     Copy-Item -LiteralPath (Join-Path $dest 'ztmon\clean_start.py') (Join-Path $sitePackages 'zts_clean_start.py') -Force
     [IO.File]::WriteAllText((Join-Path $sitePackages 'zts_clean_start.pth'), "import zts_clean_start`n")
+    # pip only now, from the copy that comes with Python: it asks which Windows
+    # this is, and without the lines above Python may start cmd.exe for that.
+    if (-not (Test-Path -LiteralPath (Join-Path $sitePackages 'pip'))) {
+        & $venvPython -I -m ensurepip --default-pip | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'could not add pip to the Python environment' }
+    }
     Say 'installing dependencies (needs internet the first time)...'
     # Exactly the files that were tested, or nothing: every wheel must match a
     # SHA-256 recorded in requirements.txt, come from pypi.org, and be a wheel

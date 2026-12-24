@@ -55,12 +55,15 @@ jobs:
   # all-users Python is found and trusted, dependencies install by hash, the
   # state folder is locked down, the tasks are registered, the installed
   # program starts and answers its own challenge, and uninstall removes it all.
+  # One of them with 3.11, the last Python that starts cmd.exe by itself.
   install:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2022, windows-2025]
+        include:
+          - { os: windows-2022, python-version: "3.11" }
+          - { os: windows-2025, python-version: "3.13" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -68,15 +71,17 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         id: python
         with:
-          python-version: "3.13"
+          python-version: ${{ matrix.python-version }}
       # setup.ps1 only trusts a Python installed for all users. The runner's
       # own sits in a tool cache, and python.org's installer refuses to run
       # beside it, so a copy is put where an all-users install would be.
       - name: Put Python where an all-users install puts it
         shell: powershell
+        env:
+          VERSION: ${{ matrix.python-version }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $dest = Join-Path $env:ProgramFiles 'Python313'
+          $dest = Join-Path $env:ProgramFiles ('Python' + $env:VERSION.Replace('.', ''))
           if (Test-Path $dest) { throw "$dest is already there" }
           Copy-Item -Recurse -LiteralPath $env:pythonLocation -Destination $dest
           & icacls $dest /setowner '*S-1-5-32-544' /T /C /Q | Out-Null
@@ -84,7 +89,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'the copied Python does not start' }
       - name: Install, start, update, uninstall
         shell: powershell
-        run: .\tests\ci_install.ps1
+        env:
+          VERSION: ${{ matrix.python-version }}
+        run: .\tests\ci_install.ps1 -Python $env:VERSION
 
   # The one-file installer is built once. What is tested below is what a release
   # publishes: release.yml takes this very file.

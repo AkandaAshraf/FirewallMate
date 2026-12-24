@@ -14,9 +14,15 @@ here, before OpenSSL is loaded.
 SystemRoot is the other one: Windows' own socket code finds its library by it,
 at the first socket, and so do programs started from here. It and the
 variables that say the same are set to what Windows answers when asked.
+
+Python itself starts cmd.exe to learn which Windows this is (see ztmon/__init__.py).
+pip asks for that too, while setup is an administrator, so it is ended here as well.
 """
 import ctypes
 import os
+import platform
+
+platform._syscmd_ver = lambda system="", release="", version="", *_: (system, release, version)     # type: ignore
 
 for _name in list(os.environ):
     if _name.upper().startswith("OPENSSL_") or _name.upper() == "SSLKEYLOGFILE":

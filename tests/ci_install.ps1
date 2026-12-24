@@ -12,8 +12,10 @@
   all-users Python, the hashed dependency install, the locked-down state
   folder, the task registrations, that the installed program starts and
   answers its own challenge, and that uninstall leaves nothing behind.
+  With Python 3.11 it also proves that no cmd.exe is started to learn which
+  Windows this is: that would run a command any program of the user can plant.
 #>
-param([switch]$IKnowThisChangesTheMachine)
+param([string]$Python = '', [switch]$IKnowThisChangesTheMachine)
 
 $ErrorActionPreference = 'Stop'
 if (-not $env:GITHUB_ACTIONS -and -not $IKnowThisChangesTheMachine) {
@@ -47,6 +49,15 @@ Set-Content (Join-Path $trap 'sitecustomize.py') "open(r'$marker', 'a').write('p
 $env:PYTHONPATH = $trap
 $env:PIP_INDEX_URL = 'https://planted.invalid/simple'
 $env:ZTSENTINEL_DATA = Join-Path $trap 'state'
+# cmd.exe runs this first, whoever starts it. It notes what it was started with.
+$cmdLog = Join-Path $trap 'cmd.txt'
+$autoRun = 'HKCU:\Software\Microsoft\Command Processor'
+if (-not (Test-Path $autoRun)) { New-Item -Force $autoRun | Out-Null }
+Set-ItemProperty $autoRun AutoRun "echo %CMDCMDLINE%>>`"$cmdLog`""
+function Read-Asked { @(Get-Content $cmdLog -ErrorAction SilentlyContinue | Where-Object { $_ -match '\bver\b' }) }
+& (Join-Path ([Environment]::SystemDirectory) 'cmd.exe') /c ver | Out-Null
+Check 'the planted command does run where cmd.exe is started' ((Read-Asked).Count -eq 1)
+Remove-Item $cmdLog -ErrorAction SilentlyContinue
 
 Write-Host '== install'
 $code = Invoke-Setup @('-NoPause')
@@ -58,6 +69,11 @@ Check 'Windows knows the name for its notifications' ((Get-ItemProperty $toast -
 $venvPython = Join-Path $dest '.venv\Scripts\python.exe'
 Check 'python environment built' (Test-Path $venvPython)
 Check 'planted Python code did not run during setup' (-not (Test-Path $marker))
+Check 'setup started no cmd.exe to ask which Windows this is' ((Read-Asked).Count -eq 0)
+if ($Python) {
+    $built = & $venvPython -I -c "import sys; print('%d.%d' % sys.version_info[:2])"
+    Check "it was built with Python $Python" ($built -eq $Python)
+}
 
 Write-Host '== state folder'
 $acl = Get-Acl -LiteralPath $dataDir
@@ -132,6 +148,7 @@ Check 'the dashboard runs elevated' $r.elevated
 Check 'the collector read the firewall profiles' ($r.firewall -eq 3)
 Check 'the VPN list is served' $r.hasVpns
 Check 'planted Python code did not run in the dashboard' (-not (Test-Path $marker))
+Check 'the dashboard started no cmd.exe to ask it either' ((Read-Asked).Count -eq 0)
 if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
 Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' or Name='python.exe'" |
     Where-Object { $_.CommandLine -like "*$dest*" } |
@@ -146,6 +163,7 @@ $keyBefore = Get-Content (Join-Path $dataDir 'api.key') -Raw
 $code = Invoke-Setup @('-NoPause')
 Check 'second setup run exits 0' ($code -eq 0)
 Check 'the access key survived the update' ((Get-Content (Join-Path $dataDir 'api.key') -Raw) -eq $keyBefore)
+Check 'nor did the update' ((Read-Asked).Count -eq 0)
 foreach ($name in $tasks) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
 
 Write-Host '== uninstall'
@@ -157,6 +175,9 @@ Check 'state folder removed' (-not (Test-Path $dataDir))
 foreach ($name in $tasks) {
     Check "task '$name' removed" ($null -eq (Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue))
 }
+
+Remove-ItemProperty $autoRun AutoRun
+Get-Content $cmdLog -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "    | cmd.exe: $_" }
 
 Write-Host ''
 if ($failed.Count) {

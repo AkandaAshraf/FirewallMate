@@ -207,6 +207,11 @@ administrator without a prompt.
   writable by nobody else. The tasks start it with `-E -s`, so `PYTHONPATH`,
   the other `PYTHON*` variables, per-user registry module paths and your
   per-user site-packages folder are ignored.
+- **The command prompt.** `cmd.exe` first runs what `AutoRun` in your account's part
+  of the registry says, and any program of yours can write that. Python starts
+  `cmd.exe` to learn which Windows this is: up to 3.11 always, later when Windows gives
+  no answer. Up to FirewallMate 2.0.0 that happened as administrator. Now it is
+  ended before the program, a library or pip can ask.
 - **PowerShell.** Windows PowerShell looks for modules in your Documents
   folder first. Every script that runs elevated (the collector, setup, harden,
   restart, and every script the dashboards run) begins by setting the module

@@ -44,6 +44,7 @@ belongs to nobody (192.0.2.7) for a moment.
 | `test_trial.py` | unit | the trial run: false alarms, load and memory are counted right, no address in the report, Windows Firewall left alone, one question from Windows, starting and stopping |
 | `test_reliability.py` | unit | faults that show only over time: repeated or silenced alerts, a clock set back, a look at the PC that never ends, a rule scan that fails, a flood that hides a slow scan |
 | `test_trust_unknown.py` | unit | nothing is blocked, and the trusted list not overwritten, while it cannot be read |
+| `test_no_command_prompt.py` | unit | no program of ours, nor pip in setup, starts `cmd.exe` to learn which Windows this is; `ci_install.ps1` tries it with a planted command |
 | `test_rights_openssl.py`, `test_rights_windows_folders.py` | unit | variables and folders an ordinary program can choose do not load code into, or fool, what runs elevated |
 | `test_rights_zerotier_token.py`, `test_rights_openvpn_links.py`, `test_rights_history_copy.py`, `test_rights_uninstall.py` | unit + PowerShell | ZeroTier's token goes only to ZeroTier; links are not followed; setup copies only alerts, and says what removing leaves behind |
 | `test_challenge_deadline.py`, `test_key_race.py`, `test_slow_firewall_list.py` | unit, real sockets | a program on the port that never finishes its answer; two dashboards starting at once; a slow list of block rules |
