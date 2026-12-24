@@ -957,6 +957,8 @@ def api_block():
     except blocker.BlockError as exc:
         _blocked_cache(force=True)      # part of it may have been done
         return jsonify({"ok": False, "error": str(exc)}), 400
+    respond.write_down(f"{res['ip']} blocked until you undo it" if action == "block"
+                       else f"Lasting block on {res['ip']} undone", "Done on the dashboard.", res["ip"])
     blocked = _blocked_cache(force=True)
     if action == "block":
         responder.settled(res["ip"])            # no need to ask about that one any more
@@ -1028,6 +1030,8 @@ def api_firewall():
         res = (firewall.switch_off if action == "off" else firewall.switch_on)(name)
     except firewall.FirewallError as exc:
         return jsonify({"ok": False, "error": str(exc)}), 400
+    respond.write_down(f"Firewall rule switched {action}: {clean_text(res['displayName'], 200)}",
+                       "Done on the dashboard.")
     poller.rescan_rules()       # so that the ports are compared with the rules as they are now
     warning = fwcheck.not_in_force(poller.snapshot, switching_off=action == "off")
     if action == "off":

@@ -160,6 +160,10 @@ def test_block_and_unblock_call_the_firewall_layer_and_notify(sentinel, monkeypa
 
     resp = client.post("/api/block", json={"action": "unblock", "ip": "203.0.113.9"}, headers=h)
     assert resp.status_code == 200 and calls[1] == ("unblock", "203.0.113.9") and len(toasts) == 1
+    history = client.get("/api/events", headers=h).get_json()["events"]
+    assert [e["title"] for e in history] == ["Lasting block on 203.0.113.9 undone",
+                                             "203.0.113.9 blocked until you undo it"]
+    assert {e["source"] for e in history} == {"203.0.113.9"}
 
     assert client.get("/api/blocks", headers=h).get_json() == {"ok": True, "blocked": blocked_now}
 
@@ -174,6 +178,7 @@ def test_block_errors_are_shown_to_the_user(sentinel, monkeypatch, snap):
     monkeypatch.setattr(sentinel_app.blocker, "block", refuse)
     resp = client.post("/api/block", json={"action": "block", "ip": "203.0.113.9"}, headers=h)
     assert resp.status_code == 400 and resp.get_json() == {"ok": False, "error": "blocking needs admin rights"}
+    assert client.get("/api/events", headers=h).get_json()["events"] == []          # nothing was done
     assert client.post("/api/block", json={"action": "nuke", "ip": "x"}, headers=h).status_code == 400
     assert client.post("/api/block", data="not json", headers=h).status_code == 400
 

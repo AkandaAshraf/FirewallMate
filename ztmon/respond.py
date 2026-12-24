@@ -107,6 +107,16 @@ def _guesses(event: dict) -> int:
     return count if type(count) is int and count > 0 else 0
 
 
+def write_down(title: str, detail: str, source: str | None = None, severity: str = "info") -> None:
+    """A line in the history about something that was done: by the owner, by the AI's answer, or by itself."""
+    try:
+        core.append_event({"key": f"response:{secrets.token_hex(4)}", "severity": severity, "kind": "response",
+                           "title": title, "detail": detail, "source": source, "meta": {},
+                           "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "new": True})
+    except (OSError, ValueError, TypeError):
+        pass                                    # what was done matters more than its history line
+
+
 class Responder:
     """The cases, the mode, and the blocks made for them."""
 
@@ -600,13 +610,7 @@ class Responder:
                     case.update(state="closed", note="you lifted the block")
             self._log(f"Block on {address} lifted", "Undone on the dashboard.", address)
 
-    def _log(self, title: str, detail: str, source: str | None = None, severity: str = "info") -> None:
-        try:
-            core.append_event({"key": f"response:{secrets.token_hex(4)}", "severity": severity, "kind": "response",
-                               "title": title, "detail": detail, "source": source, "meta": {},
-                               "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "new": True})
-        except (OSError, ValueError, TypeError):
-            pass                                # the block matters more than its history line
+    _log = staticmethod(write_down)
 
     def view(self, first_layer: tuple[bool, str]) -> dict:
         with self._lock:

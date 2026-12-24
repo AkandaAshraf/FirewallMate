@@ -410,6 +410,8 @@ def test_switching_from_the_page(sentinel, rules, monkeypatch):
     resp = client.post("/api/firewall", headers=headers, json={"action": "on", "name": "Demo-In"})
     assert resp.status_code == 200 and resp.get_json()["off"] == []
     assert rules.switched == [("Demo-In", False), ("Demo-In", True)]
+    assert [e["title"] for e in client.get("/api/events", headers=headers).get_json()["events"]] == [
+        "Firewall rule switched on: Demo rule", "Firewall rule switched off: Demo rule"]
 
 
 @pytest.mark.parametrize("body,message", [

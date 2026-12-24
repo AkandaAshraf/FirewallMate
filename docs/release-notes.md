@@ -135,7 +135,8 @@ says what a ClamAV scan of these files gave; one scan cannot prove that a file i
 - A rule that names its program by a short path (`C:\PROGRA~1\...`) is matched to it.
 - `harden.ps1` leaves rules for one Store app, one user or one Windows service alone, and
   any rule it could not read in full. Its list for `-Undo` is written before a rule goes off.
-- The history also shows what is in the older of its two files.
+- The history also shows what is in the older of its two files, and when you blocked an
+  address, undid that, or switched a firewall rule on the page.
 - The page shows which mode of the AI firewall is in use, and says when a list of
   past alerts is cut short.
 - Setup and restart stop with a clear message in 32-bit PowerShell.
