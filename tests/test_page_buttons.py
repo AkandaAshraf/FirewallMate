@@ -339,6 +339,35 @@ def test_a_sign_in_that_happened_again_meanwhile_is_not_hidden_with_the_first(li
     says(page, "It comes back if it happens again.")
 
 
+# ------------------------------------------------------------- how often it checks
+def test_the_pause_is_chosen_on_the_page_and_the_text_says_what_was_measured(line, monkeypatch):
+    page, poller = line.page, sentinel_app.poller
+    real = "document.getElementById('check-real').textContent"
+    monkeypatch.setattr(poller, "_took", [])
+    page.until(f"{real}.startsWith('How long one check takes on this PC is being measured.')")
+    offered = page.value("[...document.querySelectorAll('#check-after option')].map((o) => o.value).join()")
+    assert offered == "5,10,20,60"
+    assert page.value("document.getElementById('check-after').value") == "20"
+    choose = ("(() => { const s = document.getElementById('check-after'); s.value = '%s'; "
+              "s.dispatchEvent(new Event('change', { bubbles: true })); })()")
+    page.value(choose % 5)
+    says(page, "From now on it rests 5 seconds after each check.")
+    assert line.posts == [("check-after", {"seconds": 5})] and core.check_after() == 5
+    monkeypatch.setattr(poller, "_took", [17300])
+    monkeypatch.setattr(poller, "_begun_with", 5)
+    monkeypatch.setattr(poller, "_begun", [0.0, 22.4])
+    page.until(f"{real}.startsWith('One check takes about 17 s on this PC, so there is one about every 22 s. "
+               "With this pause it is checking most of the time.')")
+    assert "can still be missed" in page.value(real)
+
+    def full(*_):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(core, "_atomic_write", full)
+    page.value(choose % 60)
+    says(page, "Not done: could not be saved: No space left on device")
+    page.until("document.getElementById('check-after').value === '5'")          # what is in force
+
+
 def events(n, severity, title, start):
     return [{"ts": (start - timedelta(seconds=i)).astimezone().isoformat(), "kind": "x", "severity": severity,
              "key": f"{title}{i}", "title": title} for i in range(n)]

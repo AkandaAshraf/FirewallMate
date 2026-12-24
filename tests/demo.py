@@ -706,8 +706,8 @@ def main() -> None:
 
     print_links()
 
+    core.change_settings(lambda settings: settings.update(checkAfter=5))
     for app_module, port in ((sentinel_app, args.port), (sessions_app, args.sessions_port)):
-        app_module.poller.interval = 5.0
         app_module.poller.start()
         if app_module is sentinel_app:
             demo_connections(sentinel_app)

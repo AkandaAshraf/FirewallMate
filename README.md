@@ -94,6 +94,14 @@ AI firewall carry on as before. If it happened again just before you clicked, no
 is hidden and the page says so. **What happened** lists the last seven days.
 Notifications can be switched off and on at the bottom of the page.
 
+**Check again after** at the bottom of the page sets how long FirewallMate rests after
+each check: 5, 10, 20 (the default) or 60 seconds. It counts at once, two checks never
+overlap, and the page shows how often one is really made on your PC, because the check
+itself takes time. On the PC this was written on it took 17 to 24 seconds and about 15
+seconds of one processor core. So even with a pause of 5 seconds there was one about
+every 22 to 29 seconds, and it kept that core busy more than half of the time. The Active
+Sessions page looks on its own and follows the same choice while it is open.
+
 ---
 
 ## Install
@@ -256,8 +264,8 @@ the installer again.
 
 ## How detection works
 
-`ztmon/collect.ps1` takes one snapshot of the machine per pass (about every 20
-seconds); `ztmon/threat.py` applies rules to it. Every probe is guarded, so
+`ztmon/collect.ps1` takes one snapshot of the machine per pass, and rests after it
+(20 seconds unless you chose otherwise); `ztmon/threat.py` applies rules to it. Every probe is guarded, so
 one permission failure never blanks the rest.
 
 Three distinctions do most of the work. Each exists because without it the
@@ -865,10 +873,11 @@ Please report security problems privately — see [SECURITY.md](SECURITY.md).
 
 ## Known limits
 
-- **The AI firewall acts after the event.** It looks every 20 seconds or so
+- **The AI firewall acts after the event.** It looks at what each check found
   and then waits for an AI, so whoever it blocks has been connected already.
   It may also not hold beside every firewall product (see above).
-- **Alerts look every 20 seconds.** The All connections card sees short
+- **Alerts look from time to time.** One check takes several seconds, then comes the
+  pause you chose; the page shows how often that makes one on your PC. The All connections card sees short
   connections and UDP, but the alerts do not use it yet: they work from the
   TCP connections found on each pass. A connection that opens and closes
   between two passes raises no alert, though a sign-in it made still shows up

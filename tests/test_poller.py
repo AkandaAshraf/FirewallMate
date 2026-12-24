@@ -16,10 +16,12 @@ GOOD = {"ok": True, "ts": "T1", "host": "PC", "firewallAllowPorts": [{"port": 1}
 
 def run_poller(monkeypatch, fake, **kwargs):
     monkeypatch.setattr(core, "run_collector", fake)
-    poller = core.Poller(firewall_rules_every=5, **kwargs)
+    poller = core.Poller(interval=1.0, firewall_rules_seconds=3600, **kwargs)
     monkeypatch.setattr(poller._stop, "wait", lambda _t: time.sleep(0.01))
     poller.start()
-    time.sleep(0.6)
+    give_up = time.monotonic() + 20
+    while poller._poll_count < 8 and time.monotonic() < give_up:        # a number of passes, not a time
+        time.sleep(0.01)
     poller.stop()
     time.sleep(0.1)
     return poller
@@ -66,7 +68,7 @@ def test_a_crashing_detector_is_reported_not_fatal(monkeypatch):
 
 def test_start_is_idempotent_and_stop_ends_the_thread(monkeypatch):
     monkeypatch.setattr(core, "run_collector", lambda **_kw: dict(GOOD))
-    poller = core.Poller(firewall_rules_every=0)
+    poller = core.Poller(firewall_rules_seconds=0)
     monkeypatch.setattr(poller._stop, "wait", lambda _t: time.sleep(0.01))
     assert poller.snapshot["ok"] is False and "starting" in poller.snapshot["fatal"]
     poller.start()
@@ -87,7 +89,7 @@ def test_firewall_audit_can_be_switched_off(monkeypatch):
         return {"ok": True}
 
     monkeypatch.setattr(core, "run_collector", fake)
-    poller = core.Poller(firewall_rules_every=0)
+    poller = core.Poller(firewall_rules_seconds=0)
     for _ in range(4):
         poller._pass()
     assert asked == [False] * 4 and "firewallRulesScanned" not in poller.snapshot
@@ -96,7 +98,7 @@ def test_firewall_audit_can_be_switched_off(monkeypatch):
 def test_first_snapshot_failure_is_served_as_is(monkeypatch):
     monkeypatch.setattr(core, "run_collector",
                         lambda **_kw: {"ok": False, "fatal": "no powershell", "errors": {}})
-    poller = core.Poller(firewall_rules_every=0)
+    poller = core.Poller(firewall_rules_seconds=0)
     poller._pass()
     snap = poller.snapshot
     assert snap["ok"] is False and snap["fatal"] == "no powershell" and not snap.get("stale")
@@ -110,7 +112,7 @@ def test_rules_are_read_again_on_the_next_pass_when_asked(monkeypatch):
         asked.append(kwargs["include_firewall_rules"])
         return {"ok": True, "errors": {}, "firewallRulesScanned": kwargs["include_firewall_rules"]}
     monkeypatch.setattr(core, "run_collector", collect)
-    poller = core.Poller(firewall_rules_every=90)
+    poller = core.Poller(firewall_rules_seconds=3600)
     for _ in range(3):
         poller._pass()
     poller.rescan_rules()

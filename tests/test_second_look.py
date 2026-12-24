@@ -50,7 +50,8 @@ def test_going_up_and_down_is_reported_once():
     assert out[-1].get("new")
 
 
-def test_a_second_blindness_is_not_silent(snap):
+def test_a_second_blindness_is_not_silent(snap, monkeypatch):
+    monkeypatch.setattr(threat.Detector, "DARK_SECONDS", 0)
     detector = threat.Detector(notify=False)
     said = []
     detector._record = lambda fresh: said.extend(e["key"] for e in fresh if e["kind"] == "part-blind")
@@ -61,7 +62,8 @@ def test_a_second_blindness_is_not_silent(snap):
     assert said == ["sense:sign-ins"] * 2
 
 
-def test_not_knowing_our_own_addresses_from_the_start_is_said(snap):
+def test_not_knowing_our_own_addresses_from_the_start_is_said(snap, monkeypatch):
+    monkeypatch.setattr(threat.Detector, "DARK_SECONDS", 0)
     detector = threat.Detector(notify=False)
     snap["errors"] = {"localIps": "x"}
     for _ in range(detector.DARK_PASSES):

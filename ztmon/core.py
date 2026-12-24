@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import errno
 import ipaddress
+import itertools
 import json
 import os
 import re
@@ -488,14 +490,18 @@ class Poller:
     """Runs the collector on a background thread; serves the newest snapshot."""
 
     # This many failed passes in a row and the watch is blind, not just late:
-    # one slow pass is ordinary, three is a minute or more without a reading.
+    # one slow pass is ordinary. With a short pause between them three are over
+    # in no time, so they must also have lasted this many seconds.
     BLIND_AFTER = 3
+    BLIND_SECONDS = 35.0
     # A pass still running after this many seconds is stuck. The longest honest
     # one, an audit of every rule, is stopped after four minutes. Without this
     # a collector that never returns would leave an old reading on the page as
     # if it were new, because only a pass that ends can be counted as failed.
     STUCK_AFTER = 360.0
     WATCH_EVERY = 15.0
+    # A pause is taken in steps, so that a shorter one chosen meanwhile counts at once.
+    PAUSE_STEP = 2.0
     # A rule scan asked for is tried this many times before it waits for the
     # regular one: often enough for one bad pass, never on every pass.
     RESCAN_TRIES = 3
@@ -511,9 +517,14 @@ class Poller:
                      "firewallAddressFilters", "firewallServiceFilters", "firewallRules", "portProxies",
                      "dynamicPorts", "auditPolicy")
 
-    def __init__(self, interval: float = 6.0, lookback_minutes: int = 1440,
-                 on_snapshot=None, firewall_rules_every: int = 15, on_health=None):
+    def __init__(self, interval: float | Callable[[], float] = 20.0, lookback_minutes: int = 1440,
+                 on_snapshot=None, firewall_rules_seconds: float = 1800.0, on_health=None):
+        # The pause after each pass, not the time from one to the next: so two
+        # never run at once, and there is always a rest in between.
         self.interval = interval
+        self._begun: list[float] = []           # when the last few passes began, with this pause
+        self._took: list[int] = []              # and how long each took
+        self._begun_with = 0.0
         self.lookback_minutes = lookback_minutes
         self.on_snapshot = on_snapshot
         # Called as on_health("blind" | "recovered", info) once per change, so
@@ -521,21 +532,23 @@ class Poller:
         self.on_health = on_health
         # Auditing every firewall rule is by far the slowest part of a pass.
         # Rules change rarely, so scan on the first pass and periodically
-        # after, and carry the last result forward in between. 0 disables it
+        # after, and carry the last result forward in between. Counted in time,
+        # not in passes: the pause between those can be chosen. 0 disables it
         # for callers that never look at firewall state.
-        self.firewall_rules_every = firewall_rules_every
+        self.firewall_rules_seconds = firewall_rules_seconds
         self._fw_carry: dict = {}
         self._posture_carry: dict = {}
         self._audit_errors: dict = {}
         self._old_rules: dict = {}      # said until the rules could be read again
         self._fw_rules_seen = False
-        self._fw_last_try = -1
+        self._fw_last_try: float | None = None
         self._fw_asked = False
         self._fw_tries = 0
         self._lock = threading.Lock()
         self._snapshot: dict = {"ok": False, "fatal": "starting up…", "errors": {}}
         self._poll_count = 0
         self._failed_passes = 0
+        self._failing_since = 0.0
         self._blind = False
         self._last_good: float | None = None
         self._stop = threading.Event()
@@ -559,8 +572,42 @@ class Poller:
         self._fw_tries = 0
         self._fw_asked = True
 
+    def every(self) -> float:
+        """The pause after a pass, in seconds, as it is chosen now."""
+        return max(float(self.interval() if callable(self.interval) else self.interval), 1.0)
+
+    def reached(self) -> dict:
+        """What this PC really does: how long a pass takes and how often one begins.
+
+        None until it was measured with the pause that is chosen now. The
+        middle one of the last few, so that one slow pass does not count.
+        """
+        every = self.every()
+        with self._lock:
+            begun, took = list(self._begun), sorted(self._took)
+            if self._begun_with != every:
+                begun = []
+        gaps = sorted(b - a for a, b in itertools.pairwise(begun))
+        return {"passSeconds": round(took[len(took) // 2] / 1000, 1) if took else None,
+                "everySeconds": round(gaps[len(gaps) // 2]) if gaps else None}
+
+    def _note_begin(self) -> None:
+        every = self.every()
+        with self._lock:
+            if every != self._begun_with:
+                self._begun, self._begun_with = [], every
+            self._begun = [*self._begun, time.monotonic()][-6:]
+
+    def _pause(self) -> None:
+        waited = 0.0
+        while waited < self.every() and not self._stop.is_set():
+            step = min(self.PAUSE_STEP, self.every() - waited)
+            self._stop.wait(step)
+            waited += step
+
     def _loop(self) -> None:
         while not self._stop.is_set():
+            self._note_begin()
             self._running += 1
             try:
                 self._pass()
@@ -577,7 +624,7 @@ class Poller:
                 self._health(False, reason)
             finally:
                 self._running += 1
-            self._stop.wait(max(float(self.interval), 1.0))
+            self._pause()
 
     def _watch(self) -> None:
         """Say so when a pass does not come back.
@@ -625,7 +672,10 @@ class Poller:
                                             "blindSeconds": int(now - since) if since else None})
             else:
                 self._failed_passes += 1
-                if self._failed_passes >= self.BLIND_AFTER and not self._blind:
+                if self._failed_passes == 1:
+                    self._failing_since = time.monotonic()
+                long_enough = self.every() >= 15 or time.monotonic() - self._failing_since >= self.BLIND_SECONDS
+                if self._failed_passes >= self.BLIND_AFTER and long_enough and not self._blind:
                     self._blind = True
                     since = self._last_good
                     change = ("blind", {"failedPasses": self._failed_passes, "reason": reason,
@@ -651,16 +701,13 @@ class Poller:
         # never gets a usable snapshot again. Space the retries out exactly
         # like the periodic rescan.
         scan_fw, asked = False, self._fw_asked
-        if self.firewall_rules_every > 0:
-            due = self._fw_asked or self._poll_count % self.firewall_rules_every == 0
+        if self.firewall_rules_seconds > 0:
+            now = time.monotonic()
+            scan_fw = (self._fw_asked or self._fw_last_try is None
+                       or now - self._fw_last_try >= self.firewall_rules_seconds)
             self._fw_asked = False
-            if self._fw_rules_seen:
-                scan_fw = due
-            else:
-                first = self._fw_last_try < 0
-                scan_fw = first or due
             if scan_fw:
-                self._fw_last_try = self._poll_count
+                self._fw_last_try = now
         snap = run_collector(lookback_minutes=self.lookback_minutes,
                              include_firewall_rules=scan_fw)
         if asked and scan_fw and not snap.get("firewallRulesScanned"):
@@ -690,6 +737,9 @@ class Poller:
         if self._old_rules:
             snap["errors"] = {**self._old_rules, **(snap.get("errors") or {})}
         snap["pollDurationMs"] = int((time.time() - started) * 1000)
+        if not scan_fw and snap.get("ok"):
+            with self._lock:                    # an audit takes longer and is rare
+                self._took = [*self._took, snap["pollDurationMs"]][-5:]
         if self.on_snapshot:
             try:
                 self.on_snapshot(snap)
@@ -865,20 +915,37 @@ SETTINGS = DATA / "settings.json"
 _settings_lock = threading.Lock()
 
 
+# How long to rest after a check, in seconds: what the page offers. Nothing else is accepted.
+CHECK_AFTER = (5, 10, 20, 60)
+CHECK_AFTER_USUAL = 20
+
+
+def check_after() -> int:
+    """The pause between two checks that the owner chose. Read each time, so both pages follow it."""
+    return load_settings()["checkAfter"]
+
+
 def load_settings() -> dict:
     try:
         data = json.loads(SETTINGS.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         data = None
     data = data if isinstance(data, dict) else {}
-    hidden = data.get("hidden")
+    hidden, pause = data.get("hidden"), data.get("checkAfter")
     return {"notify": data.get("notify") is not False,
+            "checkAfter": pause if type(pause) is int and pause in CHECK_AFTER else CHECK_AFTER_USUAL,
             "hidden": {k: v for k, v in hidden.items() if isinstance(v, dict)} if isinstance(hidden, dict) else {}}
 
 
 def change_settings(change: Callable[[dict], None]) -> dict:
-    """Read, change and write in one step, so two clicks cannot undo each other."""
+    """Read, change and write in one step, so two clicks cannot undo each other.
+
+    Raises OSError also when the file cannot be read just now: what it holds
+    would be lost with the next choice.
+    """
     with _settings_lock:
+        if not read_kept(SETTINGS, "the settings")[1]:
+            raise OSError(errno.EBUSY, "the settings are held by another program, try again")
         data = load_settings()
         change(data)
         _atomic_write(SETTINGS, json.dumps(data))

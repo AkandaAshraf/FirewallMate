@@ -142,7 +142,7 @@ def test_a_failed_rule_scan_after_a_switch_is_tried_again(monkeypatch):
         return {"ok": len(scans) != 3, "fatal": "timed out", "firewallRulesScanned": include_firewall_rules
                 and len(scans) != 3}
     monkeypatch.setattr(core, "run_collector", collect)
-    poller = core.Poller(firewall_rules_every=90)
+    poller = core.Poller(firewall_rules_seconds=3600)
     poller._pass()
     poller._pass()
     poller.rescan_rules()

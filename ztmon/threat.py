@@ -1079,9 +1079,10 @@ class Detector:
         (("firewall", "netshFirewall"), "the firewall", "warning", False),
     )
     DARK_PASSES = 3
-    # A port stays "one we listen on" for this many passes after its listener
-    # was last seen, so a service restarting is not mistaken for a bind shell.
-    LISTEN_MEMORY_PASSES = 15
+    DARK_SECONDS = 35.0         # with a short pause between them, three passes are over in no time
+    # A port stays "one we listen on" for this long after its listener was last
+    # seen, so a service restarting is not mistaken for a bind shell.
+    LISTEN_MEMORY_SECONDS = 300.0
     # How far back failures count towards "many sources" and "a burst".
     RECENT_SECONDS = 3600.0
     # A trusted account's sign-in from a new address stays on the page this long.
@@ -1095,14 +1096,15 @@ class Detector:
         # finding key -> [newest event seen, when it happened, when last alerted, rank]
         self._marks: dict[str, list] = {}
         self._fresh: list[dict] = []
-        self._listened: dict[int, int] = {}
+        self._listened: dict[int, float] = {}
         self._introduced: dict[tuple[str, str], float] = {}
         self._sources: dict[str, list[str]] = {}        # where trusted accounts were known from, last time
         self.baseline = Baseline()
-        self._passes = 0
         # (kind, severity) -> [window started, written, left out since the last line, when that was, some titles]
         self._floods: dict[tuple[str, str], list] = {}
         self._dark: dict[str, int] = {}                 # sense -> passes in a row without it
+        self._dark_since: dict[str, float] = {}         # and when the first of them was
+        self._dark_said: set[str] = set()               # and whether that was reported
         self._saw: set[str] = set()                     # senses that worked at least once
         self._sign_in_findings: list[dict] = []         # from the last pass that could read them
 
@@ -1321,7 +1323,6 @@ class Detector:
     def _analyse(self, snap: dict) -> list[dict]:
         out: list[dict] = []
         self._fresh = []
-        self._passes += 1
         ctx = _Context(snap, self._sources)
 
         self._connections(out, ctx)
@@ -1361,7 +1362,8 @@ class Detector:
             if why is None:
                 self._saw.add(what)
                 self._dark[what] = 0
-                if before >= self.DARK_PASSES:
+                if what in self._dark_said:
+                    self._dark_said.discard(what)
                     self.seen.pop(f"sense:{what}", None)        # going blind again is news again
                     self._announce({
                         "key": f"sense:{what}:back", "severity": "info", "kind": "part-blind",
@@ -1374,8 +1376,10 @@ class Detector:
             if not always and what not in self._saw:
                 continue
             self._dark[what] = before + 1
-            if before + 1 < self.DARK_PASSES:
+            since = self._dark_since[what] = self._dark_since.get(what, 0.0) if before else time.monotonic()
+            if before + 1 < self.DARK_PASSES or time.monotonic() - since < self.DARK_SECONDS:
                 continue
+            self._dark_said.add(what)
             self._emit(out, key=f"sense:{what}", severity=severity, kind="part-blind",
                        title=f"FirewallMate cannot see {what}",
                        detail=(f"This part could not be read for {before + 1} passes in a row "
@@ -1435,9 +1439,9 @@ class Detector:
         now_listening = listening_ports(snap)
         for port in now_listening:
             if isinstance(port, int):
-                self._listened[port] = self._passes
+                self._listened[port] = time.monotonic()
         for port in [p for p, last in self._listened.items()
-                     if self._passes - last > self.LISTEN_MEMORY_PASSES]:
+                     if time.monotonic() - last > self.LISTEN_MEMORY_SECONDS]:
             del self._listened[port]
         listening = now_listening | set(self._listened)
         classes = vpn.interface_classes(snap)

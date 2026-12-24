@@ -177,15 +177,13 @@ def _on_health(change: str, info: dict) -> None:
     _health_event = event if change == "blind" else None
 
 
-# A collector pass takes several seconds and FirewallMate runs all day. A 20s
-# gap keeps the duty cycle low enough not to eat laptop battery while still
-# catching an intrusion within about half a minute.
-# firewall_rules_every counts polls, so 90 x 20s audits the firewall rules
-# about every 30 minutes. The audit enumerates every inbound rule and its
-# filters, which can take a minute or more on a busy machine. Firewall rules
-# change when you install software, not minute to minute.
-poller = Poller(interval=20.0, lookback_minutes=1440, on_snapshot=_on_snapshot,
-                firewall_rules_every=90, on_health=_on_health)
+# A collector pass takes many seconds and FirewallMate runs all day, so it rests
+# after each: 20 seconds, unless the owner chose otherwise on the page.
+# The firewall rules are read about every 30 minutes. That reads every inbound
+# rule and its filters, which can take a minute or more on a busy machine, and
+# rules change when you install software, not minute to minute.
+poller = Poller(interval=core.check_after, lookback_minutes=1440, on_snapshot=_on_snapshot,
+                firewall_rules_seconds=1800, on_health=_on_health)
 
 
 def _not_for_the_test(ip: str) -> str:
@@ -570,6 +568,8 @@ def api_state():
         "elevated": bool(snap.get("elevated")),
         "pollCount": snap.get("pollCount"),
         "pollDurationMs": snap.get("pollDurationMs"),
+        "checkAfter": {"seconds": poller.every(), "choices": core.CHECK_AFTER, "fixed": not callable(poller.interval),
+                       **poller.reached()},
         "blind": bool(snap.get("blind")),
         "failedPasses": snap.get("failedPasses") or 0,
         "findingsAgeSeconds": (max(0, int(time.time() - _findings_at))
@@ -1089,6 +1089,21 @@ def api_notify():
     return jsonify({"ok": True, "notify": on})
 
 
+@app.route("/api/check-after", methods=["POST"])
+def api_check_after():
+    """How long to rest after each check. Counts at once, also on the sessions page."""
+    seconds = _json_body().get("seconds")
+    if type(seconds) is not int or seconds not in core.CHECK_AFTER:
+        return jsonify({"ok": False, "error": f"seconds must be one of {', '.join(map(str, core.CHECK_AFTER))}"}), 400
+    if not callable(poller.interval):
+        return jsonify({"ok": False, "error": "this was set when the program was started"}), 409
+    try:
+        core.change_settings(lambda data: data.update(checkAfter=seconds))
+    except OSError as exc:
+        return jsonify({"ok": False, "error": f"could not be saved: {exc.strerror or 'disk error'}"}), 500
+    return jsonify({"ok": True, "checkAfter": seconds})
+
+
 @app.route("/api/advisor/choose", methods=["POST"])
 def api_advisor_choose():
     """Ask the advisor to switch to one of its built-in setups, by name, or to none."""
@@ -1296,13 +1311,14 @@ def api_acknowledge():
 def main() -> None:
     ap = argparse.ArgumentParser(description="FirewallMate dashboard")
     ap.add_argument("--port", type=int, default=5055)
-    ap.add_argument("--interval", type=float, default=20.0,
-                    help="seconds between collector passes (default 20, minimum 5)")
+    ap.add_argument("--interval", type=float,
+                    help="seconds to rest after each check, at least 5, instead of what is chosen on the page")
     ap.add_argument("--no-notify", action="store_true", help="disable Windows toasts")
     args = ap.parse_args()
 
     detector.notify = not args.no_notify and core.load_settings()["notify"]
-    poller.interval = max(args.interval, 5.0)
+    if args.interval is not None:
+        poller.interval = max(args.interval, 5.0)
     key = _access_key()
     # Only a listener that proves it holds the access key is another copy.
     if _another_copy(args.port):

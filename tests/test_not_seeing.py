@@ -165,6 +165,11 @@ def test_a_service_port_on_the_other_side_leaves_it_a_note(snap, analyse, rport)
 
 
 # ------------------------------------------------------- one sense that went blind
+@pytest.fixture(autouse=True)
+def three_passes_took_long_enough(monkeypatch):
+    monkeypatch.setattr(Detector, "DARK_SECONDS", 0)            # how long: test_check_after.py
+
+
 def blind(snap, **errors):
     return {**snap, "errors": errors}
 

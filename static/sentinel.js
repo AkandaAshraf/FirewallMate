@@ -1290,6 +1290,24 @@
     return res.ok;
   }
 
+  // How long to rest after a check, and what comes of it on this PC: measured, not promised.
+  function renderCheckAfter(c) {
+    if (!c) return;
+    const pick = $("check-after"), choices = c.choices.includes(c.seconds) ? c.choices : [c.seconds];
+    draw(pick, choices.map((n) => `<option value="${esc(n)}">${esc(n)} seconds</option>`).join(""));
+    if (!pick.disabled || c.fixed) pick.value = String(c.seconds);
+    if (c.fixed) {
+      pick.disabled = true;
+      pick.title = "Set when the program was started";
+    }
+    $("check-real").textContent = (c.passSeconds === null ? "How long one check takes on this PC is being measured."
+      : `One check takes about ${Math.max(1, Math.round(c.passSeconds))} s on this PC`
+        + (c.everySeconds === null ? ". How often that makes one is being measured."
+          : `, so there is one about every ${c.everySeconds} s.`)
+        + (c.passSeconds > 2 * c.seconds ? " With this pause it is checking most of the time." : ""))
+      + " Checking more often finds things sooner and uses more of the processor. A connection that is over before the next check can still be missed.";
+  }
+
   function fmtWhen(iso) {
     const d = new Date(iso);
     return isNaN(d) ? "" : d.toLocaleString();
@@ -1419,9 +1437,10 @@
 
     $("mast-sub").textContent = state.zt.address ? `ZeroTier node ${state.zt.address}` : "a second pair of eyes on your firewall";
     $("foot-host").textContent =
-      `${state.host || "?"} · ${state.elevated || !state.ok ? "" : "without administrator rights · "}one look takes ${Number.isFinite(state.pollDurationMs) ? (state.pollDurationMs / 1000).toFixed(1) : "?"} s · ${new Date(state.ts || Date.now()).toLocaleTimeString()}`;
+      `${state.host || "?"} · ${state.elevated || !state.ok ? "" : "without administrator rights · "}${new Date(state.ts || Date.now()).toLocaleTimeString()}`;
     $("foot-live").textContent = state.stale || !(state.ok || state.starting) ? "stale" : "live";
 
+    renderCheckAfter(state.checkAfter);
     $("foot-version").textContent = `FirewallMate ${state.version || ""}`;
     $("btn-notify").textContent = state.notify ? "Notifications: on" : "Notifications: off";
     $("btn-notify").setAttribute("aria-pressed", String(Boolean(state.notify)));
@@ -1483,6 +1502,10 @@
   $("past").addEventListener("toggle", () => { if ($("past").open) loadPast(); });
   $("btn-notify").addEventListener("click", (e) =>
     respondTo({ on: e.currentTarget.getAttribute("aria-pressed") !== "true" }, e.currentTarget, "/api/notify"));
+
+  $("check-after").addEventListener("change", (e) =>
+    respondTo({ seconds: Number(e.currentTarget.value) }, e.currentTarget, "/api/check-after",
+      `From now on it rests ${e.currentTarget.value} seconds after each check.`));
 
   $("btn-toast").addEventListener("click", async (e) => {
     const btn = e.currentTarget, back = hold(btn);

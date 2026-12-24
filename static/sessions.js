@@ -271,7 +271,7 @@
     $("c-logons").textContent = count(logons);
     $("mast-sub").textContent = d.consoleUser || "who is on this PC";
     $("foot-host").textContent =
-      `${d.host || "?"} · ${d.elevated || !d.ok ? "" : "without administrator rights · "}one look takes ${Number.isFinite(d.pollDurationMs) ? (d.pollDurationMs / 1000).toFixed(1) : "?"} s`;
+      `${d.host || "?"} · ${d.elevated || !d.ok ? "" : "without administrator rights · "}one check takes ${Number.isFinite(d.pollDurationMs) ? (d.pollDurationMs / 1000).toFixed(1) : "?"} s, then ${d.checkAfter} s pause`;
     $("foot-user").textContent = d.currentUser ? `running as ${d.currentUser}` : "";
     $("foot-live").textContent = d.stale || !(d.ok || d.starting) ? "stale" : "live";
 

@@ -64,6 +64,15 @@ says what a ClamAV scan of these files gave; one scan cannot prove that a file i
 - A file that a virus scanner or a backup holds for a moment is written a moment later.
   Before, a question to the Claude API could fail for that reason alone.
 
+## You choose how often it checks
+
+- **Check again after** 5, 10, 20 or 60 seconds, at the bottom of the page. It counts at
+  once, and two checks never overlap. The page says how long a check takes on your PC and
+  how often there really is one. The README used to say every 20 seconds, but the time of
+  the check itself came on top. Checking more often uses more of the processor.
+- The Active Sessions page follows it while it is open.
+- The firewall rules are read again every 30 minutes, whatever you choose.
+
 ## It sees more, and says when it does not
 
 - Connections were not reported on a PC whose network card is shared with virtual
@@ -173,7 +182,7 @@ demo; the card reads this PC's own rules with administrator rights only, so
 it is empty when a dashboard runs without them. Of the AI choices,
 Codex, Ollama and the Claude API have not been tried for real, nor Claude Code with
 the two limits added in this version. Connections
-shorter than about 20 seconds, and UDP traffic in general, raise no alert; the
+that is over before the next check, and UDP traffic in general, raise no alert; the
 All connections card lists them. There, what arrives in the first two minutes and
 looks like an answer is shown as probably outgoing. Blocks have not been tried from a phone or another PC by us yet:
 the test on the dashboard does that for your own setup. FirewallMate used about

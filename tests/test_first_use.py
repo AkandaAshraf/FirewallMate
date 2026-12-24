@@ -441,7 +441,7 @@ def test_a_choice_that_cannot_be_saved_is_not_claimed(web, signed_in, monkeypatc
 @pytest.mark.parametrize("text", ["", "[]", '{"notify": "no", "hidden": 5}', '{"hidden": {"a": 1}}'])
 def test_a_damaged_settings_file_hides_nothing_and_notifies(text):
     core.SETTINGS.write_text(text, encoding="utf-8")
-    assert core.load_settings() == {"notify": True, "hidden": {}}
+    assert core.load_settings() == {"notify": True, "checkAfter": 20, "hidden": {}}
 
 
 @pytest.mark.skipif(threat.sys.platform != "win32", reason="Windows notifications")

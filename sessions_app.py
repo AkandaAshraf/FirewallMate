@@ -11,11 +11,12 @@ from __future__ import annotations
 import argparse
 import ipaddress
 import sys
+import time
 from collections import defaultdict
 
 from flask import Flask, jsonify, render_template
 
-from ztmon import vpn, web
+from ztmon import core, vpn, web
 from ztmon.core import Poller, norm_ip
 from ztmon.threat import (
     SENSITIVE_PORTS,
@@ -28,12 +29,21 @@ from ztmon.threat import (
 app = Flask(__name__)
 app.config["JSON_SORT_KEYS"] = False
 
-# A collector pass takes several seconds, so a short interval means collecting
-# back-to-back: two elevated PowerShell passes running permanently, slowing
-# each other down. 20s matches FirewallMate and leaves the machine idle in
-# between; sign-ins and open shares do not need better. This dashboard never
-# reads firewall state either, so it skips the rule audit FirewallMate needs.
-poller = Poller(interval=20.0, lookback_minutes=240, firewall_rules_every=0)
+# This program looks at the PC on its own, beside FirewallMate. It rests as long
+# as was chosen there, but a short rest would keep two PowerShells busy all day,
+# slowing each other down, for a page nobody has open. So while nobody looks at
+# it, it rests at least 20 seconds. It never reads firewall state, so it skips
+# the rule audit FirewallMate needs.
+OPEN_FOR = 60.0         # the page asks every few seconds while it is open
+_asked_at = float("-inf")
+
+
+def _rest() -> float:
+    chosen = core.check_after()
+    return chosen if time.monotonic() - _asked_at < OPEN_FOR else max(chosen, core.CHECK_AFTER_USUAL)
+
+
+poller = Poller(interval=_rest, lookback_minutes=240, firewall_rules_seconds=0)
 
 
 def _scope(ip: str, zt_nets: list, lan_nets: list) -> str:
@@ -70,6 +80,8 @@ def index():
 
 @app.route("/api/sessions")
 def api_sessions():
+    global _asked_at
+    _asked_at = time.monotonic()
     snap = poller.snapshot
     _, zt_nets, lan_nets = _build_nets(snap)
 
@@ -149,6 +161,7 @@ def api_sessions():
         "consoleUser": snap.get("consoleUser"),
         "currentUser": snap.get("currentUser"),
         "pollDurationMs": snap.get("pollDurationMs"),
+        "checkAfter": poller.every(),
         "errors": snap.get("errors") or {},
         "counts": {
             "established": len(established),
@@ -173,11 +186,12 @@ def api_sessions():
 def main() -> int:
     ap = argparse.ArgumentParser(description="FirewallMate Active Sessions")
     ap.add_argument("--port", type=int, default=5056)
-    ap.add_argument("--interval", type=float, default=20.0,
-                    help="seconds between collector passes (default 20, minimum 5)")
+    ap.add_argument("--interval", type=float,
+                    help="seconds to rest after each check, at least 5, instead of what is chosen in FirewallMate")
     args = ap.parse_args()
 
-    poller.interval = max(args.interval, 5.0)
+    if args.interval is not None:
+        poller.interval = max(args.interval, 5.0)
     # Only a listener that proves it holds the access key is another copy.
     try:
         ours = web.already_serving(args.port) == web.OURS

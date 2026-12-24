@@ -836,7 +836,7 @@ def test_a_service_that_restarts_is_not_a_bind_shell(snap):
     snap["tcp"] = [row]                                     # listener gone for a pass
     event = kinds(det.analyse(snap), "zt-inbound")[0]
     assert event["meta"]["unlistened"] is False and event["title"] == "ZeroTier peer connected to port 8080"
-    det.LISTEN_MEMORY_PASSES = 0                            # long gone: no longer vouched for
+    det.LISTEN_MEMORY_SECONDS = -1                          # long gone: no longer vouched for
     det.analyse(snap)
     assert kinds(det.analyse(snap), "zt-inbound")[0]["meta"]["unlistened"] is True
 

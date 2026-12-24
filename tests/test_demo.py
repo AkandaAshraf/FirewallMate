@@ -155,7 +155,7 @@ def test_with_the_fakes_installed_the_dashboard_works_and_nothing_real_runs(sent
         monkeypatch.setattr(module, name, replacement)
     toasts = threat.toast
     poller = core.Poller(interval=5.0, on_snapshot=sentinel_app._on_snapshot,
-                         firewall_rules_every=90)
+                         firewall_rules_seconds=3600)
     monkeypatch.setattr(sentinel_app, "poller", poller)
 
     # any attempt to reach the machine now fails loudly

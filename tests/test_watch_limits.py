@@ -32,7 +32,7 @@ def poller_with(monkeypatch, results, **kwargs):
         return dict(item)
 
     monkeypatch.setattr(core, "run_collector", fake)
-    return core.Poller(firewall_rules_every=0, **kwargs)
+    return core.Poller(firewall_rules_seconds=0, **kwargs)
 
 
 # ------------------------------------------------------------- B. going blind
@@ -251,7 +251,7 @@ def test_the_last_audit_is_carried_between_audit_passes(monkeypatch):
                  firewallOwnedProfiles=["Public"], firewallAllowOther=[], firewallUnclassified=[],
                  portProxies=[{"lport": 1}], auditPolicy={"logonFailure": False}, dynamicPortStart=1025)
     monkeypatch.setattr(core, "run_collector", lambda **_kw: dict(audit))
-    poller = core.Poller(firewall_rules_every=50)
+    poller = core.Poller(firewall_rules_seconds=3600)
     poller._pass()
     # a plain pass as it really arrives: normalised, with an empty forwarder list
     monkeypatch.setattr(core, "run_collector",
@@ -264,7 +264,7 @@ def test_the_last_audit_is_carried_between_audit_passes(monkeypatch):
     assert snap["portProxies"] == [{"lport": 1}]
     # a failed pass is not dressed up with carried posture
     monkeypatch.setattr(core, "run_collector", lambda **_kw: dict(BAD))
-    fresh = core.Poller(firewall_rules_every=50)
+    fresh = core.Poller(firewall_rules_seconds=3600)
     fresh._posture_carry = {"portProxies": [{"lport": 1}]}
     fresh._pass()
     assert "portProxies" not in fresh.snapshot

@@ -601,6 +601,8 @@ body[data-offline] .readouts { opacity: 0.45; }
   color: var(--ink-faint);
 }
 
+.foot-note { flex: 1 0 100%; margin: 0; font-size: 11.5px; letter-spacing: 0; color: var(--ink-dim); }
+
 .live {
   display: inline-flex;
   align-items: center;

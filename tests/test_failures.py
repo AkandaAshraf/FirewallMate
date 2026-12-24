@@ -192,7 +192,7 @@ def test_old_rules_are_not_called_read_after_an_audit_that_failed(monkeypatch, s
     plain.pop("firewallRulesScanned")
     passes = iter([audit, {"ok": False, "fatal": "timed out", "errors": {}}, plain, plain, audit])
     monkeypatch.setattr(core, "run_collector", lambda **kwargs: json.loads(json.dumps(next(passes))))
-    poller, missing = core.Poller(firewall_rules_every=100), []
+    poller, missing = core.Poller(firewall_rules_seconds=3600), []
     for turn in range(5):
         if turn in (1, 4):
             poller._fw_asked, poller._fw_tries = True, poller.RESCAN_TRIES
