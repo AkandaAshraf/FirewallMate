@@ -415,7 +415,7 @@ _LOOPBACK_NAMES = {"localhost"}
 _GATES = {"tls-auth", "tls-crypt", "tls-crypt-v2", "secret"}
 _WORD = re.compile(r'"([^"]*)"|(\S+)')
 # Why a config's role could not be told, in the words the dashboard uses.
-UNREAD_REASONS = ("unreadable", "too big", "includes", "elsewhere")
+UNREAD_REASONS = ("unreadable", "too big", "includes", "elsewhere", "command line")
 
 
 def _words(line: str) -> list[str]:
@@ -423,17 +423,21 @@ def _words(line: str) -> list[str]:
     return [m.group(1) if m.group(1) is not None else m.group(2) for m in _WORD.finditer(line)]
 
 
-def _runs(config: str, file: str) -> bool:
+def _runs(config: str, file: str, path: str = "") -> bool:
     """Whether a process started with `--config <config>` runs this file.
 
-    A path must end with the file's place in its folder. A bare name (OpenVPN
-    GUI changes into the folder first) can only be matched by name.
+    A full path must be this file's own, where that is known and Windows has
+    not shortened it (PROGRA~1); a part of one must end with the file's place
+    in its folder. A bare name (OpenVPN GUI changes into the folder first)
+    can only be matched by name.
     """
     file = file.casefold()
     if not config or not file:
         return False
+    if path and "~" not in config and re.match(r"[a-z]:\\", config):
+        return config == path.replace("/", "\\").casefold()
     if "\\" in config:
-        return config.endswith("\\" + file)
+        return ("\\" + config).endswith("\\" + file)
     return config == file.rsplit("\\", 1)[-1]
 
 
@@ -469,7 +473,8 @@ def _management(args: list[str] | None) -> dict | None:
 
 
 def _processes(snap: dict) -> list[dict]:
-    """Running openvpn.exe processes: which config each runs, and its own settings."""
+    """Running openvpn.exe processes: which config each runs, and what its
+    command line sets before and after naming it."""
     out = []
     for proc in _rows(snap, "openvpnProcesses", MAX_CONFIGS):
         pid = proc.get("pid")
@@ -477,23 +482,43 @@ def _processes(snap: dict) -> list[dict]:
         if not isinstance(pid, int) or isinstance(pid, bool) or not isinstance(line, str):
             continue
         words = _words(line)
-        config = ""
         if len(words) == 2 and not words[1].startswith("--"):
-            config = words[1].replace("/", "\\").casefold()     # "openvpn file" is short for --config file
-        management = None
-        for at, word in enumerate(words):
-            if word == "--config" and at + 1 < len(words):
-                config = words[at + 1].replace("/", "\\").casefold()
-            elif word == "--management" and at + 1 < len(words):
-                args = []
-                for arg in words[at + 1: at + 4]:
-                    if arg.startswith("--"):
-                        break
-                    args.append(arg)
-                management = args
-        out.append({"pid": pid, "config": config, "management": management,
+            words.insert(1, "--config")                 # "openvpn file" is short for --config file
+        given: list[list[str]] = []
+        for word in words[1:]:
+            if word.startswith("--") and len(word) > 2:
+                given.append([word[2:]])
+            elif given:
+                given[-1].append(word)
+        # "setenv opt" applies the setting after it, if OpenVPN knows it
+        given = [row[2:] if row[:2] == ["setenv", "opt"] and len(row) > 2 else row for row in given]
+        files = [at for at, row in enumerate(given) if row[0] == "config" and len(row) > 1]
+        config = given[files[-1]][1].replace("/", "\\").casefold() if files else ""
+        folder = next((row[1] for row in reversed(given) if row[0] == "cd" and len(row) > 1), "")
+        if config and folder and not re.match(r"[a-z]:|\\", config):
+            config = folder.replace("/", "\\").casefold().rstrip("\\") + "\\" + config
+        split = files[-1] if files else len(given)
+        settings = _settings([row[:7] for row in given])
+        out.append({"pid": pid, "config": config, "before": given[:split], "after": given[split + 1:],
+                    "management": (settings[0].get("management") if settings else None) or None,
+                    # what follows is not known, and may change everything
+                    "cut": proc.get("cut") is True or line.endswith("\u2026"),
                     "path": proc.get("path") if isinstance(proc.get("path"), str) else ""})
     return out
+
+
+def _with_command_line(running: dict, seen: dict[str, list[str]],
+                       remotes: list[list[str]]) -> tuple[dict[str, list[str]], list[list[str]]]:
+    """A config's settings together with those on the command line that started
+    it. OpenVPN takes them in the order given, and the last one counts."""
+    all_seen: dict[str, list[str]] = {}
+    all_remotes: list[list[str]] = []
+    for part, more in (_settings(running["before"]), (seen, remotes), _settings(running["after"])):  # type: ignore
+        for head, args in part.items():
+            all_seen.pop(head, None)
+            all_seen[head] = args
+        all_remotes += more
+    return all_seen, all_remotes
 
 
 def _sockets(snap: dict, pid: int) -> list[str]:
@@ -566,13 +591,19 @@ def _base(folder: str, name: str, file: str, running: dict | None, snap: dict) -
 
 
 def _config(row: dict, procs: list[dict], snap: dict) -> dict | None:
-    """What one OpenVPN config file sets up, from the lines the collector kept."""
+    """What one OpenVPN config file sets up. Started more than once, with
+    different settings on the command line: the one that lets in the most."""
+    rows = [_as_run(row, running, snap) for running in procs or [None]]    # type: ignore[list-item]
+    return max((r for r in rows if r), key=lambda r: ("client", "unknown", "server").index(r["role"]), default=None)
+
+
+def _as_run(row: dict, running: dict | None, snap: dict) -> dict | None:
+    """What a config sets up as `running` started it, from the lines the collector kept."""
     folder = row.get("folder")
     name = _text(row.get("name"), 64)
     file = _text(row.get("file"), 160)
     if folder not in _FOLDERS or not name:
         return None
-    running = next((p for p in procs if _runs(p["config"], file)), None)
     out = _base(folder, name, file, running, snap)
     parsed = None if row.get("unreadable") is True or row.get("tooBig") is True \
         else _settings(row.get("lines"))
@@ -583,6 +614,8 @@ def _config(row: dict, procs: list[dict], snap: dict) -> dict | None:
     blocks = row.get("blocks")
     blocks = {b for b in blocks if isinstance(b, str)} if isinstance(blocks, list) else set()
     out["readable"] = True
+    if running:
+        seen, remotes = _with_command_line(running, seen, remotes)
 
     def last(word: str) -> list[str]:
         return seen.get(word) or []
@@ -595,6 +628,9 @@ def _config(row: dict, procs: list[dict], snap: dict) -> dict | None:
         role = "unknown"
     elif is_server:
         role = "server"
+    elif running and running["cut"]:
+        out["reason"] = "command line"
+        role = "unknown"
     elif {"client", "tls-client", "pull"} & seen.keys() or remotes:
         role = "client"
     elif "dev" in seen or running:
@@ -664,7 +700,8 @@ def _elsewhere(proc: dict, snap: dict) -> dict:
 def openvpn_configs(snap: dict) -> list[dict]:
     """Every OpenVPN config file the collector read, as what it sets up.
 
-    `role` is "server" for a config that waits for others to connect in (a
+    A running one is taken with what its command line adds, which can turn a
+    client into a server. `role` is "server" for a config that waits for others to connect in (a
     server, or a point-to-point tunnel with no remote to call), "client" for
     one that connects out, and "unknown" (with a `reason`) for one that could
     not be read in full, that pulls in another file, or that runs from a file
@@ -679,11 +716,13 @@ def openvpn_configs(snap: dict) -> list[dict]:
     ids = set()
     matched: set[int] = set()
     for row in _rows(snap, "openvpnConfigs", MAX_CONFIGS):
-        config = _config(row, procs, snap)
+        path = _text(row.get("path"), 512)
+        mine = [p for p in procs if _runs(p["config"], _text(row.get("file"), 160), path)]
+        config = _config(row, mine, snap)
         if config and config["id"] not in ids and VPN_ID.fullmatch(config["id"]):
             ids.add(config["id"])
             out.append(config)
-            matched.update(p["pid"] for p in procs if _runs(p["config"], config["file"]))
+            matched.update(p["pid"] for p in mine)
     for proc in procs:
         if proc["pid"] in matched:
             continue

@@ -378,7 +378,7 @@ def test_a_stream_of_failures_from_loopback_points_at_a_relay(snap, analyse):
     snap["failedLogons"] = [failure("127.0.0.1", time=ago(90 + n)) for n in range(40)]
     assert kinds(analyse(snap), "failed-logon")[0]["severity"] == "info"
     # and this PC's own LAN address is the self-probe the rule was written for
-    snap["failedLogons"] = [failure(LAN_IP, time=ago(n)) for n in range(1, 40)]
+    snap["failedLogons"] = [failure(LAN_IP, time=ago(n), workstation="testpc") for n in range(1, 40)]
     event = kinds(analyse(snap), "failed-logon")[0]
     assert event["severity"] == "info" and "no remote party is involved" in event["detail"]
 
@@ -442,7 +442,8 @@ def test_network_sign_ins_without_an_address(snap, analyse):
 def test_an_unlock_from_another_address_is_reported(snap, analyse):
     snap["netLogons"] = [logon("192.168.50.77", ltype="7")]
     event = kinds(analyse(snap), "remote-logon")[0]
-    assert event["severity"] == "warning" and "Unlock logon from 192.168.50.77" in event["detail"]
+    assert event["severity"] == "critical"
+    assert "Remote Desktop (recorded as an unlock) logon from 192.168.50.77" in event["detail"]
 
 
 # ============================================== F. trust that hid too much

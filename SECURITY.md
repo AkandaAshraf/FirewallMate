@@ -388,7 +388,9 @@ blocked; or blocks that were never made being believed.
   about five minutes at most. Its page has a random name; every other request
   is closed without an answer. It reads one number, runs nothing and shows
   nothing about this PC. Only the first device to open the page is blocked, for
-  ten seconds, after the same `refusal` check. The page travels unencrypted, so
+  ten seconds, after the same `refusal` check. A virtual machine on this PC is
+  refused, because a block that stops it may not stop another device. The page
+  travels unencrypted, so
   somebody on that network can see its name and spoil the test.
 
 *Residual risk:* a machine that shares an address with somebody hostile
@@ -405,10 +407,16 @@ that plays along.
 receives who, where and which port for each TCP and UDP flow, and no content.
 
 - **A flood.** Packets of a flow already seen are dropped first; past 3,000
-  different flows a second the rest are counted, not kept. What Windows itself
-  drops before handing it over is not counted. Groups, addresses
+  different flows a second the rest are counted, not kept. Windows is asked at
+  each pass how much it dropped before handing it over; the page says "at least",
+  because a lost buffer counts as one. Groups, addresses
   and open connections all have fixed limits, and a flood cannot push out a
-  group seen lately.
+  group seen lately. One program has at most 100 groups in each direction, and
+  the last 100 places are kept for what comes in from another machine.
+- **A sender that picks its port.** Until 2.0.0 any UDP packet from a low port to a
+  high one was listed as outgoing. Now that is a guess for the first two minutes
+  only, when an answer can belong to a question sent before the start. It is shown
+  as a guess and never called safe by a rule.
 - **Names chosen by an attacker.** A program's file name reaches the AI only if
   it is short and made of letters, digits, dots, dashes and underscores, and
   does not look like an address. The rules that skip the AI apply only to

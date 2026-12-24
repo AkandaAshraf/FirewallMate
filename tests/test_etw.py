@@ -110,7 +110,8 @@ class Library:
         return code
 
     def ControlTraceW(self, session, name, properties, what):
-        self.calls.append(f"stop {name}" if name else "stop")
+        if what == 1:
+            self.calls.append(f"stop {name}" if name else "stop")
         return 0
 
     def EnableTraceEx2(self, *args):

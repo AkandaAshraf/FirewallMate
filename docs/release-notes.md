@@ -65,6 +65,24 @@ says what a ClamAV scan of these files gave; one scan cannot prove that a file i
 - A finding that gets worse is reported again, also when it was known as a note.
 - A flood of connection alerts no longer pushes older alerts out of the history.
 - A key file that another program holds open no longer keeps FirewallMate from watching.
+- What it learned as normal, and the list of connections, are no longer begun again
+  because the file was busy at the start. A damaged one is kept aside, and the page
+  says so.
+- Going back to a disconnected Remote Desktop session counts as a Remote Desktop
+  sign-in, also for a trusted account or address.
+- Many failed sign-ins from one of this PC's own network addresses are a warning if they
+  do not look like Windows trying its own shares: something here may be passing them on
+  for somebody else. Before, that was said only for 127.0.0.1.
+- A machine that has the same link-local address (`fe80::`) as another network card of
+  this PC is no longer taken for the PC itself.
+- An address that tries one port after another is not learned as normal for a day.
+- An OpenVPN client that its command line turns into a server is shown as a server, and
+  a config of the same name in another folder is no longer taken for the one that runs.
+- The All connections card: a sender can no longer choose to be listed as outgoing, one
+  program can no longer fill the list, an address that ends in .255 is not taken for
+  everybody on the network, and what Windows itself dropped is counted.
+- The block test refuses a virtual machine on this PC, which proves nothing about
+  another device.
 
 - `harden.ps1` leaves rules for one Store app or one user alone, and any rule it
   could not read in full. Its list for `-Undo` is written before a rule goes off.
@@ -121,9 +139,7 @@ The installer was tried on Windows Server 2022 and 2025, over 1.5.0, 1.6.0 and 2
 It has not been tried on Windows 10 or on a PC with an ARM processor.
 
 **A block covers one address.** A device with both IPv4 and IPv6 can come in by the
-other one, and an IPv6 address from the internet changes easily. Going back to a
-disconnected Remote Desktop session may be recorded by Windows as an unlock, and a
-trusted account or address is then quiet about it.
+other one, and an IPv6 address from the internet changes easily.
 
 The firewall check reads settings. It cannot try a port from outside: only
 another device can prove that one is closed. It does not see the rules of
@@ -135,8 +151,8 @@ it is empty when a dashboard runs without them. Of the AI choices,
 Codex, Ollama and the Claude API have not been tried for real, nor Claude Code with
 the two limits added in this version. Connections
 shorter than about 20 seconds, and UDP traffic in general, raise no alert; the
-All connections card lists them. There, unasked UDP from port 443 can be shown
-as outgoing. Blocks have not been tried from a phone or another PC by us yet:
+All connections card lists them. There, what arrives in the first two minutes and
+looks like an answer is shown as probably outgoing. Blocks have not been tried from a phone or another PC by us yet:
 the test on the dashboard does that for your own setup. FirewallMate used about
 2% of a 16-thread PC in a trial of five and a half hours. Python 3.15 has not
 been tried on Windows.

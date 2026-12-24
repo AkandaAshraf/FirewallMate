@@ -358,6 +358,18 @@ def run_collector(lookback_minutes: int = 1440, max_events: int = 400,
     return normalise_snapshot(data)
 
 
+def to_itself(local: str, remote: str, mine: set[str]) -> bool:
+    """Whether a connection is this PC talking to itself.
+
+    Its own address at the other end says so, except for a link-local one
+    (fe80::, 169.254.): that is unique on one network only, so on another a
+    different machine may have the same. There, both ends must be the same.
+    """
+    if remote not in mine:
+        return False
+    return local == remote or not remote.startswith(("fe8", "fe9", "fea", "feb", "169.254."))
+
+
 def clean_text(value, limit: int = 96) -> str:
     """Make a string from the outside world safe to show and store.
 
@@ -375,6 +387,7 @@ def clean_text(value, limit: int = 96) -> str:
 # Longer than any address, account or rule name; a file path or a Remote
 # Desktop log message can run to a few hundred characters.
 LEAF_LIMIT = 512
+COMMAND_LIMIT = 2000    # what the collector keeps of a command line
 
 
 def clean_leaves(value, limit: int = LEAF_LIMIT):
@@ -389,7 +402,8 @@ def clean_leaves(value, limit: int = LEAF_LIMIT):
     if isinstance(value, list):
         return [clean_leaves(item, limit) for item in value]
     if isinstance(value, dict):
-        return {key: clean_leaves(item, limit) for key, item in value.items()}
+        return {key: clean_leaves(item, COMMAND_LIMIT if key == "commandLine" else limit)
+                for key, item in value.items()}
     return value
 
 
@@ -410,7 +424,7 @@ _FIREWALL_RULE_LISTS = ("firewallAllowPorts", "firewallWideAllows", "firewallAll
 def normalise_snapshot(data: dict) -> dict:
     """Coerce PowerShell's JSON quirks into the shapes the rules expect."""
     data = clean_leaves(data)
-    for key in (*_ROW_LISTS, "localIps", "firewallOwnedProfiles", "firewallUdpOwnedProfiles",
+    for key in (*_ROW_LISTS, "localIps", "localNets", "firewallOwnedProfiles", "firewallUdpOwnedProfiles",
                 "firewallActiveProfiles", "lifelines"):
         data[key] = _as_list(data.get(key))
     for key in _ROW_LISTS:
@@ -721,20 +735,56 @@ VPN_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,31}(?::[a-z0-9][a-z0-9-]{0,47})?")
 # A state file that cannot be read or written must not stop the watch, but it
 # must not pass unnoticed either: the dashboard shows these as a banner.
 _storage_problems: dict[str, str] = {}
+_storage_notes: dict[str, str] = {}         # what was lost, and is being made again
 
 
 def _storage(what: str, exc: OSError | None) -> None:
     if exc is None:
         _storage_problems.pop(what, None)
     else:
-        _storage_problems[what] = f"{what}: {exc.strerror or exc.__class__.__name__}"
+        _storage_problems[what] = f"{what}: {exc.strerror or str(exc) or exc.__class__.__name__}"
 
 
 def storage_error() -> str | None:
-    """Why the alert history or trusted list is unusable right now, if it is."""
-    if not _storage_problems:
-        return None
-    return "; ".join(sorted(_storage_problems.values())) + " - run the installer again to repair"
+    """Which of the files kept here is unusable right now, or was lost, if any."""
+    said = sorted(_storage_notes.values())
+    if _storage_problems:
+        said.insert(0, "; ".join(sorted(_storage_problems.values())) + " - run the installer again to repair")
+    return ". ".join(said) or None
+
+
+def read_kept(path: Path, what: str) -> tuple[dict | None, bool]:
+    """(what a file kept from run to run holds or None, whether it may be written).
+
+    A file that is held for a moment by a scanner or a backup is not an empty
+    one: it is tried again, and until it can be read nothing may be written
+    over it. A damaged one is moved aside, and the page says so.
+    """
+    for wait in (0.05, 0.2, 0.0):
+        try:
+            found = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(found, dict):
+                raise ValueError("not what was written")
+            _storage(f"cannot read {what}", None)
+            return found, True
+        except FileNotFoundError:
+            _storage(f"cannot read {what}", None)
+            return None, True
+        except (ValueError, RecursionError):
+            aside = path.with_name(f"{path.stem}.damaged{path.suffix}")
+            try:
+                os.replace(path, aside)
+            except OSError as exc:
+                _storage(f"cannot read {what}", exc)
+                return None, False
+            _storage(f"cannot read {what}", None)
+            _storage_notes[what] = (f"The file with {what} was damaged, so it was begun again "
+                                    f"(the old one: {aside.name})")
+            return None, True
+        except OSError as exc:
+            _storage(f"cannot read {what}", exc)
+            time.sleep(wait)
+    return None, False
 
 
 def _atomic_write(path: Path, text: str) -> None:

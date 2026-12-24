@@ -59,14 +59,21 @@ try {
 
 # ---------------------------------------------------------------- interfaces
 # Every address this host owns. threat.py treats traffic whose remote end is
-# one of these as the PC talking to itself, so this list must be complete.
+# one of these as the PC talking to itself, so this list must be complete. An
+# address still being tried out, found to be somebody else's, or left on an
+# unplugged card is not one this PC can be reached at or call from.
 $localIps = @()
+$localNets = @()
 $allAddrs = @()
 try {
   $allAddrs = @(Get-NetIPAddress -EA Stop |
-    Where-Object { $_.IPAddress -and $_.AddressState -ne 'Invalid' })
+    Where-Object { $_.IPAddress -and [string]$_.AddressState -in 'Preferred', 'Deprecated' })
   $localIps = @($allAddrs |
     ForEach-Object { ($_.IPAddress -split '%')[0] } | Sort-Object -Unique)
+  # the same with the size of the network around each, which says what is a
+  # broadcast address there, and which devices sit on a virtual switch
+  $localNets = @($allAddrs |
+    ForEach-Object { '{0}/{1}' -f ($_.IPAddress -split '%')[0], [int]$_.PrefixLength } | Sort-Object -Unique)
 } catch { Note 'localIps' $_.Exception.Message }
 
 # NetworkCategory names differ from firewall profile names; the detector keys
@@ -421,7 +428,7 @@ function Read-OvpnFolder([string]$dir, [string]$kind, $into, [string[]]$extensio
       if ($into.Count -ge $maxFiles) { Note 'openvpnConfigs' "more than $maxFiles config files; the rest were not read"; return }
       $row = [ordered]@{
         folder = $kind; name = $entry.BaseName
-        file = $entry.FullName.Substring($base.Length).TrimStart('\')
+        file = $entry.FullName.Substring($base.Length).TrimStart('\'); path = $entry.FullName
         lines = @(); blocks = @(); tooBig = $false; unreadable = $false
       }
       try {
@@ -485,8 +492,9 @@ $openvpnProcesses = NewList
 try {
   foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name='openvpn.exe'" -EA Stop)) {
     $cmd = [string]$p.CommandLine
-    if ($cmd.Length -gt 2000) { $cmd = $cmd.Substring(0, 2000) }
-    $openvpnProcesses.Add([ordered]@{ pid = [int]$p.ProcessId; path = [string]$p.ExecutablePath; commandLine = $cmd })
+    $cut = $cmd.Length -gt 2000
+    if ($cut) { $cmd = $cmd.Substring(0, 2000) }
+    $openvpnProcesses.Add([ordered]@{ pid = [int]$p.ProcessId; path = [string]$p.ExecutablePath; commandLine = $cmd; cut = $cut })
   }
 } catch { Note 'openvpnProcesses' $_.Exception.Message }
 
@@ -665,6 +673,17 @@ try {
   $conns = @(Get-NetTCPConnection -EA Stop)
   $tcpTotal = $conns.Count
   $tcpFlood = $tcpTotal -gt $TcpRowLimit
+  if ($tcpFlood) {
+    # Not everything fits: first what is open with another machine, so that
+    # thousands of closed or local ones cannot push one of those out.
+    $open = NewList
+    $rest = NewList
+    foreach ($c in $conns) {
+      if ([string]$c.State -in 'Established', 'CloseWait', 'FinWait1', 'FinWait2' -and
+          [string]$c.RemoteAddress -notmatch '^(127\.|::1$|::ffff:127\.)') { $open.Add($c) } else { $rest.Add($c) }
+    }
+    $conns = $open.ToArray() + $rest.ToArray()
+  }
   $perRemote = @{}
   $listed = 0
   foreach ($c in $conns) {
@@ -1310,6 +1329,7 @@ $payload = [ordered]@{
   consoleUser = $console
   errors = $errors
   localIps = AsArray $localIps
+  localNets = AsArray $localNets
   zt = $zt
   ztInterfaces = AsArray $ztInterfaces
   ztNeighbors = AsArray $ztNeighbors

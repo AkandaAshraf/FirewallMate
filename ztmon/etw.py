@@ -30,6 +30,7 @@ from pathlib import PureWindowsPath
 from typing import Any
 
 from . import core
+from .core import to_itself
 
 PROVIDER = "7dd42a49-5329-4832-8dfd-43d979153a88"
 # Event id -> (protocol, what happened). Data moving over an open TCP
@@ -78,7 +79,9 @@ def sides(direction: str, first: tuple[str, int], second: tuple[str, int],
     """
     one, two = (_here(first[0], mine), _here(second[0], mine))
     if one and two:
-        return None
+        # a link-local address of ours at both ends can still be two machines
+        local, remote = (second, first) if direction == "out" else (first, second)
+        return None if to_itself(local[0], remote[0], mine | {remote[0]}) else (local, remote)
     if two:
         return second, first
     if one:
@@ -182,6 +185,8 @@ class Listener:
         self.name, self._on_flow, self._mine = name, on_flow, mine
         self.problem: str | None = "not started"
         self.skipped = 0                                   # flows not looked at, in a flood
+        self.lost = 0                                      # events Windows dropped before they got here, at least
+        self._lost_now = 0                                 # of those, in the session that is running
         self._recent: dict[bytes, float] = {}
         self._second, self._in_second = 0, 0
         self._dll: Any = None
@@ -240,7 +245,21 @@ class Listener:
         if self.problem is None:                           # it returns only when the session ends
             self.problem = ENDED
 
+    def count_lost(self) -> None:
+        """Ask Windows what it had to drop: when more arrives than is taken
+        away in time, it throws events out and tells nobody who does not ask."""
+        if self._dll is None or not self._session.value:
+            return
+        asked = _properties()
+        if self._dll.ControlTraceW(self._session, None, ctypes.byref(asked), 0) != 0:
+            return
+        now = asked.lost + asked.live_lost + asked.log_lost
+        self.lost += max(0, now - self._lost_now)
+        self._lost_now = now
+
     def stop(self) -> None:
+        self.count_lost()
+        self._lost_now = 0
         self.problem = "stopped"
         if self._session.value:
             self._dll.ControlTraceW(self._session, None, ctypes.byref(_properties()), 1)

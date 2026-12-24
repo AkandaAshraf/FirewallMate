@@ -61,14 +61,18 @@ def serve(folder: Path, port: int, longest: float = LONGEST) -> None:
     stop = folder / "stop"
     began = time.monotonic()
 
+    def sample() -> None:
+        ear = sentinel_app.listener
+        trial.sample(ear.problem is None, ear.skipped + ear.lost)
+
     def watch() -> None:
         sampled = time.monotonic()
         while time.monotonic() - began < longest and not stop.exists():
             time.sleep(1.0)
             if time.monotonic() - sampled >= measure.SAMPLE_EVERY:
                 sampled = time.monotonic()
-                trial.sample(sentinel_app.listener.problem is None, sentinel_app.listener.skipped)
-        trial.sample(sentinel_app.listener.problem is None, sentinel_app.listener.skipped)
+                sample()
+        sample()
         sentinel_app.proof.cancel()
         sentinel_app.responder.blocks.close()
         sentinel_app.connections.save(always=True)

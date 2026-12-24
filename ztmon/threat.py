@@ -12,7 +12,7 @@ from collections import Counter
 from datetime import datetime, timezone
 
 from . import core, novelty, vpn
-from .core import append_event, clean_text, load_allowlist, norm_ip, run_powershell
+from .core import append_event, clean_text, load_allowlist, norm_ip, run_powershell, to_itself
 from .novelty import Baseline
 
 SEVERITY_RANK = {"critical": 3, "warning": 2, "info": 1}
@@ -1027,6 +1027,7 @@ _UNREAD_WORDS = {
     "too big": "is larger than any config needs to be (over 256 KB), so it was not read",
     "includes": "pulls in another file with `config`, which is not followed",
     "elsewhere": "is not in any of OpenVPN's config folders, so it was not read",
+    "command line": "was started with a command too long to read in full, which can add settings of its own",
 }
 
 
@@ -1393,7 +1394,8 @@ class Detector:
         classes, start = vpn.interface_classes(snap), dynamic_port_start(snap)
         rows = []
         for c in snap.get("tcp") or []:
-            if not is_live(c) or c.get("lport") in CHATTER_PORTS:
+            if (not is_live(c) or c.get("lport") in CHATTER_PORTS
+                    or to_itself(norm_ip(c.get("local")), norm_ip(c.get("remote")), ctx.mine)):
                 continue
             how = classify_connection(c, listening, classes, start)
             if how["direction"] == "inbound" and how["via"] in ("zt", "vpn", "lan"):
@@ -1403,8 +1405,8 @@ class Detector:
             ip, when = norm_ip(r.get("srcIp")), event_epoch(r.get("time"))
             if _is_address(ip):
                 failed.setdefault(ip, set()).add(int((time.time() if when is None else when) // 86400))
-        for event in self.baseline.look(novelty.inbound_rows(rows), novelty.listener_rows(snap), set(failed),
-                                        ctx.mine | ctx.allow_ips, CONTROL_PORTS, start, failed):
+        for event in self.baseline.look(novelty.inbound_rows(rows), novelty.listener_rows(snap),
+                                        set(failed) - ctx.mine, ctx.allow_ips, CONTROL_PORTS, start, failed):
             self._emit(out, **event)
 
     # 1. Inbound connections ------------------------------------------------
@@ -1437,7 +1439,7 @@ class Detector:
             if not is_live(c):
                 continue
             remote = norm_ip(c.get("remote"))
-            if not remote or remote in ctx.mine or remote in ctx.allow_ips:
+            if not remote or remote in ctx.allow_ips or to_itself(norm_ip(c.get("local")), remote, ctx.mine):
                 continue
             how = classify_connection(c, listening, classes, dynamic_start)
             if (how["direction"] != "inbound" and not how["unsure"]) or how["via"] not in ("zt", "vpn", "lan"):
@@ -1494,6 +1496,23 @@ class Detector:
                       "nwid": c.get("ztNwid"), "local": local,
                       "unlistened": how["unlistened"]},
             )
+
+    @staticmethod
+    def _relayed(own: str, recent: list[dict], ctx: _Context) -> bool:
+        """Whether failures from this PC's own address in the last hour look passed on.
+
+        Windows trying its own file shares is refused under this PC's name, with
+        one account, a burst at a time. So on a network address of ours more than
+        20 count only if they lack that name or go through several accounts, or
+        if there are far too many for that. Over loopback 20 are odd enough.
+        """
+        if len(recent) <= 20:
+            return False
+        if own in _LOOPBACK or len(recent) > 100:
+            return True
+        unnamed = sum(clean_text(i.get("workstation") or "", 48).upper() != ctx.host for i in recent)
+        accounts = {clean_text(i.get("user") or "", 64).lower() for i in recent} - {"", "-"}
+        return unnamed > 20 or len(accounts) > 3
 
     # 2. Failed sign-ins ------------------------------------------------------
     def _failed_sign_ins(self, out: list[dict], ctx: _Context) -> None:
@@ -1557,11 +1576,11 @@ class Detector:
                 detail = (f"{src} is this PC's own address, so this is Windows authenticating "
                           f"to one of its own services as {who} and being refused — no remote "
                           f"party is involved. Latest: {latest}")
-                if src in _LOOPBACK and len(recent) > 20:
+                if self._relayed(src, recent, ctx):
                     # ...unless something on this PC is relaying them in bulk
                     sev = "warning"
                     detail = (f"{len(recent)} sign-ins as {who} failed in the last hour from "
-                              f"{src}, this PC's own loopback address. A few are Windows "
+                              f"{src}, this PC's own address. A few are Windows "
                               "talking to itself; this many suggests a program here is passing "
                               "on attempts for someone else - a tunnel or port forwarder that "
                               f"hides where they really come from. Latest: {latest}")
@@ -1743,7 +1762,9 @@ class Detector:
                              "which the caller chooses" if names else "")
                           + f". At {when}{many}")
             else:
-                is_rdp = ltype == "10"
+                # Going back to a Remote Desktop session that was only disconnected
+                # is written down as an unlock. Nobody at the keyboard has an address.
+                is_rdp = ltype in ("10", "7")
                 known_address = where in ctx.allow_ips
                 if known_address and not is_rdp:
                     continue
@@ -1751,7 +1772,8 @@ class Detector:
                 zt_nwid = ctx.zt_network(where)
                 sev = "critical" if (is_rdp or zt_nwid) else "warning"
                 title = f"Remote sign-in SUCCEEDED as {name}"
-                detail = (f"{type_name} logon from {where}"
+                how = type_name if ltype != "7" else "Remote Desktop (recorded as an unlock)"
+                detail = (f"{how} logon from {where}"
                           + (f" over ZeroTier ({zt_nwid})" if zt_nwid else "")
                           + f" at {when}{many}")
                 if user.upper() == ctx.machine_account:

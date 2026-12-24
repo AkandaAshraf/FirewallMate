@@ -321,9 +321,10 @@ are kept in `trusted_sources.json`.
 failed sign-ins, and a trusted account is quiet only from the addresses it was
 signed in from in the 24 hours before you trusted it, and those reported since: look at
 the list before you trust one. Trust does not cover a
-Remote Desktop sign-in that Windows records as one (type 10). Going back to a session
-that was only disconnected may be recorded as an unlock instead (type 7), and is then
-treated like any other sign-in of that account. The **Trusted** card
+Remote Desktop sign-in, nor going back to a session that was only disconnected,
+which Windows records as an unlock from another address. An address that starts with
+`fe80:` or `169.254.` is trusted on every network this PC is on, though another
+machine may have the same one elsewhere. The **Trusted** card
 lists where your trusted accounts signed in from. Press **This is mine** for
 the ones you know: only those are safe from a temporary block. One you do not
 know may be somebody with the password.
@@ -381,6 +382,8 @@ A config that cannot be checked is never taken for a client: one that could
 not be opened, is over 256 KB, or pulls in another file with `config` gets
 a row of its own and a finding that says why, and so does a running OpenVPN
 whose config is in none of those folders, with the ports it is waiting on.
+What a running OpenVPN was given on its command line counts too: it can turn a
+client into a server. A command too long to read in full is said to be so.
 It is a warning while it runs or if it starts with Windows, a note
 otherwise, and marking it as expected silences it.
 
@@ -447,7 +450,8 @@ accept connections. After that it points out what does not fit: an address
 that never connected before, a known one using a new port or an unusual hour,
 and a program that starts listening. Two more need no learning: one address
 trying port after port within a day, and failed sign-ins from one address on
-several days. What it learns stays in `baseline.json` on your PC. Somebody who
+several days. What it learns stays in `baseline.json` on your PC. An address that
+tries port after port is not learned for a day after that. Somebody who
 is already inside and quiet during those days is learned as normal; the fixed
 rules above still apply to them.
 
@@ -872,7 +876,9 @@ Please report security problems privately — see [SECURITY.md](SECURITY.md).
 - **What the connections card cannot see:** ping and other ICMP, IGMP, GRE and
   ESP, attempts your firewall turned away, and traffic inside a virtual
   machine that does not pass through Windows. In a flood it lists the first
-  few thousand a second and counts the rest. A program can give itself any
+  few thousand a second and counts the rest; what Windows itself dropped is
+  counted as "at least". One program gets at most 100 lines in each direction,
+  and its other ports share one line. A program can give itself any
   name, and an answer from the AI is an opinion.
 - **A block is for one address.** The same device can come back by another one,
   above all with IPv6 (see [Blocking an address](#blocking-an-address)).

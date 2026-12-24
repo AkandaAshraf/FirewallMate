@@ -365,6 +365,23 @@ def test_connections_are_filtered_and_searched(line):
     page.until(f"{rows} === 2")
 
 
+def test_the_connections_card_says_what_is_missing_and_what_is_a_guess(line, monkeypatch):
+    flow = sentinel_app.connections
+    flow.began()
+    flow.add("udp", "in", 2, "192.168.50.20", 50000, "203.0.113.80", 53)
+    for port in range(1, 103):
+        flow.add("tcp", "out", 3, "192.168.50.20", 50001, "203.0.113.80", port)
+    monkeypatch.setattr(sentinel_app.listener, "problem", None)
+    monkeypatch.setattr(sentinel_app.listener, "lost", 7)
+    page = line.page
+    page.until("document.getElementById('cx-help').textContent.includes('Windows dropped at least 7 before')")
+    assert "looked like an answer; its start was not seen" in page.text("#cx-rows")
+    assert "many ports" in page.text("#cx-rows") and page.text("#cx-live").lower() == "live: tcp and udp connections"
+    flow.unlisted, flow.unlisted_at = 3, time.time()
+    page.until("document.getElementById('cx-live').textContent === 'list full: something was left out'")
+    assert "3 did not fit in this list, the last one just now." in page.text("#cx-help")
+
+
 def test_no_ai_is_a_choice(line):
     rows = [{"name": n, "state": "ready", "why": "", "test": None} for n in sentinel_app.ADVISOR_PRESETS]
     line.post("/api/advisor/poll", {"enabled": True, "preset": "agy", "ready": True, "choices": rows})

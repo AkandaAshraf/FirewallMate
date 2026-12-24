@@ -8,7 +8,8 @@ it only learns.
 What it learns is kept in baseline.json, beside the alert history: addresses,
 ports, hours and program names, never sent anywhere from here. A source that
 is failing to sign in is not learned, so that knocking for three days does not
-make an attacker part of the furniture. Somebody already inside and quiet
+make an attacker part of the furniture, and nor is one that tried one port
+after another within the last day. Somebody already inside and quiet
 while it learns does become normal; the fixed rules still apply to them.
 """
 from __future__ import annotations
@@ -23,6 +24,7 @@ LEARN_SECONDS = 3 * 86400.0
 SHOWN_SECONDS = 3600.0          # how long a finding stays on the page
 SCAN_WINDOW = 86400.0
 SCAN_PORTS = 5                  # this many different ports from one address in a day
+SCAN_AGAIN = 7 * 86400.0        # it is learned after a day of that, or a neighbour using many would never be
 RETURN_DAYS = 3                 # failed sign-ins on this many different days
 HOURS_NEED_DAYS = 7             # days seen before "unusual hour" means anything
 FORGET_SECONDS = 90 * 86400.0
@@ -50,18 +52,19 @@ class Baseline:
         self.failures: dict[str, list[int]] = {}    # address -> days it failed to sign in
         self._touched: dict[str, dict[int, float]] = {}     # address -> port -> when (this run only)
         self._shown: dict[str, tuple[float, dict]] = {}
+        self._fresh: dict[str, dict[int, float]] = {}       # address -> port learned -> when (this run only)
+        self.scanners: dict[str, float] = {}        # address -> when it was first trying one port after another
         self._dirty = False
+        self.readable = False
         self._load()
 
     def _load(self) -> None:
-        try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return
-        started = data.get("started") if isinstance(data, dict) else None
+        found, self.readable = core.read_kept(self.path, "what is normal here")
+        data = found or {}
+        started = data.get("started")
         if not isinstance(started, (int, float)) or isinstance(started, bool) or not 0 < started <= time.time():
             return                                  # unusable, or from the future: learn afresh
-        self.started = float(started)
+        self.started = min(self.started or started, float(started))
         for ip, row in (data.get("peers") or {}).items() if isinstance(data.get("peers"), dict) else ():
             if isinstance(row, dict):
                 days = _numbers(row.get("days"), 0, 10**6)
@@ -71,18 +74,22 @@ class Baseline:
                                   if isinstance(row.get("programs"), list) else []}
         rows = data.get("listeners")
         if isinstance(rows, dict):
-            self.listeners = {k: v for k, v in rows.items() if _numbers([v], 0, 10**6)}
+            self.listeners |= {k: v for k, v in rows.items() if _numbers([v], 0, 10**6)}
         rows = data.get("failures")
         if isinstance(rows, dict):
-            self.failures = {k: _numbers(v, 0, 10**6) for k, v in rows.items()}
+            self.failures |= {k: _numbers(v, 0, 10**6) for k, v in rows.items()}
+        rows = data.get("scanners")
+        if isinstance(rows, dict):
+            self.scanners |= {k: float(v) for k, v in rows.items()
+                              if isinstance(v, (int, float)) and not isinstance(v, bool)}
 
     def save(self) -> None:
-        if not self._dirty:
+        if not self._dirty or not self.readable:
             return
         try:
             core._atomic_write(self.path, json.dumps({
                 "started": self.started, "peers": self.peers, "listeners": self.listeners,
-                "failures": self.failures}))
+                "failures": self.failures, "scanners": self.scanners}))
             core._storage("cannot write what is normal here", None)
             self._dirty = False
         except OSError as exc:
@@ -109,7 +116,9 @@ class Baseline:
         address that is not in it failed today.
         """
         now = time.time()
-        if not self.started:
+        if not self.readable:
+            self._load()                            # busy at the start: what was learned is still in it
+        if not self.started and self.readable:
             self.started, self._dirty = now, True
         day, hour = int(now // 86400), time.localtime(now).tm_hour
         quiet = self.learning
@@ -145,6 +154,9 @@ class Baseline:
             self._show(now, "slow-scan", ip, "warning", f"{ip} is trying one port after another",
                        f"{ip} has reached {len(touched)} different ports on this PC within a day. That is how "
                        "somebody looks for a way in without being noticed.", ports=len(touched), via=row["via"])
+            if now - self.scanners.get(ip, float("-inf")) > SCAN_AGAIN:
+                self.scanners[ip], self._dirty = now, True
+                self._unlearn(ip, {p for p, at in self._fresh.pop(ip, {}).items() if now - at <= SCAN_WINDOW})
         known = self.peers.get(ip)
         note = "warning" if control else "info"
         # Windows hands out the high ports afresh at each start. There the same
@@ -165,8 +177,10 @@ class Baseline:
                 self._show(now, "odd-hour", ip, "info", f"{ip} connected at an unusual hour",
                            f"{ip} has been here on {len(known['days'])} different days, never around "
                            f"{hour:02d}:00.", port=port, via=row["via"], proc=row["proc"], hour=hour)
-        if failing:
-            return                                  # not learned while it is guessing passwords
+        if failing or now - self.scanners.get(ip, float("-inf")) < SCAN_WINDOW:
+            return          # not learned while it is guessing passwords, or in the day after it tried the ports
+        if known is None or port not in known["ports"]:
+            self._fresh.setdefault(ip, {})[port] = now
         known = self.peers.setdefault(ip, {"days": [], "ports": [], "hours": [], "programs": []})
         for field, value, most in (("days", day, 60), ("ports", port, 64), ("hours", hour, 24),
                                    ("programs", program, MAX_PROGRAMS)):
@@ -174,6 +188,15 @@ class Baseline:
                 known[field].append(value)
                 del known[field][:-most]
                 self._dirty = True
+
+    def _unlearn(self, ip: str, ports: set[int]) -> None:
+        """What it did in the last day was no ordinary visit: forget what was learned from that."""
+        known = self.peers.get(ip)
+        if known is None:
+            return
+        known["ports"] = [p for p in known["ports"] if p not in ports]
+        if not known["ports"]:
+            del self.peers[ip]
 
     def _listener(self, day, now, quiet, row, dynamic_start, control) -> None:
         port, proc = row["port"], row["proc"]
@@ -225,10 +248,13 @@ class Baseline:
         for ip in [i for i, ports in self._touched.items()
                    if all(now - at > SCAN_WINDOW for at in ports.values())]:
             del self._touched[ip]
+            self._fresh.pop(ip, None)
+        self.scanners = {i: at for i, at in self.scanners.items() if 0 <= now - at <= SCAN_AGAIN}
         # an address that is working its way through the ports goes last
         spare = sorted(self._touched, key=lambda k: (len(self._touched[k]), max(self._touched[k].values())))
         for ip in spare[:-MAX_TOUCHED]:
             del self._touched[ip]
+            self._fresh.pop(ip, None)
 
 
 def inbound_rows(connections: list[dict]) -> list[dict]:

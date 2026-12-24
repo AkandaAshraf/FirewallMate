@@ -672,7 +672,8 @@
   const UNREAD = { unreadable: "could not be opened",
                    "too big": "too big to be a config, not read",
                    includes: "pulls in another file, not followed",
-                   elsewhere: "runs from outside OpenVPN's folders" };
+                   elsewhere: "runs from outside OpenVPN's folders",
+                   "command line": "started with a command too long to read in full" };
   function vpnDetails(v) {
     const d = v.details;
     if (!d || typeof d !== "object") return "";
@@ -1208,8 +1209,14 @@
     const help = [];
     if (!d.live) help.push(`Short connections and UDP are missing: ${d.problem}.`);
     if (d.learning) help.push("On the first day nothing is marked as new.");
-    if (d.skipped || d.unlisted) help.push(`${d.skipped + d.unlisted} were not listed, because too many came at once.`);
+    if (d.skipped) help.push(`${d.skipped} were not looked at, because too many came at once.`);
+    if (d.lost) help.push(`Windows dropped at least ${d.lost} before they could be looked at.`);
+    if (d.unlisted) help.push(`${d.unlisted} did not fit in this list, the last one ${cxAgo(d.unlistedAt)}.`);
     $("cx-help").textContent = help.join(" ");
+    if (d.unlistedLately) {
+      $("cx-live").textContent = "list full: something was left out";
+      $("cx-live").className = "chip c-warn";
+    }
     const which = $("cx-which").value;
     const words = $("cx-search").value.trim().toLowerCase();
     const rows = d.groups.filter((g) => (which === "all" || g.direction === which
@@ -1220,10 +1227,11 @@
       const v = g.verdict;
       const by = v.by === "rules" ? "checked by rules" : v.by ? `${v.by}, ${cxAgo(v.at)}` : "";
       return `<tr>
-        <td><span class="chip ${g.direction === "in" ? "c-warn" : "c-net"}">${g.direction === "in" ? "in" : "out"}</span></td>
+        <td><span class="chip ${g.direction === "in" ? "c-warn" : "c-net"}">${g.direction === "in" ? "in" : g.guessed ? "out?" : "out"}</span>
+          ${g.guessed ? `<div class="faint">looked like an answer; its start was not seen</div>` : ""}</td>
         <td>${esc(g.program)}${g.new ? ` <span class="chip c-info">new</span>` : ""}<div class="faint">${esc(g.folder)}</div></td>
         <td>${esc(g.network)}<div class="faint ip">${g.remotes.slice(0, 2).map(esc).join(", ")}${g.remoteCount > 2 ? ` and ${g.remoteCount - 2}${g.remoteCount >= 50 ? "+" : ""} more` : ""}</div></td>
-        <td>${esc(g.protocol.toUpperCase())} ${esc(g.port || "random")}<div class="faint">${g.service ? `usually ${esc(g.service)}` : ""}</div></td>
+        <td>${esc(g.protocol.toUpperCase())} ${esc(g.port === -1 ? "many ports" : g.port || "random")}<div class="faint">${g.service ? `usually ${esc(g.service)}` : ""}</div></td>
         <td>${esc(cxAgo(g.last))}<div class="faint">${esc(g.times)} seen</div></td>
         <td class="cx-why"><span class="chip ${CX_CHIP[v.verdict] || ""}">${esc(v.verdict === "waiting" && !aiOn() ? "not judged, no AI" : CX_WORD[v.verdict] || v.verdict)}</span> ${esc(v.why)}
           <div class="faint">${esc(by)}</div></td></tr>`;

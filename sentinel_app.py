@@ -32,6 +32,7 @@ from ztmon.core import (
     read_events,
     save_allowlist,
     storage_error,
+    to_itself,
 )
 from ztmon.threat import (
     CONTROL_PORTS,
@@ -116,7 +117,9 @@ def _listen_again() -> None:
         return
     _listened_again = time.monotonic()
     listener.stop()
-    if not listener.start():
+    if listener.start():
+        connections.began()
+    else:
         listener.problem = etw.ENDED            # so that it is tried once more later
 
 
@@ -156,6 +159,7 @@ def _on_snapshot(snap: dict) -> None:
     responder.release(_belongs(snap))
     responder.consider(_latest_events, _refusal(snap))
     connections.snapshot(snap)
+    listener.count_lost()
     _listen_again()
     if trial:
         trial.events(_latest_events)
@@ -185,7 +189,8 @@ poller = Poller(interval=20.0, lookback_minutes=1440, on_snapshot=_on_snapshot,
 
 
 def _not_for_the_test(ip: str) -> str:
-    return _refusal(poller.snapshot)(ip)
+    snap = poller.snapshot
+    return _refusal(snap)(ip) or prove.on_this_pc(ip, snap)
 
 
 def _tested(held: bool) -> None:
@@ -319,7 +324,7 @@ def _live_connections(snap: dict) -> list[dict]:
         # Only live sessions are connections. Windows also reports per-interface
         # NetBT sockets with a blank state and 0.0.0.0:0 as the "remote"; none
         # of those is a peer.
-        if not threat.is_live(c) or norm_ip(c.get("remote")) in mine:
+        if not threat.is_live(c) or to_itself(norm_ip(c.get("local")), norm_ip(c.get("remote")), mine):
             continue
         rows.append(dict(c, **classify_connection(c, listening, classes, dynamic_start)))
     # inbound first: that is what the operator needs to see
@@ -1144,7 +1149,7 @@ def _spend(value) -> dict | None:
 def api_connections():
     """Every connection seen, grouped, with a verdict beside each group."""
     return jsonify({"ok": True, "live": listener.problem is None, "problem": listener.problem,
-                    "skipped": listener.skipped, **connections.view()})
+                    "skipped": listener.skipped, "lost": listener.lost, **connections.view()})
 
 
 @app.route("/api/advisor/connections", methods=["POST"])
@@ -1301,7 +1306,8 @@ def main() -> None:
     if not _watching:
         poller.start()
     listener.name = f"FirewallMate-connections-{args.port}"
-    listener.start()                # says on the page why, if it cannot
+    if listener.start():            # says on the page why, if it cannot
+        connections.began()
     sock = _claim_port(args.port)
     if sock is None:
         listener.stop()

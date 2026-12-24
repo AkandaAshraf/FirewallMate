@@ -62,6 +62,7 @@ def test_an_answer_belongs_to_the_question(rig):
     rig.add("udp", "in", 1, MINE, 50002, SERVER, 53)
     (group,) = rows(rig)
     assert group["direction"] == "out" and group["times"] == 1
+    rig.began()
     rig.add("udp", "in", 1, MINE, 50003, SERVER, 443)           # its question was sent before the start
     assert {g["direction"] for g in rows(rig)} == {"out"}
     rig.add("udp", "in", 1, MINE, 5000, SERVER, 443)
@@ -71,10 +72,11 @@ def test_an_answer_belongs_to_the_question(rig):
 @pytest.mark.parametrize("address, network", [
     (SERVER, "internet"), ("8.8.8.8", "internet"), (FRIEND, "local network"), (PEER, "ZeroTier"),
     ("100.64.0.9", "Tailscale"), ("fd7a:115c:a1e0::1", "Tailscale"), ("fe80::1", "local network"),
-    ("224.0.0.251", "group address"), ("192.168.50.255", "group address"), ("255.255.255.255", "group address"),
+    ("224.0.0.251", "group address"), ("192.168.50.255", "group address"),
+    ("192.168.51.255", "local network"), ("255.255.255.255", "group address"),
     ("ff02::fb", "group address"), ("2001:db8::1", "internet")])
 def test_what_sort_of_place_the_other_end_is(address, network):
-    assert flows.network_of(address, [flows.ipaddress.ip_network("10.10.10.0/24")]) == network
+    assert flows.network_of(address, [flows.ipaddress.ip_network("10.10.10.0/24")], {"192.168.50.255"}) == network
 
 
 def test_the_list_of_open_connections_fills_in(rig, snap):
@@ -97,6 +99,7 @@ def test_the_list_of_open_connections_fills_in(rig, snap):
 
 def test_a_flood_does_not_push_out_what_is_there(rig, monkeypatch):
     monkeypatch.setattr(flows, "MAX_GROUPS", 10)
+    monkeypatch.setattr(flows, "KEPT_FREE", 2)
     monkeypatch.setattr(flows, "MAX_OPEN", 15)
     out(rig)
     for port in range(1, 101):

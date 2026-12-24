@@ -20,20 +20,25 @@ import re
 import secrets
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable
 
 from . import core
-from .core import clean_text, norm_ip
+from .core import clean_text, norm_ip, to_itself
 from .etw import Programs
 from .threat import SENSITIVE_PORTS
 
 VERDICTS = ("safe", "unusual", "suspicious")
 MAX_GROUPS = 600
+MAX_OF_ONE = 100                # of these from one program in one direction: more ports go into one group
+KEPT_FREE = 100                 # places that only what comes in from another machine may take
 MAX_REMOTES = 50
 MAX_OPEN = 20_000
 OPEN_SECONDS = 900.0            # an unseen connection is forgotten after this
 NEW_SECONDS = 86400.0
 FORGET_SECONDS = 30 * 86400.0
+GUESS_SECONDS = 120.0           # after the events began, an answer may belong to a question nobody saw
+UNLISTED_SHOWN = 900.0
 SAVE_EVERY = 60.0
 BATCH = 20                      # groups in one question to the AI
 BATCH_EVERY = 600.0
@@ -42,6 +47,7 @@ ANSWER_WITHIN = 600.0
 TRIES = 2
 VERDICT_LASTS = 14 * 86400.0
 DYNAMIC = 49152                 # ports from here up are handed out at random
+MANY = -1                       # the port of a group that holds many
 
 SERVICES = {53: "DNS", 80: "web", 443: "web (encrypted)", 123: "time", 67: "DHCP", 68: "DHCP", 1900: "device search",
             5353: "device search", 5355: "name search", 137: "NetBIOS", 138: "NetBIOS", 3702: "device search",
@@ -50,16 +56,17 @@ SERVICES = {53: "DNS", 80: "web", 443: "web (encrypted)", 123: "time", 67: "DHCP
 _SEARCHES = {1900, 5353, 5355, 137, 138, 3702, 67, 68}
 _NAME = re.compile(r"[A-Za-z0-9._-]{1,32}")
 _LIKE_ADDRESS = re.compile(r"\d{1,3}(?:[._-]\d{1,3}){3}|[0-9a-fA-F]{10}")
-_KEPT = ("direction", "protocol", "program", "folder", "network", "port", "first", "last", "times", "verdict")
+_KEPT = ("direction", "protocol", "program", "folder", "network", "port", "guessed", "first", "last", "times",
+         "verdict")
 _DIRECTIONS, _PROTOCOLS = ("in", "out"), ("tcp", "udp")
 NETWORKS = ("internet", "local network", "ZeroTier", "Tailscale", "group address")
 
 
-def network_of(address: str, zt_nets: list) -> str:
-    """What sort of place an address is in."""
+def network_of(address: str, zt_nets: list, everyone: frozenset[str] | set[str] = frozenset()) -> str:
+    """What sort of place an address is in. `everyone` holds the broadcast
+    addresses of this PC's own networks; .255 at the end alone says nothing."""
     addr = ipaddress.ip_address(address)
-    if addr.is_multicast or address == "255.255.255.255" or (addr.version == 4 and address.endswith(".255")
-                                                              and addr.is_private):
+    if addr.is_multicast or address == "255.255.255.255" or address in everyone:
         return "group address"
     if any(addr in net for net in zt_nets if net.version == addr.version):
         return "ZeroTier"
@@ -74,13 +81,26 @@ _CGNAT = ipaddress.ip_network("100.64.0.0/10")
 _TAILSCALE6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
 
 
+def _broadcasts(nets) -> set[str]:
+    """The broadcast address of each of this PC's networks ("192.168.1.20/24")."""
+    found = set()
+    for text in nets if isinstance(nets, list) else []:
+        try:
+            net = ipaddress.ip_network(text, strict=False)
+        except ValueError:
+            continue
+        if net.version == 4 and net.prefixlen < 31:
+            found.add(str(net.broadcast_address))
+    return found
+
+
 def service(port: int) -> str:
     return SERVICES.get(port) or SENSITIVE_PORTS.get(port) or ""
 
 
 def by_rule(group: dict) -> str:
     """Why this kind of traffic needs no AI, or ''. Only for Windows' own programs."""
-    if group["folder"] != "windows":
+    if group["folder"] != "windows" or group["guessed"]:
         return ""
     if group["network"] == "group address" and group["port"] in _SEARCHES and group["protocol"] == "udp":
         return "Windows looking for devices and names on the local network"
@@ -97,12 +117,17 @@ class Flows:
         self._tell = tell or (lambda title, text: None)
         self._lock = threading.RLock()
         self._groups: dict[str, dict] = {}
+        self._count: Counter[tuple] = Counter()     # how many groups a program has in one direction
         # protocol, process, local end, remote end -> [last seen, group id]
         self._open: dict[tuple, list] = {}
         self._mine: set[str] = set()
         self._nets: list = []
+        self._everyone: set[str] = set()
+        self._began = float("-inf")         # when the events were switched on
         self.started = clock()
         self.unlisted = 0                   # connections whose group did not fit
+        self.unlisted_at: float | None = None
+        self.readable = False
         self._batch: dict | None = None
         self._asked: list[float] = []
         self._wait_until = 0.0
@@ -111,12 +136,9 @@ class Flows:
 
     # ------------------------------------------------------------- on the disk
     def _load(self) -> None:
-        try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return
+        data, self.readable = core.read_kept(self.path, "the list of connections")
         now = self._clock()
-        if not isinstance(data, dict) or not isinstance(data.get("groups"), list):
+        if data is None or not isinstance(data.get("groups"), list):
             return
         asked = data.get("asked")
         self._asked = [t for t in asked if _number(t) and 0 <= now - t < 86400] if isinstance(asked, list) else []
@@ -125,7 +147,7 @@ class Flows:
         for row in data["groups"][:MAX_GROUPS]:
             if not (isinstance(row, dict) and row.get("direction") in _DIRECTIONS and row.get("protocol") in _PROTOCOLS
                     and row.get("network") in NETWORKS and isinstance(row.get("program"), str)
-                    and isinstance(row.get("folder"), str) and _number(row.get("port"))
+                    and isinstance(row.get("folder"), str) and (_number(row.get("port")) or row.get("port") == MANY)
                     and all(_number(row.get(k)) and row[k] <= now for k in ("first", "last"))
                     and _number(row.get("times"))):
                 continue
@@ -133,13 +155,21 @@ class Flows:
             if not (isinstance(said, dict) and said.get("verdict") in VERDICTS and _number(said.get("at"))
                     and all(isinstance(said.get(k), str) for k in ("why", "by"))):
                 said = None
-            group = {**{k: row[k] for k in _KEPT if k != "verdict"}, "verdict": said, "remotes": {}, "tries": 0}
+            group = {**{k: row.get(k) for k in _KEPT}, "guessed": row.get("guessed") is True, "verdict": said,
+                     "remotes": {}, "tries": 0}
+            seen = self._groups.get(_ident(group))
+            if seen:                                        # read late: some of it has been seen again by now
+                group.update(last=seen["last"], times=group["times"] + seen["times"], remotes=seen["remotes"])
             self._groups[_ident(group)] = group
+        self._recount()
+
+    def _recount(self) -> None:
+        self._count = Counter(_kind(g) for g in self._groups.values())
 
     def save(self, always: bool = False) -> None:
         with self._lock:
             now = self._clock()
-            if not self._dirty or (not always and 0 <= now - self._saved < SAVE_EVERY):
+            if not self._dirty or not self.readable or (not always and 0 <= now - self._saved < SAVE_EVERY):
                 return
             self._saved = now
             try:
@@ -153,6 +183,10 @@ class Flows:
     # -------------------------------------------------------------- what is seen
     def mine(self) -> set[str]:
         return self._mine
+
+    def began(self) -> None:
+        """The events were switched on just now: nothing sent before that was seen."""
+        self._began = self._clock()
 
     def snapshot(self, snap: dict) -> None:
         """This PC's addresses, and the TCP connections open right now.
@@ -169,16 +203,18 @@ class Flows:
                     pass
         mine = {norm_ip(ip) for ip in snap.get("localIps") or []}
         with self._lock:
+            if not self.readable:
+                self._load()                                # busy at the start
             if mine:
                 self._mine = mine
-            self._nets = nets
+            self._nets, self._everyone = nets, _broadcasts(snap.get("localNets"))
         rows = snap.get("tcp") or []
         listening = {r.get("lport") for r in rows if r.get("state") == "Listen"}
         for row in rows:
             remote = norm_ip(row.get("remote"))
             # a closed connection still listed has no program any more
-            if (row.get("state") in ("Listen", "TimeWait") or not row.get("pid") or remote in mine
-                    or not _usable(remote)):
+            if (row.get("state") in ("Listen", "TimeWait") or not row.get("pid") or not _usable(remote)
+                    or to_itself(norm_ip(row.get("local")), remote, mine)):
                 continue
             self.add("tcp", "in" if row.get("lport") in listening else "out", row["pid"],
                      norm_ip(row.get("local")), row.get("lport") or 0, remote, row.get("rport") or 0,
@@ -188,12 +224,10 @@ class Flows:
 
     def add(self, protocol: str, direction: str, pid: int, local: str, lport: int, remote: str, rport: int,
             name: str | None = None) -> None:
-        if (protocol == "udp" and direction == "in" and lport >= DYNAMIC and 0 < rport < DYNAMIC
-                and _usable(local) and not ipaddress.ip_address(local).is_multicast):
-            # From a fixed port to one Windows handed out at random: the answer
-            # to something this PC sent before anybody was listening here.
-            direction = "out"
         now, ends = self._clock(), (protocol, pid, local, lport, remote, rport)
+        guessed = (protocol == "udp" and direction == "in" and lport >= DYNAMIC and 0 < rport < DYNAMIC
+                   and 0 <= now - self._began < GUESS_SECONDS
+                   and _usable(local) and not ipaddress.ip_address(local).is_multicast)
         with self._lock:
             known = self._open.get(ends)
             if known and known[1] in self._groups:
@@ -201,39 +235,61 @@ class Flows:
                 group = self._groups[known[1]]
                 group["last"], self._dirty = now, True
                 return
+        if guessed:
+            # From a fixed port to one Windows handed out at random, just after
+            # the start: most likely the answer to something this PC sent before
+            # anybody was listening here. Later on, what it sent has been seen.
+            direction = "out"
         program, folder = self._programs(pid)
         if program == "unknown" and name:
             program = name
         port = rport if direction == "out" else lport
         with self._lock:
-            network = network_of(remote, self._nets)
-            if direction == "in" and network_of(local, []) == "group address":
+            # who sent something is one machine, whatever its address looks like
+            network = network_of(remote, self._nets, self._everyone if direction == "out" else frozenset())
+            if direction == "in" and network_of(local, [], self._everyone) == "group address":
                 network = "group address"
             group = {"direction": direction, "protocol": protocol, "program": clean_text(program, 64),
-                     "folder": folder, "network": network, "port": 0 if port >= DYNAMIC else port,
+                     "folder": folder, "network": network, "port": 0 if port >= DYNAMIC else port, "guessed": guessed,
                      "first": now, "last": now, "times": 0, "verdict": None, "remotes": {}, "tries": 0}
             ident = _ident(group)
-            if ident not in self._groups and not self._room():
-                self.unlisted += 1
+            if ident not in self._groups and self._count[_kind(group)] >= MAX_OF_ONE:
+                group["port"] = MANY                        # one more port says nothing
+                ident = _ident(group)
+            if ident not in self._groups and not self._room(group):
+                self.unlisted, self.unlisted_at = self.unlisted + 1, now
                 return
-            group = self._groups.setdefault(ident, group)
+            if ident not in self._groups:
+                self._groups[ident] = group
+                self._count[_kind(group)] += 1
+            group = self._groups[ident]
             group["last"], group["times"], self._dirty = now, group["times"] + 1, True
             remotes = group["remotes"]
             remotes.pop(remote, None)
             remotes[remote] = now                           # newest last
             if len(remotes) > MAX_REMOTES:
                 del remotes[next(iter(remotes))]
-            if len(self._open) >= MAX_OPEN:
-                self._open.clear()
+            if len(self._open) >= MAX_OPEN:                 # the half not seen for longest
+                for old in sorted(self._open, key=lambda k: self._open[k][0])[:MAX_OPEN // 2]:
+                    del self._open[old]
             self._open[ends] = [now, ident]
 
-    def _room(self) -> bool:
-        """Make space by dropping the group longest unseen, but never one seen lately."""
-        if len(self._groups) < MAX_GROUPS:
+    def _room(self, group: dict) -> bool:
+        """Make space by dropping the group longest unseen, but never one seen lately.
+
+        The last places are for what comes in from another machine: a program
+        here that calls out to everything cannot take those.
+        """
+        exposed = _exposed(group)
+        if len(self._groups) < MAX_GROUPS - (0 if exposed else KEPT_FREE):
             return True
-        oldest = min(self._groups, key=lambda i: self._groups[i]["last"])
+        found = [i for i, g in self._groups.items() if exposed or not _exposed(g)]
+        if not found:
+            return False
+        oldest = min(found, key=lambda i: self._groups[i]["last"])
         if self._clock() - self._groups[oldest]["last"] < OPEN_SECONDS:
             return False                                    # a flood must not push out what is real
+        self._count[_kind(self._groups[oldest])] -= 1
         del self._groups[oldest]
         return True
 
@@ -244,6 +300,7 @@ class Flows:
             for ident in [i for i, g in self._groups.items() if now - g["last"] > FORGET_SECONDS]:
                 del self._groups[ident]
                 self._dirty = True
+            self._recount()
 
     # ------------------------------------------------------------------ verdicts
     def _is_new(self, group: dict, now: float) -> bool:
@@ -262,7 +319,7 @@ class Flows:
             if self._batch and now - self._batch["since"] > ANSWER_WITHIN:
                 self._batch = None
             self._asked = [t for t in self._asked if 0 <= now - t < 86400]
-            if (self._batch or now < self._wait_until or len(self._asked) >= BATCHES_PER_DAY
+            if (self._batch or not self.readable or now < self._wait_until or len(self._asked) >= BATCHES_PER_DAY
                     or (self._asked and now - self._asked[-1] < BATCH_EVERY)):
                 return None
             waiting = [i for i, g in self._groups.items() if self._needs(g, now)]
@@ -271,7 +328,7 @@ class Flows:
 
             def weight(ident: str) -> tuple:
                 g = self._groups[ident]
-                return (g["direction"] == "in" and g["network"] != "group address", self._is_new(g, now),
+                return (_exposed(g), self._is_new(g, now),
                         g["folder"] not in ("windows", "program files"), g["last"])
             chosen = sorted(waiting, key=weight, reverse=True)[:BATCH]
             self._batch = {"id": secrets.token_hex(8), "since": now, "groups": dict(enumerate(chosen, 1))}
@@ -286,11 +343,13 @@ class Flows:
     def _told(self, number: int, group: dict, now: float) -> dict:
         """What the AI is told about a group: fixed words, numbers and a program's name."""
         many, age = len(group["remotes"]), now - group["first"]
-        return {"n": number, "direction": group["direction"], "protocol": group["protocol"],
+        return {"n": number, "protocol": group["protocol"],
+                "direction": "probably out" if group["guessed"] else group["direction"],
                 "program": group["program"] if _NAME.fullmatch(group["program"])
                 and not _LIKE_ADDRESS.search(group["program"]) else "unnamed",
                 "program_folder": group["folder"], "network": group["network"],
-                "port": group["port"] or "random high port", "usual_service": service(group["port"]) or "none known",
+                "port": "many ports" if group["port"] == MANY else group["port"] or "random high port",
+                "usual_service": service(group["port"]) or "none known",
                 "different_machines": many if many < 5 else "5 to 20" if many <= 20 else "more than 20",
                 "times_seen": group["times"],
                 "first_seen": "today" if age < 86400 else "this week" if age < 7 * 86400 else "earlier",
@@ -353,13 +412,25 @@ class Flows:
                              "remotes": list(g["remotes"])[-5:][::-1], "remoteCount": len(g["remotes"])})
             order = {"suspicious": 0, "unusual": 1}
             rows.sort(key=lambda r: (order.get(r["verdict"]["verdict"], 2), not r["new"], -r["last"]))
-            return {"groups": rows, "unlisted": self.unlisted, "since": self.started,
+            lately = self.unlisted_at is not None and 0 <= now - self.unlisted_at < UNLISTED_SHOWN
+            return {"groups": rows, "unlisted": self.unlisted, "unlistedAt": self.unlisted_at,
+                    "unlistedLately": lately, "since": self.started,
                     "learning": now - self.started < NEW_SECONDS,
                     "asksLeft": max(0, BATCHES_PER_DAY - sum(1 for t in self._asked if 0 <= now - t < 86400))}
 
 
+def _exposed(group: dict) -> bool:
+    """Something that came in from another machine, not just a call to everyone on the network."""
+    return group["direction"] == "in" and group["network"] != "group address"
+
+
+def _kind(group: dict) -> tuple:
+    return group["direction"], group["program"], group["folder"]
+
+
 def _ident(group: dict) -> str:
-    key = "|".join(str(group[k]) for k in ("direction", "protocol", "program", "folder", "network", "port"))
+    key = "|".join([*(str(group[k]) for k in ("direction", "protocol", "program", "folder", "network", "port")),
+                    *(["guessed"] if group["guessed"] else [])])
     return hashlib.sha256(key.encode("utf-8", "replace")).hexdigest()[:16]
 
 

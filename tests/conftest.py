@@ -59,6 +59,7 @@ def clean_state():
     from ztmon import firewall, threat, web
     threat._toast_state.update(failed=0, off="")
     core._storage_problems.clear()
+    core._storage_notes.clear()
     firewall._cache.update(at=0.0, rules=[], off=[], error=None, recordError=None)
     older = [log.with_name(log.name + ".1") for log in (core.EVENTS_LOG, core.ALERTS_LOG)]
     for path in (core.ALLOWLIST, core.EVENTS_LOG, core.ALERTS_LOG, *older,

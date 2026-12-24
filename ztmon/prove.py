@@ -19,6 +19,7 @@ but this page, to whoever knows its random name, and reads nothing but a number.
 from __future__ import annotations
 
 import contextlib
+import ipaddress
 import re
 import secrets
 import socket
@@ -26,6 +27,7 @@ import threading
 import time
 from collections.abc import Callable
 
+from . import vpn
 from .core import clean_text, norm_ip
 from .wfp import WfpError
 
@@ -38,6 +40,7 @@ BACK_WITHIN = 40.0
 PAUSE = 0.3                     # the page never tries more often than this
 CATCH_UP = 5.0                  # knocks held up on the way arrive first, with an old count
 _ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"      # nothing easily mistaken when typed by hand
+ON_THIS_PC = "it is a virtual machine on this PC, which a block may stop where it does not stop another device"
 _REQUEST = re.compile(rb"GET /([a-z0-9]{10})(?:/k\?n=([0-9]{1,6}))? HTTP/1\.[01]\r\n")
 
 _PAGE = """<!doctype html><html lang="en"><meta charset="utf-8">
@@ -69,6 +72,20 @@ def _answer(kind: str, body: str) -> bytes:
     return (f"HTTP/1.1 200 OK\r\nContent-Type: {kind}; charset=utf-8\r\nContent-Length: {len(data)}\r\n"
             "Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\n"
             "Connection: close\r\n\r\n").encode() + data
+
+
+def on_this_pc(ip: str, snap: dict) -> str:
+    """Why this device proves nothing: it is on a virtual switch of this PC, or ''."""
+    kinds = vpn.interface_classes(snap)
+    for text in snap.get("localNets") or []:
+        try:
+            net = ipaddress.ip_interface(text)
+            inside = ipaddress.ip_address(norm_ip(ip)) in net.network
+        except (ValueError, TypeError):
+            continue
+        if inside and (kinds.get(str(net.ip)) or {}).get("class") == "virtual":
+            return ON_THIS_PC
+    return ""
 
 
 class Proof:
