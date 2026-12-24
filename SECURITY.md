@@ -243,7 +243,8 @@ prints a warning and continues. The files you run setup from are trusted as
 you downloaded them: check the release's checksum before installing.
 PowerShell, also when elevated, writes a small start-up cache
 (`StartupProfileData-NonInteractive`) in the account's own folder; no setting
-moves it. FirewallMate reads nothing from there. The shortcuts lie on the desktop
+moves it. FirewallMate reads nothing from there. Temporary files of these
+scripts are in the same account's `Temp` folder. The shortcuts lie on the desktop
 all accounts share, where only administrators can change them.
 
 ### 5. The AI advisor and its provider

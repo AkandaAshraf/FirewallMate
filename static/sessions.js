@@ -110,7 +110,7 @@
       ? rows.map((r) => `<tr>
           <td><span class="addr-dim">${esc(r.local)}</span></td>
           <td class="num"><span class="port">${esc(r.lport)}</span></td>
-          <td>${r.service ? `<span class="chip c-warn">${r.proc && r.proc !== "?" ? "" : "usually "}${esc(r.service)}</span>` : `<span class="faint">—</span>`}</td>
+          <td>${r.service ? `<span class="chip c-warn">usually ${esc(r.service)}</span>` : `<span class="faint">—</span>`}</td>
           <td class="dim">${esc(r.proc)}</td>
           <td>${r.exposed
             ? `<span class="chip c-warn" title="Not only for this PC. Whether the firewall lets anyone in is on the FirewallMate page.">listening</span>`

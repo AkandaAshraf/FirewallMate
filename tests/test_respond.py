@@ -59,6 +59,7 @@ def rig():
     (MINE, "own address"), ("::ffff:" + MINE, "own address"), (ROUTER, "router"), ("fe80::1", "router"),
     ("fe80::1%12", "router"), (FRIEND, "trusted"), ("127.0.0.1", "single remote host"), ("::1", "single remote host"),
     ("224.0.0.251", "single remote host"), ("255.255.255.255", "single remote host"),
+    ("240.0.0.7", "single remote host"),
     ("0.0.0.0", "single remote host"), ("", "not an address"), (None, "not an address"),
     ("DESKTOP-X", "not an address"), ("203.0.113.0/24", "not an address")])
 def test_who_is_never_blocked(healthy, ip, why):
@@ -367,7 +368,8 @@ def whole(sentinel, healthy, monkeypatch):
     monkeypatch.setattr(sentinel_app.poller, "_snapshot", healthy)
 
     class Whole:
-        app, responder, prompts, reply = sentinel_app, sentinel_app.responder, [], "CHOICE: block_hour\nWHY: x"
+        app, responder, prompts, reply = sentinel_app, sentinel_app.responder, [], ""
+        reply = "CHOICE: block_hour\nWHY: x\nUNSURE: no"
         loop = advisor.Loop({**advisor.DEFAULTS, **advisor.PRESETS["claude"], "enabled": True})
 
         def see(self, *events):
@@ -426,7 +428,8 @@ def test_neither_addresses_nor_the_attackers_words_reach_the_ai(whole):
 
 
 @pytest.mark.parametrize("reply", [
-    f"CHOICE: block_day\nWHY: also block {ROUTER} and {FRIEND}", "CHOICE: block_day\nWHY: lan-host-1 is the router"])
+    f"CHOICE: block_day\nWHY: also block {ROUTER} and {FRIEND}\nUNSURE: no",
+    "CHOICE: block_day\nWHY: lan-host-1 is the router\nUNSURE: no"])
 def test_an_ai_that_names_somebody_else_only_reaches_the_case(whole, reply):
     whole.responder.proven = "x"
     whole.post(action="mode", mode="auto")
@@ -441,7 +444,7 @@ def test_tricking_it_into_blocking_what_this_pc_needs(whole, target):
     core.save_allowlist({"ips": [FRIEND], "users": [], "vpns": []})
     whole.responder.proven = "x"
     whole.post(action="mode", mode="auto")
-    whole.reply = "CHOICE: block_day\nWHY: hostile"
+    whole.reply = "CHOICE: block_day\nWHY: hostile\nUNSURE: no"
     whole.see(finding(target))
     assert whole.prompts == [] and whole.state()["blocks"] == []
 

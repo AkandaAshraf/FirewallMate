@@ -762,6 +762,7 @@ if ($Uninstall) {
             Say "$off firewall rule(s) you switched off on the dashboard stay off. Reinstall to"
             Say 'switch them on from the dashboard, or use Windows Defender Firewall.'
         }
+        Show-WhatStays
     }
     Write-Host ''
     Say 'Uninstalled.' 'Green'
@@ -921,9 +922,11 @@ if ($oldInUse -and (Test-LockedDir $oldDataDir) -and (Test-LockedDir $dataDir) -
     Say "the state of an earlier FirewallMate was moved to $(Move-Aside $dataDir)" 'Yellow'
 }
 $aside = Initialize-StateDir $dataDir $ForUser
+# asked before the keys go: a folder in use takes nothing old over
+$used = [IO.File]::Exists((Join-Path $dataDir 'api.key'))
 if (Test-ReadByOthers $dataDir $ForUser) { Remove-Keys $dataDir }
 Protect-DataDir
-if (-not [IO.File]::Exists((Join-Path $dataDir 'api.key'))) {
+if (-not $used) {
     $count = Copy-OldState $oldDataDir $dataDir
     if ($count) { Say "carried over $count file(s) from ZeroTier Sentinel: history, trusted list, access key and settings" 'Green' }
     if ($count -and (Test-ReadByOthers $oldDataDir $ForUser)) { Remove-Keys $dataDir }

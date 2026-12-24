@@ -21,6 +21,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import subprocess
+import threading
 
 from .core import norm_ip, run_powershell
 
@@ -149,9 +150,15 @@ def list_blocks() -> list[dict]:
     return [d for d in data if isinstance(d, dict) and d.get("ip")]
 
 
+# One change at a time: two at once for the same address could each take the
+# other's new rule for an old one, and remove it.
+_changing = threading.Lock()
+
+
 def _apply(script: str, values: dict[str, str]) -> None:
     try:
-        proc = run_powershell(script, values)
+        with _changing:
+            proc = run_powershell(script, values)
     except subprocess.TimeoutExpired:
         raise BlockError("the firewall command timed out") from None
     except OSError as exc:

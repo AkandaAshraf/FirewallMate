@@ -808,6 +808,7 @@ def api_block():
         else:
             res = blocker.unblock(ip)
     except blocker.BlockError as exc:
+        _blocked_cache(force=True)      # part of it may have been done
         return jsonify({"ok": False, "error": str(exc)}), 400
     blocked = _blocked_cache(force=True)
     if action == "block":

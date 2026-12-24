@@ -420,9 +420,19 @@ def usable(reply: str) -> bool:
     return True
 
 
+def sure(reply: str) -> bool:
+    """Whether an answer to DECIDE says, once and in the words asked for, that it is not unsure."""
+    said = [line.strip() for line in reply.splitlines() if re.match(r"\W*unsure\b", line, re.I)]
+    return len(said) == 1 and re.fullmatch(r"UNSURE:\s*no\.?", said[0], re.I) is not None
+
+
 def unclear(reply: str) -> bool:
-    """Whether an answer to DECIDE is unusable, or says itself that it is unsure."""
-    return not usable(reply) or any(re.fullmatch(r"UNSURE:\s*yes\b.*", line.strip(), re.I) for line in reply.splitlines())
+    """Whether an answer to DECIDE is unusable, says that it is unsure, or would
+    block somebody without saying that it is sure."""
+    if not usable(reply):
+        return True
+    says = re.search(r"^\W*unsure\b", reply, re.I | re.M) is not None
+    return not sure(reply) and (says or parse_choice(reply)[0].startswith("block"))
 
 
 def parse_verdicts(reply: str, asked: int) -> list[dict]:
@@ -505,7 +515,8 @@ def _workplace():
             time.sleep(0.1)
 
 
-_SECRET = re.compile(r"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?)S?$", re.IGNORECASE)
+_SECRET = re.compile(r"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)S?$"
+                     r"|(?:^|[\W_])(KEY|APIKEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PAT|CREDENTIAL)S?(?=[\W_]|$)", re.IGNORECASE)
 
 
 def _tool_env(argv: list[str]) -> dict[str, str] | None:
@@ -744,8 +755,20 @@ def past_tests() -> dict:
         data = json.loads(_tests_path().read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
+    if not isinstance(data, dict):
+        return {}
     return {name: row for name, row in data.items() if name in PRESETS and isinstance(row, dict)
-            and isinstance(row.get("ok"), bool)} if isinstance(data, dict) else {}
+            and isinstance(row.get("ok"), bool) and row.get("setup", _before(name)) == _setup_id(name)}
+
+
+def _setup_id(name: str) -> str:
+    """Stands for the exact setup that was tested: another command is another setup, not tried yet."""
+    return hashlib.sha256(json.dumps(PRESETS[name], sort_keys=True).encode()).hexdigest()[:16]
+
+
+def _before(name: str) -> str:
+    """The setup a result without an id was for: up to 2.0.0 none was written down."""
+    return "" if name in _EARLIER.values() else _setup_id(name)
 
 
 def test_setup(name: str) -> str | None:
@@ -783,7 +806,7 @@ class Loop:
 
     def _keep(self, name: str, result: dict) -> None:
         """Remember what a Test said. A good result from before must not come back after it."""
-        self._tested[name] = result
+        self._tested[name] = dict(result, setup=_setup_id(name))
         path = _tests_path()
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -796,7 +819,9 @@ class Loop:
     def choices(self) -> list[dict]:
         """Every built-in setup, whether it is here, and what its last Test said."""
         if time.monotonic() - self._choices_at >= LOOK_AGAIN:
-            tests, rows = {**past_tests(), **self._tested}, []
+            tests: dict[str, dict] = {name: {k: v for k, v in row.items() if k != "setup"}
+                                      for name, row in {**past_tests(), **self._tested}.items()}
+            rows: list[dict] = []
             for name in PRESETS:
                 state, why = setup_state(name)
                 rows.append({"name": name, "state": state, "why": why, "test": tests.get(name)})

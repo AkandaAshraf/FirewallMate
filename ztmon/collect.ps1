@@ -722,11 +722,17 @@ $lookbackMs = [int64][Math]::Abs($LogonLookbackMinutes) * 60000
 # combined query returns the newest N events of either kind, and a normal PC
 # logs service and local sign-ins constantly - so the failures a brute force
 # leaves behind get crowded out of the window exactly when they matter.
+function Test-NoEvents($problem) {
+  # "Nothing found" is an error to Get-WinEvent. Its words are in the language
+  # of this Windows, its id is not.
+  return [string]$problem.FullyQualifiedErrorId -like 'NoMatchingEventsFound*'
+}
+
 function Read-SecurityEvents([string]$xpath) {
   try {
     return @(Get-WinEvent -LogName 'Security' -FilterXPath $xpath -MaxEvents $MaxEvents -EA Stop)
   } catch {
-    if ($_.Exception.Message -match 'No events were found') { return @() }
+    if (Test-NoEvents $_) { return @() }
     throw
   }
 }
@@ -825,7 +831,7 @@ try {
     })
   }
 } catch {
-  if ($_.Exception.Message -notmatch 'No events were found') { Note 'rdpLog' $_.Exception.Message }
+  if (-not (Test-NoEvents $_)) { Note 'rdpLog' $_.Exception.Message }
 }
 
 # -------------------------------------------------------------------- SMB

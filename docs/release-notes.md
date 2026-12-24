@@ -8,7 +8,9 @@ off that warning or your antivirus; check the file instead:
 
 ```powershell
 Get-FileHash FirewallMate-Setup-2.0.1.exe -Algorithm SHA256      # compare with the .sha256 file
-gh attestation verify FirewallMate-Setup-2.0.1.exe --repo AkandaAshraf/FirewallMate
+gh attestation verify FirewallMate-Setup-2.0.1.exe --repo AkandaAshraf/FirewallMate `
+  --signer-workflow AkandaAshraf/FirewallMate/.github/workflows/release.yml `
+  --source-ref refs/tags/v2.0.1
 ```
 
 `FirewallMate-2.0.1.zip` holds the source, for those who bring their own
@@ -48,11 +50,12 @@ says what a ClamAV scan of these files gave; one scan cannot prove that a file i
   machines (a Hyper-V external switch), nor once the other side had closed its half,
   nor to a port nothing listens on any more if the other side chose a low port.
 - An account trusted by typing its name was quiet from any address the first time.
-  Now only the addresses it is signed in from at that moment are known. An account
+  Now only the addresses it signed in from in the last 24 hours are known. An account
   you trusted long ago may be reported once more after the update.
 - Losing sight of the sign-ins, connections, file shares or the firewall alone is now
   an alert, and earlier sign-in findings stay on the page meanwhile.
 - If Windows has notifications switched off, the page and the test button say so.
+- A finding that gets worse is reported again, also when it was known as a note.
 - A flood of connection alerts no longer pushes older alerts out of the history.
 - A key file that another program holds open no longer keeps FirewallMate from watching.
 
@@ -80,8 +83,9 @@ The first rule for this program is that it must not become a way into your PC.
 - **Gemini CLI is no longer offered**: it has no switch that reliably forbids its
   tools. If you had chosen it, no question is sent until you choose another AI.
 - Claude Code and Codex start without your connected servers, plugins and settings.
-  No AI program gets the keys kept in your environment variables.
-- An answer from the AI that says it is unsure does not block; you are told instead.
+  The built-in choices do not get variables that are a key or password by their name;
+  a command you wrote yourself gets everything.
+- An answer from the AI blocks only if it says that it is sure; else you are told instead.
   Part of the allowance of questions is kept for alerts.
 - Holding a key down no longer counts as the second click.
 - The tools used to build and test a release are locked by hash, and the files are

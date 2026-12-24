@@ -213,6 +213,8 @@ def toast(title: str, message: str, check: bool = False) -> bool:
         }, timeout=20)
         word = clean_text((proc.stdout or "").strip(), 40)
         if proc.returncode in (0, 3):
+            if proc.returncode == 0 and _toast_state["off"]:
+                _toast_state["failed"] = 0          # those failed because of the switch
             _toast_state["off"] = "" if proc.returncode == 0 else _OFF.get(
                 word, f"Windows does not show notifications from FirewallMate ({word})")
         return proc.returncode == 0
@@ -861,10 +863,39 @@ def is_live(conn: dict) -> bool:
 SOURCES_LOCK = threading.RLock()
 
 
+def _sign_in_place(logon: dict, ctx: _Context) -> str | None:
+    """Where a sign-in came from: an address, "tunnel", "local:" and a program, or
+    "unrecorded". None if it is nothing to report."""
+    src = norm_ip(logon.get("srcIp"))
+    ltype = clean_text(logon.get("logonType"), 8)
+    upper = clean_text(logon.get("user") or "", 64).upper()
+    if upper in ("SYSTEM", "ANONYMOUS LOGON"):
+        return None             # built-in identities, from anywhere
+    if src and src != "-":
+        if src in ctx.mine:
+            return "tunnel" if ltype == "10" else None      # this PC talking to itself: not remote
+        return clean_text(src, 64)
+    # No address. This PC's own machine account and the window
+    # manager's accounts sign in this way all day.
+    if upper == ctx.machine_account or _WINDOW_MANAGER.fullmatch(upper):
+        return None
+    if ltype == "8":
+        return "local:" + (clean_text(logon.get("process") or "", 48) or "an unnamed program")
+    return "unrecorded" if ltype == "3" and logon.get("remoteCaller") is True else None
+
+
 def remember_sources(account: str, snap: dict) -> None:
-    """The owner has just trusted `account`: where it is signed in from now is known."""
+    """The owner has just trusted `account`: where it signed in from is known.
+
+    That is what the page showed: the sign-ins of the last 24 hours, also those
+    without an address, and the file shares open now.
+    """
     ctx = _Context(snap)
     account = account.lower()
+    for logon in snap.get("netLogons") or []:
+        place = _sign_in_place(logon, ctx)
+        if place:
+            ctx.at(clean_text(logon.get("user") or "", 64), place)
     ctx.known.accounts.setdefault(account, [])
     for source in sorted(ctx.present.get(account, set()))[: KnownSources.MAX_PER_ACCOUNT]:
         ctx.known.learn(account, source)
@@ -1030,13 +1061,13 @@ class Detector:
     FLOOD_WINDOW = 3600.0
     FLOOD_SAYS_AGAIN = 600.0
     # What the watch rests on: the collector's names for it, how it is called,
-    # and how bad it is not to see it. The first two must work on every PC;
-    # the others may never have been there, and count once they were read.
+    # how bad it is not to see it, and whether it must work on every PC. The
+    # others may never have been there, and count once they were read.
     SENSES = (
         (("securityLog", "failedLogons", "netLogons"), "sign-ins", "critical", True),
         (("tcp",), "network connections", "critical", True),
         (("smbSessions",), "file sharing", "warning", False),
-        (("localIps",), "this PC's addresses", "warning", False),
+        (("localIps",), "this PC's addresses", "warning", True),
         (("firewall", "netshFirewall"), "the firewall", "warning", False),
     )
     DARK_PASSES = 3
@@ -1052,6 +1083,7 @@ class Detector:
         self.notify = notify
         # finding key -> when it was last present
         self.seen: dict[str, float] = {}
+        self._worst: dict[str, int] = {}        # and the highest rank it was reported with
         # finding key -> [newest event seen, when it happened, when last alerted, rank]
         self._marks: dict[str, list] = {}
         self._fresh: list[dict] = []
@@ -1076,9 +1108,11 @@ class Detector:
             "ts": _now(),
         }
         out.append(event)
-        known = key in self.seen
+        rank = SEVERITY_RANK.get(severity, 0)
+        worst = self._worst.get(key, -1) if key in self.seen else -1
         self.seen[key] = time.time()
-        if known and not again:
+        self._worst[key] = max(rank, worst)
+        if rank <= worst and not again:         # one that got worse is news, whatever was said before
             return
         event["new"] = True
         self._fresh.append(event)
@@ -1140,6 +1174,8 @@ class Detector:
             self.seen.pop(key, None)
         for key in [k for k in list(self._marks) if k not in self.seen]:
             self._marks.pop(key, None)
+        for key in [k for k in self._worst if k not in self.seen]:
+            del self._worst[key]
         for pair in [p for p, since in self._introduced.items() if since > now]:
             self._introduced[pair] = now
         shown = now - self.NEW_SOURCE_SHOWN
@@ -1317,6 +1353,7 @@ class Detector:
                 self._saw.add(what)
                 self._dark[what] = 0
                 if before >= self.DARK_PASSES:
+                    self.seen.pop(f"sense:{what}", None)        # going blind again is news again
                     self._announce({
                         "key": f"sense:{what}:back", "severity": "info", "kind": "part-blind",
                         "title": f"FirewallMate can see {what} again", "source": None, "ts": _now(), "new": True,
@@ -1435,8 +1472,9 @@ class Detector:
                 title = f"{who} connected to port {lport}, which nothing listens on"
                 detail = (f"{remote} has a connection to local port {lport} on {where} "
                           f"(process: {proc}), but nothing is listening there now. Windows does "
-                          "not use a port that low for connections it opens itself, so a "
-                          "program here accepted this one and then stopped listening.")
+                          "not pick a port that low for connections it opens itself, so most "
+                          "likely a program here accepted this one and then stopped listening. "
+                          "A program that asked for this very port to call out looks the same.")
             elif how["unsure"]:
                 sev = "info"
                 title = f"A connection between port {lport} here and a service port of {remote}"
@@ -1656,32 +1694,10 @@ class Detector:
         """Network, cleartext and Remote Desktop sign-ins that succeeded."""
         groups: dict[tuple[str, str, str], list[dict]] = {}
         for logon in ctx.snap.get("netLogons") or []:
-            src = norm_ip(logon.get("srcIp"))
-            user = clean_text(logon.get("user") or "", 64)
-            ltype = clean_text(logon.get("logonType"), 8)
-            upper = user.upper()
-            if upper in ("SYSTEM", "ANONYMOUS LOGON"):
-                continue        # built-in identities, from anywhere
-            if src and src != "-":
-                if src in ctx.mine:
-                    if ltype != "10":
-                        continue    # this PC talking to itself: not remote
-                    where = "tunnel"
-                else:
-                    where = clean_text(src, 64)
-            else:
-                # No address. This PC's own machine account and the window
-                # manager's accounts sign in this way all day.
-                if upper == ctx.machine_account or _WINDOW_MANAGER.fullmatch(upper):
-                    continue
-                if ltype == "8":
-                    where = "local:" + (clean_text(logon.get("process") or "", 48)
-                                        or "an unnamed program")
-                elif ltype == "3" and logon.get("remoteCaller") is True:
-                    where = "unrecorded"
-                else:
-                    continue
-            groups.setdefault((where, user, ltype), []).append(logon)
+            place = _sign_in_place(logon, ctx)
+            if place:
+                user = clean_text(logon.get("user") or "", 64)
+                groups.setdefault((place, user, clean_text(logon.get("logonType"), 8)), []).append(logon)
 
         for where, user, _ in groups:
             ctx.at(user, where)     # "tunnel" and the like count as places too

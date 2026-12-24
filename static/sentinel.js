@@ -447,7 +447,7 @@
       (check.listeners.length ? `<details class="fw-ports"${open ? " open" : ""}>
         <summary>Ports programs listen on (${esc(check.listenersTotal)})</summary><ul>${
           check.listeners.map((l) => `<li><span class="chip ${portClass(l)}">${l.limited ? "limited" : FW_PORT[l.status] || "not certain"}</span>
-            ${esc(l.port)}${l.service ? ` ${l.proc ? "" : "usually "}${esc(l.service)}` : ""}${l.proc ? ` · ${esc(l.proc)}` : ""}
+            ${esc(l.port)}${l.service ? ` usually ${esc(l.service)}` : ""}${l.proc ? ` · ${esc(l.proc)}` : ""}
             <span class="faint">${esc(l.why)}</span></li>`).join("")}</ul></details>` : ""));
     each(host, "[data-fw-show]").forEach((b) => b.addEventListener("click", () => {
       fwOnly = fwOnly === b.dataset.fwShow ? null : b.dataset.fwShow;
@@ -1258,7 +1258,8 @@
   // dashboard was restarted (a session lasts as long as its process), or the
   // page was opened without the shortcut. What is on screen is no longer
   // being updated, so say so where it cannot be missed. The page keeps
-  // asking; reopening from the shortcut signs this window back in as well.
+  // asking, but only a window opened from the shortcut is signed in: each window
+  // holds a value of its own.
   let locked = false;
   function showLocked() {
     locked = true;

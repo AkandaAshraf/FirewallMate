@@ -40,7 +40,9 @@ param(
   [switch]$Undo,
   # ZeroTier writes an ICMPv4 rule so peers can ping each other. Ping exposes
   # nothing but reachability, so it stays unless you ask for it too.
-  [switch]$IncludePing
+  [switch]$IncludePing,
+  # Set by the script itself for the window it opens.
+  [switch]$OwnWindow
 )
 
 # Must stay the first statement. Windows PowerShell looks for modules in the
@@ -54,6 +56,12 @@ $env:PSModulePath = $PSHOME + '\Modules;' + [Environment]::GetFolderPath('Progra
 $env:PSModuleAnalysisCachePath = 'nul'
 
 $ErrorActionPreference = 'Stop'
+# The window this script opened for itself closes when it ends, so an error in
+# it waits to be read.
+trap {
+  if ($OwnWindow) { Write-Host "`n$_" -ForegroundColor Red; try { $null = Read-Host "`nPress Enter to close" } catch { }; exit 1 }
+  break
+}
 
 # Where Windows keeps its own folders is asked of Windows, not read from
 # %SystemRoot% or %ProgramData%: an ordinary program can set those variables.
@@ -74,6 +82,7 @@ if (-not $isAdmin -or $PSVersionTable.PSVersion.Major -gt 5) {
   if ($List)        { $argList += '-List' }
   if ($Undo)        { $argList += '-Undo' }
   if ($IncludePing) { $argList += '-IncludePing' }
+  $argList += '-OwnWindow'
   Start-Process $psExe -ArgumentList $argList -Verb RunAs
   return
 }

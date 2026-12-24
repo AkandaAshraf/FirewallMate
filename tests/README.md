@@ -70,6 +70,8 @@ administrator, two more tests each make one firewall rule of their own (named
 | `test_page_signin.py` | integration, real browser | what a signed-in window gives away to a program on another port of this PC: nothing that opens a dashboard |
 | `test_not_seeing.py` | unit | what used to be missed, or seen and not said: shared network cards, half-closed connections, one lost sense, muted notifications, a flood that pushes alerts out |
 | `test_outside_reviews.py`, `ps/harden_choice.ps1` | unit + Windows | faults found by outside reviews: which rules `harden.ps1` picks, short file names, an unsure answer, older history, addresses hidden from the AI |
+| `test_second_look.py`, `ps/no_events.ps1` | unit + Windows | faults found in the repairs themselves: an empty log on a Windows in another language, a finding that gets worse, going blind twice, an answer that is not plainly sure |
+| `test_when_refused.py` | unit | Windows, the disk or the network says no at a bad moment: the spending record, the switch away from Automatic, permissions that cannot be read, a full block-test page |
 | `test_undo_records.py`, `ps/harden_log.ps1` | unit + Windows | what is needed to undo a change is written before the change, and never lost when it is damaged or the disk is full |
 | `test_ai_tools_limits.py` | unit | how the AI programs are started: their own tools off, no keys from the environment, Gemini CLI refused |
 | `test_rights_keys_and_desktop.py` | unit + PowerShell | keys are renewed for another account, and nothing on a desktop an ordinary program controls is deleted or written with administrator rights |

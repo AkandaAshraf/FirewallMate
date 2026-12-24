@@ -904,8 +904,12 @@ def read_events(limit: int = 500, severities=None) -> list[dict]:
         try:
             rows = _tail(path, limit)
             if len(rows) < limit:       # just started afresh: the rest is in the file before it
-                with contextlib.suppress(FileNotFoundError):
+                try:
                     rows += _tail(path.with_name(path.name + ".1"), limit - len(rows))
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    problem = exc       # what the newer file holds is still shown
         except FileNotFoundError:
             continue    # nothing written yet
         except OSError as exc:

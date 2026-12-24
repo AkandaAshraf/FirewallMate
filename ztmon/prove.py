@@ -109,7 +109,9 @@ class Proof:
             self._stop = threading.Event()
             self._name = "".join(secrets.choice(_ALPHABET) for _ in range(10))
             self._url = f"http://{address}:{door.getsockname()[1]}/{self._name}"
-            self._state, self._text = "waiting", "Open this address on your phone, or on another computer."
+            self._state = "waiting"
+            self._text = ("Open this address on your phone or on another computer, not on this PC. Windows or your "
+                          "firewall may ask whether to allow it; that can leave a rule behind.")
         threading.Thread(target=self._run, args=(door,), name="block-test", daemon=True).start()
         return self._url
 

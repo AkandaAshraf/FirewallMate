@@ -13,7 +13,9 @@
 param(
   [switch]$StopOnly,
   # The sessions dashboard is on-demand by design; -All starts it too.
-  [switch]$All
+  [switch]$All,
+  # Set by the script itself for the window it opens.
+  [switch]$OwnWindow
 )
 
 $env:PSModulePath = $PSHOME + '\Modules;' + [Environment]::GetFolderPath('ProgramFiles') + '\WindowsPowerShell\Modules'
@@ -23,6 +25,12 @@ $env:PSModulePath = $PSHOME + '\Modules;' + [Environment]::GetFolderPath('Progra
 $env:PSModuleAnalysisCachePath = 'nul'
 
 $ErrorActionPreference = 'Stop'
+# The window this script opened for itself closes when it ends, so an error in
+# it waits to be read.
+trap {
+  if ($OwnWindow) { Write-Host "`n$_" -ForegroundColor Red; try { $null = Read-Host "`nPress Enter to close" } catch { }; exit 1 }
+  break
+}
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 
 # A 32-bit PowerShell is told other folders than the 64-bit programs use.
@@ -39,6 +47,7 @@ if (-not (New-Object Security.Principal.WindowsPrincipal $id).IsInRole(
   # Where Windows is, asked of Windows: %SystemRoot% can be set by any program
   # running as you, and what is started here gets administrator rights.
   $psExe = Join-Path ([Environment]::GetFolderPath('System')) 'WindowsPowerShell\v1.0\powershell.exe'
+  $argList += '-OwnWindow'
   Start-Process $psExe -ArgumentList $argList -Verb RunAs
   return
 }

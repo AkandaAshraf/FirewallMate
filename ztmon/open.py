@@ -111,7 +111,8 @@ def open_board(name: str) -> str:
     if state == web.FREE:
         if not start_task(task):
             return (f"The dashboard is not running and the task '{task}' could not be started.\n\n"
-                    "Run the installer again to repair it.")
+                    "Run the installer again to repair it. If another Windows account installed it, "
+                    "sign in as that one.")
         deadline = time.monotonic() + WAIT_SECONDS
         while state != web.OURS and time.monotonic() < deadline:
             time.sleep(0.5)

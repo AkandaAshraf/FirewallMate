@@ -104,8 +104,9 @@ Python comes with it, and setup downloads nothing.
 1. Download `FirewallMate-Setup-<version>.exe` from the
    [latest release](https://github.com/AkandaAshraf/FirewallMate/releases/latest).
 2. Check the file (below), then double-click it.
-3. Read the notice and the licence, and accept them if you agree.
-4. Answer the Windows prompt for administrator rights.
+3. Answer the Windows prompt for administrator rights.
+4. Read the notice and the licence, and accept them if you agree. Nothing is
+   installed before that.
 
 **Windows will warn you.** The installer is not signed, because signing costs
 money, so Windows shows "Windows protected your PC" and an *unknown
@@ -119,7 +120,9 @@ the result is a text file beside it. One scan cannot prove that a file is safe.
 
 ```powershell
 Get-FileHash FirewallMate-Setup-<version>.exe -Algorithm SHA256
-gh attestation verify FirewallMate-Setup-<version>.exe --repo AkandaAshraf/FirewallMate
+gh attestation verify FirewallMate-Setup-<version>.exe --repo AkandaAshraf/FirewallMate `
+  --signer-workflow AkandaAshraf/FirewallMate/.github/workflows/release.yml `
+  --source-ref refs/tags/v<version>
 ```
 
 Setup puts the program and its own Python in `C:\Program Files\FirewallMate`,
@@ -140,8 +143,8 @@ yourself if you want them gone.
 Run the installer. It replaces ZeroTier Sentinel (the tests
 do this with 1.5.0 and 1.6.0; older versions keep their data in the same places) and keeps the alert history,
 the trusted list, the access key, your settings for the AI and the blocks you
-added. The old tasks, shortcuts and program folder are removed, so only one
-copy runs. What changes for you:
+added. The old tasks and the program folder are removed, so only one copy runs.
+Old shortcuts on your own desktop go when you first open a dashboard from a new one. What changes for you:
 
 - The folders are now `C:\Program Files\FirewallMate` and
   `C:\ProgramData\FirewallMate`. If you made an exception in your antivirus
@@ -316,7 +319,8 @@ are kept in `trusted_sources.json`.
 
 **Trust has limits.** It opens nothing in the firewall. A trusted address still warns if it produces a burst of
 failed sign-ins, and a trusted account is quiet only from the addresses it was
-signed in from when you trusted it, and those reported since. Trust does not cover a
+signed in from in the 24 hours before you trusted it, and those reported since: look at
+the list before you trust one. Trust does not cover a
 Remote Desktop sign-in that Windows records as one (type 10). Going back to a session
 that was only disconnected may be recorded as an unlock instead (type 7), and is then
 treated like any other sign-in of that account. The **Trusted** card
@@ -454,7 +458,8 @@ is all that is used. The AI cannot name an address, choose a time or write a
 rule, and an answer that is not exactly one of the four words is ignored. It is
 asked about one threat at a time, at most 6 an hour and 30 a day. The last 3 of an
 hour and 10 of a day are kept for alerts, so that mere notes cannot use them up. An
-answer that says it is unsure never blocks: you are told instead.
+answer that does not say, in so many words, that it is sure never blocks: you are
+told instead.
 
 **3. FirewallMate decides**, by the mode you choose on the dashboard:
 
@@ -488,7 +493,8 @@ on, and has to be done again if another firewall takes over.
 
 While the test runs, and for no more than about five minutes, that page is
 reachable from the network you pick. It is the only thing FirewallMate ever opens to
-a network. If your firewall refuses the page, the test cannot be done from that
+a network. Windows or your firewall may ask whether to allow it, and a yes can leave
+a rule behind that you may want to remove. If your firewall refuses the page, the test cannot be done from that
 device; FirewallMate changes no rule to make it work.
 
 ### Every connection, with a verdict
@@ -611,9 +617,9 @@ Some rules are shown but cannot be switched from the card:
 
 What was switched off is recorded in `firewall-off.json` in the state folder,
 which only administrators can change. **Switch on** works only for a rule in
-that record, and only while the rule still lets in exactly what it did when
-it was switched off: the same protocol, ports, program, networks and
-addresses. If it has been changed since, the card says so and leaves it to
+that record, and only while the rule still has the protocol, local ports,
+program, networks and addresses it had when it was switched off (what is not
+compared is in [SECURITY.md](SECURITY.md)). If it has been changed since, the card says so and leaves it to
 you in Windows Defender Firewall. Uninstalling never switches a rule on; it
 leaves them off and lists them, so switch back on what you want first.
 
@@ -731,7 +737,7 @@ added; `codex`, `ollama` and `claude-api` only against stand-ins, so test those
 first.
 
 They use their own sign-in. Variables of your account that hold a key, token or
-password by their name (such as `ANTHROPIC_API_KEY`) are not passed on, because
+password by their name (such as `ANTHROPIC_API_KEY`) are not passed on to these three, because
 with one of those every question would be billed to that key and not to your
 plan. A key written into the tool's own settings is out of our reach.
 
@@ -870,6 +876,9 @@ Please report security problems privately — see [SECURITY.md](SECURITY.md).
   name, and an answer from the AI is an opinion.
 - **A block is for one address.** The same device can come back by another one,
   above all with IPv6 (see [Blocking an address](#blocking-an-address)).
+- **Trusting an address does not lift a block on it.** Remove the block as well.
+- **A PC managed by a company** may be set to ignore rules made on it. Blocks and
+  switched-off rules then change nothing, and FirewallMate does not notice.
 - **It sees arrivals, not actions.** It reports a peer reaching a service; it
   does not inspect what the peer did once connected.
 - **Exposure checks are ZeroTier-scoped.** Listening-port exposure is assessed

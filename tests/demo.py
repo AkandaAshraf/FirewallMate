@@ -504,7 +504,8 @@ class DemoProof:
 
     def start(self, address: str) -> str:
         url = f"http://{address}:50123/demo-only"
-        self._now = {"state": "waiting", "text": "Open this address on your phone, or on another computer.", "url": url}
+        self._now = {"state": "waiting", "url": url,
+                     "text": "Open this address on your phone or on another computer, not on this PC."}
         return url
 
     def cancel(self) -> None:

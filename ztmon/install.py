@@ -588,9 +588,10 @@ def prepare_state(data: Path, old_data: Path, sid: str, in_use: bool) -> None:
         make_locked(data, sid)
         if not locked(data) or any(data.iterdir()):
             raise SetupError(f"{data} could not be created as a new, empty, locked-down folder")
+    used = (data / KEY).exists()        # asked before the keys go: a folder in use takes nothing old over
     if read_by_others(data, sid):
         new_keys(data)
-    if not (data / KEY).exists():
+    if not used:
         count = copy_old_state(old_data, data)
         if count:
             say(f"carried over {count} file(s) from ZeroTier Sentinel: history, trusted list, access key and settings")
