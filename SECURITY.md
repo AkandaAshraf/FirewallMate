@@ -204,7 +204,9 @@ administrator without a prompt.
   the machine-wide registry and Program Files, never the `py` launcher or
   whatever `python` is on your PATH. Before it is run at all, its folder and
   every folder above it must be owned by Windows or Administrators and
-  writable by nobody else. The tasks start it with `-E -s`, so `PYTHONPATH`,
+  writable by nobody else. Python 3.10 is refused: as it starts, a program
+  of yours could get its own code loaded, before anything here can prevent that. The
+  tasks start it with `-E -s`, so `PYTHONPATH`,
   the other `PYTHON*` variables, per-user registry module paths and your
   per-user site-packages folder are ignored.
 - **The command prompt.** `cmd.exe` first runs what `AutoRun` in your account's part

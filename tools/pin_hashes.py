@@ -22,7 +22,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 # The Pythons setup.ps1 can be given, on every kind of Windows PC. Add a new
 # one here when it comes out, then run this again.
-PYTHONS = ("3.10", "3.11", "3.12", "3.13", "3.14", "3.15")
+PYTHONS = ("3.11", "3.12", "3.13", "3.14", "3.15")
 PLATFORMS = ("win_amd64", "win32", "win_arm64")
 PIN = re.compile(r"^([A-Za-z0-9_.-]+)==([A-Za-z0-9_.!+-]+)(\s*;[^\\]*?)?\s*\\?$")
 

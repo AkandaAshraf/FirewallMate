@@ -187,7 +187,7 @@ FirewallMate is installed: it does not know the new name, so you would have two.
 ### From the source
 
 The zip on the release page holds the same source files you see here, nothing
-compiled. It needs [Python 3.10 or newer](https://www.python.org/downloads/)
+compiled. It needs [Python 3.11 or newer](https://www.python.org/downloads/)
 installed **for all users** (a *Windows installer*, not the *Python install
 manager*; tick "Install for all users" under *Customize installation*). Unpack
 all of it and double-click **`Install.cmd`**, or run setup from a checkout:
@@ -1059,7 +1059,7 @@ blocks an address that belongs to nobody (192.0.2.7) for a moment.
 
 Windows PowerShell 5.1 runs the scripts; the page tests used Microsoft Edge.
 The workflow in `.github/workflows/tests.yml` runs the suite on Windows Server
-2022 and 2025 with Python 3.10 to 3.14 on every push. Windows 10, and Windows
+2022 and 2025 with Python 3.11 to 3.14 on every push. Windows 10, and Windows
 11 Pro and Enterprise, have not been tried yet; reports are welcome.
 
 ### Project layout

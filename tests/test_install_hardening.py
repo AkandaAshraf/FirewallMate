@@ -324,7 +324,7 @@ def test_python_candidates_are_real_files_found_without_running_anything(tmp_pat
     machine, with_user = rows(r["machine"]), rows(r["withUser"])
     for row in machine + with_user:
         assert Path(row["Exe"]).is_file() and Path(row["Exe"]).name.lower() == "python.exe"
-        assert row["Minor"] >= 10
+        assert row["Minor"] >= 11
     assert {row["Exe"] for row in machine} <= {row["Exe"] for row in with_user}
     profile = os.environ.get("USERPROFILE", "")
     assert profile and not [row for row in machine if row["Exe"].lower().startswith(profile.lower() + "\\")]

@@ -37,7 +37,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-2022, windows-2025]
-        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -55,19 +55,26 @@ jobs:
   # all-users Python is found and trusted, dependencies install by hash, the
   # state folder is locked down, the tasks are registered, the installed
   # program starts and answers its own challenge, and uninstall removes it all.
-  # One of them with 3.11, the last Python that starts cmd.exe by itself.
+  # One of them with 3.11, the last Python that starts cmd.exe by itself, over
+  # a 2.0.0 on 3.10, which setup does not take any more.
   install:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: windows-2022, python-version: "3.11" }
-          - { os: windows-2025, python-version: "3.13" }
+          - { os: windows-2022, python-version: "3.11", old-python: "3.10" }
+          - { os: windows-2025, python-version: "3.13", old-python: "" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0      # 2.0.0 comes from its tag
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        id: old
+        if: matrix.old-python != ''
+        with:
+          python-version: ${{ matrix.old-python }}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         id: python
         with:
@@ -78,20 +85,25 @@ jobs:
       - name: Put Python where an all-users install puts it
         shell: powershell
         env:
-          VERSION: ${{ matrix.python-version }}
+          PYTHON: ${{ steps.python.outputs.python-path }}
+          OLD_PYTHON: ${{ steps.old.outputs.python-path }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $dest = Join-Path $env:ProgramFiles ('Python' + $env:VERSION.Replace('.', ''))
-          if (Test-Path $dest) { throw "$dest is already there" }
-          Copy-Item -Recurse -LiteralPath $env:pythonLocation -Destination $dest
-          & icacls $dest /setowner '*S-1-5-32-544' /T /C /Q | Out-Null
-          & "$dest\python.exe" -I -c "import sys; print(sys.version)"
-          if ($LASTEXITCODE -ne 0) { throw 'the copied Python does not start' }
+          foreach ($exe in @($env:PYTHON, $env:OLD_PYTHON) | Where-Object { $_ }) {
+              $version = & $exe -I -c "import sys; print('%d%d' % sys.version_info[:2])"
+              $dest = Join-Path $env:ProgramFiles "Python$version"
+              if (Test-Path $dest) { throw "$dest is already there" }
+              Copy-Item -Recurse -LiteralPath (Split-Path -Parent $exe) -Destination $dest
+              & icacls $dest /setowner '*S-1-5-32-544' /T /C /Q | Out-Null
+              & "$dest\python.exe" -I -c "import sys; print(sys.version)"
+              if ($LASTEXITCODE -ne 0) { throw 'the copied Python does not start' }
+          }
       - name: Install, start, update, uninstall
         shell: powershell
         env:
           VERSION: ${{ matrix.python-version }}
-        run: .\tests\ci_install.ps1 -Python $env:VERSION
+          OLD: ${{ matrix.old-python }}
+        run: .\tests\ci_install.ps1 -Python $env:VERSION -OldPython "$env:OLD"
 
   # The one-file installer is built once. What is tested below is what a release
   # publishes: release.yml takes this very file.
@@ -201,7 +213,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.14"]
+        python-version: ["3.11", "3.14"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:

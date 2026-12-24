@@ -309,7 +309,7 @@ function Clear-PythonEnvironment {
 
 function Get-PythonCandidates([switch]$IncludeUser) {
     # Every python.exe that Windows knows as installed, best first: the
-    # versions this program is tested on (3.10 to 3.14), newest first, then
+    # versions this program is tested on (3.11 to 3.14), newest first, then
     # anything newer. Nothing is run to find this out. Without -IncludeUser
     # only places that administrators control are looked in: the all-users
     # registrations (both the 64-bit and the 32-bit view) and Program Files.
@@ -354,7 +354,7 @@ function Get-PythonCandidates([switch]$IncludeUser) {
         if ($seen.ContainsKey($exe.ToLowerInvariant()) -or -not [IO.File]::Exists($exe)) { continue }
         $seen[$exe.ToLowerInvariant()] = $true
         $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
-        if ($version.FileMajorPart -ne 3 -or $version.FileMinorPart -lt 10) { continue }
+        if ($version.FileMajorPart -ne 3 -or $version.FileMinorPart -lt 11) { continue }
         $found += [PSCustomObject]@{
             Exe    = $exe
             Minor  = $version.FileMinorPart
@@ -370,9 +370,11 @@ function Get-PythonCandidates([switch]$IncludeUser) {
 function Test-PythonRuns($exe) {
     # -I: ignore the PYTHON* variables and the per-user site folder, and do
     # not look for modules in the current folder.
+    # Not 3.10: a program on the account can get its own code loaded as it
+    # starts, before anything of FirewallMate runs that could prevent it.
     $ErrorActionPreference = 'Continue'      # here only: anything on stderr must not count as a failure
     try {
-        & $exe -I -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) and sys.maxsize > 2**32 else 1)" 2>$null | Out-Null
+        & $exe -I -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) and sys.maxsize > 2**32 else 1)" 2>$null | Out-Null
         return ($LASTEXITCODE -eq 0)
     } catch { return $false }
 }
@@ -812,15 +814,22 @@ if (-not $basePython -and $AllowUserPython) {
     }
 }
 if (-not $basePython) {
+    if ((Test-Path -LiteralPath (Join-Path $dest 'sentinel_app.py')) -or (Test-Path -LiteralPath (Join-Path $oldDest 'sentinel_app.py'))) {
+        Say 'Nothing was changed. An older copy that is installed here stays open to security' 'Yellow'
+        Say 'faults: a program on your account could get its own code loaded as administrator.' 'Yellow'
+        Say 'To close them, install Python 3.11 or newer for all users and run setup again,' 'Yellow'
+        Say 'or use the one-file installer, which brings its own Python.' 'Yellow'
+        Write-Host ''
+    }
     if ($rejected.Count -and -not $AllowUserPython) {
         Say 'Python was found, but only where ordinary programs can modify it:' 'Yellow'
         foreach ($exe in $rejected) { Say "    $exe" 'Yellow' }
         Say 'The dashboards run with administrator rights and load Python from there,' 'Yellow'
         Say 'so a program running as you could tamper with it to gain those rights.' 'Yellow'
         Write-Host ''
-        throw 'No 64-bit Python that only administrators can change was found. Install Python 3.10 or newer (64-bit) from https://www.python.org/downloads/ and choose "Install for all users" (it then lives under C:\Program Files), then run setup again. To use the Python above regardless, run setup with -AllowUserPython.'
+        throw 'No 64-bit Python that only administrators can change was found. Install Python 3.11 or newer (64-bit) from https://www.python.org/downloads/ and choose "Install for all users" (it then lives under C:\Program Files), then run setup again. To use the Python above regardless, run setup with -AllowUserPython.'
     }
-    throw 'Python 3.10 or newer (64-bit), installed for all users, was not found. Install it from https://www.python.org/downloads/ and choose "Install for all users", then run setup again.'
+    throw 'Python 3.11 or newer (64-bit), installed for all users, was not found. Install it from https://www.python.org/downloads/ and choose "Install for all users", then run setup again.'
 }
 Say "python      : $basePython"
 if ($userPython) {

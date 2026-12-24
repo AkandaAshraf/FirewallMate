@@ -35,7 +35,7 @@ to report what you find. Companies ask first.
 
 ## Setting up
 
-You need Windows 10 or 11 and Python 3.10 or newer. From a checkout:
+You need Windows 10 or 11 and Python 3.11 or newer. From a checkout:
 
 ```powershell
 python -m venv .venv

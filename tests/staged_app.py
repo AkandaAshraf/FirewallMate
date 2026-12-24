@@ -202,7 +202,10 @@ def stage_dashboard(stage: Stage) -> None:
     from test_wfp import FakeDll
 
     import sentinel_app as app
-    from ztmon import etw, wfp
+    from ztmon import etw, threat, wfp
+
+    # shown at once, not by a thread of its own: what a check has to tell is told when the check is over
+    threat._toast_async = threat._toast_report
 
     class Filters(FakeDll):
         """The temporary blocks. Windows forgets them with the process, and so does this."""

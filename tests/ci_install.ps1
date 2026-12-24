@@ -14,8 +14,11 @@
   answers its own challenge, and that uninstall leaves nothing behind.
   With Python 3.11 it also proves that no cmd.exe is started to learn which
   Windows this is: that would run a command any program of the user can plant.
+  With an old Python as well, the published 2.0.0 is first installed on that one,
+  alone: the new setup must refuse it, say so and change nothing. With both there,
+  it must take the newer one and build a new environment on it.
 #>
-param([string]$Python = '', [switch]$IKnowThisChangesTheMachine)
+param([string]$Python = '', [string]$OldPython = '', [switch]$IKnowThisChangesTheMachine)
 
 $ErrorActionPreference = 'Stop'
 if (-not $env:GITHUB_ACTIONS -and -not $IKnowThisChangesTheMachine) {
@@ -59,9 +62,49 @@ function Read-Asked { @(Get-Content $cmdLog -ErrorAction SilentlyContinue | Wher
 Check 'the planted command does run where cmd.exe is started' ((Read-Asked).Count -eq 1)
 Remove-Item $cmdLog -ErrorAction SilentlyContinue
 
+function Read-BuiltWith { & (Join-Path $dest '.venv\Scripts\python.exe') -I -c "import sys; print('%d.%d' % sys.version_info[:2])" }
+function Read-Version { [regex]::Match((Get-Content (Join-Path $dest 'ztmon\__init__.py') -Raw), '__version__ = "([\d.]+)"').Groups[1].Value }
+
+if ($OldPython) {
+    Write-Host "== 2.0.0 from the zip, with only Python $OldPython"
+    $programs = [Environment]::GetFolderPath('ProgramFiles')
+    $main = Join-Path $programs ('Python' + $Python.Replace('.', ''))
+    $held = Join-Path $programs ('held-Python' + $Python.Replace('.', ''))
+    [IO.Directory]::Move($main, $held)
+    $src = Join-Path $trap 'old-2.0.0'
+    & git -C $repo archive --format=zip -o "$src.zip" v2.0.0
+    if ($LASTEXITCODE -ne 0) { throw 'tag v2.0.0 is missing' }
+    Expand-Archive "$src.zip" $src
+    & $psExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $src 'setup.ps1') -NoPause | ForEach-Object { Write-Host "    | $_" }
+    Check '2.0.0 installs' (($LASTEXITCODE -eq 0) -and ((Read-Version) -eq '2.0.0'))
+    Check "on Python $OldPython" ((Read-BuiltWith) -eq $OldPython)
+    Check 'there the planted command did run' ((Read-Asked).Count -gt 0)
+
+    Write-Host "== the new setup, with only Python $OldPython"
+    $said = & $psExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repo 'setup.ps1') -NoPause
+    $code = $LASTEXITCODE
+    $said | ForEach-Object { Write-Host "    | $_" }
+    Check 'it refuses' ($code -ne 0)
+    Check 'it says what is needed' (($said -join ' ') -match 'install Python 3\.11 or newer for all users and run setup again')
+    Check 'it says that the older copy stays open' (($said -join ' ') -match 'stays open to security')
+    Check 'it changed nothing' (((Read-Version) -eq '2.0.0') -and ((Read-BuiltWith) -eq $OldPython))
+    foreach ($name in $tasks) {
+        Check "task '$name' is still there" ($null -ne (Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue))
+        Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+    }
+    Start-Sleep -Seconds 3
+    Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' or Name='python.exe'" |
+        Where-Object { $_.CommandLine -like "*$dest*" } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    Remove-Item $cmdLog -ErrorAction SilentlyContinue
+    [IO.Directory]::Move($held, $main)
+    Write-Host "== now with Python $Python beside it"
+}
+
 Write-Host '== install'
 $code = Invoke-Setup @('-NoPause')
 Check 'setup exits 0' ($code -eq 0)
+Check 'it is the new version' ((Read-Version) -ne '2.0.0')
 Check 'program copied' (Test-Path (Join-Path $dest 'sentinel_app.py'))
 Check 'collector copied' (Test-Path (Join-Path $dest 'ztmon\collect.ps1'))
 $toast = 'HKLM:\SOFTWARE\Classes\AppUserModelId\FirewallMate'
@@ -70,10 +113,7 @@ $venvPython = Join-Path $dest '.venv\Scripts\python.exe'
 Check 'python environment built' (Test-Path $venvPython)
 Check 'planted Python code did not run during setup' (-not (Test-Path $marker))
 Check 'setup started no cmd.exe to ask which Windows this is' ((Read-Asked).Count -eq 0)
-if ($Python) {
-    $built = & $venvPython -I -c "import sys; print('%d.%d' % sys.version_info[:2])"
-    Check "it was built with Python $Python" ($built -eq $Python)
-}
+if ($Python) { Check "it was built with Python $Python" ((Read-BuiltWith) -eq $Python) }
 
 Write-Host '== state folder'
 $acl = Get-Acl -LiteralPath $dataDir
