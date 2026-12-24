@@ -2,6 +2,8 @@
 
 [![tests](https://github.com/AkandaAshraf/FirewallMate/actions/workflows/tests.yml/badge.svg)](https://github.com/AkandaAshraf/FirewallMate/actions/workflows/tests.yml)
 
+Website: [firewallmate.com](https://firewallmate.com)
+
 A small Windows program that shows who is reaching into your PC and what your
 PC connects to, checks your firewall, and tells you when something looks wrong.
 
@@ -59,18 +61,22 @@ holes and teach with it (section 5A).
 - **critical** — a ZeroTier or other-VPN peer, or an internet address,
   connected to a remote-control or administration service (Remote Desktop,
   file sharing, WinRM, SSH, VNC, remote-desktop tools, Docker API, databases);
-  a successful remote or Remote Desktop sign-in, including one arriving
-  through a tunnel on this PC itself; a burst of failed sign-ins from one
-  source, or guessing spread over many sources; any failed sign-in over
-  ZeroTier; a file-share session opened by a ZeroTier peer; a flood of
-  connections held by one address; FirewallMate itself being unable to see
-  for three passes in a row; an OpenVPN server running on this PC that checks
-  nobody, or whose control port is open to the network
+  a successful Remote Desktop sign-in, including one arriving through a
+  tunnel on this PC itself; any successful sign-in over ZeroTier; a burst of
+  failed sign-ins from one source, or guessing spread over many sources; any failed
+  sign-in over ZeroTier; a file-share session opened by a ZeroTier peer; a flood of
+  connections held by one address; FirewallMate itself being unable to see for three
+  passes in a row; an OpenVPN server running on this PC that checks nobody, or whose
+  control port is open to the network
 - **warning** — a ZeroTier or VPN peer connected to any other port, or to a
   port nothing listens on; a LAN host connected to a remote-control service;
-  a few failed sign-ins from elsewhere, or a burst from a trusted address; a
-  trusted account signing in from an address it has not used before; a
-  cleartext sign-in; a sensitive port the firewall really lets through; a
+  any other successful sign-in over the network, or a file-share session,
+  from another machine; a few failed sign-ins from elsewhere, or a burst from
+  a trusted address; five or more failed sign-ins at the keyboard or by a
+  local program, or so many from this PC's own address that something here may
+  be passing them on; a trusted account signing in from an address it has not
+  used before; a cleartext sign-in; a sensitive port the firewall really lets
+  through over ZeroTier; a
   rule that admits unsolicited traffic from anyone; the firewall off for a
   profile or for one network adapter, letting everything in by default, or
   its service stopped; another security product that has taken over the
@@ -79,8 +85,8 @@ holes and teach with it (section 5A).
   sign-ins; more sign-in failures than could be read
 - **info** — a sensitive port that is listening but firewall-blocked or
   unconfirmed; another security product in charge of the firewall; another VPN installed but not connected; an OpenVPN server
-  that is set up but not running; sign-in failures from
-  this PC itself, at the keyboard, or by a local program; a web browser
+  that is set up but not running; fewer sign-in failures than that from this
+  PC itself, at the keyboard, or by a local program; a web browser
   checking whether your Windows password is blank (Edge and Chrome do this
   when a browser profile is first used, and Windows logs it as a failed
   sign-in with no account name)
@@ -149,7 +155,8 @@ To update, run the newer installer. To uninstall, use **Installed apps** in
 Windows Settings. It asks whether to delete the alert history, the trusted
 list and the blocks you added as well. If you say no, the blocks go on working in
 Windows Firewall without FirewallMate. Your settings for the AI, and the Claude API
-key if you stored one, always stay in `%APPDATA%\FirewallMate`; delete that folder
+key if you stored one, always stay: in `%APPDATA%\FirewallMate`, or in
+`%APPDATA%\ZeroTierSentinel` if you made them before version 2.0. Delete that folder
 yourself if you want them gone.
 
 ### Updating from ZeroTier Sentinel
@@ -447,8 +454,9 @@ taken over, or it is off), the dashboard says that the block has no effect.
 
 These rules stay until you remove them, so making one is always an explicit
 click. (The [AI firewall](#the-ai-firewall) makes blocks of another kind, which
-end by themselves.) It refuses
-loopback, multicast and any address this PC owns. Rules are inbound only: an
+end by themselves.) It refuses loopback, multicast, any address this PC owns, and
+this PC's router, DNS and DHCP servers. While FirewallMate cannot tell which those
+are, it refuses every block. Rules are inbound only: an
 outbound block would also cut sessions you opened yourself.
 
 **A block covers one address, not one device.** A device that has both an IPv4
@@ -465,8 +473,9 @@ A second layer behind the firewall you already have. It works in three steps.
 **1. It learns what is normal here.** For the first three days it only
 watches: who connects in, to which ports, at what hours, and which programs
 accept connections. After that it points out what does not fit: an address
-that never connected before, a known one using a new port or an unusual hour,
-and a program that starts listening. Two more need no learning: one address
+that never connected before, a known one using a new port, one seen on at least
+seven different days that comes at an unusual hour, and a program that starts
+listening. Two more need no learning: one address
 trying port after port within a day, and failed sign-ins from one address on
 several days. What it learns stays in `baseline.json` on your PC. An address that
 tries port after port is not learned for a day after that. Somebody who
@@ -565,9 +574,11 @@ verdict: *safe*, *unusual* or *suspicious*, with a reason and who said so.
   marked *checked by rules*. The rest go to your AI, if you turned one on: up
   to 20 groups at a time, at most 12 times a day, new and incoming ones first.
   A verdict is kept for two weeks. Until then it says *waiting for the AI*.
-- **What the AI is told:** direction, protocol, port, the program's file name,
-  the kind of folder it is in, the kind of network at the other end, and how
-  often it was seen. No addresses, and so no way for it to know that an
+- **What the AI is told:** direction, protocol, port and what that port is usually
+  for, the program's file name, the kind of folder it is in, the kind of network
+  at the other end, how many different machines (from five up only roughly), how
+  often it was seen, whether it was first seen today, this week or earlier, and
+  whether it is new for this PC. No addresses, and so no way for it to know that an
   address is a bad one.
 - **What a verdict does:** you are told about a suspicious one. It blocks
   nothing.
@@ -728,7 +739,9 @@ It is **off by default**:
   that own a connection (yours too, if you gave one a personal name), and for
   other VPNs such as WireGuard, OpenVPN and Tailscale the product's name, whether
   it is connected, and settings like ports and the number of peers, never their
-  names, servers, keys or addresses.
+  names, servers, keys or addresses. For a remote-control program such as AnyDesk:
+  the product's name, whether it is installed, whether it has connected to the
+  internet, and whether you said that you use it yourself.
 - **The AI's own program may add more.** Antigravity, Claude Code and Codex
   are separate programs that talk to their maker under your account.
   What they send along with our text is up to them: it can be the folder they
@@ -786,14 +799,15 @@ none of the connected servers (MCP), hooks and plugins you may have set up; for
 `codex` the read-only sandbox, without your own settings file. The read-only
 sandbox stops it from changing files, not from reading them. These tools keep
 their own local history of what they were asked (`codex` is told not to). `agy`
-and `claude` have been tried for real, `claude` before the last two switches were
-added; `codex`, `ollama` and `claude-api` only against stand-ins, so test those
-first.
+and `claude` have been tried for real; `codex`, `ollama` and `claude-api` only
+against stand-ins, so test those first.
 
 They use their own sign-in. Variables of your account that hold a key, token or
 password by their name (such as `ANTHROPIC_API_KEY`) are not passed on to these three, because
 with one of those every question would be billed to that key and not to your
-plan. A key written into the tool's own settings is out of our reach.
+plan. One is passed on, to `claude` only: `CLAUDE_CODE_OAUTH_TOKEN`, if you have
+set it, because it is the sign-in of your plan. A key written into the tool's own
+settings is out of our reach.
 
 Gemini CLI was offered up to version 2.0.0 and no longer is. It has no switch
 that forbids its tools, and in the way FirewallMate has to start it, its plan
@@ -804,18 +818,21 @@ If you had chosen it, no question is sent until you choose another AI.
 The tool you choose must already be installed and signed in (`agy` is also
 found in the folder its installer uses, even when that is not on your PATH,
 and has been tested with version 1.5). `--init` writes
-`%APPDATA%\FirewallMate\advisor.json`; edit `command` there to use any
-other tool that takes a prompt as an argument (`{prompt}`) or on standard
-input. To keep it running in the background, run the installer again and tick
-the AI helper, or, if you installed from the zip, run
+`%APPDATA%\FirewallMate\advisor.json` (with settings from before version 2.0 it is
+in `%APPDATA%\ZeroTierSentinel`); edit `command` there to use any other tool that
+takes a prompt as an argument (`{prompt}`) or on standard input. To keep it running
+in the background, run the installer again and tick the AI helper, or, if you
+installed from the zip, run
 `powershell -ExecutionPolicy Bypass -File "C:\Program Files\FirewallMate\setup.ps1" -Advisor`;
 after that you can choose or change the AI from the dashboard.
 
 While an AI is switched on, it is asked without a click in three cases: a review
-of all findings when they change, at most once per `interval_minutes` (default
-30); the [AI firewall](#the-ai-firewall)'s threats, at most 6 an hour and 30 a
-day; and new groups of connections, at most every 10 minutes and 12 times a day.
-Questions you ask on the page are answered straight away.
+of all findings when the AI helper starts, when they change (at most once per
+`interval_minutes`, default 30), and once a day even if nothing changed; the [AI
+firewall](#the-ai-firewall)'s threats, at most 6 an hour and 30 a day; and new
+groups of connections, at most every 10 minutes and 12 times a day. Questions you
+ask on the page are answered straight away. With `claude-api` each of these costs
+money, up to [your limits](#using-the-claude-api-with-your-own-key).
 
 ### Using the Claude API with your own key
 
@@ -839,8 +856,9 @@ call**. It is off until you store a key and choose it.
 3. On the dashboard, under **Set up the AI**, press **Test** in the Claude API row,
    then **Use this**.
 
-**What it asks which model.** Routine looks and lists of connections go to
-Haiku 5.5, threats and your own questions to Sonnet 5.6, and Opus 5.6 is asked
+**What it asks which model.** Reviews of all findings, also when you press **Review
+everything now**, and lists of connections go to Haiku 5.5, threats and your other
+questions to Sonnet 5.6, and Opus 5.6 is asked
 only when Sonnet's answer on a threat cannot be used or says it is unsure. The
 AI firewall asks about at most 6 threats an hour and 30 a day, and several
 findings about one machine are one question.
@@ -862,7 +880,8 @@ labelled data to that AI's company, so it is off unless you choose it. Your
 Claude plan (`claude`) is never used as a stand-in. `agy` has its own weekly
 limits; check in its settings whether going over them can cost you credits.
 
-**The key** is kept in `%APPDATA%\FirewallMate\claude-key.bin`, encrypted
+**The key** is kept in `%APPDATA%\FirewallMate\claude-key.bin` (in
+`%APPDATA%\ZeroTierSentinel` if your settings are from before version 2.0), encrypted
 by Windows for your account. No command shows it again, and it is not in the
 dashboard, the logs or any message. That protects it in a copied file or a
 backup. It does **not** protect it from a program already running under your
@@ -882,18 +901,19 @@ assumes they will be attacked. The full threat model is in
 - **Loopback only.** Both dashboards listen on `127.0.0.1` (the block test
   opens one small page of its own, see above). There is no
   option to serve them to the network.
-- **Access key.** Every request must be signed in with a key that only your
-  Windows account and administrators can read. The key itself is never sent
-  to the browser: the desktop shortcut first makes whatever is listening on
-  the port prove it holds the key, then opens the browser with a one-time
-  ticket. Other accounts on the PC, and web pages you visit, cannot read or
-  drive the dashboards, and a program squatting on the port is told nothing.
+- **Access key.** Every request for data or a change must be signed in with a key
+  that only your Windows account and administrators can read. The key itself is
+  never sent to the browser: the desktop shortcut first makes whatever is listening
+  on the port prove it holds the key, then opens the browser with a one-time ticket.
+  Other accounts on the PC, and web pages you visit, cannot read or drive the
+  dashboards, and a program squatting on the port is told nothing.
 - **Installed where it cannot be tampered with.** The program runs from
   Program Files, which ordinary programs cannot modify, so nothing running as
   you can rewrite it to borrow its administrator rights. For the same reason
   the Python that comes with it lives there too (from the zip, setup only uses
   one installed for all users), is started so that it ignores your environment
-  variables, and PowerShell loads modules only from Windows' own folders.
+  variables, and PowerShell loads modules only from folders that administrators
+  alone can write.
 - **Dependencies are checked.** Python and every library are fixed versions,
   checked by SHA-256 when the installer is built (`tools/build_installer.py`,
   `requirements.txt`) or, from the zip, when setup downloads them.
@@ -955,9 +975,10 @@ Please report security problems privately — see [SECURITY.md](SECURITY.md).
   FirewallMate notices and makes them again, which takes up to about half a minute.
 - **It sees arrivals, not actions.** It reports a peer reaching a service; it
   does not inspect what the peer did once connected.
-- **Exposure checks are ZeroTier-scoped.** Listening-port exposure is assessed
-  for ZeroTier-facing listeners only; live connections and sign-ins are
-  reported from every door.
+- **Exposure findings are ZeroTier-scoped.** Findings that a sensitive port is
+  open are made for ZeroTier-facing listeners only. The full check on the Firewall
+  card looks at every network, and live connections and sign-ins are reported from
+  every door.
 - **Sign-ins without an address.** Windows sometimes records no source; those
   are reported as "source not recorded", and the workstation name shown is
   whatever the caller claimed.
@@ -1024,8 +1045,8 @@ memory.
 ### Tests
 
 ```powershell
-.venv\Scripts\python.exe -m pytest                          # everything, about two minutes
-.venv\Scripts\python.exe -m pytest -m "not integration"     # the fast ones, about 20 seconds
+.venv\Scripts\python.exe -m pytest                          # everything, about half an hour
+.venv\Scripts\python.exe -m pytest -m "not integration"     # the fast ones, about 10 minutes
 .venv\Scripts\python.exe -m pytest --cov                    # with a coverage report
 .venv\Scripts\python.exe -m ruff check .                    # lint
 .venv\Scripts\python.exe -m mypy                            # type check
@@ -1053,9 +1074,8 @@ blocks an address that belongs to nobody (192.0.2.7) for a moment.
 
 | Where | Python | What ran |
 |---|---|---|
-| Windows 11 Home, not elevated | 3.12, 3.14 | everything |
-| Windows 11 Home, as administrator | 3.14 | everything |
-| Linux (Debian containers) | 3.10, 3.11, 3.13 | the portable tests; Windows-only tests skip |
+| Windows 11 Home, not elevated | 3.14 | everything except 3 tests that need administrator rights |
+| Linux (Ubuntu, on GitHub) | 3.11, 3.14 | the portable tests; Windows-only tests skip |
 
 Windows PowerShell 5.1 runs the scripts; the page tests used Microsoft Edge.
 The workflow in `.github/workflows/tests.yml` runs the suite on Windows Server
