@@ -248,7 +248,7 @@ def build_snapshot(now: datetime | None = None, started: datetime | None = None,
         ],
         "firewall": [
             {"profile": name, "enabled": True, "inbound": "NotConfigured",
-             "effectiveInbound": "BlockInbound", "outbound": "NotConfigured"}
+             "effectiveInbound": "BlockInbound", "localRules": True, "outbound": "NotConfigured"}
             for name in ("Domain", "Private", "Public")
         ],
         "firewallOwners": [], "firewallOwnersRead": True,
@@ -434,7 +434,10 @@ class FakeRules:
         with self._lock:
             return [dict(r) for r in self._rules.values() if r["enabled"] or r["name"] in names]
 
-    def switch(self, name: str, on: bool) -> None:
+    def limits(self, name: str) -> str:
+        return "sha256:" + "0" * 64
+
+    def switch(self, name: str, on: bool, limits: str = "") -> None:
         from ztmon.firewall import FirewallError
         with self._lock:
             rule = self._rules.get(name)
@@ -568,6 +571,7 @@ def patches(echo_toasts: bool = True) -> list[tuple[object, str, object]]:
         (block, "list_blocks", firewall.list_blocks),
         (rules_module, "_read_rules", rules.read),
         (rules_module, "_switch_rule", rules.switch),
+        (rules_module, "_read_limits", rules.limits),
         (sentinel_app.responder, "blocks", PretendBlocks()),
         (sentinel_app, "proof", DemoProof()),
         (wfp, "_library", refuse_powershell),

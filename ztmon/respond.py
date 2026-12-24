@@ -66,6 +66,18 @@ def out_of_date(snap: dict) -> bool:
     return not snap.get("ok") or bool(snap.get("stale") or snap.get("blind"))
 
 
+def belongs(ip, snap: dict, trusted: set[str], mine: set[str]) -> str:
+    """What `ip` is known to be that must never stay blocked, or ''. Not knowing is not an answer here."""
+    text = norm_ip(ip)
+    if text in {norm_ip(m) for m in mine}:
+        return "it is this PC's own address"
+    if text in {norm_ip(t) for t in trusted}:
+        return "it is trusted"
+    if text in {norm_ip(a) for a in snap.get("lifelines") or []}:
+        return "it is this PC's router, DNS or DHCP server"
+    return ""
+
+
 def refusal(ip, snap: dict, trusted: set[str], mine: set[str]) -> str:
     """Why `ip` must not be blocked, or '' if it may be."""
     try:
@@ -77,16 +89,10 @@ def refusal(ip, snap: dict, trusted: set[str], mine: set[str]) -> str:
         return "it is not a single remote host"
     if out_of_date(snap):
         return "this PC has not been read lately"
-    text = str(addr)
-    if text in {norm_ip(m) for m in mine}:
-        return "it is this PC's own address"
-    if text in {norm_ip(t) for t in trusted}:
-        return "it is trusted"
-    if snap.get("lifelinesRead") is not True:
+    known = belongs(str(addr), snap, trusted, mine)
+    if not known and snap.get("lifelinesRead") is not True:
         return "this PC's router and DNS servers could not be read, and it might be one of them"
-    if text in {norm_ip(a) for a in snap.get("lifelines") or []}:
-        return "it is this PC's router, DNS or DHCP server"
-    return ""
+    return known
 
 
 def _guesses(event: dict) -> int:
@@ -116,6 +122,7 @@ class Responder:
         self._auto: list[float] = []
         self._spared: dict[str, float] = {}
         self._why: dict[str, str] = {}          # blocked address -> what for
+        self._kept = ""                         # a block that should have been lifted, and could not be
         self._unsaved = False                   # the file says something else than this does
         self._load()
 
@@ -272,7 +279,11 @@ class Responder:
         """
         now = self._clock()
         with self._lock:
-            self.blocks.active()                # lifts what is past its time, also after this PC slept
+            self.blocks.check()                 # lifts what is past its time, also after this PC slept
+            again = self.blocks.restored()
+            if again:
+                self._log("Temporary blocks made again", "Windows' filtering service had dropped them, so for a time "
+                          f"they were not in force: {', '.join(again)}.")
             if self._unsaved:
                 self._save()
             self._expire(now)
@@ -317,6 +328,32 @@ class Responder:
                 if len(self._cases) > 4 * CASES_KEPT:
                     self._make_room()           # thousands at once would make each one slower than the last
             self._make_room()
+
+    def release(self, belonging) -> None:
+        """Lift each temporary block on an address that turned out to be one of ours.
+
+        `belonging(ip)` says what it is known to be, or ''. It was a stranger
+        when it was blocked. Since then it became this PC's router, or the
+        owner trusted it, and a block made now would be refused.
+        """
+        with self._lock:
+            self._kept = ""
+            for ip in sorted({*self.blocks.active(), *self.blocks.waiting()}):
+                why = belonging(ip)
+                if not why:
+                    continue
+                try:
+                    self.blocks.remove(ip)
+                except WfpError as exc:
+                    self._kept = f"The block on {ip} should be lifted, because {why}, but that failed: {exc}. "
+                    continue
+                self._why.pop(ip, None)
+                self._was_blocked = {k: v for k, v in self._was_blocked.items() if v != ip}
+                for case in self._cases.values():
+                    if case["source"] == ip and case["state"] == "blocked":
+                        case.update(state="closed", note=f"the block was lifted: {why}")
+                self._log(f"Block on {ip} lifted", f"It was lifted because {why}.", ip)
+                self._tell("🛡️ A temporary block was lifted", f"{ip}: {why}.")
 
     def _much_more(self, key: str, event: dict) -> bool:
         """Whether an answer already given no longer covers this finding.
@@ -524,11 +561,12 @@ class Responder:
             self._expire(now)
             active = self.blocks.active()
             for case in self._cases.values():
-                if case["state"] == "blocked" and case["source"] not in active:
+                if case["state"] == "blocked" and case["source"] not in {*active, *self.blocks.waiting()}:
                     case.update(state="closed", note="the block has ended")
             fields = ("id", "key", "title", "source", "state", "choice", "reason", "provider", "note")
             return {
-                "blockProblem": self.blocks.problem, "mode": self.mode, "modes": list(MODES), "proven": self.proven,
+                "blockProblem": f"{self._kept}{self.blocks.problem}".strip(),
+                "mode": self.mode, "modes": list(MODES), "proven": self.proven,
                 "firstLayer": {"ok": first_layer[0], "text": first_layer[1]},
                 "autoProblem": self.auto_problem(first_layer),
                 "cases": [{f: c[f] for f in fields} for c in reversed(self._cases.values())],

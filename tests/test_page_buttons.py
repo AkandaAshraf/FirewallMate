@@ -48,6 +48,7 @@ def walls(line, monkeypatch):
         monkeypatch.setattr(sentinel_app.blocker, name, getattr(fake, name))
     monkeypatch.setattr(sentinel_app.firewall, "_read_rules", rules.read)
     monkeypatch.setattr(sentinel_app.firewall, "_switch_rule", rules.switch)
+    monkeypatch.setattr(sentinel_app.firewall, "_read_limits", rules.limits)
     monkeypatch.setattr(sentinel_app.fwcheck, "not_in_force", lambda snap, **more: "")
     sentinel_app.firewall._cache["at"] = 0.0        # else the list the page read a moment ago is good enough
     fake.rules = rules
@@ -244,7 +245,7 @@ def test_a_firewall_rule_goes_off_with_two_clicks_and_on_with_one(line, walls, m
     says(page, "Switched on again.")
     assert rules[name]["enabled"] is True
 
-    def refused(name, on):
+    def refused(name, on, limits):
         raise sentinel_app.firewall.FirewallError("Windows did not switch the rule")
     monkeypatch.setattr(sentinel_app.firewall, "_switch_rule", refused)
     page.click(button)

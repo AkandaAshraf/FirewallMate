@@ -16,10 +16,17 @@ class FakeDll:
     def __init__(self):
         self.filters, self.opened, self.closed, self.next = {}, [], 0, 100
         self.fail = {}
+        self.dead = False               # the service was restarted: this session and its filters are gone
+        self.freed = 0
+
+    def restart(self):
+        self.filters.clear()
+        self.dead = True
 
     def FwpmEngineOpen0(self, server, auth, identity, session, engine):
         if self.fail.get("open"):
             return self.fail["open"]
+        self.dead = False
         self.opened.append(session._obj.flags)
         engine._obj.value = 7
         return 0
@@ -27,15 +34,15 @@ class FakeDll:
     def FwpmEngineClose0(self, engine):
         self.closed += 1
         self.filters.clear()            # what Windows does with a dynamic session
-        return 0
+        return 1753 if self.dead else 0
 
     def FwpmSubLayerAdd0(self, engine, sublayer, sd):
         self.sublayer = bytes(sublayer._obj.key)
         return self.fail.get("sublayer", 0)
 
     def FwpmFilterAdd0(self, engine, row, sd, found):
-        if self.fail.get("add"):
-            return self.fail["add"]
+        if self.dead or self.fail.get("add"):
+            return 1753 if self.dead else self.fail["add"]
         row = row._obj
         conditions = []
         for c in row.conditions[:row.count]:
@@ -51,9 +58,17 @@ class FakeDll:
         return 0
 
     def FwpmFilterDeleteById0(self, engine, number):
-        if self.fail.get("delete"):
-            return self.fail["delete"]
+        if self.dead or self.fail.get("delete"):
+            return 1753 if self.dead else self.fail["delete"]
         return 0 if self.filters.pop(number, None) else wfp._NOT_FOUND
+
+    def FwpmFilterGetById0(self, engine, number, found):
+        if self.dead or self.fail.get("get"):
+            return 1753 if self.dead else self.fail["get"]
+        return 0 if number in self.filters else wfp._NOT_FOUND
+
+    def FwpmFreeMemory0(self, row):
+        self.freed += 1
 
 
 @pytest.fixture
@@ -194,3 +209,146 @@ def test_without_windows_it_says_so(monkeypatch):
     monkeypatch.setattr(wfp.os, "name", "posix")
     with wfp.Blocks() as blocks, pytest.raises(wfp.WfpError, match="need Windows"):
         blocks.add("192.0.2.7", 60)
+
+
+# --------------------------------------------- the filtering service was restarted
+@pytest.fixture
+def held(dll, clock):
+    """Two blocks, for a minute and for an hour."""
+    with wfp.Blocks(clock) as blocks:
+        blocks.add("192.0.2.7", 60)
+        blocks.add("2001:db8::7", 3600)
+        yield blocks
+
+
+def addresses(dll):
+    return sorted(str(ipaddress.ip_address(row["conditions"][0][2])) for row in dll.filters.values())
+
+
+def test_blocks_lost_in_a_restart_are_made_again_with_their_old_deadlines(dll, clock, held):
+    dll.restart()
+    clock.now += 10
+    held.check()
+    assert addresses(dll) == ["192.0.2.7", "2001:db8::7"] and len(dll.opened) == 2
+    assert held.active() == {"192.0.2.7": 50, "2001:db8::7": 3590}
+    assert held.restored() == ["192.0.2.7", "2001:db8::7"] and held.restored() == []
+    assert held.problem == "" and held.waiting() == []
+
+
+def test_a_block_whose_time_was_up_is_not_made_again(dll, clock, held):
+    dll.restart()
+    clock.now += 61
+    held.check()
+    assert addresses(dll) == ["2001:db8::7"] == held.restored()
+
+
+def test_while_the_service_is_away_no_block_is_claimed_and_it_is_tried_again(dll, clock, held):
+    dll.restart()
+    dll.fail["open"] = 1753
+    held.check()
+    assert held.active() == {} and sorted(held.waiting()) == ["192.0.2.7", "2001:db8::7"]
+    assert "192.0.2.7, 2001:db8::7 are not blocked at the moment" in held.problem
+    with pytest.raises(wfp.WfpError, match="opening the Windows filtering engine"):
+        held.add("192.0.2.7", 600)                  # no longer deadline for what is not there
+    assert held.active() == {} and "192.0.2.7" in held.waiting()
+    held.check()
+    assert not dll.filters
+    dll.fail.clear()
+    held._again()                                   # what the timer does
+    assert addresses(dll) == ["192.0.2.7", "2001:db8::7"] and held.problem == ""
+    assert held.active() == {"192.0.2.7": 60, "2001:db8::7": 3600}
+
+
+def test_the_timer_goes_on_for_as_long_as_a_block_is_to_be_made_again(dll, held):
+    dll.restart()
+    dll.fail["open"] = 1753
+    held._again()
+    assert held.active() == {} and held._timer is not None and held._timer.is_alive()
+
+
+def test_a_longer_block_after_a_restart_is_a_real_one(dll, held):
+    dll.restart()
+    held.add("192.0.2.7", 600)
+    assert addresses(dll) == ["192.0.2.7", "2001:db8::7"]
+    assert held.active()["192.0.2.7"] == 600
+
+
+def test_the_first_block_after_a_restart_works(dll):
+    with wfp.Blocks() as blocks:
+        blocks.add("192.0.2.7", 60)
+        blocks.remove("192.0.2.7")
+        dll.restart()                               # nothing is held, so nothing noticed it
+        blocks.add("192.0.2.8", 60)
+        assert addresses(dll) == ["192.0.2.8"] and len(dll.opened) == 2
+
+
+def test_lifting_one_after_a_restart_lifts_only_that_one(dll, held):
+    dll.restart()
+    assert held.remove("192.0.2.7") is True
+    assert addresses(dll) == ["2001:db8::7"] and list(held.active()) == ["2001:db8::7"]
+
+
+def test_a_lost_block_can_be_lifted_and_stays_lifted(dll, held):
+    dll.restart()
+    dll.fail["open"] = 1753
+    held.check()
+    assert held.remove("192.0.2.7") is True and held.remove("192.0.2.7") is False
+    dll.fail.clear()
+    held.check()
+    assert addresses(dll) == ["2001:db8::7"]
+    dll.restart()
+    dll.fail["open"] = 1753
+    held.check()
+    held.close()                                    # "lift all": none comes back later
+    dll.fail.clear()
+    held.check()
+    assert not dll.filters and held.waiting() == []
+
+
+def test_one_filter_that_somebody_removed_is_made_again(dll, held):
+    del dll.filters[min(dll.filters)]
+    dll.freed = 0
+    held.check()
+    assert addresses(dll) == ["192.0.2.7", "2001:db8::7"] and held.restored() == ["192.0.2.7"]
+    assert len(dll.opened) == 1 and dll.freed == 1
+
+
+def test_an_answer_that_says_nothing_changes_nothing(dll, held):
+    dll.fail["get"] = 5
+    before = dict(dll.filters)
+    held.check()
+    assert dll.filters == before and held.restored() == [] and len(held.active()) == 2
+
+
+def test_lost_blocks_count_towards_the_most_there_may_be(dll, clock):
+    with wfp.Blocks(clock) as blocks:
+        for n in range(wfp.MAX_BLOCKS):
+            blocks.add(f"192.0.2.{n + 1}", 60)
+        dll.restart()
+        dll.fail["open"] = 1753
+        blocks.check()
+        assert " more are not blocked" in blocks.problem
+        with pytest.raises(wfp.WfpError, match="too many"):
+            blocks.add("198.51.100.1", 60)
+
+
+def _admin():
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except (AttributeError, OSError):
+        return False
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(not _admin(), reason="a real filter needs an elevated run (CI is)")
+def test_windows_says_which_real_filters_are_there():
+    # an address for documentation and one unused port, for as long as this test runs
+    with wfp.Blocks(port=65122) as blocks:
+        blocks.add("192.0.2.7", 60)
+        number = blocks._held["192.0.2.7"][0]
+        blocks.check()
+        assert blocks._held["192.0.2.7"][0] == number and blocks.restored() == []       # it was found
+        assert blocks._dll.FwpmFilterDeleteById0(blocks._engine, number) == 0           # as if somebody removed it
+        blocks.check()
+        assert blocks.restored() == ["192.0.2.7"] and blocks._held["192.0.2.7"][0] != number
+        assert blocks.problem == "" and list(blocks.active()) == ["192.0.2.7"]

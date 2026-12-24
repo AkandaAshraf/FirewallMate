@@ -389,7 +389,7 @@ def page(sentinel, snap, monkeypatch):
     monkeypatch.setattr(sentinel_app.blocker, "unblock", lambda ip: {"ip": ip, "rule": "r"})
     monkeypatch.setattr(sentinel_app.firewall, "_read_rules",
                         lambda names: [dict(p.rule)] if p.rule["enabled"] or p.rule["name"] in names else [])
-    monkeypatch.setattr(sentinel_app.firewall, "_switch_rule", lambda name, on: p.rule.update(enabled=on))
+    monkeypatch.setattr(sentinel_app.firewall, "_switch_rule", lambda name, on, limits: p.rule.update(enabled=on))
     monkeypatch.setattr(sentinel_app, "toast", lambda title, message: p.toasts.append((title, message)) or True)
     monkeypatch.setattr(sentinel_app.poller, "_snapshot", snap)
     return p

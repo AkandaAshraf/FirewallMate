@@ -36,7 +36,7 @@ def windows(monkeypatch):
     rules = {}
     monkeypatch.setattr(fw, "_read_rules",
                         lambda names: [r for r in rules.values() if r["enabled"] or r["name"] in names])
-    monkeypatch.setattr(fw, "_switch_rule", lambda name, on: rules[name].update(enabled=on))
+    monkeypatch.setattr(fw, "_switch_rule", lambda name, on, limits: rules[name].update(enabled=on))
     monkeypatch.setattr(fw, "_look_at_programs", lambda rules: None)
     return rules
 

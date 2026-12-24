@@ -876,9 +876,13 @@ Please report security problems privately — see [SECURITY.md](SECURITY.md).
   name, and an answer from the AI is an opinion.
 - **A block is for one address.** The same device can come back by another one,
   above all with IPv6 (see [Blocking an address](#blocking-an-address)).
-- **Trusting an address does not lift a block on it.** Remove the block as well.
+- **Trusting an address does not lift a lasting block on it.** It ends a temporary
+  one. For a lasting block the page says that both are there, and you decide.
 - **A PC managed by a company** may be set to ignore rules made on it. Blocks and
-  switched-off rules then change nothing, and FirewallMate does not notice.
+  switched-off rules then change nothing. The page says so where Windows reports it;
+  that was tested with stand-ins for Windows' answer, not on such a PC.
+- **If Windows' filtering service restarts,** temporary blocks are gone until
+  FirewallMate notices and makes them again, which takes up to about half a minute.
 - **It sees arrivals, not actions.** It reports a peer reaching a service; it
   does not inspect what the peer did once connected.
 - **Exposure checks are ZeroTier-scoped.** Listening-port exposure is assessed
@@ -958,7 +962,8 @@ There are three layers, described in [tests/README.md](tests/README.md):
 
 No test needs administrator rights, raises a notification or contacts a
 language model. Run as administrator, two more tests each make one firewall
-rule of their own (named `ZTSentinelTest-...`) and remove it again.
+rule of their own (named `ZTSentinelTest-...`) and remove it again, and a third
+blocks an address that belongs to nobody (192.0.2.7) for a moment.
 
 ### Tested on
 

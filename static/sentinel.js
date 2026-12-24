@@ -839,7 +839,9 @@
           `<span class="chip ${r.enabled ? "c-crit" : ""}">${esc(r.ip)}${r.enabled ? "" : " (rule is off)"}
             <button class="btn" style="padding:0 4px;border:0;letter-spacing:0"
               data-unblock="${esc(r.ip)}" aria-label="Unblock ${esc(r.ip)}">✕</button>
-          </span>`).join("")}</div>`
+          </span>`).join("")}</div>${rows.filter((r) => r.conflict).map((r) =>
+          `<div class="faint" style="margin-top:6px">${esc(r.ip)} is blocked although ${esc(r.conflict)}. Press ✕ beside it
+            if you want to let it in.</div>`).join("")}`
       : !known ? `<div class="empty" style="padding:12px">The list of blocked addresses has not been read yet.</div>`
       : `<div class="empty" style="padding:12px">No lasting blocks. Use Block on an alert to
          stop an address reaching this PC. Temporary blocks are listed under AI firewall.</div>`);
@@ -1300,7 +1302,8 @@
   async function trust(bucket, value, action = "add") {
     const back = hold(document.activeElement);
     const res = await post("/api/allowlist", { action, bucket, value });
-    if (res.ok) {
+    if (res.ok && res.warning) notice(res.warning);
+    else if (res.ok) {
       notice(bucket === "vpns" ? (action === "add" ? "Marked as expected." : "You will be alerted about it again.")
         : bucket === "own" ? (action === "add" ? "Confirmed as yours." : "No longer confirmed as yours.")
         : action === "add" ? `Trusted: ${value}. Its alerts go at the next look.` : `No longer trusted: ${value}.`, true);

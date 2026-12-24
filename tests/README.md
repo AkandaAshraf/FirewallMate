@@ -14,7 +14,8 @@ No test needs administrator rights. Every test uses a throwaway state folder,
 so nothing here reads or writes a real alert history, trusted list or access
 key. No test raises a notification or contacts a language model. Run as
 administrator, two more tests each make one firewall rule of their own (named
-`ZTSentinelTest-...`) and remove it again.
+`ZTSentinelTest-...`) and remove it again, and a third blocks an address that
+belongs to nobody (192.0.2.7) for a moment.
 
 ## What is tested, and how
 
@@ -49,7 +50,7 @@ administrator, two more tests each make one firewall rule of their own (named
 | `test_pages_say_what_they_know.py` | unit + a real browser | no all-clear, "live" or "local only" about something that was not read |
 | `test_docs.py`, `test_pins.py` | unit | commands in the documents work as typed; every pinned package exists for every supported Python |
 | `test_respond.py` | unit | the AI firewall: who is never blocked, the three modes, limits, unclear or late answers, prompt injection from finding to block, and the check for a firewall underneath |
-| `test_wfp.py` | unit | temporary blocks, against a stand-in for Windows' filtering library: scope, deadlines, failures. `live_block.py` tries one real block by hand; it is not part of the suite |
+| `test_wfp.py` | unit | temporary blocks, against a stand-in for Windows' filtering library: scope, deadlines, failures, a restart of the service. With administrator rights, one real filter for a documentation address. `live_block.py` tries one real block by hand; it is not part of the suite |
 | `test_core.py`, `test_core_edges.py`, `test_poller.py` | unit | state files, the PowerShell bridge, every way the collector can fail, the background loop |
 | `test_web.py`, `test_web_plumbing.py` | unit | the access key, host and origin checks, security headers |
 | `test_failures.py` | unit | what happens when something fails: no all-clear after a failed check, Stop with a full disk, a PC that slept, blocks Windows will not lift, no PowerShell, a clock set back, a silent AI, thousands of connections |
@@ -71,6 +72,7 @@ administrator, two more tests each make one firewall rule of their own (named
 | `test_not_seeing.py` | unit | what used to be missed, or seen and not said: shared network cards, half-closed connections, one lost sense, muted notifications, a flood that pushes alerts out |
 | `test_outside_reviews.py`, `ps/harden_choice.ps1` | unit + Windows | faults found by outside reviews: which rules `harden.ps1` picks, short file names, an unsure answer, older history, addresses hidden from the AI |
 | `test_second_look.py`, `ps/no_events.ps1` | unit + Windows | faults found in the repairs themselves: an empty log on a Windows in another language, a finding that gets worse, going blind twice, an answer that is not plainly sure |
+| `test_blocks_and_switches.py` | unit + Windows | when a block or a switched rule stops being what it was: the address became the router or was trusted, a policy ignores local rules, a rule changed in any part while it was off. The real switching script runs, against stand-ins for Windows' firewall |
 | `test_when_refused.py` | unit | Windows, the disk or the network says no at a bad moment: the spending record, the switch away from Automatic, permissions that cannot be read, a full block-test page |
 | `test_undo_records.py`, `ps/harden_log.ps1` | unit + Windows | what is needed to undo a change is written before the change, and never lost when it is damaged or the disk is full |
 | `test_ai_tools_limits.py` | unit | how the AI programs are started: their own tools off, no keys from the environment, Gemini CLI refused |

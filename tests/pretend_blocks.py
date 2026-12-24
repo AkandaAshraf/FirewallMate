@@ -20,5 +20,14 @@ class PretendBlocks:
     def active(self):
         return dict(self.held)
 
+    def check(self):
+        pass
+
+    def waiting(self):
+        return []
+
+    def restored(self):
+        return []
+
     def close(self):
         self.held.clear()

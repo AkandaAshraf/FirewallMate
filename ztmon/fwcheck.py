@@ -118,6 +118,10 @@ def _profiles(snap: dict, taken_over: bool) -> dict:
                      f"Not known: {', '.join(sorted(missing + odd))}.")
     shut = sorted(n for n, p in rows.items() if p.get("allowRules") is False)
     extra = f" Blocking everything, even what rules allow: {', '.join(shut)}." if shut else ""
+    ignored = sorted(n for n, p in rows.items() if p.get("localRules") is False)
+    if ignored:
+        extra += (f" A policy has Windows ignore the rules made on this PC on {', '.join(ignored)} networks: Block and "
+                  "Switch off do nothing there, and a listed rule may not count.")
     used = f" In use right now: {', '.join(sorted(active))}." if active else ""
     return _item("profiles", "ok", "On, and blocking by default, on every kind of network",
                  f"Domain, Private and Public.{used}{extra}")
@@ -418,6 +422,10 @@ def not_in_force(snap: dict, switching_off: bool = False) -> str:
     if gaps:
         return (f"Windows Firewall is switched off for {', '.join(dict.fromkeys(gaps))}, so this "
                 "has no effect on what arrives there.")
+    ignored = [str(p["profile"]) for p in rows if p.get("localRules") is False]
+    if ignored:
+        return (f"A policy on this PC has Windows Firewall ignore the rules made here on {'/'.join(ignored)} networks, "
+                "so this has no effect there. Whoever manages this PC can change that.")
     allow = [str(p["profile"]) for p in rows if threat.lets_all_in(p)]
     if switching_off and allow:
         return (f"Windows Firewall lets everything in on {'/'.join(allow)} networks unless a rule "
@@ -425,6 +433,7 @@ def not_in_force(snap: dict, switching_off: bool = False) -> str:
     services = snap.get("firewallServices") or {}
     if (snap.get("stale") or snap.get("blind") or snap.get("firewallOwnersRead") is not True
             or not all(services.get(n) for n in ("mpssvc", "BFE"))
+            or any(p.get("localRules") is not True for p in rows)
             or _in_use(snap) - {p.get("profile") for p in rows}):
         return unsure
     return ""

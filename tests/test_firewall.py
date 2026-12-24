@@ -66,7 +66,7 @@ def rules(monkeypatch):
             self.reads += 1
             return [dict(r) for r in self.rows.values() if r["enabled"] or r["name"] in names]
 
-        def switch(self, name, on):
+        def switch(self, name, on, limits):
             # the record must already say so before a rule goes off
             if not on:
                 assert name in [r["name"] for r in fw.load_record()]
@@ -135,17 +135,17 @@ def test_listing_failures_say_what_went_wrong(powershell, reply, message):
 
 def test_the_switch_passes_the_name_and_direction_as_data(powershell):
     powershell.reply = Result("ok")
-    fw._switch_rule('Odd "name"; Remove-Item C:\\', False)
-    fw._switch_rule("Demo-In", True)
+    fw._switch_rule('Odd "name"; Remove-Item C:\\', False, "sha256:" + "1" * 64)
+    fw._switch_rule("Demo-In", True, "")
     assert [c[1] for c in powershell.calls] == [
-        {"ZTS_NAME": 'Odd "name"; Remove-Item C:\\', "ZTS_ON": "0"},
-        {"ZTS_NAME": "Demo-In", "ZTS_ON": "1"}]
+        {"ZTS_NAME": 'Odd "name"; Remove-Item C:\\', "ZTS_ON": "0", "ZTS_LIMITS": "sha256:" + "1" * 64},
+        {"ZTS_NAME": "Demo-In", "ZTS_ON": "1", "ZTS_LIMITS": ""}]
     powershell.reply = Result("", "that is not an inbound Allow rule", 1)
     with pytest.raises(fw.FirewallError, match="not an inbound Allow rule"):
-        fw._switch_rule("Demo-In", False)
+        fw._switch_rule("Demo-In", False, "")
     powershell.reply = subprocess.TimeoutExpired("powershell", 1)
     with pytest.raises(fw.FirewallError, match="timed out"):
-        fw._switch_rule("Demo-In", False)
+        fw._switch_rule("Demo-In", False, "")
 
 
 # --------------------------------------------------------------- describing
@@ -473,6 +473,17 @@ def test_a_real_rule_is_read_switched_off_and_back_on():
         assert name not in [r["name"] for r in view["rules"]]
         assert [o["name"] for o in view["off"]] == [name] and view["off"][0]["canSwitchOn"]
 
+        # changed in something the list does not show: it stays off, until it is as it was
+        for ports in ("5000", "Any"):
+            core.run_powershell("Set-NetFirewallRule -Name $env:ZTS_NAME -RemotePort $env:ZTS_PORTS",
+                                {"ZTS_NAME": name, "ZTS_PORTS": ports})
+            if ports != "Any":
+                with pytest.raises(fw.FirewallError, match="changed since"):
+                    fw.switch_on(name)
+                state = core.run_powershell("[string](Get-NetFirewallRule -Name $env:ZTS_NAME).Enabled",
+                                            {"ZTS_NAME": name})
+                assert state.stdout.strip() == "False"
+
         fw.switch_on(name)
         state = core.run_powershell("[string](Get-NetFirewallRule -Name $env:ZTS_NAME).Enabled",
                                     {"ZTS_NAME": name})
@@ -495,7 +506,7 @@ def test_a_timed_out_switch_keeps_its_record(rules, monkeypatch):
     # record nothing could switch it back on.
     rules.add(rule())
 
-    def slow(name, on):
+    def slow(name, on, limits):
         rules.rows[name]["enabled"] = on            # Windows did it ...
         raise fw.FirewallError("the firewall command timed out", uncertain=True)
     monkeypatch.setattr(fw, "_switch_rule", slow)
@@ -508,7 +519,7 @@ def test_a_timed_out_switch_keeps_its_record(rules, monkeypatch):
 def test_a_timed_out_switch_that_did_nothing_drops_its_record_on_the_next_read(rules, monkeypatch):
     rules.add(rule())
 
-    def slow(name, on):
+    def slow(name, on, limits):
         raise fw.FirewallError("the firewall command timed out", uncertain=True)
     monkeypatch.setattr(fw, "_switch_rule", slow)
     with pytest.raises(fw.FirewallError):
@@ -615,6 +626,7 @@ def test_the_record_failing_to_save_never_blocks_a_switch_or_a_read(rules, monke
     monkeypatch.undo()
     monkeypatch.setattr(fw, "_read_rules", rules.read)
     monkeypatch.setattr(fw, "_switch_rule", rules.switch)
+    monkeypatch.setattr(fw, "_read_limits", lambda name: "sha256:" + "0" * 64)
     calls = []
 
     def first_ok(path, text):
@@ -772,7 +784,7 @@ def test_switching_does_not_wait_for_the_program_check(monkeypatch):
     monkeypatch.setattr(fw, "_program_states", never)
     monkeypatch.setattr(fw, "_read_rules", lambda names: [rule(program=A)])
     switched = []
-    monkeypatch.setattr(fw, "_switch_rule", lambda name, on: switched.append((name, on)))
+    monkeypatch.setattr(fw, "_switch_rule", lambda name, on, limits: switched.append((name, on)))
     fw.switch_off("Demo-In")
     assert switched == [("Demo-In", False)]
 
@@ -802,7 +814,7 @@ def test_neither_the_list_nor_a_switch_waits_for_the_program_check(monkeypatch):
         return {A: "replaceable"}
     monkeypatch.setattr(fw, "_program_states", stuck)
     monkeypatch.setattr(fw, "_read_rules", lambda names: [rule(program=A)])
-    monkeypatch.setattr(fw, "_switch_rule", lambda name, on: None)
+    monkeypatch.setattr(fw, "_switch_rule", lambda name, on, limits: None)
     monkeypatch.setitem(fw._cache, "at", 0.0)
     try:
         view = fw.snapshot()

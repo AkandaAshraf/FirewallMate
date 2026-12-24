@@ -195,7 +195,7 @@ def test_blocked_list_is_cached_and_survives_a_failed_refresh(sentinel, monkeypa
     assert sentinel_app._blocked_cache(force=True) == [{"ip": "203.0.113.9"}] and len(calls) == 2
     client, headers = sentinel
     state = client.get("/api/state", headers=headers).get_json()
-    assert state["blocked"] == [{"ip": "203.0.113.9"}] and "timed out" in state["errors"]["blocks"]
+    assert [r["ip"] for r in state["blocked"]] == ["203.0.113.9"] and "timed out" in state["errors"]["blocks"]
     sentinel_app._blocked_cache(force=True)
     assert "blocks" not in client.get("/api/state", headers=headers).get_json()["errors"]
 

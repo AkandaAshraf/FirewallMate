@@ -153,6 +153,7 @@ def _on_snapshot(snap: dict) -> None:
         return
     _latest_events = detector.analyse(snap)
     _findings_at = time.time()
+    responder.release(_belongs(snap))
     responder.consider(_latest_events, _refusal(snap))
     connections.snapshot(snap)
     _listen_again()
@@ -478,6 +479,25 @@ def _refusal(snap: dict):
     return lambda ip: respond.refusal(ip, snap, trusted, mine)
 
 
+def _belongs(snap: dict):
+    """ip -> what it is known to be that must not stay blocked, or ''."""
+    mine = _local_ips(snap)
+    try:
+        trusted = _trusted()
+    except TrustUnknown:
+        trusted = set()         # not known to be trusted: the block stays until it runs out
+    return lambda ip: respond.belongs(ip, snap, trusted, mine)
+
+
+def _with_conflicts(blocked: list[dict], snap: dict) -> list[dict]:
+    """The lasting blocks, and for each one on an address of ours, what that is.
+
+    Those rules are the owner's, so none is removed here; the page says it.
+    """
+    belonging = _belongs(snap)
+    return [{**row, "conflict": belonging(str(row.get("ip"))) if row.get("enabled") else ""} for row in blocked]
+
+
 # Until the collector has answered once, the list above is empty and nothing
 # would stop this PC's own address being blocked or trusted.
 NOT_READY = ("still starting up: this PC's own addresses are not known yet, "
@@ -524,7 +544,7 @@ def api_state():
         _trusted()
     except TrustUnknown as exc:
         errors["trusted"] = f"{exc}, so no temporary block is made"
-    blocked = _blocked_cache()
+    blocked = _with_conflicts(_blocked_cache(), snap)
     if _blocks_problem:
         errors["blocks"] = f"the block rules could not be listed, so those shown can be out of date: {_blocks_problem}"
     live = _live_connections(snap)
@@ -764,7 +784,14 @@ def api_allowlist():
     # Allowlisting should take effect immediately, not after the entry ages out.
     # Only for this entry: every other finding on the page was already reported.
     detector.forget(value)
-    return jsonify({"ok": True, "allowlist": load_allowlist()})
+    warning = ""
+    if action == "add" and bucket in ("ips", "own"):
+        responder.release(_belongs(poller.snapshot))    # a temporary block ends with the trust, not in an hour
+        address = value if bucket == "ips" else value.rpartition("|")[2]
+        if any(row["conflict"] for row in _with_conflicts(_blocks, poller.snapshot) if norm_ip(row["ip"]) == address):
+            warning = (f"{address} is still blocked by a lasting block. Trusting it does not remove that: "
+                       "do it in the card of blocks that stay until you undo them, if you want to let it in.")
+    return jsonify({"ok": True, "allowlist": load_allowlist(), "warning": warning})
 
 
 @app.route("/api/blocks")

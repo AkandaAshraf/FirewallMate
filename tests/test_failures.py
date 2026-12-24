@@ -275,7 +275,7 @@ def test_without_powershell_the_page_says_so_and_nothing_crashes(sentinel, snap,
     monkeypatch.setattr(firewall, "_read_rules", REAL_READ)
     assert "could not be started" in firewall.snapshot(force=True)["error"]
     with pytest.raises(firewall.FirewallError, match="nothing was changed"):
-        REAL_SWITCH("Demo-In", False)
+        REAL_SWITCH("Demo-In", False, "")
 
 
 REAL_LIST, REAL_READ, REAL_SWITCH = block.list_blocks, firewall._read_rules, firewall._switch_rule

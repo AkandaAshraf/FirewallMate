@@ -42,7 +42,7 @@ BASE = {
     "ztInterfaces": [{"name": "ZT", "ifIndex": 77, "nwid": NWID, "ips": [ZT_IP],
                       "nets": [f"{ZT_IP}/24"], "profile": "Public"}],
     "firewall": [{"profile": "Public", "enabled": True, "inbound": "NotConfigured",
-                  "effectiveInbound": "BlockInbound"}],
+                  "effectiveInbound": "BlockInbound", "localRules": True}],
     "firewallAllowPorts": [], "firewallWideAllows": [], "firewallRulesScanned": True,
     "tcp": [], "failedLogons": [], "netLogons": [], "smbSessions": [],
 }
@@ -88,7 +88,7 @@ def sentinel(monkeypatch):
     monkeypatch.setattr(sentinel_app.blocker, "list_blocks", list)
     monkeypatch.setattr(sentinel_app.firewall, "_read_rules", lambda names: [])
 
-    def no_switch(name, on):
+    def no_switch(name, on, limits):
         raise AssertionError("a test reached the real firewall switch")
     monkeypatch.setattr(sentinel_app.firewall, "_switch_rule", no_switch)
     monkeypatch.setattr(sentinel_app, "toast", lambda title, message: True)
@@ -163,10 +163,11 @@ def _no_ai_from_this_pc(request, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _no_program_check(request, monkeypatch):
-    """Unit tests do not start PowerShell to look at programs on this PC."""
+    """Unit tests do not start PowerShell to look at programs or single rules on this PC."""
     if ("real_program_states" not in request.fixturenames
             and not request.node.get_closest_marker("integration")):
         monkeypatch.setattr(firewall, "_program_states", lambda paths: {})
+        monkeypatch.setattr(firewall, "_read_limits", lambda name: "sha256:" + "0" * 64)
     yield
     if firewall._looker:
         firewall._looker.join(60)

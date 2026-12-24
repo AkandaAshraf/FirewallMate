@@ -226,11 +226,14 @@ administrator without a prompt.
 - **The Firewall card's record.** Rules switched off from the dashboard are
   listed in `firewall-off.json` in that folder, written before the rule is
   switched. The card switches a rule back on only if it is in that record and
-  has the same protocol, local ports, program, profiles, local and remote
-  addresses and edge traversal as before, so a record that named some other rule
-  could not be used to open it. Not compared: the rule's service, remote ports,
-  ICMP type, kind of network card, Store app and security conditions. A rule
-  widened only in one of those while it was off is switched on as it then is. A rule whose name holds
+  still lets in exactly the same: protocol, ports on both sides, ICMP type,
+  program, Store app, service, profiles, addresses, network cards, edge
+  traversal and security conditions. The command that switches the rule reads
+  and compares them itself, and if one cannot be read, nothing is switched. So
+  a record that named some other rule could not be used to open it. For a rule
+  switched off with 2.0.0 only the protocol, local ports, program, profiles,
+  addresses and edge traversal are compared: that version wrote down no more.
+  A rule whose name holds
   a wildcard character, or is shared with another rule, is never switched;
   each switch touches exactly one inbound Allow rule in this PC's own
   settings. Uninstalling never switches a rule on: it lists the recorded

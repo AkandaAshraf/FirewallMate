@@ -21,7 +21,8 @@ def finding(source=BAD, key=None, severity="critical", kind="failed-logon", **me
 
 @pytest.fixture
 def healthy(snap):
-    snap["firewall"] = [{"profile": p, "enabled": True, "effectiveInbound": "BlockInbound", "allowRules": True}
+    snap["firewall"] = [{"profile": p, "enabled": True, "effectiveInbound": "BlockInbound", "allowRules": True,
+                         "localRules": True}
                         for p in fwcheck.PROFILES]
     snap.update(firewallOwners=[], firewallOwnersRead=True, firewallActiveProfiles=["Private"],
                 firewallServices={"mpssvc": "Running", "BFE": "Running"}, errors={},

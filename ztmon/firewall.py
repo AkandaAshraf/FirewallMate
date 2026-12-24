@@ -11,9 +11,9 @@ Nothing is ever deleted or created here, and nothing happens without a click.
 Switching off is recorded in firewall-off.json in the state folder, which
 only administrators can write once installed. Only a rule in that record can
 be switched back on from the dashboard, and only while it is still exactly
-the rule that was switched off (the same protocol, ports, program, profiles,
-addresses and edge traversal). So the switch can never open something nobody
-here closed.
+the rule that was switched off: everything that says what it lets in is
+compared, by the same command that switches it. What could not be read is
+never switched. So the switch can never open something nobody here closed.
 
 Some rules are left alone:
   * Windows' own Core Networking rules (DHCP, IPv6 neighbour discovery and
@@ -34,6 +34,7 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import re
 import subprocess
 import threading
 import time
@@ -256,6 +257,10 @@ foreach ($path in ($paths -split "`t")) {
 # (the persistent store) by its exact name: -Name takes wildcards, so a name
 # with any wildcard character is refused rather than allowed to match more.
 # Only an inbound Allow rule is ever touched.
+#
+# Before that, everything that limits the rule is read and hashed. ZTS_LIMITS
+# is what it was when it was looked at first (without ZTS_ON: only look). If
+# it is not the same now, or cannot be read, nothing is switched.
 _SWITCH = r"""
 $ErrorActionPreference = 'Stop'
 $name = [string]$env:ZTS_NAME
@@ -268,6 +273,41 @@ if ($found.Count -ne 1) { throw "that rule is not in this PC's own firewall sett
 $rule = $found[0]
 if ([string]$rule.Direction -ne 'Inbound' -or [string]$rule.Action -ne 'Allow') {
   throw 'that is not an inbound Allow rule'
+}
+function Get-Limits($rule) {
+  $said = New-Object System.Collections.ArrayList
+  $of = [ordered]@{
+    'Get-NetFirewallPortFilter' = 'Protocol', 'LocalPort', 'RemotePort', 'IcmpType', 'DynamicTarget'
+    'Get-NetFirewallApplicationFilter' = 'Program', 'Package'
+    'Get-NetFirewallAddressFilter' = 'LocalAddress', 'RemoteAddress'
+    'Get-NetFirewallServiceFilter' = , 'Service'
+    'Get-NetFirewallInterfaceTypeFilter' = , 'InterfaceType'
+    'Get-NetFirewallInterfaceFilter' = , 'InterfaceAlias'
+    'Get-NetFirewallSecurityFilter' = 'Authentication', 'Encryption', 'OverrideBlockRules', 'LocalUser',
+                                          'RemoteUser', 'RemoteMachine'
+  }
+  foreach ($command in $of.Keys) {
+    $filters = @($rule | & $command -ErrorAction Stop)
+    if ($filters.Count -ne 1 -or $null -eq $filters[0]) { throw "$command gave no single answer" }
+    foreach ($property in $of[$command]) {
+      if ($null -eq $filters[0].PSObject.Properties[$property]) { throw "$command does not say $property" }
+      $values = @(@($filters[0].$property) | ForEach-Object { [string]$_ } | Sort-Object)
+      [void]$said.Add("$property=" + ($values -join '|'))
+    }
+  }
+  foreach ($property in 'Profile', 'EdgeTraversalPolicy', 'LooseSourceMapping', 'LocalOnlyMapping', 'Owner', 'Platform',
+                        'PolicyAppId', 'RemoteDynamicKeywordAddresses') {
+    [void]$said.Add("$property=" + (@(@($rule.$property) | ForEach-Object { [string]$_ } | Sort-Object) -join '|'))
+  }
+  $sha = New-Object Security.Cryptography.SHA256CryptoServiceProvider
+  $hash = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes(($said -join "`n").ToLowerInvariant()))
+  return 'sha256:' + [BitConverter]::ToString($hash).Replace('-', '').ToLowerInvariant()
+}
+try { $limits = Get-Limits $rule }
+catch { throw "what that rule lets in could not be read in full, so nothing was changed: $($_.Exception.Message)" }
+if (-not $env:ZTS_ON) { "limits $limits"; exit 0 }
+if ($env:ZTS_LIMITS -and $env:ZTS_LIMITS -cne $limits) {
+  throw 'that rule has been changed since, so nothing was changed'
 }
 $want = $(if ($env:ZTS_ON -eq '1') { 'True' } else { 'False' })
 if ([string]$rule.Enabled -ne $want) { $rule | Set-NetFirewallRule -Enabled $want }
@@ -363,14 +403,17 @@ def load_record() -> list[dict]:
         kept = row["fingerprint"]
         if not kept.startswith(_HASHED):        # written by 2.0.0, which cut it at 2,000 characters
             kept = kept if len(kept) >= 2000 else _hashed(kept)
+        limits = row.get("limits")              # not in a record made by 2.0.0
         out.append({"name": row["name"],
                     "displayName": clean_text(row.get("displayName") or row["name"], 120),
                     "when": clean_text(row.get("when") or "", 40),
-                    "fingerprint": kept})
+                    "fingerprint": kept,
+                    **({"limits": limits} if isinstance(limits, str) and _LIMITS.fullmatch(limits) else {})})
     return out
 
 
 _HASHED = "sha256:"
+_LIMITS = re.compile(r"sha256:[0-9a-f]{64}")
 
 
 def _hashed(text: str) -> str:
@@ -717,9 +760,27 @@ def _view(busy: bool = False) -> dict:
 
 
 # --------------------------------------------------------------- switching
-def _switch_rule(name: str, on: bool) -> None:
+def _read_limits(name: str) -> str:
+    """Everything that says what a rule lets in, as one hash. Changes nothing."""
     try:
-        proc = run_powershell(_SWITCH, {"ZTS_NAME": name, "ZTS_ON": "1" if on else "0"})
+        proc = run_powershell(_SWITCH, {"ZTS_NAME": name})
+    except subprocess.TimeoutExpired:
+        raise FirewallError("reading that rule timed out, so nothing was changed") from None
+    except OSError as exc:
+        raise FirewallError("Windows PowerShell could not be started, so nothing was changed "
+                            f"({exc.strerror or 'a Windows error'})") from None
+    word, _, limits = (proc.stdout or "").strip().partition(" ")
+    if proc.returncode != 0:
+        raise FirewallError(_fail(proc, "reading a firewall rule"))
+    if word != "limits" or not _LIMITS.fullmatch(limits):
+        raise FirewallError("what that rule lets in could not be read, so nothing was changed")
+    return limits
+
+
+def _switch_rule(name: str, on: bool, limits: str) -> None:
+    """Switch one rule, if it still is what it was when `limits` was read ('' for a record of 2.0.0)."""
+    try:
+        proc = run_powershell(_SWITCH, {"ZTS_NAME": name, "ZTS_ON": "1" if on else "0", "ZTS_LIMITS": limits})
     except subprocess.TimeoutExpired:
         raise FirewallError("the firewall command timed out - read the rules again to see "
                             "whether it was switched", uncertain=True) from None
@@ -753,6 +814,7 @@ def switch_off(name) -> dict:
         fixed = _why_fixed(row, twins)
         if fixed:
             raise FirewallError(f"not switched off: {fixed}")
+        limits = _read_limits(name)
         with _record_lock:
             record = [r for r in load_record() if r["name"] != name]
             if len(record) >= RECORD_LIMIT:
@@ -761,11 +823,11 @@ def switch_off(name) -> dict:
             entry = {"name": name,
                      "displayName": clean_text(row.get("displayName") or name, 120),
                      "when": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-                     "fingerprint": _hashed(fingerprint(row))}
+                     "fingerprint": _hashed(fingerprint(row)), "limits": limits}
             # Written first: a rule must never be off without a record of it.
             _save_record([*record, entry])
             try:
-                _switch_rule(name, False)
+                _switch_rule(name, False, limits)
             except FirewallError as exc:
                 # A timeout may have switched it after all: keep the record
                 # then. The next read drops it if the rule is still on.
@@ -800,7 +862,7 @@ def switch_on(name) -> dict:
                                 "it is not switched on from here - use Windows Defender "
                                 "Firewall if you still want it")
         if not row.get("enabled"):
-            _switch_rule(name, True)
+            _switch_rule(name, True, entry.get("limits", ""))
         with _record_lock:
             try:
                 _save_record([r for r in load_record() if r["name"] != name])

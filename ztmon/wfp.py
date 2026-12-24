@@ -55,6 +55,10 @@ class WfpError(Exception):
     """A temporary block could not be added or removed; the message is user-facing."""
 
 
+class _SessionGone(WfpError):
+    """The filtering service went away, and every filter of this session with it."""
+
+
 class _Guid(ctypes.Structure):
     _fields_ = [("a", ctypes.c_uint32), ("b", ctypes.c_uint16), ("c", ctypes.c_uint16),
                 ("d", ctypes.c_ubyte * 8)]
@@ -126,9 +130,11 @@ def _library():
         "FwpmSubLayerAdd0": [handle, ctypes.POINTER(_Sublayer), ctypes.c_void_p],
         "FwpmFilterAdd0": [handle, ctypes.POINTER(_Filter), ctypes.c_void_p, ctypes.POINTER(u64)],
         "FwpmFilterDeleteById0": [handle, u64],
+        "FwpmFilterGetById0": [handle, u64, ctypes.POINTER(ctypes.c_void_p)],
     }.items():
         fn = getattr(dll, name)
         fn.argtypes, fn.restype = args, ctypes.c_uint32
+    dll.FwpmFreeMemory0.argtypes, dll.FwpmFreeMemory0.restype = [ctypes.POINTER(ctypes.c_void_p)], None
     return dll
 
 
@@ -136,7 +142,7 @@ def _check(code: int, what: str) -> None:
     if code == _ACCESS_DENIED:
         raise WfpError("temporary blocks need administrator rights")
     if code:
-        raise WfpError(f"{what} failed (Windows error 0x{code:08X})")
+        raise (_SessionGone if code in _GONE else WfpError)(f"{what} failed (Windows error 0x{code:08X})")
 
 
 def _address(ip: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
@@ -167,14 +173,41 @@ class Blocks:
         self._engine: Any = None
         self._sublayer: Any = None
         self._held: dict[str, tuple[int, float]] = {}      # address -> (filter id, deadline)
+        # Blocks Windows dropped by itself, with their deadlines: not in force until made again
+        self._lost: dict[str, float] = {}
+        self._restored: set[str] = set()
         self._timer: threading.Timer | None = None
-        self.problem = ""                                  # why something is still blocked that should not be
+        self._stuck = ""                                   # why something is still blocked that should not be
 
     def __enter__(self) -> Blocks:
         return self
 
     def __exit__(self, *_exc) -> None:
         self.close()
+
+    @property
+    def problem(self) -> str:
+        """What is wrong with the blocks for as long as it is, or ''."""
+        with self._lock:
+            lost = sorted(ip for ip, deadline in self._lost.items() if deadline > self._clock())
+        if not lost:
+            return self._stuck
+        names = ", ".join(lost[:5]) + (f" and {len(lost) - 5} more" if len(lost) > 5 else "")
+        return " ".join(filter(None, (self._stuck, (
+            f"Windows' filtering service was restarted or is not running, so {names} "
+            f"{'is' if len(lost) == 1 else 'are'} not blocked at the moment. "
+            "FirewallMate keeps trying to block it again."))))
+
+    def waiting(self) -> list[str]:
+        """The addresses that should be blocked, but are not at the moment."""
+        with self._lock:
+            return list(self._lost)
+
+    def restored(self) -> list[str]:
+        """The addresses that were blocked again since this was last asked."""
+        with self._lock:
+            again, self._restored = sorted(self._restored), set()
+            return again
 
     def _open(self) -> None:
         if self._engine is not None:
@@ -201,18 +234,69 @@ class Blocks:
         if not 0 < seconds <= MAX_SECONDS:
             raise WfpError("a temporary block lasts from a moment to a day")
         with self._lock:
-            self.expire()
+            self.check()                                    # a longer deadline for a block that is gone is no block
             text = str(addr)
             deadline = self._clock() + seconds
             if text in self._held:
                 self._held[text] = (self._held[text][0], deadline)
             else:
-                if len(self._held) >= MAX_BLOCKS:
+                if len(self._held) + len(self._lost.keys() - {text}) >= MAX_BLOCKS:
                     raise WfpError("too many temporary blocks already")
                 self._open()
-                self._held[text] = (self._add(addr), deadline)
+                try:
+                    number = self._add(addr)
+                except _SessionGone:                        # the service was restarted since: once more, from the start
+                    self._drop()
+                    self._open()
+                    number = self._add(addr)
+                self._held[text] = (number, deadline)
+                self._lost.pop(text, None)
+                self._restore()
             self._watch()
             return seconds
+
+    def check(self) -> None:
+        """Ask Windows whether every block is still there, and make again what is not.
+
+        A restart of the filtering service takes them all away without a word,
+        and until this has run they would be listed and not be in force.
+        """
+        with self._lock:
+            self.expire()
+            for ip, (number, deadline) in list(self._held.items()):
+                row = ctypes.c_void_p()
+                code = self._dll.FwpmFilterGetById0(self._engine, number, ctypes.byref(row))
+                if code == 0:
+                    self._dll.FwpmFreeMemory0(ctypes.byref(row))
+                elif code == _NOT_FOUND:
+                    del self._held[ip]
+                    self._lost[ip] = deadline
+                elif code in _GONE:
+                    with contextlib.suppress(WfpError):     # `problem` says so, and it is tried again
+                        self._drop()
+                    break
+            self._restore()
+
+    def _drop(self) -> None:
+        """The session is gone. What was held is not in force now, and is to be made again."""
+        lost = {ip: deadline for ip, (_, deadline) in self._held.items()}
+        self._end()
+        self._lost.update(lost)
+
+    def _restore(self) -> None:
+        """Make lost blocks again, each until the moment it had. What fails stays lost, and is tried again."""
+        now = self._clock()
+        self._lost = {ip: deadline for ip, deadline in self._lost.items() if deadline > now}
+        try:
+            for ip, deadline in list(self._lost.items()):
+                self._open()
+                self._held[ip] = (self._add(_address(ip)), deadline)
+                del self._lost[ip]
+                self._restored.add(ip)
+        except WfpError as exc:
+            if isinstance(exc, _SessionGone):
+                with contextlib.suppress(WfpError):
+                    self._drop()
 
     def _watch(self) -> None:
         """Look again at the next deadline, and at least every half minute.
@@ -223,9 +307,10 @@ class Blocks:
         if self._timer is not None:
             self._timer.cancel()
             self._timer = None
-        if not self._held:
+        deadlines = [deadline for _, deadline in self._held.values()] + list(self._lost.values())
+        if not deadlines:
             return
-        left = min(deadline for _, deadline in self._held.values()) - self._clock()
+        left = min(deadlines) - self._clock()
         self._timer = threading.Timer(min(max(left, 0.0) + 0.05, WATCH_SECONDS) if left > 0 else WATCH_SECONDS,
                                       self._again)
         self._timer.daemon = True
@@ -233,7 +318,7 @@ class Blocks:
 
     def _again(self) -> None:
         with self._lock:
-            self.expire()
+            self.check()
             self._watch()
 
     def _add(self, addr) -> int:
@@ -270,13 +355,16 @@ class Blocks:
         with self._lock:
             held = self._held.get(text)
             if held is None:
-                return False
+                return self._lost.pop(text, None) is not None
             code = self._dll.FwpmFilterDeleteById0(self._engine, held[0])
-            if code != _NOT_FOUND:
+            if code != _NOT_FOUND and code not in _GONE:
                 _check(code, "lifting the temporary block")
             del self._held[text]
+            if code in _GONE:                               # this one is lifted, and so are all the others
+                self._drop()
+                self._restore()
             if not self._held:
-                self.problem = ""
+                self._stuck = ""
             return True
 
     def expire(self) -> None:
@@ -284,6 +372,7 @@ class Blocks:
         block must never last longer than was said."""
         with self._lock:
             now = self._clock()
+            self._lost = {ip: deadline for ip, deadline in self._lost.items() if deadline > now}
             late = [ip for ip, (_, deadline) in self._held.items() if deadline <= now]
             try:
                 for ip in late:
@@ -305,12 +394,16 @@ class Blocks:
         If Windows refuses, the blocks are still there and stay listed.
         """
         with self._lock:
-            if self._engine is not None and self._dll is not None:
-                code = self._dll.FwpmEngineClose0(self._engine)
-                if code and code not in _GONE:
-                    self.problem = ("Windows refused to lift temporary blocks, so what is listed is still blocked. "
-                                    "Restarting this PC lifts them.")
-                    raise WfpError(f"{self.problem} (Windows error 0x{code:08X})")
-            self._engine = None
-            self._held.clear()
-            self.problem = ""
+            self._lost.clear()
+            self._end()
+
+    def _end(self) -> None:
+        if self._engine is not None and self._dll is not None:
+            code = self._dll.FwpmEngineClose0(self._engine)
+            if code and code not in _GONE:
+                self._stuck = ("Windows refused to lift temporary blocks, so what is listed is still blocked. "
+                               "Restarting this PC lifts them.")
+                raise WfpError(f"{self._stuck} (Windows error 0x{code:08X})")
+        self._engine = None
+        self._held.clear()
+        self._stuck = ""

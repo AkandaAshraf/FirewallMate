@@ -38,6 +38,13 @@ says what a ClamAV scan of these files gave; one scan cannot prove that a file i
   Windows refuses to lift stays listed.
 - Block refuses every address while this PC's router and DNS servers are unknown,
   or were read before a look that failed. Unblock always works.
+- A temporary block ends when its address becomes this PC's router, DNS or DHCP
+  server, or when you trust it. A lasting block on such an address is pointed out.
+- Temporary blocks lost in a restart of Windows' filtering service are made again.
+  Until then the page says that they are not in force. Before, they stayed listed.
+- A rule switched off on the page is switched on again only if nothing about it
+  changed meanwhile. If any part of it cannot be read, no rule is switched.
+- The page says when a policy makes Windows ignore the rules made on this PC.
 - When the very first look fails, both pages say so. Before, they showed zeros and
   "no administrator rights", which nobody had checked.
 - A failed test of an AI no longer turns back into *Works* after a restart.

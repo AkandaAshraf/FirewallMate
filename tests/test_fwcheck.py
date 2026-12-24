@@ -22,7 +22,7 @@ def healthy(snap):
 
 def profile(name, **extra):
     return {"profile": name, "enabled": True, "inbound": "NotConfigured",
-            "effectiveInbound": "BlockInbound", "allowRules": True, **extra}
+            "effectiveInbound": "BlockInbound", "allowRules": True, "localRules": True, **extra}
 
 
 def listener(port, proc="demo.exe", local="0.0.0.0", **extra):

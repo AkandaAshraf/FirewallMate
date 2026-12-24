@@ -967,6 +967,9 @@ try {
       outbound = [string]$p.DefaultOutboundAction
       # False: "block all incoming", even what an Allow rule lets in
       allowRules = ([string]$p.AllowInboundRules -ne 'False')
+      # False: a policy has Windows ignore every rule made on this PC itself.
+      # Only the settings in force can say so; otherwise it is not known.
+      localRules = $(if ($fromActiveStore) { [string]$p.AllowLocalFirewallRules -ne 'False' } else { $null })
       # adapters this profile is switched off for, one by one
       disabledInterfaces = AsArray @($p.DisabledInterfaceAliases | ForEach-Object { [string]$_ } |
         Where-Object { $_ -and $_ -ne 'NotConfigured' })
