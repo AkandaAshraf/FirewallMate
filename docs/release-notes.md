@@ -205,9 +205,9 @@ another firewall product, UDP ports, or Block rules.
 Switching a rule was tried on a test rule on the build machines and in the
 demo; the card reads this PC's own rules with administrator rights only, so
 it is empty when a dashboard runs without them. Of the AI choices,
-Codex, Ollama and the Claude API have not been tried for real, nor Claude Code with
-the two limits added in this version. The alerts between two checks were tried with
-invented events, not yet with a real visitor. UDP at ports of no known service raises
+Codex, Ollama and the Claude API have not been tried for real. Claude Code with
+the two limits added in this version was: it answered the Test button. The alerts
+between two checks were tried with invented events, not yet with a real visitor. UDP at ports of no known service raises
 no alert; the All connections card lists it. There, what arrives in the first two minutes and
 looks like an answer is shown as probably outgoing. Blocks have not been tried from a phone or another PC by us yet:
 the test on the dashboard does that for your own setup. FirewallMate used about
