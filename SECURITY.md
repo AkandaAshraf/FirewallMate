@@ -24,7 +24,7 @@ section 5A of the [licence](LICENSE) has the exact rules. Companies ask first.
 
 | Part | Rights | Why |
 |---|---|---|
-| `sentinel_app.py`, `sessions_app.py` | administrator (scheduled task, "highest privileges") | read the Security log, file-share sessions and firewall rules; add block rules |
+| `sentinel_app.py`, `sessions_app.py` | administrator (scheduled task, "highest privileges") | read the Security log, file-share sessions and firewall rules; add block rules; close a remote-control program when you ask for it |
 | `ztmon/collect.ps1` | administrator (started by the above) | the read-only collector |
 | `advisor.py` (optional) | ordinary user | talks to a language model; deliberately not elevated |
 | `ztmon/open.py` or `launch.ps1`, the browser window | ordinary user | opens the dashboard |
@@ -451,13 +451,32 @@ receives who, where and which port for each TCP and UDP flow, and no content.
   AI can call malware safe. A malicious program can use an ordinary name, port
   and folder.
 
+### 8. Remote-control programs
+
+`ztmon/remote.py` looks every two seconds at which programs run. For a new one it reads
+the publisher named in the file's signature and the details in the file, with Windows' own functions
+and never over the network.
+
+- **What it can close.** Only what matches its fixed list, and only after a click on
+  the dashboard, for which the access key is needed. The AI helper's key does not open
+  it. It ends exactly the program that was seen: same number, same file, same start time.
+  Services behind it are asked to stop first, or Windows would start them again.
+- **A forged file.** The publisher is read, not proven. Whoever writes "AnyDesk" into
+  their own program gets a warning more, and gets closed with it if you press Stop. Nobody
+  can make FirewallMate close a program that does not call itself one of these.
+- **Turning it against you.** A program running as you could press the same button,
+  or say "I use this myself" for a program. It could also close those programs itself.
+- **What is kept.** `remote-tools.json` holds what you said about which program, with the
+  folder or file it is in. An AI is told the program's name, never where it is.
+
 ## Not defended against
 
 - **Software already running under your own account.** It can read the access
   key and call the API, as it can read your other files. It could add or
   remove this app's own block rules, switch off inbound Allow rules of Windows
   Firewall (or switch those back on), change the AI firewall's mode, edit the
-  trusted list, or read sign-in history. It cannot use the API to run commands,
+  trusted list, close a remote-control program or silence its warning, or read
+  sign-in history. It cannot use the API to run commands,
   add an Allow rule, or switch the firewall off.
 - **An administrator or anything already elevated.** They own the machine.
 - **Tampering with the Windows logs** this tool reads.

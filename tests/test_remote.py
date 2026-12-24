@@ -1,0 +1,428 @@
+"""Programs that let somebody else control this PC (ztmon/remote.py): noticed, explained, closed on a click only.
+
+No such program is installed or started here. A pretend Windows says which
+programs run and what their files say about themselves.
+"""
+import copy
+import json
+import os
+import subprocess
+import time
+
+import pytest
+
+import sentinel_app as app
+from conftest import LAN_IP, PEER, ZT_IP
+from ztmon import core, redact, remote
+from ztmon.remote import Facts, RemoteTools, recognise
+
+DOWNLOADS = "C:\\Users\\someone\\Downloads\\"
+INSTALLED = "C:\\Program Files\\"
+ANYDESK = Facts("AnyDesk", "AnyDesk", "", "AnyDesk Software GmbH")
+NX = Facts("", "", "", "NoMachine S.a.r.l.")
+
+
+class Pretend:
+    def __init__(self):
+        self.programs, self.files, self.stopped, self.holds, self.clock = {}, {}, [], set(), 100
+        self.fails = None
+        self.start(4000, "C:\\Windows\\explorer.exe", Facts("Microsoft Windows", "Explorer", "", "Microsoft Windows"))
+
+    def start(self, pid, path, facts=ANYDESK):
+        self.clock += 1
+        self.programs[pid] = (path, self.clock)
+        self.files[path] = facts
+
+    def running(self):
+        if self.fails:
+            raise OSError(self.fails)
+        return {pid: path.rsplit("\\", 1)[-1] for pid, (path, _) in self.programs.items()}
+
+    def where(self, pid):
+        return self.programs.get(pid)
+
+    def facts(self, path):
+        return self.files[path]
+
+    def end(self, pid, path, started):
+        if self.programs.get(pid) != (path, started):
+            return True
+        if pid in self.holds:
+            return False
+        del self.programs[pid]
+        return True
+
+    def stop_services(self, pids):
+        self.stopped.append(set(pids))
+
+
+@pytest.fixture
+def pc():
+    (core.DATA / "remote-tools.json").unlink(missing_ok=True)
+    yield Pretend()
+    (core.DATA / "remote-tools.json").unlink(missing_ok=True)
+
+
+def watched(pc):
+    tools = RemoteTools(pc, folders=("c:\\program files\\", "c:\\windows\\"))
+    tools.scan()
+    return tools
+
+
+@pytest.fixture
+def page(sentinel, snap, pc, monkeypatch):
+    """The dashboard beside a PC where nothing of the kind runs yet."""
+    client, headers = sentinel
+    page = type("Page", (), {})()
+    page.told, page.pc, page.tools = [], pc, watched(pc)
+    monkeypatch.setattr(app, "tools", page.tools)
+    monkeypatch.setattr(app.threat, "_toast_async", lambda title, text: page.told.append((title, text)))
+    monkeypatch.setattr(app.poller, "_snapshot", snap)
+
+    def look():
+        if page.tools.scan():
+            app._on_tool()
+    page.look = look
+    page.state = lambda: client.get("/api/state", headers=headers).get_json()
+    page.found = lambda: [e for e in page.state()["events"] if e["kind"] == "remote-tool"]
+
+    def say(action, tool="anydesk", place=None):
+        got = client.post("/api/remote", json={"action": action, "tool": tool, "place": place}, headers=headers)
+        return got.status_code, got.get_json()
+    page.say = say
+    return page
+
+
+# ----------------------------------------------------------------- which program it is
+@pytest.mark.parametrize("path,facts,tool", [
+    (DOWNLOADS + "AnyDesk.exe", Facts(), "anydesk"),                                    # says nothing but its name
+    (DOWNLOADS + "invoice.exe", ANYDESK, "anydesk"),                                    # renamed
+    (DOWNLOADS + "bank-help.exe", Facts(signer="philandro Software GmbH"), "anydesk"),  # renamed, details removed
+    (DOWNLOADS + "x.exe", Facts(original="TeamViewer.exe"), "teamviewer"),
+    (DOWNLOADS + "x.exe", Facts(product="RustDesk"), "rustdesk"),
+    (DOWNLOADS + "x.exe", Facts(description="UltraViewer Desktop"), "ultraviewer"),
+    (DOWNLOADS + "support.client.exe", Facts(signer="ConnectWise, LLC"), "screenconnect"),
+    (INSTALLED + "NoMachine\\bin\\nxexec.exe", NX, "nomachine"),
+    (INSTALLED + "NoMachine\\bin\\nxd.exe", Facts("NoMachine NX Server", signer=NX.signer), "nomachine"),
+    (INSTALLED + "WindowsApps\\MicrosoftCorporationII.QuickAssist_2.0.69.0_x64__8wekyb3d8bbwe\\"
+     "Microsoft.RemoteAssistance.QuickAssist\\QuickAssist.exe", Facts(signer="Microsoft Corporation"), "quickassist"),
+    (INSTALLED + "Google\\Chrome Remote Desktop\\remoting_host.exe", Facts(signer="Google LLC"), "chrome-remote"),
+    (DOWNLOADS + "Supremo.exe", Facts(signer="Nanosystems S.r.l."), "supremo"),
+    (DOWNLOADS + "a.exe", Facts(product="LogMeIn Rescue"), "goto"),
+    (INSTALLED + "LogMeIn Hamachi\\hamachi-2-ui.exe", Facts("LogMeIn Hamachi", "Hamachi Client"), None),    # a VPN
+    (INSTALLED + "Splashtop\\strwinclt.exe", Facts("Splashtop Business", signer="Splashtop Inc."), None),
+    # and what is none
+    (INSTALLED + "NoMachine\\bin\\nxplayer.exe", Facts("NoMachine Player", signer=NX.signer), None),   # looks at others
+    (INSTALLED + "Google\\Chrome\\Application\\chrome.exe", Facts("Google Chrome", signer="Google LLC"), None),
+    ("C:\\Windows\\System32\\notepad.exe", Facts(signer="Microsoft Corporation"), None),
+    (INSTALLED + "Zoom\\bin\\Zoom.exe", Facts("Zoom Workplace", signer="Zoom Communications, Inc."), None),
+    (INSTALLED + "GoTo\\GoTo.exe", Facts("GoTo", signer="GoTo Technologies USA, LLC"), None),          # meetings
+    ("C:\\dev\\nxd-server.exe", Facts(), None), ("", Facts(), None)])
+def test_a_program_is_known_by_its_publisher_its_details_or_its_name(path, facts, tool):
+    found = recognise(path, facts)
+    assert (found.id if found else None) == tool
+
+
+# ------------------------------------------------------------------- the warning
+@pytest.mark.parametrize("path", [DOWNLOADS + "AnyDesk.exe", DOWNLOADS + "invoice.exe"])
+def test_a_copy_from_downloads_is_told_about_as_it_starts_in_plain_words(page, path):
+    assert page.found() == [] and page.state()["remote"]["running"] == []
+    page.pc.start(10, path)
+    page.look()
+    title, text = page.told[0]
+    assert "AnyDesk has just started" in title and "someone else see and control this PC" in text and "Hang up" in text
+    assert "open FirewallMate" in text and len(text) < 200          # what to do is not cut off
+    assert "scam" not in (title + text).lower()                     # that cannot be known here
+    [event] = page.found()
+    assert event["severity"] == "critical" and page.state()["threatLevel"] == "critical"
+    row = page.state()["remote"]["running"][0]
+    assert row["fresh"] and not row["installed"] and not row["out"] and row["inside"] == []
+    assert page.pc.programs.get(10), "nothing is closed without a click"
+    for _ in range(3):
+        page.look()
+        app._on_snapshot(copy.deepcopy(app.poller._snapshot))
+    assert len(page.told) == 1 and len(page.found()) == 1
+
+
+def test_the_warning_comes_also_when_this_pc_could_not_be_read(page, monkeypatch):
+    monkeypatch.setattr(app.poller, "_snapshot", {"ok": False, "fatal": "timed out", "errors": {}})
+    page.pc.start(10, DOWNLOADS + "AnyDesk.exe")
+    page.look()
+    assert len(page.told) == 1 and page.found()
+    app._on_snapshot({"ok": False, "fatal": "timed out", "errors": {}})
+    assert page.found()
+
+
+def test_a_program_that_ran_before_firewallmate_is_not_called_new(sentinel, snap, pc, page, monkeypatch):
+    pc.start(10, INSTALLED + "AnyDesk\\AnyDesk.exe")
+    tools = watched(pc)
+    monkeypatch.setattr(app, "tools", tools)
+    app._on_tool()
+    [event] = page.found()
+    assert (event["title"], event["severity"]) == ("AnyDesk is running", "warning") and "just" not in page.told[0][0]
+
+
+def test_many_parts_of_one_program_are_one_warning_and_a_second_copy_is_another(page):
+    for pid in (10, 11, 12):
+        page.pc.start(pid, INSTALLED + "AnyDesk\\AnyDesk.exe")
+    page.look()
+    assert len(page.found()) == 1
+    page.pc.start(13, DOWNLOADS + "help.exe")
+    page.look()
+    assert len(page.found()) == 2
+
+
+def test_connected_out_is_said_and_nothing_more_is_claimed(page, snap):
+    page.pc.start(10, DOWNLOADS + "AnyDesk.exe")
+    page.look()
+    app._heard("tcp", "out", 10, LAN_IP, 50000, "192.168.50.1", 80)
+    app._heard("tcp", "out", 99, LAN_IP, 50000, "8.8.8.8", 443)         # another program
+    assert page.state()["remote"]["running"][0]["out"] is False
+    app._heard("tcp", "out", 10, LAN_IP, 50000, "8.8.8.8", 443)
+    assert page.state()["remote"]["running"][0]["out"] is True
+
+
+def test_the_regular_look_finds_the_connection_out_when_the_events_are_missing(page, snap):
+    page.pc.start(10, DOWNLOADS + "AnyDesk.exe")
+    page.look()
+    snap["tcp"] = [{"local": LAN_IP, "lport": 50000, "remote": "8.8.8.8", "rport": 443, "state": "Established",
+                    "pid": 10}]
+    app._on_snapshot(snap)
+    assert page.state()["remote"]["running"][0]["out"] is True
+
+
+# --------------------------------------------------------------- honest use
+def test_i_use_this_myself_ends_the_warning_for_that_program_only(page):
+    page.pc.start(10, INSTALLED + "AnyDesk\\AnyDesk.exe")
+    page.look()
+    place = page.state()["remote"]["running"][0]["place"]
+    assert page.say("mine", place=place)[0] == 200
+    assert [e["severity"] for e in page.found()] == ["info"] and page.state()["threatLevel"] == "info"
+    del page.pc.programs[10]
+    page.look()
+    assert page.found() == []
+    for pid in (11, 12):                                            # again, also after a restart
+        page.pc.start(pid, INSTALLED + "AnyDesk\\AnyDesk.exe")
+        page.look()
+    assert [e["title"] for e in page.found()] == ["AnyDesk is running"] and len(page.told) == 1
+    assert watched(page.pc).view()["running"][0]["mine"] is True
+    page.pc.start(13, DOWNLOADS + "AnyDesk.exe")                    # not the one that was meant
+    page.look()
+    assert len(page.told) == 2 and {e["severity"] for e in page.found()} == {"info", "critical"}
+    assert page.say("notmine", place=place)[0] == 200
+    assert "info" not in {e["severity"] for e in page.found()}
+
+
+def test_an_update_of_a_store_program_is_still_the_same_one(pc):
+    tools = watched(pc)
+    where = INSTALLED + "WindowsApps\\MicrosoftCorporationII.QuickAssist_{}_x64__8wekyb3d8bbwe\\QuickAssist.exe"
+    assert tools._place(where.format("2.0.69.0")) == tools._place(where.format("2.1.0.0"))
+
+
+# ------------------------------------------------------------------- stop and undo
+def test_stop_closes_it_keeps_it_closed_and_undo_ends_that(page):
+    page.pc.start(10, DOWNLOADS + "AnyDesk.exe")
+    page.pc.start(11, INSTALLED + "AnyDesk\\AnyDesk.exe")
+    page.look()
+    code, said = page.say("stop")
+    assert code == 200 and said["left"] == 0 and list(page.pc.programs) == [4000]
+    assert page.pc.stopped and page.pc.stopped[0] == {10, 11}       # a service is asked first
+    state = page.state()["remote"]
+    assert state["running"] == [] and state["stopped"][0]["read"] is False and page.found() == []
+    page.pc.start(12, DOWNLOADS + "another-name.exe")               # "download it again", says the voice
+    page.look()
+    assert 12 not in page.pc.programs
+    assert [e["title"] for e in page.found()] == ["AnyDesk started again and was closed"]
+    assert watched(page.pc).view()["stopped"][0]["tool"] == "anydesk"       # also after a restart
+    assert page.say("read")[0] == 200 and page.state()["remote"]["stopped"][0]["read"] is True
+    assert page.say("undo")[0] == 200 and page.state()["remote"]["stopped"] == []
+    page.pc.start(13, DOWNLOADS + "AnyDesk.exe")
+    page.look()
+    assert 13 in page.pc.programs and "AnyDesk has just started" in page.told[-1][0]
+
+
+def test_other_programs_are_left_alone_and_so_is_one_that_took_over_the_number(page):
+    page.pc.start(10, DOWNLOADS + "AnyDesk.exe")
+    page.pc.start(20, DOWNLOADS + "TeamViewer.exe", Facts(product="TeamViewer"))
+    page.look()
+    page.pc.start(10, "C:\\Windows\\notepad.exe", Facts("Notepad"))         # AnyDesk ended; its number is used again
+    page.say("stop")
+    assert sorted(page.pc.programs) == [10, 20, 4000]
+
+
+def test_what_cannot_be_closed_is_said(page):
+    page.pc.start(10, DOWNLOADS + "AnyDesk.exe")
+    page.pc.holds.add(10)
+    page.look()
+    assert page.say("stop")[1]["left"] == 1
+    assert page.state()["remote"]["stopped"][0]["left"] == 1
+    assert ("AnyDesk could not be closed", "critical") in [(e["title"], e["severity"]) for e in page.found()]
+
+
+def test_a_program_whose_file_cannot_be_named_is_warned_about_but_not_closed(page, monkeypatch):
+    page.pc.start(10, DOWNLOADS + "AnyDesk.exe")
+    monkeypatch.setattr(page.pc, "where", lambda pid: None)
+    page.look()
+    assert page.found() and page.say("stop")[1]["left"] == 1 and 10 in page.pc.programs
+
+
+def test_with_a_full_disk_stop_still_stops_and_says_that_it_is_not_kept(page, monkeypatch):
+    page.pc.start(10, DOWNLOADS + "AnyDesk.exe")
+    page.look()
+    place = page.state()["remote"]["running"][0]["place"]
+
+    def full(*args):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(core, "_atomic_write", full)
+    assert page.say("mine", place=place)[0] == 500 and page.found()[0]["severity"] == "critical"
+    assert page.say("stop")[0] == 200 and 10 not in page.pc.programs and page.state()["remote"]["unsaved"] is True
+    assert page.say("undo")[0] == 500 and page.state()["remote"]["stopped"]
+
+
+@pytest.mark.parametrize("body", [
+    {}, {"action": "stop"}, {"action": "stop", "tool": "explorer"}, {"action": "kill", "tool": "anydesk"},
+    {"action": "stop", "tool": ["anydesk"]}, {"action": ["stop"], "tool": "anydesk"},
+    {"action": "mine", "tool": "anydesk", "place": 5}, {"action": "mine", "tool": "anydesk", "place": "c:\\elsewhere"}])
+def test_nonsense_does_nothing(page, sentinel, body):
+    client, headers = sentinel
+    page.pc.start(10, DOWNLOADS + "AnyDesk.exe")
+    page.look()
+    assert client.post("/api/remote", json=body, headers=headers).status_code in (400, 409)
+    assert 10 in page.pc.programs and page.found()[0]["severity"] == "critical"
+
+
+def test_a_trial_copy_closes_nothing(page, monkeypatch):
+    page.pc.start(10, DOWNLOADS + "AnyDesk.exe")
+    page.look()
+    monkeypatch.setattr(app, "trial", object())
+    assert app.api_remote.__name__ and page.tools.view()["running"]
+    client = app.app.test_client()
+    from conftest import SENTINEL_KEY
+    from ztmon import web
+    got = client.post("/api/remote", json={"action": "stop", "tool": "anydesk"},
+                      headers={"Host": "127.0.0.1:5055", web.HEADER: SENTINEL_KEY})
+    assert got.status_code == 409 and 10 in page.pc.programs
+
+
+@pytest.mark.parametrize("held", ["[]", "{", '{"mine": 5}', '{"mine": [["anydesk"], [1, 2], 3], "stopped": [1]}',
+                                  '{"stopped": {"anydesk": 1, "nobody": {}}}'])
+def test_a_damaged_file_silences_nothing(pc, held):
+    (core.DATA / "remote-tools.json").write_text(held, encoding="utf-8")
+    pc.start(10, DOWNLOADS + "AnyDesk.exe")
+    assert watched(pc).view()["running"][0]["mine"] is False and 10 in pc.programs
+
+
+# ------------------------------------------------------------------- the watcher
+def test_a_file_that_is_still_locked_is_read_again(pc):
+    tools = watched(pc)
+    pc.start(10, DOWNLOADS + "invoice.exe", Facts())                # an antivirus is looking at it
+    tools.scan()
+    assert tools.view()["running"] == []
+    pc.files[DOWNLOADS + "invoice.exe"] = ANYDESK
+    assert tools.scan() is True and tools.view()["running"]
+
+
+def test_the_warning_comes_within_a_few_seconds_and_a_failed_look_is_said(page):
+    watcher = remote.Watcher(page.tools, app._on_tool)
+    watcher.PAUSE = 0.05
+    page.pc.fails = "no list today"
+    watcher.start()
+    try:
+        end = time.monotonic() + 5
+        while not page.tools.problem and time.monotonic() < end:
+            time.sleep(0.01)
+        assert "no list today" in page.state()["remote"]["problem"]
+        page.pc.fails = None
+        page.pc.start(10, DOWNLOADS + "AnyDesk.exe")
+        while not page.told and time.monotonic() < end:
+            time.sleep(0.01)
+        assert page.told and page.state()["remote"]["problem"] == ""
+    finally:
+        watcher.stop()
+        watcher.join(5)
+
+
+# ------------------------------------------------------- somebody connecting to NoMachine and the like
+def nomachine(page, snap, port=4000, local="0.0.0.0"):
+    page.pc.start(30, INSTALLED + "NoMachine\\bin\\nxd.exe", NX)
+    page.look()
+    snap["tcp"] = [{"local": local, "lport": port, "state": "Listen", "pid": 30, "proc": "nxd"}]
+    app._on_snapshot(copy.deepcopy(snap))
+
+
+@pytest.mark.parametrize("port", [4000, 24567])
+def test_a_connection_to_nomachine_counts_like_remote_desktop_on_any_port(page, snap, monkeypatch, port):
+    monkeypatch.setattr(app.poller, "_snapshot", snap)
+    visitors = app.arrivals.Arrivals(lambda pid: ("nxd", "installed"))
+    visitors.remote_control = page.tools.tool_of
+    monkeypatch.setattr(app, "visitors", visitors)
+    nomachine(page, snap, port)
+    app._heard("tcp", "in", 30, ZT_IP, port, PEER, 50000)
+    app._on_arrival()
+    [event] = [e for e in app._latest_events if e["source"] == PEER]
+    assert event["severity"] == "critical" and "NoMachine (remote control)" in event["title"]
+    assert "signed in" not in event["detail"]                       # a connection is all that is known
+    app._heard("tcp", "in", 30, LAN_IP, port, "192.168.50.9", 50000)
+    app._on_arrival()
+    seen = {e["source"]: e for e in app._latest_events if e["source"]}
+    assert seen["192.168.50.9"]["severity"] == "warning"
+
+
+def test_another_program_on_port_4000_stays_a_lesser_matter(page, snap):
+    snap["tcp"] = [{"local": "0.0.0.0", "lport": 4000, "state": "Listen", "pid": 77, "proc": "node"},
+                   {"local": ZT_IP, "lport": 4000, "remote": PEER, "rport": 5, "state": "Established", "pid": 77,
+                    "proc": "node"}]
+    app._on_snapshot(snap)
+    assert [e["severity"] for e in app._latest_events if e["source"] == PEER] == ["warning"]
+
+
+def test_it_is_said_when_such_a_program_waits_for_others_and_who_is_connected(page, snap, monkeypatch):
+    monkeypatch.setattr(app.poller, "_snapshot", snap)
+    nomachine(page, snap, local="127.0.0.1")
+    assert "waiting for other computers" not in page.found()[0]["detail"]
+    nomachine(page, snap)
+    assert "waiting for other computers" in page.found()[0]["detail"]
+    snap["tcp"].append({"local": ZT_IP, "lport": 4000, "remote": PEER, "rport": 5, "state": "Established", "pid": 30})
+    assert page.state()["remote"]["running"][0]["inside"] == [PEER]
+
+
+def test_an_ai_is_told_the_name_of_the_program_and_not_where_it_is(page):
+    page.pc.start(10, DOWNLOADS + "AnyDesk.exe")
+    page.look()
+    digest, _ = redact.build_digest(page.state(), [])
+    text = json.dumps(digest)
+    assert "AnyDesk" in text and "someone" not in text and "Downloads" not in text
+
+
+# ---------------------------------------------------------------- with the real Windows
+@pytest.mark.skipif(os.name != "nt", reason="asks Windows")
+def test_a_real_program_is_seen_starting_and_closed(monkeypatch, pc):
+    """Windows' own ping plays the part of a remote-control program."""
+    monkeypatch.setattr(remote, "TOOLS", (remote.Tool("anydesk", "AnyDesk", "ping"),))
+    tools = RemoteTools()
+    tools.scan()
+    already = {pid for row in tools.view()["running"] for pid in row["pids"]}
+    if already:
+        pytest.skip("a ping is running on this PC, and it is not ours to close")
+    ping = os.path.join(os.environ["SystemRoot"], "System32", "PING.EXE")
+    program = subprocess.Popen([ping, "-n", "60", "127.0.0.1"], stdout=subprocess.DEVNULL)
+    try:
+        assert tools.scan() is True
+        [row] = tools.view()["running"]
+        assert row["pids"] == [program.pid] and row["fresh"] and row["installed"]
+        path, started = tools._windows.where(program.pid)
+        assert tools._windows.end(program.pid, path, started - 1) is True and program.poll() is None    # another one
+        assert tools.stop("anydesk")[1] == 0
+        assert program.wait(10) == 1 and tools.view()["running"] == []
+    finally:
+        program.kill()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="asks Windows")
+def test_real_files_name_their_publisher_and_product():
+    windows = remote.Windows()
+    kernel = windows.facts(os.path.join(os.environ["SystemRoot"], "System32", "kernel32.dll"))
+    assert "Windows" in kernel.product
+    import sys
+    assert windows.facts(sys.base_prefix + "\\python3.dll").signer or windows.facts(sys._base_executable).product
+    assert windows.facts("C:\\no\\such.exe") == Facts() == windows.facts("\\\\server\\share\\a.exe")

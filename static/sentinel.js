@@ -36,6 +36,7 @@
                       "audit-policy": "turn auditing on",
                       "port-proxy": "remove the forwarder",
                       "unusual": "find out what it is",
+                      "remote-tool": "see the top of the page",
                       "sentinel-blind": "restart the PC" };
 
   function sideHint(e) {
@@ -1388,6 +1389,65 @@
     return res.ok;
   }
 
+  /* ---------- programs that let somebody else control this PC ---------- */
+  function renderTools(r) {
+    const asked = r.running.filter((t) => !t.mine && !t.stopped), told = r.stopped.filter((t) => !t.read);
+    const same = (t) => r.running.filter((o) => o.tool === t.tool && !o.mine).length > 1;
+    draw($("tools"), asked.map((t) => `
+      <section class="scam">
+        <h2>${esc(t.name)} ${t.fresh && Date.now() / 1000 - t.since < 600 ? "has just started" : "is running"}</h2>
+        <p>It can let someone else see and control this PC.</p>
+        <p><strong>Did somebody phone you and ask you to install or open it? Then hang up.</strong>
+          Banks, Microsoft and the police do not ask for this.</p>
+        <p class="scam-now">${t.inside.length
+          ? `Another computer is connected to it now (${esc(t.inside.join(", "))}).`
+          : t.out ? "It has connected to the internet. That is how somebody can get in. Whether somebody is in cannot be seen from here."
+          : "It has not been seen connecting to the internet yet."}</p>
+        <div class="row">
+          <button class="btn danger big" data-tool="stop" data-id="${esc(t.tool)}">Stop it now</button>
+          <button class="btn big" data-tool="mine" data-id="${esc(t.tool)}" data-place="${esc(t.place)}">I use this myself</button>
+        </div>
+        <p class="scam-small">Stop it now closes ${esc(t.name)} and keeps it closed until you undo it.
+          While somebody can see your screen, do not open your bank, passwords or codes.
+          If you are using this PC through it right now, you lose the connection.
+          ${t.installed && !same(t) ? "" : `<br>Where it is: ${esc(t.path)}`}</p>
+      </section>`).join("") + told.map((t) => `
+      <section class="scam ${t.left ? "" : "is-done"}">
+        <h2>${t.left ? `${esc(t.name)} could not be closed` : `${esc(t.name)} is closed`}</h2>
+        ${t.left ? "<p><strong>Switch off the Wi-Fi or pull out the internet cable now.</strong> Then restart the PC.</p>" : ""}
+        <p>If somebody was in this PC, do this now:</p>
+        <ol>
+          <li>Hang up the phone, and do not answer if they call again.</li>
+          <li>Disconnect this PC from the internet: switch off the Wi-Fi or pull out the cable.</li>
+          <li>Phone your bank. Use the number on your card, not one that the caller gave you.</li>
+          <li>Change your passwords from another device, email and bank first.</li>
+          <li>Have somebody you trust look at this PC before you use it for money again.</li>
+        </ol>
+        <div class="row">
+          <button class="btn big" data-tool="read" data-id="${esc(t.tool)}">I have read this</button>
+          <button class="btn" data-tool="undo" data-id="${esc(t.tool)}">Undo: let ${esc(t.name)} run again</button>
+        </div>
+        <p class="scam-small">It stays closed while FirewallMate is running.${r.unsaved
+          ? " This could not be saved, so it ends when FirewallMate restarts." : ""}</p>
+      </section>`).join(""));
+    const known = [
+      ...r.stopped.filter((t) => t.read).map((t) => `<span class="chip">Kept closed: ${esc(t.name)}
+        <button class="btn" data-tool="undo" data-id="${esc(t.tool)}">Let it run again</button></span>`),
+      ...r.running.filter((t) => t.mine).map((t) => `<span class="chip">${esc(t.name)} is running; you use it yourself
+        <button class="btn" data-tool="notmine" data-id="${esc(t.tool)}" data-place="${esc(t.place)}">Warn me again</button></span>`)];
+    if (r.problem) known.push(`<span class="chip c-warn">Remote-control programs could not be looked for: ${esc(r.problem)}</span>`);
+    draw($("tools-known"), known.length ? `<div class="row tools-known">${known.join("")}</div>` : "");
+    [$("tools"), $("tools-known")].forEach((host) => each(host, "[data-tool]").forEach((b) => b.addEventListener("click", async () => {
+      const back = hold(b), label = b.textContent;
+      b.disabled = true;
+      if (b.dataset.tool === "stop") b.textContent = "Closing it…";
+      await post("/api/remote", { action: b.dataset.tool, tool: b.dataset.id, place: b.dataset.place });
+      await refresh();
+      b.disabled = false; b.textContent = label;
+      back();
+    })));
+  }
+
   /* ---------- main loop ---------- */
   // An all-clear that nobody stands behind any more is worse than none.
   function showOffline() {
@@ -1435,6 +1495,9 @@
     };
     set("n-crit", c.critical, "is-crit");
     set("n-warn", c.warning, "is-warn");
+    // what was found counts, also when the check of the rest failed
+    if (c.critical) $("n-crit").textContent = c.critical;
+    if (c.warning) $("n-warn").textContent = c.warning;
     set("n-peers", state.zt.peerCount, "is-good");
 
     $("mast-sub").textContent = state.zt.address ? `ZeroTier node ${state.zt.address}` : "a second pair of eyes on your firewall";
@@ -1455,6 +1518,7 @@
     renderTrial(state.trial);
     trustedIps = new Set((state.allowlist || {}).ips || []);
     renderBlocked(state.blocked || [], state.blockedKnown);
+    if (state.remote) renderTools(state.remote);
     renderAlerts(state.events, state.ok, state.stale || (state.unchecked || []).length > 0, state.eventsLeftOut, state.starting);
     drawSchematic(state);
     if (Array.isArray(state.sensitivePorts)) SENSITIVE = new Set(state.sensitivePorts);

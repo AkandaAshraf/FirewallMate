@@ -8,6 +8,7 @@ import time
 from datetime import datetime, timedelta
 
 import pytest
+import test_remote
 from demo import FakeFirewall, FakeRules
 from flask import Flask, Response, has_request_context, render_template, request
 from real_mouse import Browser
@@ -337,6 +338,95 @@ def test_a_sign_in_that_happened_again_meanwhile_is_not_hidden_with_the_first(li
     assert core.load_settings()["hidden"] == {}
     page.click("[data-hide]")
     says(page, "It comes back if it happens again.")
+
+
+# ------------------------------------------- a program that lets somebody else in
+# The least contrast between a text and what is behind it, over all texts of a part.
+CONTRAST = """(() => {
+  const rgba = (t) => { const n = t.match(/[\\d.]+/g).map(Number); return n.length < 4 ? [...n, 1] : n; };
+  const light = (c) => {
+    const [r, g, b] = c.map((v) => (v /= 255) <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
+  let least = 99;
+  for (const el of document.querySelectorAll(".scam, .scam *")) {
+    if (![...el.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim())) continue;
+    const behind = [];
+    for (let at = el; at; at = at.parentElement) behind.unshift(rgba(getComputedStyle(at).backgroundColor));
+    const under = behind.reduce((b, c) => b.map((v, i) => v * (1 - c[3]) + c[i] * c[3]), [0, 0, 0]);
+    const [a, b] = [light(rgba(getComputedStyle(el).color).slice(0, 3)), light(under)];
+    least = Math.min(least, (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05));
+  }
+  return least;
+})()"""
+
+
+@pytest.fixture
+def pc(line, monkeypatch):
+    """A pretend Windows on which nothing of the kind runs yet; `starts` starts a program and looks."""
+    pretend = test_remote.Pretend()
+    tools = sentinel_app.remote.RemoteTools(pretend, folders=("c:\\program files\\", "c:\\windows\\"))
+    tools.scan()
+    monkeypatch.setattr(sentinel_app, "tools", tools)
+
+    def starts(pid, path):
+        pretend.start(pid, path)
+        tools.scan()
+        sentinel_app._on_tool()
+    pretend.starts = starts
+    return pretend
+
+
+def test_a_remote_control_program_is_told_about_first_and_closed_on_a_click(line, pc):
+    page = line.page
+    page.until("document.querySelectorAll('.alert').length === 2")
+    pc.starts(10, "C:\\Users\\someone\\Downloads\\invoice.exe")
+    page.until("!!document.querySelector('.scam')")
+    said = page.text(".scam")
+    assert "AnyDesk has just started" in said and "Then hang up." in said and "Downloads" in said
+    assert "you lose the connection" in said and "scam" not in said.lower()
+    assert page.value("document.querySelector('.scam').getBoundingClientRect().top + scrollY") < page.value(
+        "document.querySelector('.alert').getBoundingClientRect().top + scrollY")
+    assert 10 in pc.programs and page.value(CONTRAST) >= 4.5
+    for wide in (360, 1400):
+        page.width(wide)
+        page.until(f"innerWidth === {wide}")
+        assert page.value(
+            "(() => { const b = document.querySelector('.scam').getBoundingClientRect(); return b.left >= 0 "
+            "&& b.right <= innerWidth && [...document.querySelectorAll('.scam *')].every((e) => "
+            "e.getBoundingClientRect().right <= b.right + 1); })()"), f"cut off at {wide} pixels"
+    page.click('[data-tool="stop"]')
+    page.until("!!document.querySelector('.scam.is-done')")
+    assert 10 not in pc.programs and "AnyDesk is closed" in page.text(".scam") and page.value(CONTRAST) >= 4.5
+    assert "Phone your bank" in page.text(".scam")
+    page.click('[data-tool="read"]')
+    page.until("document.getElementById('tools-known').innerText.includes('Kept closed: AnyDesk')")
+    pc.starts(11, "C:\\Users\\someone\\Downloads\\again.exe")
+    assert 11 not in pc.programs
+    page.click('#tools-known [data-tool="undo"]')
+    page.until("!document.getElementById('tools-known').innerText.trim()")
+    pc.starts(12, "C:\\Users\\someone\\Downloads\\again.exe")
+    page.until("!!document.querySelector('.scam')")
+    assert 12 in pc.programs and page.errors == []
+
+
+def test_a_program_the_owner_uses_is_quiet_until_they_want_to_be_warned_again(line, pc):
+    page = line.page
+    pc.starts(10, "C:\\Program Files\\AnyDesk\\AnyDesk.exe")
+    page.click('[data-tool="mine"]')
+    page.until("!document.querySelector('.scam') && document.getElementById('tools-known').innerText"
+               ".includes('you use it yourself')")
+    assert 10 in pc.programs
+    page.click('[data-tool="notmine"]')
+    page.until("!!document.querySelector('.scam')")
+
+
+def test_a_program_that_cannot_be_closed_is_not_called_closed(line, pc):
+    page = line.page
+    pc.starts(10, "C:\\Users\\someone\\Downloads\\AnyDesk.exe")
+    pc.holds.add(10)
+    page.click('[data-tool="stop"]')
+    page.until("document.querySelector('.scam h2').innerText.includes('could not be closed')")
+    assert "Switch off the Wi-Fi" in page.text(".scam") and "is closed" not in page.text(".scam")
 
 
 # ------------------------------------------------------------- how often it checks

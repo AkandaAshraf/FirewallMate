@@ -85,6 +85,11 @@ holes and teach with it (section 5A).
   when a browser profile is first used, and Windows logs it as a failed
   sign-in with no account name)
 
+A program that lets somebody else see and control this PC (see
+[below](#when-a-remote-control-program-starts)) is **critical** when it starts, a
+**warning** when it was already running and is properly installed, and **info** once
+you said that you use it yourself.
+
 New critical and warning findings raise a Windows notification. Each finding
 that names a remote address gets a **Trust** button (stop alerting about it)
 and a **Block until I undo it** button (add an inbound Windows Firewall block for
@@ -516,6 +521,28 @@ a network. Windows or your firewall may ask whether to allow it, and a yes can l
 a rule behind that you may want to remove. If your firewall refuses the page, the test cannot be done from that
 device; FirewallMate changes no rule to make it work.
 
+### When a remote-control program starts
+
+False call centres phone people, say that something is wrong with their PC or their
+bank account, and have them install AnyDesk, TeamViewer or a program like it. So
+FirewallMate says so within a few seconds when one starts: in a notification and
+in a box at the top of the page. **If somebody phoned you and asked you to open it, hang up.**
+
+- It knows about 26 such programs, among them AnyDesk, TeamViewer, RustDesk,
+  ScreenConnect, UltraViewer, Quick Assist, Chrome Remote Desktop, NoMachine and
+  VNC. It recognises them by the publisher in the file's signature, the details in the
+  file, and its name, so a renamed copy is noticed too.
+- **Stop it now** closes the program and keeps it closed until you undo it, also
+  after a restart and when it is downloaded again. If you are using your PC through
+  that program at that moment, you lose the connection. The page then lists what to
+  do if somebody was in your PC.
+- **I use this myself** ends the warning for that installed program, or for that one
+  downloaded file. **Warn me again** brings it back.
+- Nothing is ever closed without your click, and no AI can do it.
+
+The same programs are used for honest help every day. FirewallMate cannot see which it
+is, and it does not say that it is a fraud.
+
 ### Every connection, with a verdict
 
 The **All connections** card lists what goes in and out of the PC: TCP and
@@ -934,9 +961,15 @@ Please report security problems privately — see [SECURITY.md](SECURITY.md).
 - **Only while you are signed in.** FirewallMate starts when you sign in. A
   PC that is on but signed out is not watched, and on the next start only the
   last 24 hours of sign-ins are read back.
-- **Remote-control tools that connect outward** (TeamViewer, AnyDesk, Chrome
-  Remote Desktop, Quick Assist and similar) bring a session in over a
-  connection your PC opened. Those sessions are not detected.
+- **Remote-control programs are noticed, not their sessions.** TeamViewer, AnyDesk,
+  Quick Assist and similar bring somebody in over a connection your PC opened. The page
+  says that the program runs and whether it connected to the internet; whether
+  somebody is in cannot be seen. A program that is not on the list, or one whose
+  signature, details and name were all changed, is not noticed. A remote control
+  inside another program, such as a meeting or a web browser, is not either.
+- **Closing one is not a cure.** What somebody did or installed while they were in
+  stays. *Stop it now* works while FirewallMate runs, and it was tried with stand-ins
+  only, not with each of these programs.
 - **Windows Home.** `quser.exe` is not shipped on Home editions, so session
   names and idle times are unavailable; sign-ins come from
   `Win32_LogonSession`.
@@ -1036,6 +1069,7 @@ ztmon/threat.py     detection rules and Windows notifications
 ztmon/block.py      firewall block / unblock
 ztmon/novelty.py    learns what is normal on this PC and points out what is not
 ztmon/respond.py    the AI firewall: modes, limits, and who is never blocked
+ztmon/remote.py     remote-control programs: noticed as they start, closed on a click
 ztmon/etw.py        hears of every TCP and UDP connection from Windows
 ztmon/flows.py      groups the connections and keeps the verdicts on them
 ztmon/arrivals.py   who came in between two checks, for the alerts

@@ -21,7 +21,22 @@ from pathlib import Path
 
 from flask import Flask, jsonify, render_template, request
 
-from ztmon import __version__, arrivals, core, etw, firewall, flows, fwcheck, measure, prove, respond, threat, vpn, web
+from ztmon import (
+    __version__,
+    arrivals,
+    core,
+    etw,
+    firewall,
+    flows,
+    fwcheck,
+    measure,
+    prove,
+    remote,
+    respond,
+    threat,
+    vpn,
+    web,
+)
 from ztmon import block as blocker
 from ztmon.core import (
     VPN_ID,
@@ -108,12 +123,55 @@ programs = etw.Programs()
 connections = flows.Flows(programs, tell=_tell)
 # The same events for the alerts: who came in, also between two checks.
 visitors = arrivals.Arrivals(programs)
+# Programs that let somebody else see and control this PC, noticed as they start.
+tools = remote.RemoteTools()
+visitors.remote_control = tools.tool_of
 
 
-def _heard(protocol: str, direction: str, pid: int, local: str, lport: int, remote: str, rport: int) -> None:
+def _heard(protocol: str, direction: str, pid: int, local: str, lport: int, there: str, rport: int) -> None:
     if not proof.own_door(lport):
-        visitors.add(protocol, direction, pid, local, lport, remote, rport)
-    connections.add(protocol, direction, pid, local, lport, remote, rport)
+        visitors.add(protocol, direction, pid, local, lport, there, rport)
+    connections.add(protocol, direction, pid, local, lport, there, rport)
+    if direction == "out" and tools.tool_of(pid) and _is_far(there):
+        tools.connected(pid)
+
+
+def _is_far(address) -> bool:
+    try:
+        return ipaddress.ip_address(norm_ip(address)).is_global
+    except ValueError:
+        return False
+
+
+def _with_news(snap: dict) -> dict:
+    """The last check, with what was noticed since: who came in, and which remote-control programs run."""
+    rows, left_out = visitors.recent()
+    for c in snap.get("tcp") or []:
+        if threat.is_live(c) and tools.tool_of(c.get("pid")) and _is_far(c.get("remote")):
+            tools.connected(c["pid"])
+    view = tools.view()
+    return {**snap, "heard": rows, "heardLeftOut": left_out, "remoteTools": view,
+            "remotePids": {pid: row["name"] for row in view["running"] for pid in row["pids"]}}
+
+
+def _on_tool() -> None:
+    """A remote-control program started or ended: say so now."""
+    global _latest_events
+    with _looking:
+        _latest_events = detector.tools(_with_news(poller.snapshot), _latest_events)
+
+
+def _tools_view(snap: dict) -> dict:
+    """For the page: what runs, and which machines are connected to it (no proof of a sign-in)."""
+    view = tools.view()
+    for row in view["running"]:
+        waits = set(threat.tool_ports(snap, row["pids"]))
+        row["inside"] = [] if snap.get("stale") else sorted({
+            norm_ip(c.get("remote")) for c in snap.get("tcp") or []
+            if threat.is_live(c) and c.get("pid") in row["pids"] and c.get("lport") in waits
+            and not threat.is_loopback(c.get("remote"))})[:5]
+        del row["pids"]
+    return view
 
 
 listener = etw.Listener(_heard, connections.mine)
@@ -174,8 +232,7 @@ def _on_arrival() -> None:
         snap = poller.snapshot
         if not snap.get("ok"):
             return                      # what this PC looks like is not known yet; the first check takes it in
-        rows, left_out = visitors.recent()
-        _latest_events = detector.arrived({**snap, "heard": rows, "heardLeftOut": left_out}, _latest_events)
+        _latest_events = detector.arrived(_with_news(snap), _latest_events)
         responder.consider(_latest_events, _refusal(snap))
 
 
@@ -187,8 +244,7 @@ def _look(snap: dict) -> None:
         # one slow or blocked collector run would otherwise produce.
         return
     visitors.learn(snap)
-    rows, left_out = visitors.recent()
-    _latest_events = detector.analyse({**snap, "heard": rows, "heardLeftOut": left_out})
+    _latest_events = detector.analyse(_with_news(snap))
     _findings_at = time.time()
     responder.release(_belongs(snap), snap.get("routers"))
     responder.consider(_latest_events, _refusal(snap))
@@ -594,6 +650,7 @@ def api_state():
         "ok": bool(snap.get("ok")),
         "starting": starting,
         "unchecked": unchecked,
+        "remote": _tools_view(snap),
         "fatal": snap.get("fatal"),
         "stale": bool(snap.get("stale")),
         "staleReason": snap.get("staleReason"),
@@ -1109,6 +1166,36 @@ def api_hide():
     return jsonify({"ok": True})
 
 
+@app.route("/api/remote", methods=["POST"])
+def api_remote():
+    """What the owner says about a remote-control program. Nothing is closed without this click."""
+    body = _json_body()
+    action, ident, place = body.get("action"), body.get("tool"), body.get("place")
+    if (action not in ("stop", "undo", "read", "mine", "notmine")
+            or not isinstance(ident, str) or ident not in remote.NAMES):
+        return jsonify({"ok": False, "error": "bad request"}), 400
+    done: dict = {}
+    try:
+        if action in ("mine", "notmine"):
+            if not isinstance(place, str) or (action == "mine" and not tools.runs(ident, place)):
+                return jsonify({"ok": False, "error": "that program is not running any more"}), 409
+            tools.mine(ident, place, action == "mine")
+        elif action == "stop":
+            if trial:
+                return jsonify({"ok": False, "error": "a trial copy closes no programs - use the installed "
+                                                      "FirewallMate for that"}), 409
+            closed, left = tools.stop(ident)
+            done = {"closed": closed, "left": left}
+        else:
+            (tools.undo if action == "undo" else tools.read)(ident)
+    except OSError as exc:
+        return jsonify({"ok": False, "error": f"it did not work: {exc.strerror or exc}"}), 500
+    if action in ("undo", "notmine"):
+        detector.forget_tool(ident)
+    _on_tool()
+    return jsonify({"ok": True, **done})
+
+
 @app.route("/api/notify", methods=["POST"])
 def api_notify():
     """Windows notifications on or off. The page and the history go on either way."""
@@ -1372,9 +1459,12 @@ def main() -> None:
         connections.began()
     watcher = arrivals.Watcher(visitors, _on_arrival)
     watcher.start()
+    looker = remote.Watcher(tools, _on_tool)
+    looker.start()
     sock = _claim_port(args.port)
     if sock is None:
         watcher.stop()
+        looker.stop()
         listener.stop()
         return
     # For running by hand. The link signs one browser in, once, within a minute.

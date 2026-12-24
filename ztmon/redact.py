@@ -21,7 +21,7 @@ import ipaddress
 import re
 from collections import Counter, defaultdict
 
-from . import vpn
+from . import remote, vpn
 from .core import norm_ip
 from .flows import LIKE_ADDRESS, network_of
 from .threat import _LOOPBACK, _beyond_lan, _is_zt_subnet, _local_ips
@@ -29,7 +29,7 @@ from .threat import _LOOPBACK, _beyond_lan, _is_zt_subnet, _local_ips
 _KINDS = {"zt-inbound", "inbound", "failed-logon", "remote-logon", "smb-session",
           "exposure", "inbound-rule", "firewall", "other-vpn", "vpn-server", "vpn-config",
           "vpn-unread", "conn-flood", "log-limit", "audit-policy", "port-proxy", "sentinel-blind", "summary",
-          "unusual", "response"}
+          "unusual", "response", "remote-tool"}
 # Every kind above is written out field by field in _finding. A kind that is
 # not listed is sent as "other" with its severity and nothing else, so a new
 # finding cannot leak a field by being forgotten here.
@@ -318,6 +318,11 @@ def _finding(event: dict, red: Redactor) -> dict:
                 row[name] = _num(meta.get(field))
         if "via" in meta:
             row["arrived_over"] = _vocab(meta.get("via"), _VIA)
+    if kind == "remote-tool":
+        row["program"] = remote.NAMES.get(str(meta.get("tool")), "unknown")
+        row["owner_says_it_is_theirs"] = meta.get("mine") is True
+        row["installed_not_a_loose_download"] = meta.get("installed") is True
+        row["has_connected_to_the_internet"] = meta.get("connectedOut") is True
     if kind == "sentinel-blind":
         row["state"] = _vocab(meta.get("state"), {"blind", "recovered"})
         row["failed_passes"] = _num(meta.get("failedPasses"))

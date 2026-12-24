@@ -254,6 +254,8 @@ KIND_NOTES: dict[str, str] = {
                 "port it never used), odd-hour (a known address at an hour it was never here), slow-scan (one "
                 "address reaching many different ports within a day), returns (failed sign-ins from one "
                 "address on several days), new-listener (a program accepting connections that did not before)."),
+    "remote-tool": ("A program that lets somebody else see and control this PC (such as AnyDesk or TeamViewer) is "
+                    "running. It is used for honest help and by false call centres alike; which it is cannot be seen."),
     "response": "Something the tool did in response to a finding, or a change of its response settings.",
     "other": "A finding of a kind the tool does not describe here.",
 }

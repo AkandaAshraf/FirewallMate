@@ -37,6 +37,7 @@ class Arrivals:
         self._asked: dict[tuple, float] = {}
         self._left_out: list[float] = []
         self._inner: set[str] | None = None     # this PC's ZeroTier and VPN addresses, once they are known
+        self.remote_control: Callable[[int], object] = lambda pid: None     # is this one, whatever its port?
         self.news = threading.Event()
 
     def learn(self, snap: dict) -> None:
@@ -58,8 +59,9 @@ class Arrivals:
             return
         # From the local network only the remote-control ports are told about, so
         # a web server's many visitors must not take the places here.
+        control = lport in CONTROL_PORTS or bool(self.remote_control(pid))
         if (lport in CHATTER_PORTS or (udp and _to_a_group(local))
-                or (lport not in CONTROL_PORTS and self._inner is not None and local not in self._inner)):
+                or (not control and self._inner is not None and local not in self._inner)):
             return
         rows, key = self._rows[protocol], (remote, lport)
         with self._lock:
@@ -69,7 +71,7 @@ class Arrivals:
             if known:
                 known["at"] = now
                 return
-            if len(rows) >= MAX_ROWS and not self._room(rows, lport, now):
+            if len(rows) >= MAX_ROWS and not (control and self._room(rows, now)):
                 self._count(now)
                 return
         name = self._program(pid)[0]            # at once: it may have ended a second from now
@@ -84,10 +86,8 @@ class Arrivals:
             self._left_out.append(now)
         self.news.set()
 
-    def _room(self, rows: dict[tuple, dict], port: int, now: float) -> bool:
+    def _room(self, rows: dict[tuple, dict], now: float) -> bool:
         """In a flood, a remote-control port still gets a place."""
-        if port not in CONTROL_PORTS:
-            return False
         lesser = next((k for k in rows if k[1] not in CONTROL_PORTS), None)
         if lesser is None:
             return False

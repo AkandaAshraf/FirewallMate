@@ -1,0 +1,547 @@
+"""Programs that let somebody else see and control this PC, noticed as they start.
+
+False call centres have people install AnyDesk, TeamViewer and the like while
+they are on the phone. So the owner is told at that moment, before anybody is
+in, in words that need no knowledge of computers. Nobody can tell from here
+whether it is a scam: the same program is used for honest help every day, so
+nothing is closed unless the owner presses the button.
+
+A program is known by what its file says about itself: the publisher in its
+signature, the product and the original name in its details, and its name. A
+copy that was renamed still carries the first three. These are read, not
+proven: whoever forges them only gets a warning more. Publishers are from
+published detection rules (Elastic, LOLRMM) and from the files themselves.
+"""
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import re
+import threading
+import time
+from collections.abc import Callable
+from ctypes import wintypes
+from dataclasses import dataclass
+from typing import Any
+
+from . import core
+from .core import clean_text
+
+
+@dataclass(frozen=True)
+class Tool:
+    id: str
+    name: str
+    files: str                      # names of its programs, without .exe
+    product: str = ""               # what the file's details call it
+    signers: tuple[str, ...] = ()   # publishers that make nothing else
+    viewers: str = ""               # its programs that only look at other computers
+
+
+TOOLS = (
+    Tool("anydesk", "AnyDesk", r"anydesk.*", r"anydesk", ("anydesk software gmbh", "philandro software gmbh")),
+    Tool("nomachine", "NoMachine", r"nx(server|node|service(32|64)?|agent)", r"nomachine", ("nomachine s.a.r.l.",),
+         r"nx(player|runner|client)"),
+    Tool("teamviewer", "TeamViewer", r"teamviewer.*|tv_(w32|x64)", r"teamviewer",
+         ("teamviewer", "teamviewer gmbh", "teamviewer germany gmbh")),
+    Tool("rustdesk", "RustDesk", r"rustdesk.*", r"rustdesk"),
+    Tool("screenconnect", "ScreenConnect", r"screenconnect.*|connectwisecontrol.*",
+         r"screenconnect|connectwise control", ("connectwise, inc.", "connectwise, llc", "screenconnect client")),
+    Tool("ultraviewer", "UltraViewer", r"ultraviewer.*", r"ultraviewer"),
+    Tool("quickassist", "Quick Assist", r"quickassist", r"(microsoft )?quick assist"),
+    Tool("msra", "Windows Remote Assistance", r"msra"),
+    Tool("chrome-remote", "Chrome Remote Desktop", r"remoting_(host|desktop|start_host)|remote_assistance_host.*",
+         r"chrome remote desktop"),
+    Tool("supremo", "Supremo", r"supremo(service|system|helper)?", r"supremo\b"),
+    Tool("goto", "LogMeIn or GoTo",
+         r"logmein.*|lmi(ignition|guardiansvc|_rescue.*)|goto(assist|resolve|mypc).*|g2(ax|svc).*",
+         r"logmein(?! hamachi)|goto ?(assist|resolve|mypc)"),       # Hamachi is a VPN
+    Tool("gotohttp", "GotoHTTP", r"gotohttp.*", r"gotohttp"),
+    Tool("zoho", "Zoho Assist", r"zohours(service)?|za_(connect|access)", r"zoho assist"),
+    Tool("splashtop", "Splashtop", r"splashtop.*", r"splashtop", ("splashtop inc.",), r"strwinclt"),
+    Tool("aeroadmin", "AeroAdmin", r"aeroadmin.*", r"aeroadmin", ("aeroadmin llc",)),
+    Tool("ammyy", "Ammyy Admin", r"ammyy.*|aa_v\d.*", r"ammyy", ("ammyy llc",)),
+    Tool("remotepc", "RemotePC", r"remotepc(desktop|service|suite)?", r"remotepc\b"),
+    Tool("dwservice", "DWService", r"dwag(ent|svc)", r"dwagent|dwservice", ("dwsnet oü", "dwsnet srl")),
+    Tool("dameware", "Dameware", r"dwrcs|dwrcst", r"dameware"),
+    Tool("remoteutilities", "Remote Utilities", r"rutserv", r"remote utilities.*host",
+         ("remote utilities pte. ltd.", "remote utilities llc"), r"rutview"),
+    Tool("atera", "Atera", r"ateraagent", r"ateraagent", ("atera networks ltd",)),
+    Tool("getscreen", "Getscreen.me", r"getscreen.*", r"getscreen"),
+    Tool("islonline", "ISL Online", r"isllight.*|islalwayson.*", r"isl (light|alwayson)", ("isl online ltd.",)),
+    Tool("action1", "Action1", r"action1_.*", r"action1", ("action1 corporation",)),
+    Tool("hoptodesk", "HopToDesk", r"hoptodesk.*", r"hoptodesk"),
+    Tool("vnc", "VNC", r"(tvn|win|uvnc_|vnc|x0)(vnc|server|service).*",
+         r"(tight|ultra|tiger|real)vnc.*server|vnc server"),
+)
+NAMES = {t.id: t.name for t in TOOLS}
+
+
+@dataclass(frozen=True)
+class Facts:
+    """What a program's file says about itself."""
+    product: str = ""
+    description: str = ""
+    original: str = ""
+    signer: str = ""
+
+
+def _stem(name: str) -> str:
+    name = name.replace("/", "\\").rsplit("\\", 1)[-1].casefold()
+    return name[:-4] if name.endswith(".exe") else name
+
+
+def recognise(path: str, facts: Facts) -> Tool | None:
+    """Which remote-control program is this, if any?"""
+    names = [n for n in (_stem(path), _stem(facts.original)) if n]
+    for tool in TOOLS:
+        if tool.viewers and any(re.fullmatch(tool.viewers, n) for n in names):
+            continue
+        if (any(re.fullmatch(tool.files, n) for n in names)
+                or (tool.product and any(re.match(tool.product, t.casefold())
+                                         for t in (facts.product, facts.description)))
+                or facts.signer.casefold() in tool.signers):
+            return tool
+    return None
+
+
+# ------------------------------------------------------------------ what Windows says
+class _Entry(ctypes.Structure):
+    _fields_ = [("size", wintypes.DWORD), ("usage", wintypes.DWORD), ("pid", wintypes.DWORD),
+                ("heap", ctypes.c_void_p), ("module", wintypes.DWORD), ("threads", wintypes.DWORD),
+                ("parent", wintypes.DWORD), ("priority", wintypes.LONG), ("flags", wintypes.DWORD),
+                ("name", wintypes.WCHAR * 260)]
+
+
+class _Status(ctypes.Structure):
+    _fields_ = [(n, wintypes.DWORD) for n in ("type", "state", "accepts", "code", "own", "point", "hint", "pid",
+                                              "flags")]
+
+
+class _Service(ctypes.Structure):
+    _fields_ = [("name", wintypes.LPWSTR), ("shown", wintypes.LPWSTR), ("status", _Status)]
+
+
+class Windows:
+    """The few questions asked of Windows. Tests put a pretend one in its place."""
+
+    def __init__(self) -> None:
+        def load(name: str) -> Any:
+            return ctypes.WinDLL(name, use_last_error=True)
+        self._k, self._a, self._v, self._c = map(load, ("kernel32", "advapi32", "version", "crypt32"))
+        handle, dword, pointer = wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p
+        for dll, name, back, takes in (
+                (self._k, "CreateToolhelp32Snapshot", handle, (dword, dword)),
+                (self._k, "Process32FirstW", wintypes.BOOL, (handle, pointer)),
+                (self._k, "Process32NextW", wintypes.BOOL, (handle, pointer)),
+                (self._k, "OpenProcess", handle, (dword, wintypes.BOOL, dword)),
+                (self._k, "CloseHandle", wintypes.BOOL, (handle,)),
+                (self._k, "QueryFullProcessImageNameW", wintypes.BOOL, (handle, dword, wintypes.LPWSTR, pointer)),
+                (self._k, "GetProcessTimes", wintypes.BOOL, (handle, pointer, pointer, pointer, pointer)),
+                (self._k, "TerminateProcess", wintypes.BOOL, (handle, wintypes.UINT)),
+                (self._k, "WaitForSingleObject", dword, (handle, dword)),
+                (self._a, "OpenSCManagerW", handle, (wintypes.LPCWSTR, wintypes.LPCWSTR, dword)),
+                (self._a, "OpenServiceW", handle, (handle, wintypes.LPCWSTR, dword)),
+                (self._a, "ControlService", wintypes.BOOL, (handle, dword, pointer)),
+                (self._a, "CloseServiceHandle", wintypes.BOOL, (handle,)),
+                (self._a, "EnumServicesStatusExW", wintypes.BOOL,
+                 (handle, ctypes.c_int, dword, dword, pointer, dword, pointer, pointer, pointer, wintypes.LPCWSTR)),
+                (self._v, "GetFileVersionInfoSizeW", dword, (wintypes.LPCWSTR, pointer)),
+                (self._v, "GetFileVersionInfoW", wintypes.BOOL, (wintypes.LPCWSTR, dword, dword, pointer)),
+                (self._v, "VerQueryValueW", wintypes.BOOL, (pointer, wintypes.LPCWSTR, pointer, pointer)),
+                (self._c, "CryptQueryObject", wintypes.BOOL,
+                 (dword, wintypes.LPCWSTR, dword, dword, dword, pointer, pointer, pointer, pointer, pointer, pointer)),
+                (self._c, "CryptMsgGetParam", wintypes.BOOL, (pointer, dword, dword, pointer, pointer)),
+                (self._c, "CertFindCertificateInStore", pointer, (pointer, dword, dword, dword, pointer, pointer)),
+                (self._c, "CertGetNameStringW", dword, (pointer, dword, dword, pointer, wintypes.LPWSTR, dword)),
+                (self._c, "CertFreeCertificateContext", wintypes.BOOL, (pointer,)),
+                (self._c, "CryptMsgClose", wintypes.BOOL, (pointer,)),
+                (self._c, "CertCloseStore", wintypes.BOOL, (pointer, dword))):
+            function = getattr(dll, name)
+            function.restype, function.argtypes = back, takes
+
+    def running(self) -> dict[int, str]:
+        """Every program that runs: {process number: file name}."""
+        shot = self._k.CreateToolhelp32Snapshot(0x2, 0)
+        if shot is None or shot == wintypes.HANDLE(-1).value:
+            raise OSError(f"the running programs could not be listed (error {ctypes.get_last_error()})")
+        row, found = _Entry(size=ctypes.sizeof(_Entry)), {}
+        try:
+            more = self._k.Process32FirstW(shot, ctypes.byref(row))
+            while more:
+                found[row.pid] = row.name
+                more = self._k.Process32NextW(shot, ctypes.byref(row))
+        finally:
+            self._k.CloseHandle(shot)
+        return found
+
+    def _where(self, handle) -> tuple[str, int] | None:
+        path, size = ctypes.create_unicode_buffer(32768), wintypes.DWORD(32768)
+        times = [wintypes.FILETIME() for _ in range(4)]
+        if not (self._k.QueryFullProcessImageNameW(handle, 0, path, ctypes.byref(size))
+                and self._k.GetProcessTimes(handle, *map(ctypes.byref, times))):
+            return None
+        return path.value, times[0].dwHighDateTime << 32 | times[0].dwLowDateTime
+
+    def where(self, pid: int) -> tuple[str, int] | None:
+        """(path, when it started) of one program, or None if Windows does not say."""
+        handle = self._k.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return None
+        try:
+            return self._where(handle)
+        finally:
+            self._k.CloseHandle(handle)
+
+    def end(self, pid: int, path: str, started: int) -> bool:
+        """End exactly this program: the number may belong to another one by now."""
+        handle = self._k.OpenProcess(0x1000 | 0x1 | 0x100000, False, pid)
+        if not handle:
+            return pid not in self.running()
+        try:
+            if self._where(handle) != (path, started):
+                return True                         # that one has ended
+            self._k.TerminateProcess(handle, 1)
+            return self._k.WaitForSingleObject(handle, 3000) == 0
+        finally:
+            self._k.CloseHandle(handle)
+
+    def stop_services(self, pids: set[int]) -> None:
+        """Ask the Windows services behind these programs to stop, or Windows would start them again."""
+        manager = self._a.OpenSCManagerW(None, None, 0x4)
+        if not manager:
+            return
+        try:
+            need, count, resume = wintypes.DWORD(), wintypes.DWORD(), wintypes.DWORD()
+            self._a.EnumServicesStatusExW(manager, 0, 0x30, 1, None, 0, ctypes.byref(need), ctypes.byref(count),
+                                          ctypes.byref(resume), None)
+            room = ctypes.create_string_buffer(need.value + 65536)
+            resume.value = 0
+            if not self._a.EnumServicesStatusExW(manager, 0, 0x30, 1, room, len(room), ctypes.byref(need),
+                                                 ctypes.byref(count), ctypes.byref(resume), None):
+                return
+            asked = False
+            for service in ctypes.cast(room, ctypes.POINTER(_Service))[:count.value]:
+                if service.status.pid not in pids:
+                    continue
+                handle = self._a.OpenServiceW(manager, service.name, 0x20)
+                if handle:
+                    asked = bool(self._a.ControlService(handle, 1, ctypes.byref(_Status()))) or asked
+                    self._a.CloseServiceHandle(handle)
+            if asked:
+                time.sleep(1.5)                     # to end by itself: what is killed, Windows may start again
+        finally:
+            self._a.CloseServiceHandle(manager)
+
+    def facts(self, path: str) -> Facts:
+        if not re.match(r"[A-Za-z]:\\", path):      # nothing is fetched over the network for this
+            return Facts()
+        return Facts(*self._details(path), self._signer(path))
+
+    def _details(self, path: str) -> tuple[str, str, str]:
+        size = self._v.GetFileVersionInfoSizeW(path, None)
+        if not 0 < size < 1 << 20:
+            return "", "", ""
+        data = ctypes.create_string_buffer(size)
+        at, length = ctypes.c_void_p(), wintypes.UINT()
+        if not self._v.GetFileVersionInfoW(path, 0, size, data):
+            return "", "", ""
+        languages = [(0x409, 0x4B0), (0x409, 0x4E4), (0, 0x4B0)]
+        if self._v.VerQueryValueW(data, "\\VarFileInfo\\Translation", ctypes.byref(at), ctypes.byref(length)) \
+                and length.value >= 4:
+            pair = (wintypes.WORD * 2).from_address(at.value or 0)
+            languages.insert(0, (pair[0], pair[1]))
+
+        def text(name: str) -> str:
+            for language, page in languages:
+                if self._v.VerQueryValueW(data, f"\\StringFileInfo\\{language:04x}{page:04x}\\{name}",
+                                          ctypes.byref(at), ctypes.byref(length)) and at.value and length.value:
+                    return ctypes.wstring_at(at.value, length.value).split("\0")[0].strip()[:200]
+            return ""
+        return text("ProductName"), text("FileDescription"), text("OriginalFilename")
+
+    def _signer(self, path: str) -> str:
+        """The publisher named in the signature inside the file ('' if there is none)."""
+        store, message, found = ctypes.c_void_p(), ctypes.c_void_p(), None
+        if not self._c.CryptQueryObject(1, path, 1 << 10, 1 << 1, 0, None, None, None, ctypes.byref(store),
+                                        ctypes.byref(message), None):
+            return ""
+        try:
+            size = wintypes.DWORD()
+            if not self._c.CryptMsgGetParam(message, 7, 0, None, ctypes.byref(size)):       # who signed: a CERT_INFO
+                return ""
+            info = ctypes.create_string_buffer(size.value)
+            if not self._c.CryptMsgGetParam(message, 7, 0, info, ctypes.byref(size)):
+                return ""
+            found = self._c.CertFindCertificateInStore(store, 0x10001, 0, 11 << 16, info, None)
+            if not found:
+                return ""
+            name = ctypes.create_unicode_buffer(256)
+            self._c.CertGetNameStringW(found, 4, 0, None, name, 256)
+            return name.value.strip()
+        finally:
+            if found:
+                self._c.CertFreeCertificateContext(found)
+            self._c.CryptMsgClose(message)
+            self._c.CertCloseStore(store, 0)
+
+
+# ------------------------------------------------------------------ what runs here
+def _folders() -> tuple[str, ...]:
+    """Where installed programs live: writing there needs administrator rights."""
+    found = [core._known_folder(name) for name in ("ProgramFiles", "ProgramFilesX86", "Windows")]
+    return tuple(str(f).casefold().rstrip("\\") + "\\" for f in found if f)
+
+
+class RemoteTools:
+    def __init__(self, windows=None, clock=time.time, folders: tuple[str, ...] | None = None):
+        self._windows, self._clock = windows, clock
+        self._folders = folders
+        self._lock = threading.RLock()
+        self._seen: dict[int, str] = {}
+        self._rows: dict[tuple[str, str], dict] = {}
+        self._by_pid: dict[int, tuple[str, str]] = {}
+        self._facts: dict[tuple, Facts] = {}
+        self._unread: dict[int, int] = {}
+        self._first = True
+        self._mine: set[tuple[str, str]] = set()
+        self._stopped: dict[str, dict] = {}
+        self.problem = ""
+        self.unsaved = False
+        self.path = core.DATA / "remote-tools.json"
+        self._load()
+
+    # -- what the owner said, on file
+    def _load(self) -> None:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return                      # nothing known: every tool is told about again
+        if not isinstance(data, dict):
+            return
+        mine = data.get("mine")
+        for row in mine if isinstance(mine, list) else ():
+            if isinstance(row, list) and len(row) == 2 and all(isinstance(x, str) for x in row) and row[0] in NAMES:
+                self._mine.add((row[0], row[1]))
+        stopped = data.get("stopped")
+        for ident, row in (stopped.items() if isinstance(stopped, dict) else ()):
+            if ident in NAMES and isinstance(row, dict):
+                at = row.get("at")
+                self._stopped[ident] = {"at": at if isinstance(at, int) else 0, "read": row.get("read") is True}
+
+    def _save(self) -> None:
+        core._atomic_write(self.path, json.dumps({
+            "mine": sorted(map(list, self._mine)),
+            "stopped": {k: {"at": r["at"], "read": r["read"]} for k, r in self._stopped.items()}}))
+        self.unsaved = False
+
+    # -- looking
+    def _place(self, path: str) -> tuple[str, bool]:
+        """What "I use this myself" is said about, and whether it was properly installed.
+
+        An installed program: its folder. Any other copy: exactly that file, so
+        that the next download is asked about again.
+        """
+        low = path.casefold()
+        if self._folders is None:
+            self._folders = _folders()
+        if not low.startswith(self._folders):
+            return low or "?", False
+        store = re.search(r"\\windowsapps\\([^\\_]+)_", low)
+        return (store.group(1) if store else low.rsplit("\\", 1)[0]), True
+
+    def _about(self, path: str) -> Facts:
+        try:
+            stat = os.stat(path) if re.match(r"[A-Za-z]:\\", path) else None
+        except OSError:
+            stat = None
+        key = (path, stat.st_mtime_ns, stat.st_size) if stat else (path,)
+        found = self._facts.get(key)
+        if found is None:
+            found = self._windows.facts(path)
+            if found != Facts():
+                if len(self._facts) >= 4000:
+                    self._facts.clear()
+                self._facts[key] = found
+        return found
+
+    def scan(self) -> bool:
+        """Look at what runs now. True if there is something new to tell."""
+        if self._windows is None:
+            self._windows = Windows()
+        running = self._windows.running()
+        now = self._clock()
+        with self._lock:
+            news = False
+            self._unread = {p: n for p, n in self._unread.items() if p in running}
+            for pid in [p for p, name in self._seen.items() if running.get(p) != name]:
+                del self._seen[pid]
+                key = self._by_pid.pop(pid, None)
+                row = self._rows.get(key) if key else None
+                if key and row:
+                    row["pids"].pop(pid, None)
+                    if not row["pids"]:
+                        del self._rows[key]
+                        news = True
+            for pid, name in running.items():
+                if pid in self._seen or pid <= 4 or pid == os.getpid():
+                    continue
+                path, started = self._windows.where(pid) or ("", 0)
+                facts = self._about(path) if path else Facts()
+                tries = self._unread.get(pid, 0)
+                if path and facts == Facts() and tries < 3:
+                    self._unread[pid] = tries + 1       # perhaps still being checked by an antivirus: look again
+                else:
+                    self._seen[pid] = name
+                    self._unread.pop(pid, None)
+                tool = recognise(path or name, facts)
+                if tool is None:
+                    continue
+                self._seen[pid] = name
+                self._unread.pop(pid, None)
+                place, installed = self._place(path or name)
+                key = (tool.id, place)
+                row = self._rows.get(key)
+                if row is None:
+                    row = self._rows[key] = {"tool": tool.id, "place": place, "path": path or name, "pids": {},
+                                             "installed": installed, "since": now, "fresh": not self._first,
+                                             "out": None}
+                    news = True
+                row["pids"][pid] = (path, started)
+                self._by_pid[pid] = key
+            self._first = False
+            again = [key for key in self._rows if key[0] in self._stopped]
+        for ident in {key[0] for key in again}:         # the owner said: keep it closed
+            closed, left = self._end(ident)
+            with self._lock:
+                row = self._stopped.get(ident)
+                if row is not None:
+                    row["times"] = row.get("times", 0) + (closed > 0)
+                    row["last"], row["left"] = int(now), left
+            news = True
+        return news
+
+    def _end(self, ident: str) -> tuple[int, int]:
+        """Close every copy of one tool: (how many, how many would not)."""
+        with self._lock:
+            pids = {p: at for key, row in self._rows.items() if key[0] == ident for p, at in row["pids"].items()}
+        known = {p: at for p, at in pids.items() if at[0]}
+        if known:
+            self._windows.stop_services(set(known))
+        ended = [p for p, (path, started) in known.items() if self._windows.end(p, path, started)]
+        with self._lock:
+            for pid in ended:
+                key = self._by_pid.pop(pid, None)
+                self._seen.pop(pid, None)
+                if key and key in self._rows:
+                    self._rows[key]["pids"].pop(pid, None)
+                    if not self._rows[key]["pids"]:
+                        del self._rows[key]
+        return len(ended), len(pids) - len(ended)
+
+    def connected(self, pid: int) -> None:
+        """This program opened a connection to somewhere outside the home network."""
+        key = self._by_pid.get(pid)
+        if key is None:
+            return
+        with self._lock:
+            row = self._rows.get(key)
+            if row:
+                row["out"] = self._clock()
+
+    def tool_of(self, pid) -> str | None:
+        key = self._by_pid.get(pid) if isinstance(pid, int) else None
+        return key[0] if key else None
+
+    # -- what the owner decides
+    def mine(self, ident: str, place: str, yes: bool) -> None:
+        with self._lock:
+            before = set(self._mine)
+            self._mine = before | {(ident, place)} if yes else before - {(ident, place)}
+            try:
+                self._save()
+            except OSError:
+                self._mine = before
+                raise
+
+    def runs(self, ident: str, place: str) -> bool:
+        return (ident, place) in self._rows
+
+    def stop(self, ident: str) -> tuple[int, int]:
+        """Close it now, and whenever it starts again, until `undo`."""
+        with self._lock:
+            self._stopped[ident] = {"at": int(self._clock()), "read": False}
+            self._mine = {m for m in self._mine if m[0] != ident}
+            try:
+                self._save()
+            except OSError:
+                self.unsaved = True             # it holds until FirewallMate ends, and the page says so
+        for _ in range(3):                      # one part may start another while it is being closed
+            closed, left = self._end(ident)
+            self.scan()
+            with self._lock:
+                if not any(key[0] == ident for key in self._rows):
+                    left = 0
+                    break
+        with self._lock:
+            self._stopped[ident]["left"] = left
+        return closed, left
+
+    def undo(self, ident: str) -> None:
+        with self._lock:
+            row = self._stopped.pop(ident, None)
+            try:
+                self._save()
+            except OSError:
+                if row is not None:
+                    self._stopped[ident] = row
+                raise
+
+    def read(self, ident: str) -> None:
+        """The owner has read what to do next."""
+        with self._lock:
+            if ident in self._stopped:
+                self._stopped[ident]["read"] = True
+                try:
+                    self._save()
+                except OSError:
+                    self.unsaved = True
+
+    def view(self) -> dict:
+        with self._lock:
+            rows = [{"tool": r["tool"], "name": NAMES[r["tool"]], "place": r["place"],
+                     "path": clean_text(r["path"], 200), "since": r["since"],
+                     "fresh": r["fresh"], "installed": r["installed"], "out": r["out"] is not None,
+                     "mine": key in self._mine, "stopped": r["tool"] in self._stopped, "pids": sorted(r["pids"])}
+                    for key, r in self._rows.items()]
+            stopped = [{"tool": k, "name": NAMES[k], "at": r["at"], "read": r["read"], "times": r.get("times", 0),
+                        "last": r.get("last"), "left": r.get("left", 0)} for k, r in self._stopped.items()]
+            return {"running": sorted(rows, key=lambda r: (r["mine"], -r["since"])), "stopped": stopped,
+                    "problem": self.problem, "unsaved": self.unsaved}
+
+
+class Watcher(threading.Thread):
+    """Looks every two seconds, and calls `tell` when something changed."""
+
+    PAUSE = 2.0
+
+    def __init__(self, tools: RemoteTools, tell: Callable[[], None]):
+        super().__init__(name="remote-tools", daemon=True)
+        self._tools, self._tell = tools, tell
+        self._over = threading.Event()
+
+    def run(self) -> None:
+        while not self._over.is_set():
+            began = time.monotonic()
+            try:
+                news = self._tools.scan()
+                self._tools.problem = ""
+                if news:
+                    self._tell()
+            except Exception as exc:            # the next look still comes, and the page says this one failed
+                self._tools.problem = clean_text(f"{type(exc).__name__}: {exc}", 200)
+            self._over.wait(max(self.PAUSE, 10 * (time.monotonic() - began)))
+
+    def stop(self) -> None:
+        self._over.set()

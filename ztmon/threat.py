@@ -993,6 +993,25 @@ class KnownSources:
             core._storage("cannot write the trusted-addresses file", exc)
 
 
+# Short, because Windows cuts a notification off, and the question comes first.
+TOOL_TOAST = ("Did somebody phone you and ask you to open it? Hang up. It lets someone else see and control this PC. "
+              "To stop it, open FirewallMate on the desktop.")
+
+
+def tool_ports(snap: dict, pids: list[int]) -> list[int]:
+    """The ports on which these programs wait for other machines."""
+    found = {c.get("lport") for c in snap.get("tcp") or []
+             if c.get("state") == "Listen" and c.get("pid") in pids and not is_loopback(c.get("local"))}
+    return sorted(p for p in found if isinstance(p, int))
+
+
+def is_loopback(address) -> bool:
+    try:
+        return ipaddress.ip_address(norm_ip(address)).is_loopback
+    except ValueError:
+        return False
+
+
 class _Context:
     """What every rule needs to know about one snapshot."""
 
@@ -1109,6 +1128,7 @@ class Detector:
         self._sign_in_findings: list[dict] = []         # from the last pass that could read them
         self._toasted: list[tuple[float, str]] = []     # notifications between two passes: when, how severe
         self._untold: list[dict] = []                   # findings waiting for the next, when there were too many
+        self._told_tools: dict[str, tuple[float, float]] = {}       # remote-control program -> (since, told at)
 
     # -- helpers ----------------------------------------------------------
     def _emit(self, out: list[dict], *, key: str, severity: str, kind: str,
@@ -1268,7 +1288,8 @@ class Detector:
             single = group if len(group) <= budget else group[: budget - 1]
             rest = group[len(single):]
             for event in single:
-                _toast_async(f"{mark} {event['title']}", event["detail"])
+                asks = event["kind"] == "remote-tool" and "installed" in event["meta"]
+                _toast_async(f"{mark} {event['title']}", TOOL_TOAST if asks else event["detail"])
             if rest:
                 _toast_async(f"{mark} {len(rest)} more {what}",
                              "; ".join(e["title"] for e in rest[:5])
@@ -1358,6 +1379,70 @@ class Detector:
         both.sort(key=lambda e: -SEVERITY_RANK.get(e["severity"], 0))
         return both
 
+    def tools(self, snap: dict, before: list[dict]) -> list[dict]:
+        """The findings on the page, with the remote-control programs of this moment.
+
+        It does not need a pass that worked: this warning must come also when
+        the collector fails."""
+        with SOURCES_LOCK:
+            out: list[dict] = []
+            self._fresh = []
+            self._remote_tools(out, snap)
+            self._record(self._fresh)
+            self._notify(self._fresh)
+        both = [*(e for e in before if e["kind"] != "remote-tool"), *out]
+        both.sort(key=lambda e: -SEVERITY_RANK.get(e["severity"], 0))
+        return both
+
+    def forget_tool(self, ident: str) -> None:
+        """The owner changed their mind about it: its next start is news again."""
+        for held in (self.seen, self._told_tools):
+            for key in [k for k in list(held) if k.startswith(f"remote:{ident}:")]:
+                held.pop(key, None)
+
+    # A program that starts again and again is told about once in this time.
+    TOOL_AGAIN_SECONDS = 60.0
+
+    def _remote_tools(self, out: list[dict], snap: dict) -> None:
+        """Programs that let somebody else see and control this PC (see remote.py)."""
+        view, now = snap.get("remoteTools") or {}, time.time()
+        for row in view.get("running") or []:
+            if row["stopped"]:
+                continue
+            name, key = row["name"], f"remote:{row['tool']}:{row['place']}"
+            waits = tool_ports(snap, row["pids"])
+            meta = {"tool": row["tool"], "name": name, "installed": row["installed"], "ports": waits[:20],
+                    "connectedOut": row["out"], "mine": row["mine"]}
+            if row["mine"]:
+                severity, title = "info", f"{name} is running"
+                detail = "You said that you use it yourself. It lets somebody else see and control this PC."
+            else:
+                started = row["fresh"] and now - row["since"] < 600
+                severity = "critical" if row["fresh"] or not row["installed"] else "warning"
+                title = f"{name} has just started" if started else f"{name} is running"
+                detail = ("It can let someone else see and control this PC. Did somebody phone you and ask you to "
+                          "install or open it? If so, hang up. Banks, Microsoft and the police do not ask for this.")
+            if waits:
+                detail += " It is waiting for other computers to connect."
+            told = self._told_tools.get(key)
+            again = told is not None and told[0] != row["since"] and now - told[1] >= self.TOOL_AGAIN_SECONDS
+            if told is None or again:
+                self._told_tools[key] = (row["since"], now)
+            self._emit(out, key=key, severity=severity, kind="remote-tool", title=title, detail=detail, meta=meta,
+                       again=again)
+        for row in view.get("stopped") or []:
+            name = row["name"]
+            if row["left"]:
+                self._emit(out, key=f"remote-left:{row['tool']}", severity="critical", kind="remote-tool",
+                           title=f"{name} could not be closed", meta={"tool": row["tool"], "name": name},
+                           detail="Disconnect this PC from the internet: switch off the Wi-Fi or pull out the cable. "
+                                  "Then restart the PC.")
+            elif row["times"] and row["last"] and 0 <= now - row["last"] < 600:
+                self._emit(out, key=f"remote-again:{row['tool']}", severity="warning", kind="remote-tool",
+                           title=f"{name} started again and was closed", meta={"tool": row["tool"], "name": name},
+                           detail="You asked for it to be kept closed. If somebody on the phone tells you to open it, "
+                                  "hang up.")
+
     def analyse(self, snap: dict) -> list[dict]:
         if not snap.get("ok"):
             return []
@@ -1381,6 +1466,7 @@ class Detector:
         self._vpn_configs(out, ctx)
         self._posture(out, ctx)
         self._unusual(out, ctx)
+        self._remote_tools(out, snap)
 
         ctx.known.save(ctx.allow_users)
         self._sources = ctx.known.accounts
@@ -1515,8 +1601,10 @@ class Detector:
             lport = c.get("lport")
             if lport in CHATTER_PORTS:
                 continue
-            svc = SENSITIVE_PORTS.get(lport)
-            control = lport in CONTROL_PORTS
+            # A remote-control program is one on any port; a number like 4000 alone says little.
+            tool = (snap.get("remotePids") or {}).get(c.get("pid"))
+            svc = f"{tool} (remote control)" if tool else SENSITIVE_PORTS.get(lport)
+            control = bool(tool) or lport in CONTROL_PORTS
             proc = clean_text(c.get("proc") or "?", 48)
             label = _named(svc, lport, proc) if svc else f"port {lport}"
             local = norm_ip(c.get("local"))

@@ -73,6 +73,16 @@ says what a ClamAV scan of these files gave; one scan cannot prove that a file i
 - The Active Sessions page follows it while it is open.
 - The firewall rules are read again every 30 minutes, whatever you choose.
 
+## A remote-control program is told about as it starts
+
+- False call centres have people install AnyDesk, TeamViewer and the like. When one of
+  about 26 such programs starts, a notification and a box at the top of the page say
+  so, and what to do if somebody phoned you about it.
+- **Stop it now** closes it and keeps it closed until you undo it. **I use this myself**
+  ends the warning. Nothing is closed without your click.
+- Whether it is a fraud, and whether somebody is in, cannot be seen from here. The page
+  does not claim it. It was tried with stand-ins, not with each of these programs.
+
 ## Who comes in is told within seconds
 
 - A connection raises its alert as it is accepted, also when it is over before the next
@@ -199,7 +209,6 @@ looks like an answer is shown as probably outgoing. Blocks have not been tried f
 the test on the dashboard does that for your own setup. FirewallMate used about
 2% of a 16-thread PC in a trial of five and a half hours. Python 3.15 has not
 been tried on Windows.
-Remote-control tools that connect outward (TeamViewer, AnyDesk and similar)
-are not detected. The PC is watched only while you are signed in. See "Known
+That a remote-control program runs is noticed, not whether somebody is in. The PC is watched only while you are signed in. See "Known
 limits" in the README, and SECURITY.md for what the reviews could and could
 not verify.

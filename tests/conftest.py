@@ -65,6 +65,7 @@ def clean_state():
     for path in (core.ALLOWLIST, core.EVENTS_LOG, core.ALERTS_LOG, *older,
                  core.DATA / "trusted_sources.json", core.DATA / "baseline.json",
                  core.DATA / "respond.json", core.DATA / "flows.json", core.DATA / "firewall-off.json", core.SETTINGS,
+                 core.DATA / "remote-tools.json",
                  # a key left behind would let a test pass that forgot to make one
                  web.key_path(), web.helper_key_path()):
         try:
@@ -108,6 +109,7 @@ def sentinel(monkeypatch):
     monkeypatch.setattr(sentinel_app, "_questions", {})
     monkeypatch.setattr(sentinel_app, "connections", sentinel_app.flows.Flows())
     monkeypatch.setattr(sentinel_app, "visitors", sentinel_app.arrivals.Arrivals(lambda pid: ("unknown", "unknown")))
+    monkeypatch.setattr(sentinel_app, "tools", sentinel_app.remote.RemoteTools())     # looks only when told to
     monkeypatch.setattr(sentinel_app, "_advisor_seen", {})
     monkeypatch.setattr(sentinel_app, "_advisor_test", None)
     monkeypatch.setattr(sentinel_app, "_unanswered", {})
@@ -118,6 +120,7 @@ def sentinel(monkeypatch):
     monkeypatch.setattr(sentinel_app.detector, "_marks", {})
     monkeypatch.setattr(sentinel_app.detector, "_toasted", [])
     monkeypatch.setattr(sentinel_app.detector, "_untold", [])
+    monkeypatch.setattr(sentinel_app.detector, "_told_tools", {})
     monkeypatch.setattr(sentinel_app.detector, "notify", True)
     monkeypatch.setattr(sentinel_app.poller, "_snapshot", {"ok": False, "fatal": "starting up", "errors": {}})
     if not sentinel_app.app.config.get("_ZTS_PROTECTED"):

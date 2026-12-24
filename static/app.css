@@ -711,5 +711,29 @@ body[data-offline] .readouts { opacity: 0.45; }
   .card-body.scroll-y { overflow-x: auto; }
 }
 
+/* ---------- a program that lets somebody else control this PC ---------- */
+.scam {
+  border: 2px solid var(--red);
+  border-radius: 8px;
+  background: rgba(255, 75, 92, 0.10);
+  padding: 20px 24px;
+  margin-bottom: 18px;
+  font: 18px/1.5 var(--prose);
+  color: var(--ink);
+}
+.scam.is-done { border-color: var(--cyan); background: rgba(63, 211, 198, 0.07); }
+.scam h2 { font: 600 26px/1.25 var(--prose); margin: 0 0 8px; }
+.scam p { margin: 0 0 10px; max-width: 62ch; }
+.scam ol { margin: 0 0 14px; padding-left: 26px; max-width: 62ch; }
+.scam li { margin-bottom: 6px; }
+.scam .row { gap: 12px; flex-wrap: wrap; margin: 14px 0; }
+.scam .btn { color: var(--ink); text-transform: none; letter-spacing: 0; font: 15px var(--prose); padding: 10px 16px; }
+.scam .btn.big { font: 600 18px var(--prose); padding: 12px 22px; }
+.scam .btn.danger.big { background: #B3202F; border-color: #B3202F; color: #FFFFFF; }
+.scam-now { color: var(--ink); }
+.scam .scam-small { font-size: 15px; color: var(--ink-dim); margin: 0; overflow-wrap: anywhere; }
+.tools-known { margin-bottom: 14px; gap: 8px; flex-wrap: wrap; }
+.tools-known .btn { margin-left: 8px; }
+
 /* the hidden attribute must win over component display rules */
 [hidden] { display: none !important; }
