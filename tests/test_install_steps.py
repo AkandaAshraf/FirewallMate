@@ -364,8 +364,25 @@ def test_uninstall_says_which_firewall_rules_stay_off(pc, capsys):
     assert "17 firewall rule(s) switched off" in said and "  Demo? rule\n" in said and "and 2 more" in said
     assert "NOT removed: the firewall rule ZTSentinel Block 203.0.113.8" in said and "set-aside-1" in said
     (pc.state).mkdir()
-    (pc.state / "firewall-off.json").write_text("[broken", encoding="ascii")
-    (pc.state / "harden-log.json").write_text('{"disabled": null}', encoding="ascii")
+    assert install.switched_off(pc.state) == []
+
+
+@pytest.mark.parametrize("text", ["", "[broken", "[]", "5", "null", "{}", '{"off": null}', '{"off": [5]}',
+                                  "[" * 100_000])
+def test_a_record_that_cannot_be_read_is_not_taken_for_no_rules(pc, capsys, text):
+    pc.state.mkdir()
+    (pc.state / "firewall-off.json").write_text(text, encoding="ascii")
+    (pc.state / "harden-log.json").write_text('{"disabled": [{"name": "r1"}]}', encoding="ascii")
+    install.uninstall(pc.new, purge=True)
+    said = capsys.readouterr().out
+    assert "1 firewall rule(s) switched off" in said and "  r1\n" in said
+    assert "The record of firewall rules switched off with FirewallMate (firewall-off.json) could not be read." in said
+    assert "Some may still be off." in said
+
+
+def test_no_switched_off_rules_is_not_a_record_that_cannot_be_read(pc):
+    pc.state.mkdir()
+    (pc.state / "firewall-off.json").write_text('{"off": []}', encoding="ascii")
     assert install.switched_off(pc.state) == []
 
 

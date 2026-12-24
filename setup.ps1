@@ -624,12 +624,20 @@ function Remove-Tree($path) {
     $info.Delete()
 }
 
-# The Firewall card's record of the rules switched off from the dashboard.
-function Get-SwitchedOffRules {
-    $path = Join-Path $dataDir 'firewall-off.json'
+function Get-OffRules([string]$file, [string]$key) {
+    # A record of switched-off rules: the Firewall card's or harden.ps1's. One
+    # that is there and cannot be read is said to be so, not taken for empty.
+    $path = Join-Path $dataDir $file
     if (-not (Test-Path -LiteralPath $path)) { return @() }
-    try { return @((Get-Content -LiteralPath $path -Raw | ConvertFrom-Json).off | Where-Object { $_ }) }
-    catch { return @() }
+    try {
+        $all = Get-Content -LiteralPath $path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        if ($null -eq $all -or $all.PSObject.Properties.Name -notcontains $key) { throw 'not such a record' }
+        return @($all.$key | Where-Object { $_ })
+    } catch {
+        Say "The record of firewall rules switched off with FirewallMate ($file) could not be read." 'Yellow'
+        Say 'Some may still be off. Look for them in Windows Defender Firewall.' 'Yellow'
+        return @()
+    }
 }
 
 function Show-SwitchedOffRules {
@@ -637,7 +645,7 @@ function Show-SwitchedOffRules {
     # the one that was switched off is checked by the dashboard, and a rule
     # turned back on here unchecked could let in more than it did. So the
     # rules stay off, and this says which they are.
-    $entries = @(Get-SwitchedOffRules)
+    $entries = @(Get-OffRules 'firewall-off.json' 'off')
     if (-not $entries.Count) { return }
     Say "$($entries.Count) firewall rule(s) switched off on the dashboard stay off:" 'Yellow'
     foreach ($entry in ($entries | Select-Object -First 30)) {
@@ -651,10 +659,7 @@ function Show-SwitchedOffRules {
 function Show-HardenedRules {
     # The same for the rules harden.ps1 switched off. Its undo log is in the
     # state folder, so once that is gone "harden.ps1 -Undo" has nothing to go by.
-    $path = Join-Path $dataDir 'harden-log.json'
-    if (-not (Test-Path -LiteralPath $path)) { return }
-    $entries = @()
-    try { $entries = @((Get-Content -LiteralPath $path -Raw | ConvertFrom-Json).disabled | Where-Object { $_ }) } catch { }
+    $entries = @(Get-OffRules 'harden-log.json' 'disabled')
     if (-not $entries.Count) { return }
     Say "$($entries.Count) firewall rule(s) switched off by harden.ps1 stay off:" 'Yellow'
     foreach ($entry in ($entries | Select-Object -First 30)) {
@@ -757,7 +762,7 @@ if ($Uninstall) {
         Say ''
         Say "Kept your alert history and trusted list in $dataDir"
         Say 'The firewall blocks you added stay ACTIVE. Use -Uninstall -Purge to remove those too.'
-        $off = @(Get-SwitchedOffRules).Count
+        $off = @(Get-OffRules 'firewall-off.json' 'off').Count
         if ($off) {
             Say "$off firewall rule(s) you switched off on the dashboard stay off. Reinstall to"
             Say 'switch them on from the dashboard, or use Windows Defender Firewall.'

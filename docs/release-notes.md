@@ -48,7 +48,10 @@ says what a ClamAV scan of these files gave; one scan cannot prove that a file i
 - When the very first look fails, both pages say so. Before, they showed zeros and
   "no administrator rights", which nobody had checked.
 - A failed test of an AI no longer turns back into *Works* after a restart.
-- A damaged list of switched-off rules is kept and reported, not overwritten.
+- A damaged list of switched-off rules is kept and reported, not overwritten. Uninstall
+  says so too, instead of keeping quiet about rules that may still be off.
+- A history file that another program holds open no longer grows without end, and the
+  page says that it is held.
 - Choosing an AI with a full disk no longer empties its settings.
 
 ## It sees more, and says when it does not

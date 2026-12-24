@@ -883,7 +883,8 @@ def _last_byte(path: Path) -> bytes:
 def append_event(event: dict) -> None:
     """Append one line to the history: alerts to their own file, notes to the other.
 
-    Raises OSError if the file cannot be written; nothing else. A name with a
+    Raises OSError if the file cannot be written, or is far too big and cannot be
+    moved aside; nothing else. A name with a
     character that cannot be encoded is written with that character replaced,
     never refused.
     """
@@ -891,11 +892,17 @@ def append_event(event: dict) -> None:
     line = json.dumps(event, ensure_ascii=False, default=str) + "\n"
     with _events_lock:
         try:
-            if path.exists() and path.stat().st_size > EVENTS_MAX_BYTES:
+            size = path.stat().st_size if path.exists() else 0
+            if size > EVENTS_MAX_BYTES:
                 # keep one previous generation; older history is dropped
                 os.replace(path, path.with_name(path.name + ".1"))
-        except OSError:
-            pass
+            _storage(f"cannot begin a new {path.name}", None)
+        except OSError as exc:
+            # Another program holds it open. It goes on growing, but not without
+            # end: then notes and warnings are left out first, critical ones last.
+            _storage(f"cannot begin a new {path.name}", exc)
+            if size > EVENTS_MAX_BYTES * (4 if event.get("severity") == "critical" else 2):
+                raise OSError(exc.errno, "the history is full and cannot be moved aside") from exc
         try:
             with path.open("ab") as fh:
                 # Half a line, left by a full disk or a power cut, must not

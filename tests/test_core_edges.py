@@ -17,15 +17,54 @@ def test_a_checkout_outside_program_files_keeps_state_beside_the_code(monkeypatc
 
 def test_history_is_still_written_when_the_old_log_cannot_be_rotated(monkeypatch):
     core.append_event({"n": 1, "pad": "x" * 200})
-    monkeypatch.setattr(core, "EVENTS_MAX_BYTES", 10)
+    size = core.EVENTS_LOG.stat().st_size
+    monkeypatch.setattr(core, "EVENTS_MAX_BYTES", size - 1)
 
     def locked(src, dst):
-        raise PermissionError("the old log is open in another program")
+        raise PermissionError(13, "the old log is open in another program")
 
-    monkeypatch.setattr(core.os, "replace", locked)
-    core.append_event({"n": 2})                       # must not raise
-    assert [e["n"] for e in core.read_events()] == [2, 1]
+    with monkeypatch.context() as held:
+        held.setattr(core.os, "replace", locked)
+        core.append_event({"n": 2})                       # must not raise
+        assert [e["n"] for e in core.read_events()] == [2, 1]
+        assert "cannot begin a new events.jsonl" in core.storage_error()        # but it is said
+    core.append_event({"n": 3})
     assert core.storage_error() is None
+    assert core.EVENTS_LOG.with_name("events.jsonl.1").exists() and core.EVENTS_LOG.stat().st_size < size
+
+
+@pytest.mark.parametrize("severity, log, most", [("info", "EVENTS_LOG", 2), ("warning", "ALERTS_LOG", 2),
+                                                 ("critical", "ALERTS_LOG", 4)])
+def test_a_history_held_open_does_not_grow_without_end(monkeypatch, severity, log, most):
+    monkeypatch.setattr(core, "EVENTS_MAX_BYTES", 1000)
+    monkeypatch.setattr(core.os, "replace", _refused)
+    assert _fill(severity) < 200
+    with pytest.raises(OSError, match="the history is full"):
+        core.append_event({"n": 1, "severity": severity})
+    assert most * 1000 < getattr(core, log).stat().st_size < most * 1000 + 200
+    assert "cannot begin a new" in core.storage_error()
+
+
+def _refused(src, dst):
+    raise PermissionError(13, "held open")
+
+
+def _fill(severity):
+    """Write until no more is taken. How many were."""
+    for n in range(200):
+        try:
+            core.append_event({"n": n, "severity": severity, "pad": "x" * 50})
+        except OSError:
+            return n
+    return 200
+
+
+def test_a_critical_alert_is_still_kept_when_warnings_are_not(monkeypatch):
+    monkeypatch.setattr(core, "EVENTS_MAX_BYTES", 1000)
+    monkeypatch.setattr(core.os, "replace", _refused)
+    assert _fill("warning") < 200
+    core.append_event({"n": "critical", "severity": "critical"})
+    assert core.read_events(limit=1)[0]["n"] == "critical"
 
 
 def test_reading_the_tail_of_a_large_history_skips_the_cut_first_line():

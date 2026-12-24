@@ -704,17 +704,23 @@ def _firewall_rules() -> list[str]:
 def switched_off(state: Path) -> list[str]:
     """What to tell the owner about firewall rules that were switched off with
     this program. They stay off: nothing is let in here unchecked."""
-    names = []
+    names, unread = [], []
     for file, key in (("firewall-off.json", "off"), ("harden-log.json", "disabled")):
-        with contextlib.suppress(OSError, ValueError, AttributeError, TypeError):
-            for row in json.loads((state / file).read_text(encoding="utf-8-sig")).get(key):
+        try:
+            for row in json.loads((state / file).read_text(encoding="utf-8-sig"))[key]:
                 names.append(re.sub(r"[^\x20-\x7e]", "?", str(row.get("displayName") or row.get("name")))[:100])
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, AttributeError, TypeError, LookupError, RecursionError):
+            unread.append(file)
+    said = [f"The record of firewall rules switched off with FirewallMate ({' and '.join(unread)}) could not be read.",
+            "Some may still be off. Look for them in Windows Defender Firewall."] if unread else []
     if not names:
-        return []
+        return said
     more = [f"  and {len(names) - 15} more"] if len(names) > 15 else []
     return [f"{len(names)} firewall rule(s) switched off with FirewallMate stay off:",
             *(f"  {name}" for name in names[:15]), *more,
-            "Switch them on in Windows Defender Firewall if you want them."]
+            "Switch them on in Windows Defender Firewall if you want them.", *said]
 
 
 def uninstall(folder: Path, purge: bool) -> None:

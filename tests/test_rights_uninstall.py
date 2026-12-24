@@ -21,7 +21,7 @@ def purge(tmp_path, locked=True):
     """Run setup's own purge lines on a throwaway state folder. The firewall is replaced."""
     start = SETUP.index("    if ($Purge) {\n") + len("    if ($Purge) {\n")
     lines = SETUP[start:SETUP.index("\n    } else {", start)]
-    names = re.findall(r"^function (Show-\S+|Get-SwitchedOffRules|Remove-Tree|Say)\b", SETUP, re.MULTILINE)
+    names = re.findall(r"^function (Show-\S+|Get-OffRules|Remove-Tree|Say)\b", SETUP, re.MULTILINE)
     script = tmp_path / "purge.ps1"
     script.write_text(
         "$ErrorActionPreference = 'Stop'\n"
@@ -56,6 +56,23 @@ def test_the_rules_harden_switched_off_are_named_before_its_undo_log_goes(tmp_pa
     out = purge(tmp_path)
     assert not state.exists()
     assert "Example wide rule" in out and "harden.ps1 -Undo cannot restore them" in out
+
+
+@needs_powershell
+@pytest.mark.parametrize("text", ["", "{broken", "[]", "5", "{}"])
+def test_a_record_that_cannot_be_read_is_said_before_it_goes(tmp_path, state, text):
+    (state / "firewall-off.json").write_text(text, encoding="ascii")
+    out = purge(tmp_path)
+    assert "switched off with FirewallMate (firewall-off.json) could not be read" in out
+    assert "Some may still be off" in out and "Example wide rule" in out
+
+
+@needs_powershell
+def test_an_empty_record_says_nothing(tmp_path, state):
+    (state / "firewall-off.json").write_text('{"off": []}', encoding="ascii")
+    (state / "harden-log.json").write_text('{"disabled": []}', encoding="ascii")
+    out = purge(tmp_path)
+    assert "could not be read" not in out and "switched off" not in out
 
 
 @needs_powershell
