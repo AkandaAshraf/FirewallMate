@@ -180,7 +180,8 @@ def test_an_administrator_never_starts_a_browser_that_anybody_can_replace(monkey
     monkeypatch.setattr(core, "_known_folder", lambda name: tmp_path / name)
     for name in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):      # nor one a variable names
         monkeypatch.setenv(name, str(tmp_path / "LocalAppData"))
-    own = tmp_path.joinpath("LocalAppData", *opener.BROWSERS[0].split("\\"))
+    monkeypatch.setattr(opener, "BROWSERS", ("/".join(opener.BROWSERS[0].split("\\")),))     # for Linux too
+    own = tmp_path / "LocalAppData" / opener.BROWSERS[0]
     own.parent.mkdir(parents=True)
     own.write_text("x", encoding="ascii")
     monkeypatch.setattr(opener, "elevated", lambda: True)
