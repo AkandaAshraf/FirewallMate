@@ -31,6 +31,7 @@ class Browser:
             self.call("Runtime.enable")
             self.call("Page.enable")
             self.call("Page.navigate", url=url)
+            self.until("location.href !== 'about:blank' && document.readyState === 'complete'")     # all of it is here
         except BaseException:
             self.close()
             raise

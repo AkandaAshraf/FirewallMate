@@ -43,12 +43,13 @@ def test_a_program_on_another_port_gets_nothing_it_can_use(tmp_path, monkeypatch
         assert page.value("location.href") == f"http://127.0.0.1:{port}/"          # neither the ticket nor the value
         assert page.value("signedIn.fetch('/api/state').then((r) => r.status)") == 200
         assert page.value("fetch('/api/state').then((r) => r.status)") == 401
+        page.value("window.before = true")
         page.call("Page.reload")
-        page.until("document.body?.innerText === 'here'")
+        page.until("!window.before && document.readyState === 'complete' && document.body.innerText === 'here'")
         assert page.value("signedIn.fetch('/api/state').then((r) => r.status)") == 200      # outlives a reload
 
         page.call("Page.navigate", url=f"http://127.0.0.1:{served(other)}/")
-        page.until("document.body?.innerText === 'there'")
+        page.until("document.readyState === 'complete' && document.body.innerText === 'there'")
         page.value("signedIn.fetch('/api/sessions').then((r) => r.status)")
     finally:
         page.close()
