@@ -1056,12 +1056,15 @@ try {
 # The addresses this PC cannot do without: its routers, DNS and DHCP servers.
 # A temporary block must never land on one, so "not read" is said, not guessed.
 $lifelines = NewList
+$routers = NewList
 $lifelinesRead = $false
 try {
   # A VPN that takes all traffic often does it with two routes of half the internet each
   $everything = '0.0.0.0/0', '::/0', '0.0.0.0/1', '128.0.0.0/1', '::/1', '8000::/1'
   foreach ($r in @(Get-NetRoute -EA Stop | Where-Object { $_.DestinationPrefix -in $everything })) {
-    if ($r.NextHop -and $r.NextHop -notin '0.0.0.0', '::') { $lifelines.Add([string]$r.NextHop) }
+    if ($r.NextHop -and $r.NextHop -notin '0.0.0.0', '::') {
+      $lifelines.Add([string]$r.NextHop); $routers.Add([string]$r.NextHop)
+    }
   }
   foreach ($d in @(Get-DnsClientServerAddress -EA Stop)) {
     foreach ($a in @($d.ServerAddresses)) { if ($a) { $lifelines.Add([string]$a) } }
@@ -1353,6 +1356,7 @@ $payload = [ordered]@{
   firewallServices = $firewallServices
   firewallActiveProfiles = AsArray $firewallActiveProfiles
   lifelines = AsArray @($lifelines | Select-Object -Unique)
+  routers = AsArray @($routers | Select-Object -Unique)
   lifelinesRead = [bool]$lifelinesRead
   firewallAllowPorts = AsArray $firewallAllowPorts
   firewallAllowPrograms = AsArray $firewallAllowPrograms

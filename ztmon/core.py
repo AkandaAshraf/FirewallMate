@@ -425,7 +425,7 @@ def normalise_snapshot(data: dict) -> dict:
     """Coerce PowerShell's JSON quirks into the shapes the rules expect."""
     data = clean_leaves(data)
     for key in (*_ROW_LISTS, "localIps", "localNets", "firewallOwnedProfiles", "firewallUdpOwnedProfiles",
-                "firewallActiveProfiles", "lifelines"):
+                "firewallActiveProfiles", "lifelines", "routers"):
         data[key] = _as_list(data.get(key))
     for key in _ROW_LISTS:
         # every row must be an object; anything else would crash a rule

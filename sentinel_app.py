@@ -156,7 +156,7 @@ def _on_snapshot(snap: dict) -> None:
         return
     _latest_events = detector.analyse(snap)
     _findings_at = time.time()
-    responder.release(_belongs(snap))
+    responder.release(_belongs(snap), snap.get("routers"))
     responder.consider(_latest_events, _refusal(snap))
     connections.snapshot(snap)
     listener.count_lost()
@@ -793,7 +793,8 @@ def api_allowlist():
     detector.forget(value)
     warning = ""
     if action == "add" and bucket in ("ips", "own"):
-        responder.release(_belongs(poller.snapshot))    # a temporary block ends with the trust, not in an hour
+        # a temporary block ends with the trust, not in an hour
+        responder.release(_belongs(poller.snapshot), poller.snapshot.get("routers"))
         address = value if bucket == "ips" else value.rpartition("|")[2]
         if any(row["conflict"] for row in _with_conflicts(_blocks, poller.snapshot) if norm_ip(row["ip"]) == address):
             warning = (f"{address} is still blocked by a lasting block. Trusting it does not remove that: "

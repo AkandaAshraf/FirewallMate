@@ -382,6 +382,10 @@ blocked; or blocks that were never made being believed.
   one sign-in with a stolen password would protect the thief. Not knowing is a no:
   a stale reading, a trusted list that cannot be read, or router and DNS
   addresses that could not be read, means no block;
+- a blocked machine cannot free itself by announcing itself as a router or a DNS
+  server. While a router from the time of the block is still there, the block stays
+  and a warning says what the machine did. In another network, where the routers from
+  then are gone, the block on the new one is lifted, with a warning as well;
 - automatic blocking has to be chosen, is refused without a working firewall
   underneath and without a block having been shown to hold on this PC, falls
   back to asking when that changes, makes at most 5 blocks an hour, and does
@@ -402,7 +406,10 @@ blocked; or blocks that were never made being believed.
 *Residual risk:* a machine that shares an address with somebody hostile
 (behind the same router) is blocked along with them until the block ends. On a
 local network, or from a virtual machine on this PC, an attacker can borrow the address of a machine that is not
-trusted and get that one blocked. Software running as you can use the access
+trusted and get that one blocked. A machine that announces itself as a router or a
+DNS server before anybody blocks it cannot be blocked here, neither for a while nor
+with Block on the page, because this PC may depend on it by then. The alerts about
+it go on; the remedy is to take that machine off the network. Software running as you can use the access
 key to approve a suggestion or answer in the AI's place, within the same
 limits. The AI is asked about 6 threats an hour and 30 a day, all addresses
 together: somebody with many addresses can use that up, and then the AI firewall

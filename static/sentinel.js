@@ -842,7 +842,7 @@
               data-unblock="${esc(r.ip)}" aria-label="Unblock ${esc(r.ip)}">✕</button>
           </span>`).join("")}</div>${rows.filter((r) => r.conflict).map((r) =>
           `<div class="faint" style="margin-top:6px">${esc(r.ip)} is blocked although ${esc(r.conflict)}. Press ✕ beside it
-            if you want to let it in.</div>`).join("")}`
+            if you want to let it in${/router/.test(r.conflict) ? ". If you did not change your network, check it first: any machine on it can announce itself as a router or DNS server" : ""}.</div>`).join("")}`
       : !known ? `<div class="empty" style="padding:12px">The list of blocked addresses has not been read yet.</div>`
       : `<div class="empty" style="padding:12px">No lasting blocks. Use Block on an alert to
          stop an address reaching this PC. Temporary blocks are listed under AI firewall.</div>`);

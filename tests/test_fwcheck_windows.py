@@ -719,8 +719,9 @@ def test_the_router_dns_and_dhcp_servers_are_read_or_said_not_to_be(broken):
     script = (_NETWORK
               + between(COLLECTOR, "# The addresses this PC cannot do without", "# Enabled inbound Allow rules")
               + "\nConvertTo-Json -Compress @{ found = @($lifelines | Select-Object -Unique); read = $lifelinesRead; "
-                "errors = @($errors.Keys) }")
+                "routers = $routers.ToArray(); errors = @($errors.Keys) }")
     found = json.loads(core.run_powershell(script, {"ZTS_FAIL": broken}, timeout=60).stdout)
     assert found["read"] is (not broken) and found["errors"] == (["lifelines"] if broken else [])
     if not broken:
         assert found["found"] == ["192.0.2.1", "fe80::1", "192.0.2.53", "192.0.2.67"]
+        assert found["routers"] == ["192.0.2.1", "fe80::1"]

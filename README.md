@@ -887,6 +887,9 @@ Please report security problems privately — see [SECURITY.md](SECURITY.md).
   name, and an answer from the AI is an opinion.
 - **A block is for one address.** The same device can come back by another one,
   above all with IPv6 (see [Blocking an address](#blocking-an-address)).
+- **A machine that acts as your router cannot be blocked here.** On a local network any
+  machine can announce itself as a router or a DNS server. Once this PC uses it, Block
+  refuses its address. One that was blocked before stays blocked, and you are warned.
 - **Trusting an address does not lift a lasting block on it.** It ends a temporary
   one. For a lasting block the page says that both are there, and you decide.
 - **A PC managed by a company** may be set to ignore rules made on it. Blocks and

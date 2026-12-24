@@ -251,9 +251,73 @@ def test_a_blocked_address_that_becomes_the_router_is_let_go(page, snap):
     snap["lifelines"] = [ROUTER]
     app._on_snapshot(snap)
     assert set(page.blocks.held) == {STRANGER}
-    assert history() == [(f"Block on {ROUTER} lifted", "It was lifted because it is this PC's router, DNS or DHCP "
-                          "server.")]
-    assert len(page.told) == 1 and ROUTER in page.told[0][1]
+    [row] = [e for e in core.read_events() if e["kind"] == "response"]
+    assert row["severity"] == "warning" and row["title"] == f"Block on {ROUTER} lifted: check your network"
+    assert "because it is this PC's router, DNS or DHCP server. It had been blocked for: not known" in row["detail"]
+    assert len(page.told) == 1 and ROUTER in page.told[0][1] and "check your network" in page.told[0][0]
+
+
+def blocked_by_an_answer(address):
+    event = {"key": f"fail:{address}", "severity": "critical", "kind": "failed-logon", "source": address,
+             "title": "9 failed sign-ins", "meta": {"count": 9}}
+    app.responder.consider([event], lambda ip: "")
+    case = app.responder.next_case()
+    app.responder.taken(case["id"])
+    app.responder.decide(case["id"], "block_hour", "", "claude", lambda ip: "", "")
+    app.responder.approve(case["id"], lambda ip: "")
+
+
+def test_a_blocked_machine_does_not_free_itself_by_acting_as_a_router(page, snap):
+    snap.update(lifelines=["192.168.50.1"], routers=["192.168.50.1"])
+    app._on_snapshot(snap)
+    blocked_by_an_answer("2001:db8:50::66")
+    page.told.clear()
+    # it announces itself as a second router, and as the DNS server
+    snap.update(lifelines=["192.168.50.1", "2001:db8:50::66"], routers=["192.168.50.1", "2001:db8:50::66"])
+    for _ in range(3):
+        app._on_snapshot(snap)
+    assert set(page.blocks.held) == {"2001:db8:50::66"}
+    warnings = [e for e in core.read_events() if e["severity"] == "warning"]
+    assert len(warnings) == 1 and "9 failed sign-ins" in warnings[0]["detail"] and "stays" in warnings[0]["detail"]
+    assert len(page.told) == 1 and "Check your network" in page.told[0][0]
+    said = page.state()["response"]["blockProblem"]
+    assert "acts as this PC's router" in said and "Unblock now" in said
+    # it stops, and does it again: that is news
+    snap["lifelines"] = ["192.168.50.1"]
+    app._on_snapshot(snap)
+    assert page.state()["response"]["blockProblem"] == ""
+    snap["lifelines"] = ["192.168.50.1", "2001:db8:50::66"]
+    app._on_snapshot(snap)
+    assert len(page.told) == 2 and set(page.blocks.held) == {"2001:db8:50::66"}
+
+
+def test_in_another_network_the_new_router_is_let_go_with_what_it_was_blocked_for(page, snap):
+    snap.update(lifelines=["192.168.50.1"], routers=["192.168.50.1"])
+    app._on_snapshot(snap)
+    blocked_by_an_answer("192.168.8.1")
+    snap.update(lifelines=["192.168.8.1"], routers=["192.168.8.1"])
+    app._on_snapshot(snap)
+    assert page.blocks.held == {}
+    [row] = [e for e in core.read_events() if e["severity"] == "warning"]
+    assert "blocked for: 9 failed sign-ins" in row["detail"] and "hostile machine" in row["detail"]
+
+
+def test_a_block_made_before_any_router_was_known_is_lifted(page, snap):
+    blocked_by_an_answer("192.168.8.1")
+    snap.update(lifelines=["192.168.8.1"], routers=["192.168.8.1"])
+    app._on_snapshot(snap)
+    assert page.blocks.held == {}
+
+
+def test_trust_ends_the_block_whatever_the_machine_calls_itself(page, snap):
+    snap.update(lifelines=["192.168.50.1"], routers=["192.168.50.1"])
+    app._on_snapshot(snap)
+    blocked_by_an_answer(PEER)
+    snap["lifelines"] = ["192.168.50.1", PEER]
+    app._on_snapshot(snap)
+    assert set(page.blocks.held) == {PEER}
+    page.trust(PEER)
+    assert page.blocks.held == {}
 
 
 @pytest.mark.parametrize("change", [{"lifelinesRead": False}, {"stale": True}, {"lifelines": None}])

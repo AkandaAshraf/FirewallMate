@@ -38,8 +38,10 @@ says what a ClamAV scan of these files gave; one scan cannot prove that a file i
   Windows refuses to lift stays listed.
 - Block refuses every address while this PC's router and DNS servers are unknown,
   or were read before a look that failed. Unblock always works.
-- A temporary block ends when its address becomes this PC's router, DNS or DHCP
-  server, or when you trust it. A lasting block on such an address is pointed out.
+- A temporary block ends when you trust its address, or when that address is this PC's
+  router, DNS or DHCP server in another network. A blocked machine that announces itself
+  as a router beside the one you have stays blocked, and you are warned. A lasting block
+  on such an address is pointed out.
 - Temporary blocks lost in a restart of Windows' filtering service are made again.
   Until then the page says that they are not in force. Before, they stayed listed.
 - A rule switched off on the page is switched on again only if nothing about it

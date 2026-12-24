@@ -58,6 +58,9 @@ NOT_KEPT = ("Automatic is off now, but that could not be saved, so it could be o
             "Make room on the disk, then press the button again.")
 
 
+A_LIFELINE = "it is this PC's router, DNS or DHCP server"
+
+
 class RespondError(Exception):
     """An action was refused; the message is user-facing."""
 
@@ -75,7 +78,7 @@ def belongs(ip, snap: dict, trusted: set[str], mine: set[str]) -> str:
     if text in {norm_ip(t) for t in trusted}:
         return "it is trusted"
     if text in {norm_ip(a) for a in snap.get("lifelines") or []}:
-        return "it is this PC's router, DNS or DHCP server"
+        return A_LIFELINE
     return ""
 
 
@@ -123,6 +126,9 @@ class Responder:
         self._auto: list[float] = []
         self._spared: dict[str, float] = {}
         self._why: dict[str, str] = {}          # blocked address -> what for
+        self._routers: frozenset[str] = frozenset()             # this PC's routers at the last look
+        self._routers_then: dict[str, frozenset[str]] = {}      # blocked address -> the routers at that time
+        self._claims: set[str] = set()          # blocked addresses that call themselves a router, already told
         self._kept = ""                         # a block that should have been lifted, and could not be
         self._unsaved = False                   # the file says something else than this does
         self._load()
@@ -330,29 +336,58 @@ class Responder:
                     self._make_room()           # thousands at once would make each one slower than the last
             self._make_room()
 
-    def release(self, belonging) -> None:
+    def release(self, belonging, routers=()) -> None:
         """Lift each temporary block on an address that turned out to be one of ours.
 
         `belonging(ip)` says what it is known to be, or ''. It was a stranger
         when it was blocked. Since then it became this PC's router, or the
         owner trusted it, and a block made now would be refused.
+
+        On a local network any machine can announce itself as a router or a DNS
+        server, a blocked one too. So while a router from the time of the block
+        (`routers` are those of now) is still there, that alone lifts nothing.
         """
         with self._lock:
             self._kept = ""
-            for ip in sorted({*self.blocks.active(), *self.blocks.waiting()}):
+            self._routers = frozenset(norm_ip(r) for r in routers or () if isinstance(r, str))
+            held = {*self.blocks.active(), *self.blocks.waiting()}
+            self._claims &= held
+            self._routers_then = {ip: then for ip, then in self._routers_then.items() if ip in held}
+            for ip in sorted(held):
                 why = belonging(ip)
                 if not why:
+                    self._claims.discard(ip)
+                    continue
+                was_for = self._why.get(ip, "")
+                look = f"It had been blocked for: {was_for or 'not known any more'}."
+                if why == A_LIFELINE and self._routers & self._routers_then.get(ip, frozenset()):
+                    self._kept += (f"{ip} is blocked and now acts as this PC's router, DNS or DHCP server, while the "
+                                   "router from before is still there. The block stays. A hostile machine can do that: "
+                                   "check your network. If you changed it yourself, press Unblock now. ")
+                    if ip not in self._claims:
+                        self._claims.add(ip)
+                        self._log("Check your network: a blocked address acts as this PC's router or DNS server",
+                                  f"{ip} is now named as this PC's router, DNS or DHCP server, while the router from "
+                                  f"before is still there. The block stays. {look}", ip, "warning")
+                        self._tell("⚠️ Check your network", f"{ip}, which is blocked, now acts as this PC's router or "
+                                                            "DNS server. The block stays.")
                     continue
                 try:
                     self.blocks.remove(ip)
                 except WfpError as exc:
-                    self._kept = f"The block on {ip} should be lifted, because {why}, but that failed: {exc}. "
+                    self._kept += f"The block on {ip} should be lifted, because {why}, but that failed: {exc}. "
                     continue
                 self._why.pop(ip, None)
                 self._was_blocked = {k: v for k, v in self._was_blocked.items() if v != ip}
                 for case in self._cases.values():
                     if case["source"] == ip and case["state"] == "blocked":
                         case.update(state="closed", note=f"the block was lifted: {why}")
+                if why == A_LIFELINE:
+                    self._log(f"Block on {ip} lifted: check your network",
+                              f"It was lifted because {why}. {look} If you did not change your network, a hostile "
+                              "machine may have taken over that part.", ip, "warning")
+                    self._tell("⚠️ Block lifted: check your network", f"{ip} was blocked, and now {why}.")
+                    continue
                 self._log(f"Block on {ip} lifted", f"It was lifted because {why}.", ip)
                 self._tell("🛡️ A temporary block was lifted", f"{ip}: {why}.")
 
@@ -512,6 +547,7 @@ class Responder:
         except WfpError as exc:
             raise RespondError(f"{source} was not blocked: {exc}") from exc
         self._why[source] = case["title"]
+        self._routers_then[source] = self._routers
         length = "a day" if seconds >= 86400 else "an hour"
         case.update(state="blocked", since=self._clock(), note=f"blocked {by} for {length}")
         self._log(f"{source} blocked {by} for {length}", f"Reason: {case['title']}", source)
@@ -548,9 +584,9 @@ class Responder:
                     case.update(state="closed", note="you lifted the block")
             self._log(f"Block on {address} lifted", "Undone on the dashboard.", address)
 
-    def _log(self, title: str, detail: str, source: str | None = None) -> None:
+    def _log(self, title: str, detail: str, source: str | None = None, severity: str = "info") -> None:
         try:
-            core.append_event({"key": f"response:{secrets.token_hex(4)}", "severity": "info", "kind": "response",
+            core.append_event({"key": f"response:{secrets.token_hex(4)}", "severity": severity, "kind": "response",
                                "title": title, "detail": detail, "source": source, "meta": {},
                                "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "new": True})
         except (OSError, ValueError, TypeError):
