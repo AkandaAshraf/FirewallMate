@@ -180,3 +180,26 @@ def _no_program_check(request, monkeypatch):
         firewall._looker.join(60)
     firewall._programs.clear()
     firewall._stalled.clear()
+
+
+@pytest.fixture
+def start(tmp_path):
+    """Starts dashboards on one stage; ends them, and sees that none reached the real Windows. See staging.py."""
+    from staging import Staged
+    running = []
+
+    def begin(*args, **more):
+        running.append(Staged(tmp_path, *args, **more))
+        return running[-1]
+    yield begin
+    for dash in running:
+        if dash.proc.poll() is None:
+            dash.end()
+    assert running and running[0].did("escaped", "unknown") == []
+
+
+@pytest.fixture
+def stage(tmp_path):
+    """The folder where a test says what the pretend Windows answers."""
+    from staged_app import Stage
+    return Stage(tmp_path)

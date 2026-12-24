@@ -89,6 +89,8 @@ belongs to nobody (192.0.2.7) for a moment.
 | `ci_installer.ps1` | a throwaway machine only | the built installer for real: over 1.5.0 and 1.6.0, an update, the way back, removal, planted files |
 | `test_powershell.py` | Windows | every script parses; the installer's permission code on a real folder; the real collector's output |
 | `test_integration.py` | Windows, end to end | both dashboards started as real processes, reached over real HTTP, rendered in a real browser |
+| `test_integration_update.py` | Windows, end to end | FirewallMate as a started process on a folder as 2.0.0 left it: nothing is lost, nothing is switched on. State files that are damaged, empty or held by another program; the pause between checks; ended in the middle of a write or of a check |
+| `test_integration_actions.py` | Windows, end to end | a block from the finding to the firewall, the history and the page; what Windows refuses; every address that changes something with every wrong key; what an AI is sent, bad answers and the spending limit, with a stand-in for the Claude API; alerts between two checks; remote-control programs |
 
 The tests marked `integration` start real processes: the dashboards on spare
 ports, the collector, and a headless Edge, Chrome or Brave. They are skipped
@@ -99,6 +101,13 @@ skipped if no such browser is installed.
 functions out of `setup.ps1`, `launch.ps1` and `restart.ps1` so they can be
 tested without running the installer. `pretend_blocks.py`, `stand_in.py` and
 `real_mouse.py` are stand-ins and helpers, not tests.
+
+In `test_integration_update.py` and `test_integration_actions.py` the program is the
+real one, but Windows is not: `staged_app.py` starts it with stand-ins for PowerShell,
+the filters, the running programs and the connection events, and refuses anything that
+gets past them. The program itself has no switch for this. So they show what
+FirewallMate asks Windows to do, not that Windows does it. `state_2_0_0.json` is what
+version 2.0.0 itself wrote, by `make_state_2_0_0.py`, on invented data.
 
 ## Broken on purpose
 
