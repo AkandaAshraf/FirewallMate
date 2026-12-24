@@ -15,6 +15,17 @@
   let latest = null;
   let filter = "";
 
+  // A few thousand rows take the page seconds to draw, just when somebody floods
+  // this PC. The rest is counted, and the filter looks at all of them.
+  const MOST_ROWS = 300;
+  function table(host, rows, columns, row, empty) {
+    host.innerHTML = rows.length
+      ? rows.slice(0, MOST_ROWS).map(row).join("")
+        + (rows.length > MOST_ROWS ? `<tr><td colspan="${columns}"><div class="empty">${rows.length - MOST_ROWS} more are not shown.${
+          host.id === "conn-rows" ? " What came in is listed first. The filter above looks at all of them." : ""}</div></td></tr>` : "")
+      : `<tr><td colspan="${columns}"><div class="empty">${empty}</div></td></tr>`;
+  }
+
   const scopeCell = (s) =>
     `<span class="dot s-${esc(s)}"></span><span class="dim">${esc(s)}</span>`;
 
@@ -83,8 +94,11 @@
           .some((v) => String(v || "").toLowerCase().includes(f)));
     }
     $("c-conns").textContent = count((d.established || []).length);
-    $("conn-rows").innerHTML = rows.length
-      ? rows.map((r) => {
+    if (rows.length > MOST_ROWS) {
+      const first = (r) => (r.scope === "loopback" ? 2 : r.direction === "inbound" ? 0 : 1);
+      rows = [...rows].sort((a, b) => first(a) - first(b));
+    }
+    table($("conn-rows"), rows, 7, (r) => {
           const isIn = r.direction === "inbound";
           // read from the port number, not from the program
           const service = (c) => (c.service ? ` <span class="chip c-warn">usually ${esc(c.service)}</span>` : "");
@@ -99,15 +113,13 @@
           <td>${esc(r.proc)}</td>
           <td class="num faint">${esc(r.pid)}</td>
         </tr>`;
-        }).join("")
-      : `<tr><td colspan="7"><div class="empty">${filter ? "Nothing matches that filter." : none("No established connections.")}</div></td></tr>`;
+        }, filter ? "Nothing matches that filter." : none("No established connections."));
   }
 
   function renderListen(d) {
     const rows = d.listening || [];
     $("c-listen").textContent = count(rows.length);
-    $("listen-rows").innerHTML = rows.length
-      ? rows.map((r) => `<tr>
+    table($("listen-rows"), rows, 5, (r) => `<tr>
           <td><span class="addr-dim">${esc(r.local)}</span></td>
           <td class="num"><span class="port">${esc(r.lport)}</span></td>
           <td>${r.service ? `<span class="chip c-warn">usually ${esc(r.service)}</span>` : `<span class="faint">—</span>`}</td>
@@ -115,31 +127,26 @@
           <td>${r.exposed
             ? `<span class="chip c-warn" title="Not only for this PC. Whether the firewall lets anyone in is on the FirewallMate page.">listening</span>`
             : `<span class="chip c-good">local only</span>`}</td>
-        </tr>`).join("")
-      : `<tr><td colspan="5"><div class="empty">${none("Nothing is listening.")}</div></td></tr>`;
+        </tr>`, none("Nothing is listening."));
   }
 
   function renderShares(d) {
     const s = d.smbSessions || [];
     $("c-shares").textContent = count(s.length);
-    $("smb-rows").innerHTML = s.length
-      ? s.map((r) => `<tr>
+    table($("smb-rows"), s, 4, (r) => `<tr>
           <td><span class="ip ${r.onZt ? "hot" : ""}">${esc(r.clientIp)}</span>
             ${r.onZt ? `<span class="chip c-crit">zerotier</span>` : ""}</td>
           <td class="dim">${esc(r.clientUser)}</td>
           <td class="num">${esc(r.numOpens)}</td>
           <td class="num dim">${esc(fmtIdle(r.secondsIdle))}</td>
-        </tr>`).join("")
-      : `<tr><td colspan="4"><div class="empty">${none("Nobody has a file-share session open.")}</div></td></tr>`;
+        </tr>`, none("Nobody has a file-share session open."));
 
     const f = d.smbOpenFiles || [];
-    $("smbfile-rows").innerHTML = f.length
-      ? f.map((r) => `<tr>
+    table($("smbfile-rows"), f, 3, (r) => `<tr>
           <td style="overflow-wrap:anywhere">${esc(r.path)}</td>
           <td class="dim">${esc(r.clientUser)}</td>
           <td class="dim">${esc(r.clientIp)}</td>
-        </tr>`).join("")
-      : `<tr><td colspan="3"><div class="empty">${none("No files are held open remotely.")}</div></td></tr>`;
+        </tr>`, none("No files are held open remotely."));
 
     const sh = d.smbShares || [];
     $("share-rows").innerHTML = sh.length

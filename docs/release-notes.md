@@ -26,7 +26,13 @@ says what a ClamAV scan of these files gave; one scan cannot prove that a file i
 - A block that Windows Firewall is not applying, because another product is in
   charge, was shown as a working one. The page now says so for as long as it is true.
 - The Block box refuses this PC's router, DNS and DHCP server.
-- A second click just after the list moved could hit the next threat. It is ignored.
+- A click on a button that had just moved under the mouse could hit something else, such
+  as the next threat. Nothing is done then, whatever made the page move, and it says so.
+- **This was me, hide it** hides what you saw. If it happened again in that moment,
+  nothing is hidden.
+- What was found stands above what an AI says about it.
+- The sessions page stays quick when somebody opens thousands of connections: it draws
+  the first 300 rows of a list, what came in first, and says how many more there are.
 - The page keeps the keyboard's place and selected text when it refreshes, and
   fits a narrow window.
 - The commands for the AI helper were wrong for everybody who used the installer.

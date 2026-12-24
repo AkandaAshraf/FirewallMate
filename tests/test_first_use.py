@@ -351,9 +351,37 @@ def signed_in(web, snap, monkeypatch):
     return look
 
 
+def shown_as(web, key):
+    return next(e["hideAs"] for e in web.state()["events"] if e["key"] == key)
+
+
+def hide(web, key):
+    """The click, as the page sends it."""
+    return web.post("/api/hide", key=key, hide=True, **{"as": shown_as(web, key)})
+
+
+def test_only_the_sign_in_that_was_on_the_page_is_hidden(web, snap, signed_in):
+    [event] = [e for e in signed_in()["events"] if e["kind"] == "remote-logon"]
+    snap["netLogons"].insert(0, logon(PEER, id=101, time=ago(5)))           # again, before the click arrives
+    signed_in()
+    for seen in (event["hideAs"], "", None, 101):
+        code, res = web.post("/api/hide", key=event["key"], hide=True, **{"as": seen})
+        assert code == 409 and "happened again" in res["error"]
+    assert core.load_settings()["hidden"] == {} and hide(web, event["key"])[0] == 200
+
+
+def test_a_look_that_is_still_running_does_not_change_what_is_hidden(web, snap, signed_in):
+    [event] = [e for e in signed_in()["events"] if e["kind"] == "remote-logon"]
+    sentinel_app.detector._marks[event["key"]][0] = 101                     # it knows more than the page can show yet
+    assert web.state()["events"] and shown_as(web, event["key"]) == event["hideAs"]
+    assert hide(web, event["key"])[0] == 200
+    snap["netLogons"].insert(0, logon(PEER, id=101, time=ago(5)))
+    assert event["key"] in [e["key"] for e in signed_in()["events"]]        # the newer one was not hidden with it
+
+
 def test_a_known_sign_in_is_hidden_until_it_happens_again(web, snap, signed_in):
     [event] = [e for e in signed_in()["events"] if e["kind"] == "remote-logon"]
-    assert event["hideable"] and web.post("/api/hide", key=event["key"], hide=True)[0] == 200
+    assert event["hideable"] and hide(web, event["key"])[0] == 200
     state = signed_in()
     assert event["key"] not in [e["key"] for e in state["events"]]
     assert [e["key"] for e in state["hidden"]] == [event["key"]]
@@ -365,14 +393,14 @@ def test_a_known_sign_in_is_hidden_until_it_happens_again(web, snap, signed_in):
 
 def test_a_hidden_sign_in_can_be_shown_again(web, signed_in):
     [key] = [e["key"] for e in signed_in()["events"] if e["kind"] == "remote-logon"]
-    web.post("/api/hide", key=key, hide=True)
+    hide(web, key)
     assert web.post("/api/hide", key=key, hide=False)[0] == 200
     assert key in [e["key"] for e in signed_in()["events"]] and core.load_settings()["hidden"] == {}
 
 
 def test_a_hidden_finding_that_gets_worse_comes_back(web, signed_in):
     [key] = [e["key"] for e in signed_in()["events"] if e["kind"] == "remote-logon"]
-    web.post("/api/hide", key=key, hide=True)
+    hide(web, key)
     core.change_settings(lambda data: data["hidden"][key].update(rank=0))           # hidden when it was only a note
     assert key in [e["key"] for e in signed_in()["events"]]
 
@@ -403,7 +431,8 @@ def test_a_choice_that_cannot_be_saved_is_not_claimed(web, signed_in, monkeypatc
     def full(change):
         raise OSError(28, "No space left on device", "C:/ProgramData/secret-place")
     monkeypatch.setattr(core, "change_settings", full)
-    for path, body in (("/api/notify", {"on": False}), ("/api/hide", {"key": key, "hide": True})):
+    click = {"key": key, "hide": True, "as": shown_as(web, key)}
+    for path, body in (("/api/notify", {"on": False}), ("/api/hide", click)):
         code, res = web.post(path, **body)
         assert code == 500 and "No space left" in res["error"] and "secret-place" not in res["error"]
     assert web.state()["notify"] is False                       # as the fixture left it

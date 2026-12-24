@@ -1336,7 +1336,8 @@ class Detector:
         self._record(self._fresh)
         self._notify(self._fresh)
         out.sort(key=lambda e: -SEVERITY_RANK.get(e["severity"], 0))
-        return out
+        # what a finding rests on: its newest log entry, as it is in this pass
+        return [{**e, "mark": self._marks[e["key"]][0]} if e.get("key") in self._marks else e for e in out]
 
     def _senses(self, out: list[dict], ctx: _Context) -> None:
         """Say so when one thing the watch rests on cannot be read, pass after pass.

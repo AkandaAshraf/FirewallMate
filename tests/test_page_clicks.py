@@ -105,6 +105,63 @@ def test_a_second_click_never_lands_on_the_next_threat(line):
     page.until("document.querySelectorAll('[data-dismiss]').length === 0")
 
 
+MIDDLE = """(() => { const e = document.querySelector(%s); e.scrollIntoView({ block: 'center', behavior: 'instant' });
+    const r = e.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })()"""
+
+
+def stop_the_clock(page):
+    """So that "just now" does not depend on how fast this computer is."""
+    page.value("(() => { const at = Date.now(); window.__real = Date.now; Date.now = () => at; })()")
+
+
+def test_a_click_as_the_page_moves_presses_nothing_whoever_moved_it(line):
+    """The AI's note is not a list that is drawn again. It pushes everything under it down all the same."""
+    suggest(BAD)
+    page = line.page
+    page.until("document.querySelectorAll('[data-dismiss]').length === 1")
+    time.sleep(0.7)
+    stop_the_clock(page)
+    page.value("document.getElementById('advice-text').textContent = 'a long note\\n'.repeat(60)")
+    page.press(*page.value(MIDDLE % "'[data-dismiss]'"))
+    page.until("document.getElementById('notice').textContent.includes('the page moved just as you clicked')")
+    assert line.posts == [] and page.value("document.querySelectorAll('[data-dismiss]').length") == 1
+    page.value("Date.now = window.__real")
+    page.click("[data-dismiss]")                        # aimed at where it stands now: it counts
+    page.until("document.querySelectorAll('[data-dismiss]').length === 0")
+
+
+def test_a_change_somewhere_else_swallows_no_click(line):
+    page = line.page
+    time.sleep(0.7)
+    stop_the_clock(page)
+    page.value("""document.getElementById('cx-rows').insertAdjacentHTML('beforeend',
+                    '<tr><td>more</td></tr>'.repeat(9));
+                  document.getElementById('foot-host').textContent = 'other words'""")
+    page.press(*page.value(MIDDLE % "'[data-trust]'"))
+    page.until("document.getElementById('notice').textContent.startsWith('Trusted:')")
+    assert line.posts[0][0] == "allowlist"
+
+
+def test_what_the_owner_folds_open_can_be_used_at_once(line):
+    page = line.page
+    rows = [{"name": n, "state": "ready", "why": "", "test": None} for n in sentinel_app.ADVISOR_PRESETS]
+    line.post("/api/advisor/poll", {"enabled": True, "preset": "agy", "ready": True, "choices": rows})
+    page.until("!!document.querySelector('[data-ai-use=\"none\"]')")
+    time.sleep(0.7)
+    stop_the_clock(page)
+    page.press(*page.value(MIDDLE % "'#ai-setup > summary'"))
+    page.until("document.getElementById('ai-setup').open")
+    page.press(*page.value(MIDDLE % "'[data-ai-use=\"none\"]'"))
+    page.until("document.getElementById('notice').textContent.includes('No AI from now on')")
+
+
+def test_what_was_found_stands_above_what_an_ai_thinks(line):
+    order = ("['banners', 'alerts', 'hidden-alerts', 'advice-card', 'resp-card', 'cx-card']"
+             ".map((id) => document.getElementById(id).offsetTop)")
+    tops = line.page.value(order)
+    assert tops == sorted(tops) and tops[1] < tops[3]
+
+
 def test_lifting_everything_takes_two_clicks(line):
     page = line.page
     page.click("#resp-stop")

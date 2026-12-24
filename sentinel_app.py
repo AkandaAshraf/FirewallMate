@@ -238,10 +238,14 @@ def _mark(event: dict) -> dict | None:
     """What a finding rests on now: its newest log entry, and how bad it is."""
     if event.get("kind") not in HIDEABLE:
         return None
-    mark = detector._marks.get(event.get("key") or "")
-    if not mark or mark[0] is None:
+    if event.get("mark") is None:
         return None
-    return {"mark": mark[0], "rank": threat.SEVERITY_RANK.get(event["severity"], 0)}
+    return {"mark": event["mark"], "rank": threat.SEVERITY_RANK.get(event["severity"], 0)}
+
+
+def _hide_as(mark: dict | None) -> str:
+    """The mark as the page sends it back, so that a click hides what was shown and nothing newer."""
+    return f"{mark['mark']}|{mark['rank']}" if mark else ""
 
 
 def _split_hidden(events: list[dict]) -> tuple[list[dict], list[dict]]:
@@ -253,7 +257,7 @@ def _split_hidden(events: list[dict]) -> tuple[list[dict], list[dict]]:
         now, then = _mark(event), hidden.get(event.get("key") or "")
         same = bool(now and then and now["mark"] == then.get("mark")
                     and isinstance(then.get("rank"), int) and now["rank"] <= then["rank"])
-        (away if same else shown).append({**event, "hideable": now is not None})
+        (away if same else shown).append({**event, "hideable": now is not None, "hideAs": _hide_as(now)})
     return shown, away
 
 
@@ -1052,6 +1056,9 @@ def api_hide():
     now = next((_mark(e) for e in events if e.get("key") == key), None)
     if hide and now is None:
         return jsonify({"ok": False, "error": "that finding cannot be hidden, or is no longer on the page"}), 400
+    if hide and body.get("as") != _hide_as(now):
+        return jsonify({"ok": False, "error": "this happened again, or got worse, since the page showed it. Look at "
+                                              "it once more before you hide it."}), 409
 
     def change(data: dict) -> None:
         shown_now = {e.get("key") for e in events}

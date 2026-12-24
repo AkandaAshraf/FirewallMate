@@ -90,7 +90,8 @@ that names a remote address gets a **Trust** button (stop alerting about it)
 and a **Block until I undo it** button (add an inbound Windows Firewall block for
 it). A sign-in you recognise gets **This was me, hide it**: it leaves the page
 until it happens again or gets worse, while the history, the notifications and the
-AI firewall carry on as before. **What happened** lists the last seven days.
+AI firewall carry on as before. If it happened again just before you clicked, nothing
+is hidden and the page says so. **What happened** lists the last seven days.
 Notifications can be switched off and on at the bottom of the page.
 
 ---

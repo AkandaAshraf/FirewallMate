@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 
 import pytest
 from demo import FakeFirewall, FakeRules
-from flask import Flask, Response, render_template, request
+from flask import Flask, Response, has_request_context, render_template, request
 from real_mouse import Browser
 from test_page_clicks import BAD, WORSE, browser_program, finding, line, served, suggest  # noqa: F401
 from test_pages_say_what_they_know import ROOT
@@ -290,7 +290,7 @@ def test_a_finding_leads_to_its_rule_and_the_search_finds_and_misses(line, walls
 # --------------------------------------------------- history, hiding, notifications
 def test_a_known_sign_in_is_hidden_and_shown_again(line, monkeypatch):
     one = dict(finding("192.168.50.9", kind="remote-logon", severity="warning"), title="Sign-in SUCCEEDED")
-    sentinel_app.detector._marks[one["key"]] = [1000.0, 1, time.time()]     # its newest entry in the sign-in log
+    one["mark"] = 1000.5                                    # its newest entry in the sign-in log
     sentinel_app._latest_events.append(one)
     page = line.page
     page.until("document.querySelectorAll('.alert').length === 3")
@@ -299,6 +299,28 @@ def test_a_known_sign_in_is_hidden_and_shown_again(line, monkeypatch):
     page.until("document.querySelectorAll('.alert').length === 2")
     page.click("[data-show]")
     page.until("document.querySelectorAll('.alert').length === 3")
+
+
+def test_a_sign_in_that_happened_again_meanwhile_is_not_hidden_with_the_first(line):
+    one = dict(finding("192.168.50.9", kind="remote-logon", severity="warning"), title="Sign-in SUCCEEDED", mark=1000)
+    sentinel_app._latest_events.append(one)
+    page = line.page
+    page.until("!!document.querySelector('[data-hide]')")
+    real = sentinel_app._mark
+
+    def mark(event):
+        # the program learns of the second one while the click is on its way
+        newer = event is one and has_request_context() and request.path == "/api/hide"
+        return {**real(event), "mark": 1001} if newer else real(event)
+    sentinel_app._mark = mark
+    try:
+        page.value("document.querySelector('[data-hide]').click()")
+        says(page, "Not done: this happened again, or got worse, since the page showed it.")
+    finally:
+        sentinel_app._mark = real
+    assert core.load_settings()["hidden"] == {}
+    page.click("[data-hide]")
+    says(page, "It comes back if it happens again.")
 
 
 def events(n, severity, title, start):
@@ -486,6 +508,25 @@ def test_the_sessions_page_tabs_filter_and_failure_states(sessions, snap, monkey
     assert page.text("#headline") == "Locked"
     state["down"] = None
     page.until("document.getElementById('headline').textContent !== 'Locked' && !document.body.dataset.locked")
+
+
+def test_a_flood_of_connections_is_counted_and_not_all_drawn(sessions, snap, monkeypatch):
+    flood = [{"state": "Established", "local": "127.0.0.1", "lport": 9000, "remote": "127.0.0.1", "rport": n,
+              "proc": "flood"} for n in range(1024, 3024)]
+    guest = {"state": "Established", "local": "192.168.50.20", "lport": 22, "remote": "192.168.50.77", "rport": 50100,
+             "proc": "sshd"}
+    ports = [{"state": "Listen", "local": "0.0.0.0", "lport": n, "proc": "many"} for n in range(1, 422)]
+    snap.update(ok=True, tcp=[*flood, guest, *ports])
+    monkeypatch.setattr(sessions_app.poller, "_snapshot", snap)
+    page = sessions
+    page.until("document.getElementById('c-conns').textContent === '2001'")
+    assert page.value("document.querySelectorAll('#conn-rows tr').length") == 301
+    assert "192.168.50.77" in page.value("document.querySelector('#conn-rows tr').textContent")     # who came in, first
+    assert "1701 more are not shown" in page.value("document.querySelector('#conn-rows tr:last-child').textContent")
+    assert page.value("document.querySelectorAll('#listen-rows tr').length") == 301
+    fill(page, "#conn-filter", "3023")                                      # one that is not drawn is still found
+    page.until("document.querySelectorAll('#conn-rows tr').length === 1")
+    assert "127.0.0.1" in page.value("document.getElementById('conn-rows').textContent")
 
 
 def test_a_list_that_is_being_read_is_asked_for_again_soon(line, walls, monkeypatch):

@@ -69,7 +69,6 @@
   // screen only when it differs, so that selected text, the keyboard's place and
   // the button under the pointer stay where they are.
   const drawn = new WeakMap(), wired = new WeakSet();
-  let movedAt = 0;
   const marks = (el) => el.id ? `#${el.id}` : JSON.stringify({ ...el.dataset });
   // Where the keyboard is, to go back there after a redraw or a switched-off
   // button took it away: the same button, else its row, else its card. Never
@@ -96,24 +95,53 @@
     if (drawn.get(host) === html) return;
     const active = document.activeElement;
     const back = active && active !== host && host.contains(active) ? place(active) : null;
-    const height = host.offsetHeight, buttons = [...host.querySelectorAll("button")].map(marks).join();
     host.innerHTML = html;
     drawn.set(host, html);
     if (back) back();
-    if (host.offsetHeight !== height || [...host.querySelectorAll("button")].map(marks).join() !== buttons) movedAt = Date.now();
   }
   // The new elements of a part, once each: what was not drawn again is wired already.
   const each = (host, sel) => [...host.querySelectorAll(sel)].filter((el) => !wired.has(el) && wired.add(el));
 
-  // A click that lands just after buttons moved was meant for what stood there
-  // before: a second "No" must not dismiss the next threat. The keyboard cannot
-  // miss (detail is 0), and neither can what floats above the page.
-  const SETTLE_MS = 500;
+  // A click that lands on a button that has just come to stand there was meant
+  // for what stood there before: a second "No" must not dismiss the next threat.
+  // So after every change of the page, whoever made it, the place of each button
+  // is compared with where it was. The keyboard cannot miss (detail is 0), and
+  // neither can what floats above the page.
+  const SETTLE_MS = 500, SAME_PLACE = 6;
+  let stood = new Map(), foldedAt = 0;      // what a button is -> where such buttons stand, and since when
+  const naming = (b) => b.id || Object.keys(b.dataset).length ? marks(b) : b.textContent;
+  function spot(el) {                       // on the page, whatever is scrolled
+    let x = 0, y = 0;
+    for (let at = el; at; at = at.offsetParent) { x += at.offsetLeft; y += at.offsetTop; }
+    return { x, y };
+  }
+  const standing = (b, here) => (stood.get(naming(b)) || [])
+    .find((p) => Math.abs(p.x - here.x) <= SAME_PLACE && Math.abs(p.y - here.y) <= SAME_PLACE);
+  function settle() {
+    const now = Date.now(), next = new Map();
+    for (const b of document.querySelectorAll("button")) {
+      if (!b.offsetParent) continue;
+      const here = spot(b), what = naming(b);
+      // what the owner folded open or shut moved because of that click
+      const p = standing(b, here) || { ...here, since: now - foldedAt < 200 ? 0 : now };
+      if (!next.has(what)) next.set(what, []);
+      next.get(what).push(p);
+    }
+    stood = next;
+  }
+  new MutationObserver(settle).observe(document.body,
+    { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["hidden", "class", "style", "open"] });
+  window.addEventListener("resize", settle);
+  settle();
   document.addEventListener("click", (e) => {
-    if (e.isTrusted && e.detail && Date.now() - movedAt < SETTLE_MS && e.target.closest("button")
-        && !e.target.closest(".mast, #notice")) {
+    if (e.target.closest("summary")) foldedAt = Date.now();
+    const button = e.target.closest("button");
+    if (!button || !e.isTrusted || !e.detail || button.closest(".mast, #notice")) return;
+    const p = standing(button, spot(button));
+    if (p && Date.now() - p.since < SETTLE_MS) {
       e.preventDefault();
       e.stopImmediatePropagation();
+      notice("Nothing was done: the page moved just as you clicked. Look, and click again.");
     }
   }, true);
 
@@ -377,7 +405,7 @@
           ${e.kind === "inbound-rule" && e.meta && e.meta.name
             ? `<button class="btn" data-fw-find="${esc(e.meta.name)}"
                  data-fw-label="${esc(e.meta.rule || "")}">Switch off this rule…</button>` : ""}
-          ${e.hideable ? `<button class="btn" data-hide="${esc(e.key)}"
+          ${e.hideable ? `<button class="btn" data-hide="${esc(e.key)}" data-as="${esc(e.hideAs)}"
                  title="It comes back if it happens again. The history keeps it.">This was me, hide it</button>` : ""}
           ${e.key ? askButton(e) : ""}
           ${trialMarks && e.key ? markButtons(e) : ""}
@@ -392,7 +420,7 @@
     each(host, "[data-mark]").forEach((b) => b.addEventListener("click", () =>
       respondTo({ key: b.dataset.markKey, mark: b.dataset.mark }, b, "/api/trial/mark")));
     each(host, "[data-hide]").forEach((b) => b.addEventListener("click", () =>
-      respondTo({ key: b.dataset.hide, hide: true }, b, "/api/hide", "Hidden. It comes back if it happens again.")));
+      respondTo({ key: b.dataset.hide, hide: true, as: b.dataset.as }, b, "/api/hide", "Hidden. It comes back if it happens again.")));
     each(host, "[data-ask]").forEach((b) =>
       b.addEventListener("click", () => askAI(b.dataset.ask, b)));
     each(host, "[data-fw-find]").forEach((b) =>
