@@ -506,6 +506,10 @@ def _covers_port(rule: dict, port: int) -> bool:
         return False
 
 
+def _every_port(rule: dict) -> bool:
+    return rule.get("lo") in (0, 1) and rule.get("hi") == 65535
+
+
 def _allow_rule_entry(port: int, profile: str, snap: dict) -> dict | None:
     """The enabled inbound Allow rule opening `port` on `profile`, if any."""
     for r in snap.get("firewallAllowPorts") or []:
@@ -584,6 +588,12 @@ def _profile_verdict(port: int, profile: str, snap: dict,
                 doubt(f'the rule "{_rule_name(r)}" opens this port for one program, and the '
                       "program that owns the listener could not be identified")
             continue
+        if not program and core.one_service(r.get("service")) and _every_port(r):
+            # A rule for one service that names a port is taken for the one
+            # that owns it. One that names nothing else says nothing about it.
+            doubt(f'the rule "{_rule_name(r)}" opens every port for one Windows service, and '
+                  "Windows does not say which service owns the listener")
+            continue
         restricted, who = remote_scope(r, snap)
         if not restricted:
             return label, doubts
@@ -600,12 +610,9 @@ def _profile_verdict(port: int, profile: str, snap: dict,
             doubt(f'the rule "{_rule_name(r)}" may be for the program that owns the listener; '
                   "Windows gave their paths in different forms")
         elif program == owner:
-            service = r.get("service")
-            one_service = (owner.endswith("\\svchost.exe") if service is None
-                           else str(service).strip().lower() not in ("", "any", "*"))
-            if one_service:
-                # svchost hosts many services; a rule for it admits one of
-                # them, and the collector does not read which
+            # svchost hosts many services, and a rule for it can admit one of
+            # them. Any other program is the service that its rule names.
+            if owner.endswith("\\svchost.exe") and (r.get("service") is None or core.one_service(r["service"])):
                 doubt(f'the rule "{_rule_name(r)}" allows one Windows service, and Windows '
                       "does not say which service owns the listener")
                 continue
@@ -1929,11 +1936,13 @@ class Detector:
             on_public = any(p.lower() in ("public", "any") for p in rule_profiles)
             if not on_public:
                 continue
-            owner = str(r.get("owner") or "").strip()
+            owner = str(r.get("owner") or r.get("package") or "").strip()
+            service = core.one_service(r.get("service"))
             name = clean_text(r.get("rule") or r.get("name") or "an unnamed rule", 80)
             proto = clean_text(r.get("protocol") or "Any", 16)
-            # An Owner SID confines the rule to one app container or user; an
-            # unowned rule with no program and no port confines nothing at all.
+            # An owner or a package confines the rule to one user or app, a
+            # service to that service. With none of them, no program and no
+            # port, it confines nothing at all.
             restricted, who = remote_scope(r, snap)
             if restricted:
                 # Scoped to specific peers: the rule cannot be used by anyone
@@ -1951,10 +1960,17 @@ class Detector:
                 sev, scope = "info", (
                     "it is confined to one app's container, so only that app can "
                     "accept the traffic")
+            elif service:
+                sev, scope = "info", (
+                    "it is confined to one Windows service, so only that service can "
+                    "accept the traffic")
             else:
                 sev, scope = "warning", (
                     "it names no program and no port, so anything listening can "
-                    "accept the traffic")
+                    "accept the traffic" + ("" if r.get("service", "") is not None else
+                                            " (whether it is for one Windows service only "
+                                            "could not be read)"))
+            reach = "scoped" if restricted else "owned" if owner else "service" if service else "open"
             advice = ("Switch it off in the Firewall card if nothing here needs it. "
                       "You can switch it back on there.")
             names = {p.get("profile") for p in snap.get("firewall") or []}
@@ -1971,7 +1987,7 @@ class Detector:
                           "the firewall, but it would be again if that product were removed.")
             self._emit(
                 out,
-                key=(f"fwrule:{name}:{'scoped' if restricted else ('owned' if owner else 'open')}"
+                key=(f"fwrule:{name}:{reach}"
                      + (":idle" if idle else "")),
                 severity=sev,
                 kind="inbound-rule",
@@ -1983,11 +1999,11 @@ class Detector:
                         f"open are unaffected either way. {advice}"),
                 source=None,
                 meta={"rule": name, "name": r.get("name"), "profiles": rule_profiles,
-                      "protocol": proto, "owner": owner or None,
-                      "package": r.get("package") or None,
+                      "protocol": proto, "owner": r.get("owner") or None,
+                      "package": r.get("package") or None, "service": service or None,
                       "remoteAddresses": r.get("remoteAddresses") or [],
                       "remoteScope": who,
-                      "scoped": bool(owner) or restricted},
+                      "scoped": bool(owner or service) or restricted},
             )
 
     # 7. Firewall disabled ------------------------------------------------------

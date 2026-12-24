@@ -85,6 +85,9 @@ function Read-Filters($rows, $into) {
 Read-Filters @(Get-NetFirewallPortFilter -All -PolicyStore ActiveStore) $ports
 Read-Filters @(Get-NetFirewallApplicationFilter -All -PolicyStore ActiveStore) $apps
 Read-Filters @(Get-NetFirewallAddressFilter -All -PolicyStore ActiveStore) $addrs
+# Says which rules are for one Windows service only. The list stands without it.
+$services = @{}
+try { Read-Filters @(Get-NetFirewallServiceFilter -All -PolicyStore ActiveStore) $services } catch { }
 $out = New-Object System.Collections.ArrayList
 foreach ($r in $rules) {
   $on = [string]$r.Enabled -eq 'True'
@@ -109,6 +112,7 @@ foreach ($r in $rules) {
     protocol = $(if ($pf) { [string]$pf.Protocol } else { '' })
     localPorts = @(if ($pf) { @($pf.LocalPort) | ForEach-Object { [string]$_ } })
     program = $program
+    service = $(if ($services.ContainsKey($id)) { [string]$services[$id].Service } else { $null })
     remote = @(if ($ad) { @($ad.RemoteAddress) | ForEach-Object { [string]$_ } })
     localAddress = @(if ($ad) { @($ad.LocalAddress) | ForEach-Object { [string]$_ } })
     edge = [string]$r.EdgeTraversalPolicy
@@ -653,6 +657,7 @@ def describe(row: dict, twins: frozenset[str] = frozenset()) -> dict:
     profiles = _profiles(row)
     fixed = _why_fixed(row, twins)
     known = bool(row.get("known"))
+    service = core.one_service(row.get("service"))
     return {
         "name": row["name"],
         "displayName": clean_text(row.get("displayName") or row["name"], 120),
@@ -664,12 +669,13 @@ def describe(row: dict, twins: frozenset[str] = frozenset()) -> dict:
         "lets": _ports_text(row) if known else "details could not be read",
         "program": (PureWindowsPath(program).name or program)[:80] if program else "",
         "programPath": clean_text(program, 260),
+        "service": service,
         "from": remote,
         "scoped": scoped,
         "owned": bool(row.get("owned")),
-        # no program and no port: anything listening can take the traffic
+        # no program, no service and no port: anything listening can take the traffic
         # (ping is answered by Windows itself; nothing listens for it)
-        "open": (known and not program and any_port and not row.get("owned")
+        "open": (known and not program and any_port and not row.get("owned") and not service
                  and not str(row.get("protocol") or "").upper().startswith("ICMP")),
         "known": known,
         # for the full check (fwcheck.py)

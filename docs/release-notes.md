@@ -97,8 +97,11 @@ says what a ClamAV scan of these files gave; one scan cannot prove that a file i
 - The block test refuses a virtual machine on this PC, which proves nothing about
   another device.
 
-- `harden.ps1` leaves rules for one Store app or one user alone, and any rule it
-  could not read in full. Its list for `-Undo` is written before a rule goes off.
+- A rule for one Windows service that names no program and no port was counted as open
+  to everybody. It is a note now, and the page says which service it is for.
+- A rule that names its program by a short path (`C:\PROGRA~1\...`) is matched to it.
+- `harden.ps1` leaves rules for one Store app, one user or one Windows service alone, and
+  any rule it could not read in full. Its list for `-Undo` is written before a rule goes off.
 - The history also shows what is in the older of its two files.
 - The page shows which mode of the AI firewall is in use, and says when a list of
   past alerts is cut short.

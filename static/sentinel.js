@@ -443,7 +443,7 @@
   // without naming a program and that can be switched from here. Windows
   // features add dozens of copies of rules nobody can switch off here.
   const fwWorthALook = (r) => r.concerns.length ||
-    (r.known && r.switchable && r.onPublic && !r.program && !r.owned);
+    (r.known && r.switchable && r.onPublic && !r.program && !r.owned && !r.service);
   const fwIsArmed = (name) => fwArmed && fwArmed.name === name && Date.now() < fwArmed.until;
 
   // The full check: one line per question. "Show rules" lists that answer's
@@ -503,7 +503,7 @@
     const q = $("fw-search").value.trim().toLowerCase();
     const every = $("fw-all").checked;
     const shown = d.rules.filter((r) => names ? names.has(r.name) : q
-      ? [r.displayName, r.name, r.group, r.lets, r.programPath, r.from, r.profiles.join(" "), r.concerns.join(" ")]
+      ? [r.displayName, r.name, r.group, r.lets, r.programPath, r.service, r.from, r.profiles.join(" "), r.concerns.join(" ")]
           .join(" ").toLowerCase().includes(q)
       : every || fwWorthALook(r));
     $("fw-count").textContent = d.rules.length
@@ -522,7 +522,8 @@
           ${r.concerns.map((c) => `<span class="fw-why">⚠ ${esc(c)}</span>`).join("")}</td>
         <td>${esc(r.lets)}${r.open ? ` <span class="chip c-warn">to anything listening</span>` : ""}</td>
         <td title="${esc(r.programPath)}">${r.program ? esc(r.program)
-          : r.owned ? `<span class="dim">one app only</span>` : `<span class="dim">any program</span>`}</td>
+          : r.service ? `<span class="dim">one Windows service</span>`
+          : r.owned ? `<span class="dim">one app only</span>` : `<span class="dim">any program</span>`}${r.service ? ` <span class="fw-group">service ${esc(r.service)}</span>` : ""}</td>
         <td>${esc(r.from)}</td>
         <td>${r.profiles.map((p) =>
           `<span class="chip ${/^(public|any)$/i.test(p) ? "c-zt" : ""}">${esc(p)}</span>`).join(" ")}</td>

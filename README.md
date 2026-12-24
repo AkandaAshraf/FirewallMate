@@ -543,7 +543,7 @@ FirewallMate reports those rules where they apply to the **Public** profile
 
 - limited by `RemoteAddress` to hosts outside your ZeroTier subnet — `info`
 - ICMP only (a peer can ping you, nothing more) — `info`
-- confined to one app — `info`
+- confined to one app, one user or one Windows service — `info`
 - open to any address — `warning`
 
 `harden.ps1` acts on them:
@@ -557,9 +557,9 @@ powershell -ExecutionPolicy Bypass -File harden.ps1 -IncludePing   # also close 
 ```
 
 Nothing is deleted. Rules are disabled and their names logged so `-Undo` can
-restore that exact set. Rules for a port, a program, one Store app or one user
-are never touched, nor is a rule whose program or port could not be read, and
-outbound is untouched entirely. `-List` also shows from which addresses each rule
+restore that exact set. Rules for a port, a program, one Store app, one user or one
+Windows service are never touched, nor is a rule whose program, port or service could
+not be read, and outbound is untouched entirely. `-List` also shows from which addresses each rule
 lets traffic in.
 
 ### The Firewall card
@@ -921,6 +921,14 @@ Please report security problems privately — see [SECURITY.md](SECURITY.md).
   ports are reported as unconfirmed. Another product that has taken over the
   firewall is noticed and named, but its rules cannot be read. Rule
   detail needs an elevated collector.
+- **The block test and Windows' own question.** During the test Windows may ask
+  whether Python may accept connections. *Allow* leaves a lasting rule for that
+  program file, which FirewallMate does not remove; refusing makes the test fail.
+- **Where User Account Control is switched off,** the installer may refuse to install,
+  because Windows then gives the new folder to your account and not to the
+  administrators. This was not tried.
+- **Alerts carried over from an old version** are only as good as the old folder: a
+  program that could write to it could have added false ones.
 - **Checked by its authors, not independently.** The security review that
   shaped this version was done by AI agents attacking the code; several of
   the defences that only matter with two Windows accounts, or with

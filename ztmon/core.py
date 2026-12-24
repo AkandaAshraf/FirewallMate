@@ -463,6 +463,12 @@ def normalise_snapshot(data: dict) -> dict:
     return data
 
 
+def one_service(value) -> str:
+    """The one Windows service a rule is for. "" if it is for any, or Windows did not say."""
+    name = clean_text(value or "", 80).strip()
+    return "" if name.lower() in ("any", "*") else name
+
+
 def _as_list(val):
     """Normalise PowerShell's JSON quirks into a plain list.
 
@@ -502,7 +508,8 @@ class Poller:
                   "firewallUdpOwnedProfiles", "firewallRulesTotal")
     _POSTURE_KEYS = ("portProxies", "auditPolicy", "dynamicPortStart")
     _AUDIT_ERRORS = ("firewallPolicyStore", "firewallPortFilters", "firewallWideAllows", "firewallAppFilters",
-                     "firewallAddressFilters", "firewallRules", "portProxies", "dynamicPorts", "auditPolicy")
+                     "firewallAddressFilters", "firewallServiceFilters", "firewallRules", "portProxies",
+                     "dynamicPorts", "auditPolicy")
 
     def __init__(self, interval: float = 6.0, lookback_minutes: int = 1440,
                  on_snapshot=None, firewall_rules_every: int = 15, on_health=None):

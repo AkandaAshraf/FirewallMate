@@ -22,8 +22,9 @@ windows_only = pytest.mark.skipif(sys.platform != "win32", reason="needs Windows
 def test_harden_leaves_confined_and_unread_rules_alone():
     out = powershell("-File", str(HELPERS / "harden_choice.ps1"), "-Repo", str(ROOT))
     assert json.loads(out.splitlines()[-1]) == {
-        "targets": "open,openFromUnknown", "from": "192.0.2.1, 192.0.2.2;not known", "confined": 2,
-        "unread": "noProgramRead,noPortRead", "withPing": "open,openFromUnknown,ping"}
+        "targets": "open,openFromUnknown,everyService", "from": "192.0.2.1, 192.0.2.2;not known;192.0.2.1, 192.0.2.2",
+        "confined": 3, "unread": "noProgramRead,noPortRead,noServiceRead,serviceNotSaid",
+        "withPing": "open,openFromUnknown,ping,everyService"}
 
 
 @pytest.mark.parametrize("name", ["setup.ps1", "restart.ps1"])

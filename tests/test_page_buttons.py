@@ -287,6 +287,22 @@ def test_a_finding_leads_to_its_rule_and_the_search_finds_and_misses(line, walls
     page.until(f"document.querySelectorAll('#fw-rows tr').length > {few}")
 
 
+def test_a_rule_for_one_service_says_so_and_is_not_offered_first(line, walls):
+    rows = walls.rules._rules
+    first = next(r for r in rows.values() if r["source"] == "Local")
+    for name, service in (("For-One", "ExampleService"), ("For-All", "Any")):
+        rows[name] = {**first, "name": name, "displayName": name, "enabled": True, "profile": "Public", "program": "",
+                      "localPorts": ["Any"], "protocol": "Any", "owned": False, "known": True, "service": service}
+    page = line.page
+    page.click("#fw-reload")
+    page.until("document.getElementById('fw-rows').innerText.includes('For-All')")
+    assert "For-One" not in page.text("#fw-rows")               # nothing in it is worth a look
+    fill(page, "#fw-search", "ExampleService")
+    page.until("document.getElementById('fw-rows').innerText.includes('For-One')")
+    said = page.text("#fw-rows")
+    assert "one Windows service" in said and "service ExampleService" in said and "anything listening" not in said
+
+
 # --------------------------------------------------- history, hiding, notifications
 def test_a_known_sign_in_is_hidden_and_shown_again(line, monkeypatch):
     one = dict(finding("192.168.50.9", kind="remote-logon", severity="warning"), title="Sign-in SUCCEEDED")

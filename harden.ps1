@@ -20,14 +20,16 @@
   the profile the ZeroTier adapter sits on - the untrusted perimeter. Rules
   scoped to Domain/Private only are left alone, as are every port-specific and
   program-specific rule (so an app's real, narrow rules keep working). A rule
-  confined to one Store app or one user is left alone too, and so is a rule
-  whose program or port could not be read; the script says how many there are.
+  confined to one Store app, one user or one Windows service is left alone too,
+  and so is a rule whose program, port or service could not be read; the script
+  says how many there are.
 
   Nothing is deleted. Rules are *disabled*, and their names are written to
   harden-log.json so -Undo re-enables exactly what was changed and nothing
   else. The log is kept in C:\ProgramData\FirewallMate, which only
   administrators can write. -Undo does not take the log's word for it: a rule
-  is switched back on only if it is one this script would have switched off.
+  is switched back on only if it is of the kind this script, or an earlier
+  version of it, switches off.
 
 .EXAMPLE
   .\harden.ps1 -List      # show what would change, touch nothing
@@ -184,7 +186,7 @@ function Test-OpenToPublic($ruleProfile, $program, $localPort) {
     return ($ruleProfile -match 'Public' -or $ruleProfile -eq 'Any')
 }
 
-function Select-Targets($rules, $apps, $ports, $from, $withPing) {
+function Select-Targets($rules, $apps, $ports, $services, $from, $withPing) {
     # Which of the enabled inbound Allow rules to switch off. The filters are
     # looked up by the rule's InstanceID.
     $targets = @(); $unread = @(); $confined = 0
@@ -193,8 +195,10 @@ function Select-Targets($rules, $apps, $ports, $from, $withPing) {
         $prof = [string]$r.Profile
         if (-not (Test-OpenToPublic $prof ([string]$apps[$key].Program) ([string]$ports[$key].LocalPort))) { continue }
         # No filter was returned: that is "not known", not "anything".
-        if (-not $apps.ContainsKey($key) -or -not $ports.ContainsKey($key)) { $unread += [string]$r.DisplayName; continue }
-        if ([string]$r.Owner -or [string]$apps[$key].Package) { $confined++; continue }
+        $service = $(if ($services.ContainsKey($key)) { [string]$services[$key].Service })
+        if (-not $apps.ContainsKey($key) -or -not $ports.ContainsKey($key) -or -not $service) { $unread += [string]$r.DisplayName; continue }
+        # '*' is every service, so it confines nothing
+        if ([string]$r.Owner -or [string]$apps[$key].Package -or @('Any', '*') -notcontains $service) { $confined++; continue }
         $proto = [string]$ports[$key].Protocol
         if (-not $withPing -and $proto -match 'ICMP') { continue }
         $targets += [PSCustomObject]@{
@@ -394,11 +398,17 @@ $apps = @{}; $ports = @{}; $from = @{}
 foreach ($a in @($rules | Get-NetFirewallApplicationFilter)) { $apps[[string]$a.InstanceID] = $a }
 foreach ($p in @($rules | Get-NetFirewallPortFilter))        { $ports[[string]$p.InstanceID] = $p }
 foreach ($a in @($rules | Get-NetFirewallAddressFilter))     { $from[[string]$a.InstanceID] = $a }
+# Asked only about the rules that come into question: it takes a while for each.
+$wide = @($rules | Where-Object {
+    $key = [string]$_.InstanceID
+    Test-OpenToPublic ([string]$_.Profile) ([string]$apps[$key].Program) ([string]$ports[$key].LocalPort) })
+$services = @{}
+foreach ($s in @($wide | Get-NetFirewallServiceFilter))      { $services[[string]$s.InstanceID] = $s }
 
-$found = Select-Targets $rules $apps $ports $from ([bool]$IncludePing)
+$found = Select-Targets $rules $apps $ports $services $from ([bool]$IncludePing)
 $targets = @($found.targets)
-if ($found.confined) { Write-Host "Left alone: $($found.confined) rule(s) for one Store app or one user only." -ForegroundColor Gray }
-foreach ($name in $found.unread) { Write-Host "Left alone, because its program or port could not be read: $name" -ForegroundColor Yellow }
+if ($found.confined) { Write-Host "Left alone: $($found.confined) rule(s) for one Store app, one user or one Windows service only." -ForegroundColor Gray }
+foreach ($name in $found.unread) { Write-Host "Left alone, because its program, port or service could not be read: $name" -ForegroundColor Yellow }
 
 if (-not $targets.Count) {
   Write-Host "`nNothing to close: no unrestricted inbound Allow rule applies on Public." -ForegroundColor Green

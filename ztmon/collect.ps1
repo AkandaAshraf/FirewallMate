@@ -640,6 +640,22 @@ try {
 }
 
 # ------------------------------------------------------------------- sockets
+# Windows gives some paths in their short form (C:\PROGRA~1\...). A rule and
+# the program it is for are compared by path, so both are asked for in full.
+# Only on this PC's own drives: a network path is never opened from here.
+$ownDrive = @{}
+function LongPath([string]$path) {
+  if ($path -notmatch '^[A-Za-z]:\\.*~\d') { return $path }
+  $drive = $path.Substring(0, 1).ToUpperInvariant()
+  try {
+    if (-not $ownDrive.ContainsKey($drive)) {
+      $ownDrive[$drive] = (New-Object IO.DriveInfo $drive).DriveType -eq [IO.DriveType]::Fixed
+    }
+    if ($ownDrive[$drive]) { return [IO.Path]::GetFullPath($path) }
+  } catch { }
+  return $path
+}
+
 $procNames = @{}
 try {
   foreach ($p in Get-Process -EA Stop) { $procNames[[int]$p.Id] = $p.ProcessName }
@@ -655,7 +671,7 @@ function ProcPath([int]$procId) {
   if ($procId -le 0) { return $null }
   if ($procPaths.ContainsKey($procId)) { return $procPaths[$procId] }
   $found = $null
-  try { $found = [string][Diagnostics.Process]::GetProcessById($procId).MainModule.FileName } catch { }
+  try { $found = LongPath ([Diagnostics.Process]::GetProcessById($procId).MainModule.FileName) } catch { }
   $procPaths[$procId] = $found
   return $found
 }
@@ -1128,6 +1144,7 @@ if ($IncludeFirewallRules) {
     $portFilters = @{}
     $appFilters = @{}
     $addrFilters = @{}
+    $serviceFilters = @{}
     $ambiguous = @{}
     function LoadFilters($rows, $into) {
       foreach ($f in $rows) {
@@ -1168,6 +1185,11 @@ if ($IncludeFirewallRules) {
         if ($activeStore) { LoadFilters @(Get-NetFirewallAddressFilter -All -PolicyStore ActiveStore -EA Stop) $addrFilters }
         else { LoadFilters @(Get-NetFirewallAddressFilter -All -EA Stop) $addrFilters }
       } catch { $addrRead = $false; Note 'firewallAddressFilters' $_.Exception.Message }
+      # A rule can be for one Windows service: nothing else is let in by it.
+      try {
+        if ($activeStore) { LoadFilters @(Get-NetFirewallServiceFilter -All -PolicyStore ActiveStore -EA Stop) $serviceFilters }
+        else { LoadFilters @(Get-NetFirewallServiceFilter -All -EA Stop) $serviceFilters }
+      } catch { Note 'firewallServiceFilters' $_.Exception.Message }
 
       if (-not $activeStore) {
         $firewallUnclassified.Add([ordered]@{
@@ -1188,9 +1210,12 @@ if ($IncludeFirewallRules) {
         $proto = [string]$pf.Protocol
         $program = [string]$af.Program
         if ($program -eq 'Any') { $program = '' }
-        elseif ($program) { $program = [Environment]::ExpandEnvironmentVariables($program) }
+        elseif ($program) { $program = LongPath ([Environment]::ExpandEnvironmentVariables($program)) }
         $package = [string]$af.Package
         $owned = [bool]$r.Owner -or [bool]$package
+        # its name, 'Any', or $null where Windows did not say
+        $service = $null
+        if ($serviceFilters.ContainsKey($rid)) { $service = [string]$serviceFilters[$rid].Service }
         $specs = @($pf.LocalPort | ForEach-Object { [string]$_ } |
           ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
         $anyPort = ($specs.Count -eq 0) -or ($specs -contains 'Any')
@@ -1215,6 +1240,7 @@ if ($IncludeFirewallRules) {
               protocol = $(if ($proto) { $proto } else { 'Any' })
               owner = [string]$r.Owner
               package = $package
+              service = $service
               remoteAddresses = AsArray $remote
             })
           }
@@ -1231,14 +1257,14 @@ if ($IncludeFirewallRules) {
             if ($program) {
               $fw.programs.Add([ordered]@{
                 program = $program; profiles = AsArray $profiles; rule = [string]$r.DisplayName
-                protocol = $proto; remoteAddresses = AsArray $remote
+                protocol = $proto; service = $service; remoteAddresses = AsArray $remote
               })
             } elseif ($owned) {
               foreach ($p in $profiles) { $fw.owned[$p] = $true }
             } else {
               $fw.ports.Add([ordered]@{
                 lo = 0; hi = 65535; profiles = AsArray $profiles; rule = [string]$r.DisplayName
-                program = ''; owned = $false; remoteAddresses = AsArray $remote
+                program = ''; owned = $false; service = $service; remoteAddresses = AsArray $remote
               })
             }
             continue
@@ -1251,7 +1277,7 @@ if ($IncludeFirewallRules) {
             if ($null -ne $lo) {
               $row = [ordered]@{
                 lo = $lo; hi = $hi; profiles = AsArray $profiles; rule = [string]$r.DisplayName
-                program = $program; owned = [bool]$owned; remoteAddresses = AsArray $remote
+                program = $program; owned = [bool]$owned; service = $service; remoteAddresses = AsArray $remote
               }
               if ($lo -eq $hi) { $row['port'] = $lo }
               $fw.ports.Add($row)
