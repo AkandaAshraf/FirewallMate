@@ -1392,7 +1392,8 @@
   /* ---------- programs that let somebody else control this PC ---------- */
   // Closing one can lock out its owner, who then cannot undo it: the server asks back, and this is about which.
   let toolAsk = null;
-  const toolButtons = (t) => toolAsk && toolAsk.id === t.tool && !t.byName ? `
+  const askedTwice = (t) => toolAsk && toolAsk.id === t.tool && !t.byName;
+  const toolButtons = (t) => askedTwice(t) ? `
         <p><strong>${toolAsk.ask === "yes" ? "Somebody is connected through it now." : "Somebody may be connected through it now."}</strong>
           If that is you, working on this PC from somewhere else: you lose the connection, and can only undo this at the PC itself.
           If somebody phoned you, close it.</p>
@@ -1407,9 +1408,10 @@
   const toolNote = (t, twice) => t.byName
     ? `Only the name of the file says that this is ${esc(t.name)}, so FirewallMate does not close it.
           To close it yourself, press Ctrl+Shift+Esc, choose it in the list and press End task.<br>Where it is: ${esc(t.path)}`
-    : `Stop it now closes ${esc(t.name)} and keeps it closed until you undo it.
+    : `${askedTwice(t) ? "Once closed, it stays closed until you undo it."
+          : `Stop it now closes ${esc(t.name)} and keeps it closed until you undo it.`}
           While somebody can see your screen, do not open your bank, passwords or codes.
-          If you are using this PC through it right now, you lose the connection.
+          ${askedTwice(t) ? "" : "If you are using this PC through it right now, you lose the connection."}
           ${t.installed && !twice ? "" : `<br>Where it is: ${esc(t.path)}`}`;
 
   function renderTools(r) {

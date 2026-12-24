@@ -12,7 +12,17 @@ import test_remote
 from demo import FakeFirewall, FakeRules
 from flask import Flask, Response, has_request_context, render_template, request
 from real_mouse import Browser
-from test_page_clicks import BAD, WORSE, browser_program, finding, line, served, suggest  # noqa: F401
+from test_page_clicks import (  # noqa: F401
+    BAD,
+    MIDDLE,
+    WORSE,
+    browser_program,
+    finding,
+    line,
+    served,
+    stop_the_clock,
+    suggest,
+)
 from test_pages_say_what_they_know import ROOT
 
 import sentinel_app
@@ -400,21 +410,41 @@ def test_a_remote_control_program_is_told_about_first_and_closed_on_a_click(line
     assert 10 not in pc.programs and "AnyDesk is closed" in page.text(".scam") and page.value(CONTRAST) >= 4.5
     assert "Phone your bank" in page.text(".scam")
     page.click('[data-tool="read"]')
-    page.until("document.getElementById('tools-known').innerText.includes('Kept closed: AnyDesk')")
+    page.until("document.getElementById('tools-known').textContent.includes('Kept closed: AnyDesk')")
     pc.starts(11, "C:\\Users\\someone\\Downloads\\again.exe")
     assert 11 not in pc.programs
     page.click('#tools-known [data-tool="undo"]')
-    page.until("!document.getElementById('tools-known').innerText.trim()")
+    page.until("!document.getElementById('tools-known').textContent.trim()")
     pc.starts(12, "C:\\Users\\someone\\Downloads\\again.exe")
     page.until("!!document.querySelector('.scam')")
     assert 12 in pc.programs and page.errors == []
+
+
+def test_a_click_in_the_instant_the_warning_appears_is_answered_and_the_next_one_counts(line, pc):
+    """It was meant for what stood there before. Whoever clicks in a hurry must see that nothing was done."""
+    page = line.page
+    page.until("document.querySelectorAll('.alert').length === 2")
+    stop_the_clock(page)
+    pc.starts(10, "C:\\Users\\someone\\Downloads\\AnyDesk.exe")
+    stop = '[data-tool="stop"]'
+    page.until(f"!!document.querySelector('{stop}')")
+    page.press(*page.value(MIDDLE % f"'{stop}'"))
+    page.until("document.getElementById('notice').textContent.startsWith('Nothing was done: ')")
+    assert page.value("(() => { const r = document.getElementById('notice').getBoundingClientRect(); return r.top >= 0 "
+                      "&& r.bottom <= innerHeight && document.elementFromPoint(r.x + 20, r.y + r.height / 2).id; })()"
+                      ) == "notice"
+    assert 10 in pc.programs and line.posts == [] and page.value(f"!document.querySelector('{stop}').disabled")
+    page.value("Date.now = window.__real")
+    page.press(*page.value(MIDDLE % f"'{stop}'"))
+    page.until("!!document.querySelector('.scam.is-done')")
+    assert 10 not in pc.programs
 
 
 def test_a_program_the_owner_uses_is_quiet_until_they_want_to_be_warned_again(line, pc):
     page = line.page
     pc.starts(10, "C:\\Program Files\\AnyDesk\\AnyDesk.exe")
     page.click('[data-tool="mine"]')
-    page.until("!document.querySelector('.scam') && document.getElementById('tools-known').innerText"
+    page.until("!document.querySelector('.scam') && document.getElementById('tools-known').textContent"
                ".includes('you use it yourself')")
     assert 10 in pc.programs
     page.click('[data-tool="notmine"]')
@@ -424,12 +454,13 @@ def test_a_program_the_owner_uses_is_quiet_until_they_want_to_be_warned_again(li
 def test_with_somebody_perhaps_connected_the_page_asks_once_more_before_it_closes(line, pc):
     page = line.page
     pc.starts(10, "C:\\Users\\someone\\Downloads\\AnyDesk.exe")
-    sentinel_app._heard("tcp", "out", 10, "192.168.50.20", 50000, "203.0.113.80", 443)
+    sentinel_app._heard("tcp", "out", 10, "192.168.50.20", 50000, "8.8.8.8", 443)
     asked = "!!document.querySelector('[data-tool=\"sure\"]')"
     page.click('[data-tool="stop"]')
     page.until(asked)
     said = page.text(".scam")
     assert "Somebody may be connected through it now." in said and "only undo this at the PC itself" in said
+    assert "Stop it now" not in said and "Once closed, it stays closed until you undo it." in said
     assert "Not done" not in page.text("#notice") and page.value(CONTRAST) >= 4.5 and 10 in pc.programs
     page.click('[data-tool="leave"]')
     page.until("!!document.querySelector('[data-tool=\"stop\"]')")

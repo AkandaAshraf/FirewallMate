@@ -225,13 +225,16 @@ def test_a_port_is_remembered_for_five_minutes_not_for_a_number_of_checks(clock,
 
 # ------------------------------------------------------------------ the second page
 def test_the_sessions_page_is_quick_only_while_it_is_open(monkeypatch, clock):
+    def looks():                    # not with a client: after its first request the app takes no key check any more
+        with sessions_app.app.test_request_context("/api/sessions"):
+            sessions_app.api_sessions()
     monkeypatch.setattr(sessions_app, "_asked_at", float("-inf"))
     core.change_settings(lambda data: data.update(checkAfter=5))
     assert sessions_app.poller.every() == 20                            # nobody looks
-    sessions_app.app.test_client().get("/api/sessions")
+    looks()
     assert sessions_app.poller.every() == 5
     clock.t += 61
     assert sessions_app.poller.every() == 20
     core.change_settings(lambda data: data.update(checkAfter=60))
-    sessions_app.app.test_client().get("/api/sessions")
+    looks()
     assert sessions_app.poller.every() == 60
