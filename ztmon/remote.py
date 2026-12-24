@@ -17,7 +17,9 @@ the files themselves.
 """
 from __future__ import annotations
 
+import contextlib
 import ctypes
+import errno
 import json
 import os
 import re
@@ -318,27 +320,34 @@ class RemoteTools:
         self.problem = ""
         self.unsaved = False
         self.path = core.DATA / "remote-tools.json"
+        self.readable = False
         self._load()
 
     # -- what the owner said, on file
-    def _load(self) -> None:
-        try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return                      # nothing known: every tool is told about again
-        if not isinstance(data, dict):
-            return
-        mine = data.get("mine")
-        for row in mine if isinstance(mine, list) else ():
-            if isinstance(row, list) and len(row) == 2 and all(isinstance(x, str) for x in row) and row[0] in NAMES:
-                self._mine.add((row[0], row[1]))
-        stopped = data.get("stopped")
-        for ident, row in (stopped.items() if isinstance(stopped, dict) else ()):
-            if ident in NAMES and isinstance(row, dict):
-                at = row.get("at")
-                self._stopped[ident] = {"at": at if isinstance(at, int) else 0, "read": row.get("read") is True}
+    def _load(self) -> bool:
+        """Read it. While it cannot be read every tool is told about again, and it is tried at each look.
+        True if it was read now."""
+        data, self.readable = core.read_kept(self.path, "your choices about remote-control programs")
+        if data is None:
+            return False
+        with self._lock:                # read late, what was chosen since then counts
+            stopped, mine = data.get("stopped"), data.get("mine")
+            for ident, row in (stopped.items() if isinstance(stopped, dict) else ()):
+                if ident in NAMES and isinstance(row, dict) and ident not in self._stopped:
+                    at = row.get("at")
+                    self._stopped[ident] = {"at": at if isinstance(at, int) else 0, "read": row.get("read") is True}
+            for row in mine if isinstance(mine, list) else ():
+                if (isinstance(row, list) and len(row) == 2 and all(isinstance(x, str) for x in row)
+                        and row[0] in NAMES and row[0] not in self._stopped):
+                    self._mine.add((row[0], row[1]))
+            if self.unsaved:
+                with contextlib.suppress(OSError):
+                    self._save()
+        return True
 
     def _save(self) -> None:
+        if not self.readable:           # what it holds is not known, and would be lost
+            raise OSError(errno.EBUSY, "the file with your choices is held by another program, try again")
         core._atomic_write(self.path, json.dumps({
             "mine": sorted(map(list, self._mine)),
             "stopped": {k: {"at": r["at"], "read": r["read"]} for k, r in self._stopped.items()}}))
@@ -378,10 +387,10 @@ class RemoteTools:
         """Look at what runs now. True if there is something new to tell."""
         if self._windows is None:
             self._windows = Windows()
+        news = not self.readable and self._load()
         running = self._windows.running()
         now = self._clock()
         with self._lock:
-            news = False
             self._unread = {p: n for p, n in self._unread.items() if p in running}
             for pid in [p for p, name in self._seen.items() if running.get(p) != name]:
                 del self._seen[pid]

@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import time
+from pathlib import Path
 
 import pytest
 
@@ -458,6 +459,80 @@ def test_a_damaged_file_silences_nothing(pc, held):
     (core.DATA / "remote-tools.json").write_text(held, encoding="utf-8")
     pc.start(10, DOWNLOADS + "AnyDesk.exe")
     assert watched(pc).view()["running"][0]["mine"] is False and 10 in pc.programs
+
+
+KEPT = '{"mine": [["anydesk", "c:\\\\program files\\\\anydesk"]], "stopped": {"teamviewer": {"at": 5, "read": true}}}'
+
+
+def test_a_damaged_file_is_said_and_kept_aside(pc):
+    path = core.DATA / "remote-tools.json"
+    path.write_text(KEPT[:60], encoding="utf-8")
+    try:
+        tools = watched(pc)
+        assert "your choices about remote-control programs was damaged" in core.storage_error()
+        assert path.with_name("remote-tools.damaged.json").read_text(encoding="utf-8") == KEPT[:60]
+        tools.stop("anydesk")                                   # and a new choice can be kept
+        assert set(watched(pc)._stopped) == {"anydesk"}
+    finally:
+        path.with_name("remote-tools.damaged.json").unlink(missing_ok=True)
+
+
+def test_a_file_held_at_the_start_is_neither_forgotten_nor_overwritten(pc, monkeypatch):
+    path, holds, read = core.DATA / "remote-tools.json", [True], Path.read_text
+    path.write_text(KEPT, encoding="utf-8")
+
+    def reading(self, *args, **kwargs):
+        if holds and self == path:
+            raise PermissionError(13, "held")
+        return read(self, *args, **kwargs)
+    monkeypatch.setattr(Path, "read_text", reading)
+    monkeypatch.setattr(core.time, "sleep", lambda seconds: None)
+    pc.start(10, INSTALLED + "TeamViewer\\TeamViewer.exe", Facts(product="TeamViewer"))
+    pc.start(11, INSTALLED + "AnyDesk\\AnyDesk.exe")
+    pc.start(12, DOWNLOADS + "rustdesk.exe", Facts(product="RustDesk"))
+    tools = watched(pc)
+    assert "cannot read your choices about remote-control programs" in core.storage_error()
+    assert {r["tool"]: r["mine"] for r in tools.view()["running"]} == {"teamviewer": False, "anydesk": False,
+                                                                       "rustdesk": False}
+    with pytest.raises(OSError, match="try again"):
+        tools.mine("rustdesk", "x", True)
+    tools.stop("rustdesk")                                      # done now, and said not to be kept yet
+    assert 12 not in pc.programs and tools.view()["unsaved"] is True
+    assert path.read_bytes() == KEPT.encode()
+    holds.clear()
+    assert tools.scan() is True and core.storage_error() is None
+    assert 10 not in pc.programs and 11 in pc.programs          # closed as ordered long ago; the owner's own left alone
+    assert [(r["tool"], r["mine"]) for r in tools.view()["running"]] == [("anydesk", True)]
+    assert tools.view()["unsaved"] is False
+    assert set(json.loads(path.read_text(encoding="utf-8"))["stopped"]) == {"teamviewer", "rustdesk"}
+
+
+def test_what_was_chosen_while_the_file_was_held_outweighs_what_it_says(pc, monkeypatch):
+    path, read = core.DATA / "remote-tools.json", core.read_kept
+    path.write_text(KEPT, encoding="utf-8")
+    monkeypatch.setattr(core, "read_kept", lambda path, what: (None, False))
+    pc.start(11, INSTALLED + "AnyDesk\\AnyDesk.exe")
+    tools = watched(pc)
+    tools.stop("anydesk")
+    monkeypatch.setattr(core, "read_kept", read)
+    pc.start(12, INSTALLED + "AnyDesk\\AnyDesk.exe")
+    tools.scan()
+    assert 12 not in pc.programs and json.loads(path.read_text(encoding="utf-8"))["mine"] == []
+
+
+def test_reading_the_file_late_is_news_and_a_newer_order_stands(pc, monkeypatch):
+    path, read = core.DATA / "remote-tools.json", core.read_kept
+    path.write_text(KEPT, encoding="utf-8")
+    monkeypatch.setattr(core, "read_kept", lambda path, what: (None, False))
+    pc.start(10, INSTALLED + "TeamViewer\\TeamViewer.exe", Facts(product="TeamViewer"))
+    tools = watched(pc)
+    tools.stop("teamviewer")
+    order = dict(tools._stopped["teamviewer"])
+    pc.start(11, INSTALLED + "AnyDesk\\AnyDesk.exe")
+    assert tools.scan() is True and tools.scan() is False
+    monkeypatch.setattr(core, "read_kept", read)
+    assert tools.scan() is True and tools.view()["running"][0]["mine"] is True      # nothing else has changed
+    assert tools._stopped["teamviewer"] == order != {"at": 5, "read": True}
 
 
 # ------------------------------------------------------------------- the watcher

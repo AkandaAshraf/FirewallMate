@@ -926,11 +926,20 @@ def check_after() -> int:
 
 
 def load_settings() -> dict:
+    data, problem = {}, None
     try:
         data = json.loads(SETTINGS.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        data = None
-    data = data if isinstance(data, dict) else {}
+        if not isinstance(data, dict):
+            raise ValueError("not what was written")
+    except FileNotFoundError:
+        pass                            # nothing was chosen yet
+    except OSError as exc:
+        problem = exc
+    except (ValueError, RecursionError):
+        data = {}
+        _storage_notes["the settings"] = ("The file with the settings is damaged, so the usual ones count "
+                                          "until you choose again")
+    _storage("cannot read the settings", problem)
     hidden, pause = data.get("hidden"), data.get("checkAfter")
     return {"notify": data.get("notify") is not False,
             "checkAfter": pause if type(pause) is int and pause in CHECK_AFTER else CHECK_AFTER_USUAL,

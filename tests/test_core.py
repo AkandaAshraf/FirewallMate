@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -72,6 +73,28 @@ def test_unusable_state_files_are_reported_not_hidden(tmp_path, monkeypatch):
     core.append_event({"n": 2})
     assert core.read_events()[0]["n"] == 2
     assert core.storage_error() is None
+
+
+def test_settings_that_cannot_be_read_are_the_usual_ones_and_that_is_said(tmp_path, monkeypatch):
+    monkeypatch.setattr(core, "SETTINGS", tmp_path / "settings.json")
+    usual = {"notify": True, "checkAfter": 20, "hidden": {}}
+    assert core.load_settings() == usual and core.storage_error() is None       # nothing was chosen yet
+    core.change_settings(lambda data: data.update(notify=False, checkAfter=60))
+    read = Path.read_text
+
+    def held(self, *args, **kwargs):
+        raise PermissionError(13, "held")
+    monkeypatch.setattr(Path, "read_text", held)
+    assert core.load_settings() == usual and "cannot read the settings: held" in core.storage_error()
+    monkeypatch.setattr(Path, "read_text", read)
+    assert core.load_settings()["checkAfter"] == 60 and core.storage_error() is None
+    for text in ("", '{"notify": fal', "[]", "[" * 100_000):
+        core.SETTINGS.write_text(text, encoding="utf-8")
+        core._storage_notes.clear()
+        assert core.load_settings() == usual and "The file with the settings is damaged" in core.storage_error()
+    core.change_settings(lambda data: data.update(checkAfter=5))
+    assert core.load_settings()["checkAfter"] == 5 and "begun again" in core.storage_error()
+    core._storage_notes.clear()
 
 
 def test_unreadable_trusted_list_is_reported(tmp_path, monkeypatch):

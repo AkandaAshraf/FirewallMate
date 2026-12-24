@@ -3,6 +3,7 @@
 No test here adds a filter: PretendBlocks (pretend_blocks.py) stands in for wfp.py.
 """
 import json
+from pathlib import Path
 
 import pytest
 from pretend_blocks import PretendBlocks
@@ -12,6 +13,7 @@ from ztmon import core, fwcheck, respond
 
 BAD, MINE, ROUTER, FRIEND = "203.0.113.45", "192.168.50.20", "192.168.50.1", "192.168.50.77"
 GOOD_LAYER, NO_LAYER = (True, "Example Security is on."), (False, "Nothing is known.")
+NOW = 1_800_000_000.0
 
 
 def finding(source=BAD, key=None, severity="critical", kind="failed-logon", **meta):
@@ -271,6 +273,73 @@ def test_a_suggestion_can_be_dismissed_or_grows_old(rig):
 def test_damaged_settings_lead_to_the_careful_mode(text, mode):
     (core.DATA / "respond.json").write_text(text, encoding="utf-8")
     assert respond.Responder(PretendBlocks()).mode == mode
+
+
+def test_damaged_settings_are_said_kept_aside_and_still_careful_after_the_next_start():
+    path = core.DATA / "respond.json"
+    path.write_text('{"mode": "auto", "proven": "2026-0', encoding="utf-8")
+    aside = path.with_name("respond.damaged.json")
+    try:
+        assert respond.Responder(PretendBlocks()).mode == "advise"
+        assert "response settings was damaged" in core.storage_error() and aside.exists()
+        assert respond.Responder(PretendBlocks()).mode == "advise"
+    finally:
+        aside.unlink(missing_ok=True)
+
+
+@pytest.fixture
+def held(monkeypatch):
+    """Another program holds respond.json, which says Automatic, until `held.clear()`."""
+    path, holds = core.DATA / "respond.json", [True]
+    path.write_text(json.dumps({"mode": "auto", "proven": "2026-01-01", "asked": [NOW - 50], "auto": [NOW - 40],
+                                "spared": {"203.0.113.9": NOW - 60}}), encoding="utf-8")
+    read, write, disarm = Path.read_text, core._atomic_write, respond.Responder._disarm
+
+    def reading(self, *args, **kwargs):
+        if holds and self == path:
+            raise PermissionError(13, "held")
+        return read(self, *args, **kwargs)
+
+    def writing(target, text):
+        if holds and target == path:
+            raise PermissionError(13, "held")
+        write(target, text)
+    monkeypatch.setattr(Path, "read_text", reading)
+    monkeypatch.setattr(core, "_atomic_write", writing)
+    monkeypatch.setattr(respond.Responder, "_disarm", lambda self: False if holds else disarm(self))
+    monkeypatch.setattr(core.time, "sleep", lambda seconds: None)
+    return holds
+
+
+def test_settings_that_were_held_at_the_start_count_again_once_they_can_be_read(held):
+    path, before = core.DATA / "respond.json", (core.DATA / "respond.json").read_bytes()
+    r = respond.Responder(PretendBlocks(), clock=lambda: NOW)
+    assert r.mode == "advise" and "cannot read the response settings" in core.storage_error()
+    r.consider([finding()], allowed)
+    r.taken(r.next_case()["id"])                        # wants to write how many questions were asked
+    assert path.read_bytes() == before and r.mode == "advise"
+    held.clear()
+    assert r._save() is True and path.read_bytes() == before        # let go, but not read yet: still not written over
+    r.consider([], allowed)
+    assert (r.mode, r.proven, core.storage_error()) == ("auto", "2026-01-01", None)
+    assert "can be read again: auto" in core.EVENTS_LOG.read_text(encoding="utf-8")
+    assert r._asked == [NOW - 50, NOW] and r._auto == [NOW - 40] and "203.0.113.9" in r._spared
+    assert json.loads(path.read_text(encoding="utf-8"))["asked"] == [NOW - 50, NOW]
+
+
+@pytest.mark.parametrize("choose", ["mode", "stop", "a failed test"])
+def test_a_choice_made_while_the_settings_were_held_is_not_undone_by_them(held, choose):
+    r = respond.Responder(PretendBlocks(), clock=lambda: NOW)
+    if choose == "a failed test":
+        r.tested(False, GOOD_LAYER)
+    else:
+        with pytest.raises(respond.RespondError, match="could not be saved"):
+            _ = r.set_mode("advise", GOOD_LAYER) if choose == "mode" else r.stop()
+    r._auto, r._spared = [NOW - 5], {"203.0.113.8": NOW - 5}
+    held.clear()
+    r.consider([], allowed)
+    assert r.mode == "advise" and set(r._spared) == {"203.0.113.8", "203.0.113.9"} and r._auto == [NOW - 40, NOW - 5]
+    assert respond.Responder(PretendBlocks(), clock=lambda: NOW).mode == "advise"
 
 
 def test_a_full_disk_does_not_stop_the_stop_button(rig, monkeypatch):

@@ -112,7 +112,8 @@ says what a ClamAV scan of these files gave; one scan cannot prove that a file i
 - A key file that another program holds open no longer keeps FirewallMate from watching.
 - What it learned as normal, and the list of connections, are no longer begun again
   because the file was busy at the start. A damaged one is kept aside, and the page
-  says so.
+  says so. The same now holds for the response mode: until its file can be read it
+  only advises, and what you chose is not overwritten.
 - Going back to a disconnected Remote Desktop session counts as a Remote Desktop
   sign-in, also for a trusted account or address.
 - Many failed sign-ins from one of this PC's own network addresses are a warning if they

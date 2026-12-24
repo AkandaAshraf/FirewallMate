@@ -21,6 +21,7 @@ as they always did.
 """
 from __future__ import annotations
 
+import errno
 import ipaddress
 import json
 import math
@@ -131,36 +132,39 @@ class Responder:
         self._claims: set[str] = set()          # blocked addresses that call themselves a router, already told
         self._kept = ""                         # a block that should have been lifted, and could not be
         self._unsaved = False                   # the file says something else than this does
+        self._chosen = False                    # the mode was set, or the block tested, since the start
+        self.readable = False
         self._load()
 
     # ------------------------------------------------------------- settings
     def _load(self) -> None:
-        try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
+        there = self.path.exists()
+        data, self.readable = core.read_kept(self.path, "the response settings")
+        if data is None:
+            if there:                           # damaged, or held by another program: the careful mode
+                self.mode = "advise"
+                if self.readable:
+                    self._save()                # or the next start would find no file, and take the usual one
             return
-        except (OSError, ValueError):
-            self.mode = "advise"                # unreadable: the careful one
-            return
-        mode = data.get("mode") if isinstance(data, dict) else None
-        self.mode = mode if mode in MODES else "advise"
-        proven = data.get("proven") if isinstance(data, dict) else None
-        self.proven = clean_text(proven, 40) if isinstance(proven, str) and proven else None
-        beside = data.get("provenWith") if isinstance(data, dict) else None
-        self.proven_with = clean_text(beside, 200) if isinstance(beside, str) and beside else None
-        if self.mode == "auto" and not self.proven:
-            self.mode = "ask"
+        if not self._chosen:                    # read late, what was chosen since then counts
+            mode, proven, beside = data.get("mode"), data.get("proven"), data.get("provenWith")
+            self.mode = mode if mode in MODES else "advise"
+            self.proven = clean_text(proven, 40) if isinstance(proven, str) and proven else None
+            self.proven_with = clean_text(beside, 200) if isinstance(beside, str) and beside else None
+            if self.mode == "auto" and not self.proven:
+                self.mode = "ask"
         # The limits and the lifted blocks outlast a restart
         now = self._clock()
 
         def lately(at, seconds: float) -> bool:
             return type(at) in (int, float) and 0 <= now - at < seconds
-        if isinstance(data, dict):
-            asked, auto, spared = data.get("asked"), data.get("auto"), data.get("spared")
-            self._asked = [t for t in asked if lately(t, 86400)] if isinstance(asked, list) else []
-            self._auto = [t for t in auto if lately(t, 3600)] if isinstance(auto, list) else []
-            self._spared = ({norm_ip(ip): t for ip, t in spared.items() if lately(t, SPARE_SECONDS)}
-                            if isinstance(spared, dict) else {})
+        asked, auto, spared = data.get("asked"), data.get("auto"), data.get("spared")
+        self._asked = sorted({*self._asked, *(t for t in asked if lately(t, 86400))} if isinstance(asked, list)
+                             else self._asked)
+        self._auto = sorted({*self._auto, *(t for t in auto if lately(t, 3600))} if isinstance(auto, list)
+                            else self._auto)
+        if isinstance(spared, dict):
+            self._spared = {**{norm_ip(ip): t for ip, t in spared.items() if lately(t, SPARE_SECONDS)}, **self._spared}
 
     def _save(self) -> bool:
         """Whether a restart will find what is so now, or something safer."""
@@ -170,10 +174,14 @@ class Responder:
             "asked": self._asked, "auto": self._auto,
             "spared": {ip: t for ip, t in self._spared.items() if now - t < SPARE_SECONDS}})
         try:
+            if not self.readable:               # what it holds is not known, and would be lost
+                raise OSError(errno.EBUSY, "the file is held by another program")
             core._atomic_write(self.path, text)
         except OSError as exc:
             self._unsaved = True                # tried again at every pass
             core._storage("cannot write the response settings", exc)
+            if not self.readable and not self._chosen:
+                return True                     # what the owner chose is still in there
             return self.mode == "auto" or self._disarm()
         self._unsaved = False
         core._storage("cannot write the response settings", None)
@@ -221,6 +229,7 @@ class Responder:
     def tested(self, held: bool, first_layer: tuple[bool, str]) -> None:
         """The result of the test in prove.py. It never switches Automatic on, only off."""
         with self._lock:
+            self._chosen = True
             self.proven = time.strftime("%Y-%m-%d") if held else None
             self.proven_with = clean_text(first_layer[1], 200) if held else None
             if not held and self.mode == "auto":
@@ -236,9 +245,9 @@ class Responder:
         if problem:
             raise RespondError(problem)
         with self._lock:
-            if mode == self.mode and not self._unsaved:
+            if mode == self.mode and self.readable and not self._unsaved:
                 return
-            changed, self.mode = mode != self.mode, mode
+            changed, self.mode, self._chosen = mode != self.mode, mode, True
             saved = self._save()
             if changed:
                 self._log(f"Response mode set to {mode}", "Chosen on the dashboard.")
@@ -258,7 +267,7 @@ class Responder:
         All of it is done before anything that went wrong is reported.
         """
         with self._lock:
-            self.mode = "advise"
+            self.mode, self._chosen = "advise", True
             saved = self._save()
             for case in self._cases.values():
                 if case["state"] in _OPEN:
@@ -291,6 +300,11 @@ class Responder:
             if again:
                 self._log("Temporary blocks made again", "Windows' filtering service had dropped them, so for a time "
                           f"they were not in force: {', '.join(again)}.")
+            if not self.readable:
+                self._load()
+                if self.readable:
+                    self._log(f"The response settings can be read again: {self.mode}",
+                              "Another program had held the file since FirewallMate started.")
             if self._unsaved:
                 self._save()
             self._expire(now)
