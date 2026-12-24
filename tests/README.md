@@ -69,6 +69,7 @@ belongs to nobody (192.0.2.7) for a moment.
 | `test_remote.py` | unit + Windows | programs that let somebody else in, with a pretend Windows: known when renamed, told once in plain words, closed on a click only and kept closed, a damaged or full disk; Windows' own `ping` plays one that is really closed |
 | `test_arrivals.py` | unit | alerts for who comes in between two checks: told once, without waiting for a check; a scan and a flood as a few lines; UDP with its doubt and never blocked; a limit on notifications that keeps nothing quiet; what the page says when Windows gives no events |
 | `test_check_after.py` | unit, on a clock the test moves | the pause after each check: only the offered values, a damaged setting is 20 seconds, it counts at once, two checks never overlap, the page shows what was measured, and nothing is counted in checks that should be counted in time |
+| `test_unnoticed.py` | unit | places that could be broken on purpose without any test failing, see below: whose case a click closes, which limits outlast a restart, when a failed change counts as failed, what is held back from an AI |
 | `test_rules_for_a_service.py` | unit + PowerShell on made-up rules | a rule for one Windows service is not open to everybody, on the page, in the check and in `harden.ps1`; what `harden.ps1` closes its undo puts back; services that cannot be read change nothing; Windows' own Core Networking rules are never chosen; short paths are compared in full |
 | `test_page_clicks.py` | integration, real browser | a real mouse on the real page (`real_mouse.py`): a second click never lands on the next threat, a click as the page moves presses nothing whoever moved it, a change elsewhere swallows no click, alerts stand above the AI cards, lifting everything takes two clicks, a page without its program says so and so does every click, nothing is drawn again while nothing changes, nothing is cut off or squeezed on a narrow screen, an address of a trusted account claimed and given back, a test of a block stopped |
 | `test_page_buttons.py` | integration, real browser | what the other browser tests leave out: every button that changes something on either page, what it says when it is refused or fails, a list still being read, a held-down key, the mode in use, a sign-in that has ended, thousands of rows on the sessions page |
@@ -98,6 +99,24 @@ skipped if no such browser is installed.
 functions out of `setup.ps1`, `launch.ps1` and `restart.ps1` so they can be
 tested without running the installer. `pretend_blocks.py`, `stand_in.py` and
 `real_mouse.py` are stand-ins and helpers, not tests.
+
+## Broken on purpose
+
+A test that cannot fail says nothing. So 947 places in the files that block, switch
+rules, check who asks and prepare what an AI is sent (`block.py`, `wfp.py`,
+`respond.py`, `firewall.py`, `web.py`, `redact.py`) were changed one at a time: a
+condition dropped or turned round, a call left out, an error not raised. The tests
+noticed 709. `test_unnoticed.py` was written for those of the other 238 that could
+hurt somebody, and each of its checks was seen to fail on a broken copy. The rest have
+no test, for these reasons:
+
+- a value that is always there anyway has a spare one (`x or ""`), or a second check
+  further on catches the same thing;
+- a limit is reached one second or one row sooner;
+- only the wording of an error from Windows changes, or a line in the program's own log;
+- a wait, a flush to disk, or a lost race that no test can bring about dependably.
+
+The other files were not tried in this way.
 
 ## Things worth knowing
 
