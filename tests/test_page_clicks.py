@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 import test_integration as e2e
-from flask import Flask, Response, render_template, request
+from flask import Flask, Response, jsonify, render_template, request
 from real_mouse import Browser
 from test_pages_say_what_they_know import ROOT
 
@@ -55,7 +55,8 @@ def line(sentinel, snap, tmp_path, monkeypatch):
     monkeypatch.setattr(sentinel_app, "_latest_events", [finding(BAD), finding(WORSE)])
     app = Flask(__name__, template_folder=str(ROOT / "templates"), static_folder=str(ROOT / "static"))
     app.add_url_rule("/", "page", lambda: render_template("sentinel.html"))
-    line = SimpleNamespace(down=False, posts=[], post=lambda path, body: client.post(path, json=body, headers=headers))
+    line = SimpleNamespace(down=False, asked=0, posts=[],
+                           post=lambda path, body: client.post(path, json=body, headers=headers))
 
     @app.route("/api/<path:path>", methods=["GET", "POST", "DELETE"])
     def passed_on(path):
@@ -64,8 +65,13 @@ def line(sentinel, snap, tmp_path, monkeypatch):
                             content_type="application/json" if line.down is not True else "text/plain")
         if request.method == "POST":
             line.posts.append((path, request.get_json(silent=True)))
+        if path == "state":
+            line.asked += 1
+        number = line.asked
         got = client.open("/api/" + path, method=request.method, query_string=request.query_string.decode(),
                           data=request.get_data(), content_type=request.content_type, headers=headers)
+        if path == "state" and got.status_code == 200:         # numbered, for drawn_anew()
+            return jsonify({**got.get_json(), "host": f"answer {number}"})
         return Response(got.data, got.status_code, content_type=got.content_type)
 
     line.page = Browser(browser_program(monkeypatch), tmp_path / "profile", f"http://127.0.0.1:{served(app)}/")
@@ -75,6 +81,16 @@ def line(sentinel, snap, tmp_path, monkeypatch):
         assert line.page.errors == []
     finally:
         line.page.close()
+
+
+def drawn_anew(line):
+    """Wait until the page shows a state it asked for after this moment.
+
+    A page says what came of a click first and reads the state after that. So
+    "it still shows this" and "it does not show that" mean nothing any sooner.
+    """
+    line.page.until("Number(document.getElementById('foot-host').textContent.match(/^answer (\\d+) /)?.[1])"
+                    f" > {line.asked}")
 
 
 def suggest(*ips):
@@ -90,7 +106,8 @@ def test_a_second_click_never_lands_on_the_next_threat(line):
     suggest(BAD, WORSE)
     page = line.page
     page.until("document.querySelectorAll('[data-dismiss]').length === 2")
-    time.sleep(0.7)
+    page.still()
+    stop_the_clock(page)
     page.value("document.querySelector('[data-dismiss]').scrollIntoView({ block: 'center', behavior: 'instant' })")
     x, y = page.value("(() => { const r = document.querySelector('[data-dismiss]').getBoundingClientRect(); "
                       "return [r.x + r.width / 2, r.y + r.height / 2]; })()")
@@ -99,8 +116,9 @@ def test_a_second_click_never_lands_on_the_next_threat(line):
     x, y = page.value("(() => { const r = document.querySelector('[data-dismiss]').getBoundingClientRect(); "
                       "return [r.x + r.width / 2, r.y + r.height / 2]; })()")
     page.press(x, y)                                    # at once, where the next one now stands
-    time.sleep(1.5)
-    assert page.value("document.querySelectorAll('[data-dismiss]').length") == 1
+    drawn_anew(line)
+    assert page.value("document.querySelectorAll('[data-dismiss]').length") == 1 and len(line.posts) == 1
+    page.value("Date.now = window.__real")
     page.click("[data-dismiss]")                        # meant for that one: it counts
     page.until("document.querySelectorAll('[data-dismiss]').length === 0")
 
@@ -119,7 +137,7 @@ def test_a_click_as_the_page_moves_presses_nothing_whoever_moved_it(line):
     suggest(BAD)
     page = line.page
     page.until("document.querySelectorAll('[data-dismiss]').length === 1")
-    time.sleep(0.7)
+    page.still()
     stop_the_clock(page)
     page.value("document.getElementById('advice-text').textContent = 'a long note\\n'.repeat(60)")
     page.press(*page.value(MIDDLE % "'[data-dismiss]'"))
@@ -128,11 +146,12 @@ def test_a_click_as_the_page_moves_presses_nothing_whoever_moved_it(line):
     page.value("Date.now = window.__real")
     page.click("[data-dismiss]")                        # aimed at where it stands now: it counts
     page.until("document.querySelectorAll('[data-dismiss]').length === 0")
+    assert len(line.posts) == 1
 
 
 def test_a_change_somewhere_else_swallows_no_click(line):
     page = line.page
-    time.sleep(0.7)
+    page.still()
     stop_the_clock(page)
     page.value("""document.getElementById('cx-rows').insertAdjacentHTML('beforeend',
                     '<tr><td>more</td></tr>'.repeat(9));
@@ -147,10 +166,12 @@ def test_what_the_owner_folds_open_can_be_used_at_once(line):
     rows = [{"name": n, "state": "ready", "why": "", "test": None} for n in sentinel_app.ADVISOR_PRESETS]
     line.post("/api/advisor/poll", {"enabled": True, "preset": "agy", "ready": True, "choices": rows})
     page.until("!!document.querySelector('[data-ai-use=\"none\"]')")
-    time.sleep(0.7)
+    page.still()
     stop_the_clock(page)
     page.press(*page.value(MIDDLE % "'#ai-setup > summary'"))
     page.until("document.getElementById('ai-setup').open")
+    page.press(*page.value(MIDDLE % "'#resp-stop'"))            # under it, so it was pushed down
+    page.until("document.getElementById('resp-stop').textContent.includes('Click again')")
     page.press(*page.value(MIDDLE % "'[data-ai-use=\"none\"]'"))
     page.until("document.getElementById('notice').textContent.includes('No AI from now on')")
 
@@ -168,8 +189,8 @@ def test_lifting_everything_takes_two_clicks(line):
     page.until("document.getElementById('resp-stop').textContent.includes('Click again')")
     assert line.posts == []
     page.click("#resp-stop")
-    page.until("document.getElementById('resp-stop').textContent.includes('Lift all')")
-    assert len(line.posts) == 1
+    page.until("document.getElementById('notice').textContent.startsWith('Stopped: ')")
+    assert "lift all" in page.text("#resp-stop").lower() and len(line.posts) == 1
 
 
 def test_a_page_without_its_program_says_so_and_so_does_every_click(line):
@@ -179,8 +200,9 @@ def test_a_page_without_its_program_says_so_and_so_does_every_click(line):
     page.click("#block-add")
     page.until("!document.getElementById('notice').hidden")
     assert page.text("#notice").startswith("Not done:")
-    assert page.value("document.getElementById('block-value').value") == "198.51.100.9"     # nothing typed is lost
     page.until("document.getElementById('headline').textContent === 'Not connected'")
+    page.until("!document.getElementById('block-add').disabled")
+    assert page.value("document.getElementById('block-value').value") == "198.51.100.9"     # nothing typed is lost
     assert "out of date" in page.text("#note") and page.value("document.title").startswith("Not connected")
     line.down = False
     page.until("document.getElementById('headline').textContent === 'Something needs your attention now'")
@@ -192,6 +214,7 @@ def test_the_router_cannot_be_blocked_by_hand(line):
     page.click("#block-add")
     page.until("!document.getElementById('notice').hidden")
     assert "router" in page.text("#notice") and "Nothing was blocked" in page.text("#notice")
+    drawn_anew(line)
     assert page.value("document.getElementById('block-value').value") == ROUTER
 
 
@@ -277,8 +300,7 @@ FOCUS = "(() => { const a = document.activeElement; return a && a !== document.b
 
 
 def press_with_the_keyboard(page, selector):
-    page.until(f"document.querySelector({json.dumps(selector)})?.disabled === false")
-    time.sleep(0.7)
+    page.still(also=f"document.querySelector({json.dumps(selector)})?.disabled === false")
     page.value(f"document.querySelector({json.dumps(selector)}).focus()")
     for kind in ("keyDown", "keyUp"):
         page.call("Input.dispatchKeyEvent", type=kind, key="Enter", code="Enter", windowsVirtualKeyCode=13, text="\r")
@@ -307,6 +329,10 @@ def test_the_keyboard_keeps_its_place_after_a_button(line, monkeypatch, button, 
             page.value("1")
             time.sleep(0.05)
         assert [path for path, _ in line.posts] == [done]
+    else:
+        page.until("!document.getElementById('notice').hidden")
+    drawn_anew(line)
+    page.until(FOCUS)                                   # a button that is at work cannot have it: it comes back after
     for _ in range(12):                                 # over at least one redraw
         time.sleep(0.5)
         assert page.value(FOCUS), "the keyboard was sent back to the top of the page"

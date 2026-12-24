@@ -553,13 +553,17 @@ def test_while_the_ai_thinks_the_advisor_keeps_checking_in(monkeypatch):
     dash = Dash(monkeypatch, state, questions=[{"id": "q1", "key": state["events"][0]["key"]}])
     monkeypatch.setattr(advisor, "HEARTBEAT_SECONDS", 0.05)
 
+    def busy():
+        return [p for p in dash.polls if p.get("busy")]
+
     def slow(cfg, prompt):
-        advisor.time.sleep(0.4)
+        end = advisor.time.monotonic() + 20
+        while len(busy()) < 2 and advisor.time.monotonic() < end:
+            advisor.time.sleep(0.01)
         return "ok"
     monkeypatch.setattr(advisor, "ask", slow)
     advisor.Loop(enabled()).tick(1.0)
-    busy = [p for p in dash.polls if p.get("busy")]
-    assert len(busy) >= 2 and busy[0]["preset"] == "claude"
+    assert len(busy()) >= 2 and busy()[0]["preset"] == "claude"
     assert dash.answers[-1]["state"] == "answered"
 
 

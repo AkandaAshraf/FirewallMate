@@ -75,9 +75,11 @@ def test_start_is_idempotent_and_stop_ends_the_thread(monkeypatch):
     first = poller._thread
     poller.start()                                           # a second start does nothing
     assert poller._thread is first
-    time.sleep(0.2)
+    give_up = time.monotonic() + 20
+    while not poller.snapshot["pollCount"] and time.monotonic() < give_up:
+        time.sleep(0.01)
     poller.stop()
-    first.join(timeout=2)
+    first.join(timeout=20)
     assert not first.is_alive() and poller.snapshot["pollCount"] > 0
 
 

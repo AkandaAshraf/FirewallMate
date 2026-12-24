@@ -100,21 +100,25 @@ class Browser:
         return self.value(f"document.querySelector({json.dumps(selector)})?.innerText ?? ''")
 
     def click(self, selector: str, settle: float = 0.7) -> None:
-        """Press and let go in the middle of it, after the page has stood still for `settle` seconds.
-
-        The page itself ignores a click just after its buttons moved, so a fixed
-        wait is not enough: a redraw may fall into it.
-        """
-        self.until(f"!!document.querySelector({json.dumps(selector)})")
-        self.value("""window.__still ??= (() => { const s = { at: performance.now() };
-            new MutationObserver(() => { s.at = performance.now(); }).observe(document.body,
-                { childList: true, subtree: true, attributes: true });
-            return s; })(); window.__still.at = performance.now(); 1""")
-        self.until(f"performance.now() - window.__still.at > {settle * 1000}")
+        """Press and let go in the middle of it, once it is not greyed out and the page has stood still."""
+        self.still(settle, f"[document.querySelector({json.dumps(selector)})].some((e) => e && !e.disabled)")
         spot = self.value(f"""(() => {{ const b = document.querySelector({json.dumps(selector)});
             b.scrollIntoView({{ block: "center", behavior: "instant" }}); const r = b.getBoundingClientRect();
             return [r.x + r.width / 2, r.y + r.height / 2]; }})()""")
         self.press(*spot)
+
+    def still(self, settle: float = 0.7, also: str = "true") -> None:
+        """Wait until nothing on the page has changed for so many seconds, and `also` is true.
+
+        The page itself ignores a click just after its buttons moved, so a fixed
+        wait is not enough: a redraw may fall into it.
+        """
+        self.until(also)
+        self.value("""window.__still ??= (() => { const s = { at: performance.now() };
+            new MutationObserver(() => { s.at = performance.now(); }).observe(document.body,
+                { childList: true, subtree: true, attributes: true });
+            return s; })(); window.__still.at = performance.now(); 1""")
+        self.until(f"performance.now() - window.__still.at > {settle * 1000} && {also}")
 
     def press(self, x: float, y: float) -> None:
         for kind in ("mousePressed", "mouseReleased"):

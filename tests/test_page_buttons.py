@@ -17,6 +17,7 @@ from test_page_clicks import (  # noqa: F401
     MIDDLE,
     WORSE,
     browser_program,
+    drawn_anew,
     finding,
     line,
     served,
@@ -94,6 +95,7 @@ def test_the_block_box_with_enter(line, walls, typed, answer, blocked):
     key(page)
     says(page, answer)
     assert [r["ip"] for r in walls.list_blocks()] == blocked
+    drawn_anew(line)                                            # what was refused is not lost, also not later
     page.until(f"document.getElementById('block-value').value === {json.dumps('' if blocked else typed)}")
 
 
@@ -106,7 +108,8 @@ def test_a_block_or_unblock_that_fails_is_not_shown_as_done(line, walls, monkeyp
     monkeypatch.setattr(sentinel_app.blocker, "block", refused)
     page.click(f'[data-block="{BAD}"]')
     says(page, "Not done: the firewall command timed out")
-    assert page.value(f"document.querySelector('[data-block=\"{BAD}\"]').disabled") is False
+    drawn_anew(line)
+    page.until(f"document.querySelector('[data-block=\"{BAD}\"]')?.disabled === false")     # it can be tried again
     assert "blocked until you undo it" not in page.text("#alerts").lower()
     monkeypatch.setattr(sentinel_app.blocker, "block", good)
     monkeypatch.setattr(sentinel_app.blocker, "unblock", refused)
@@ -114,7 +117,8 @@ def test_a_block_or_unblock_that_fails_is_not_shown_as_done(line, walls, monkeyp
     says(page, "Blocked until")
     page.click(f'[data-unblock="{BAD}"]')
     says(page, "Not done: the firewall command timed out")
-    assert page.value(f"!!document.querySelector('[data-unblock=\"{BAD}\"]')")
+    drawn_anew(line)
+    page.until(f"document.querySelector('[data-unblock=\"{BAD}\"]')?.disabled === false")
 
 
 def test_a_block_that_may_do_nothing_and_one_that_is_off_say_so(line, walls, monkeypatch):
@@ -152,6 +156,7 @@ def test_trust_from_an_alert_from_the_box_and_the_way_back(line):
     fill(page, "#allow-value", "not an address")
     page.click("#allow-add")
     says(page, "Not done:")
+    drawn_anew(line)
     assert page.value("document.getElementById('allow-value').value") == "not an address"
 
 
@@ -168,9 +173,11 @@ def test_a_suggestion_is_approved_and_lifted(line):
     page.click(f'[data-lift="{ip}"]')
     says(page, f"No longer blocked: {ip}.")
     assert blocks.held == {}
+    page.until("!document.querySelector('[data-lift]')")
     blocks.error = "Windows refused"
     page.click("[data-approve]")
     says(page, "Not done:")
+    drawn_anew(line)
     assert blocks.held == {} and page.value("document.querySelectorAll('[data-lift]').length") == 0
 
 
@@ -256,13 +263,17 @@ def test_a_firewall_rule_goes_off_with_two_clicks_and_on_with_one(line, walls, m
     x, y = page.value(f"(() => {{ const b = document.querySelector({json.dumps(button)}); "
                       "b.scrollIntoView({ block: 'center', behavior: 'instant' }); "
                       "const r = b.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })()")
-    time.sleep(0.7)
+    page.still()
+    stop_the_clock(page)
     page.press(x, y)
     page.press(x, y)                                            # a double click is one click
     page.until(f"document.querySelector({json.dumps(button)}).textContent.includes('Click again')")
+    drawn_anew(line)
     assert rules[name]["enabled"] is True and line.posts == []
+    page.value("(() => { const at = Date.now() + 1000; Date.now = () => at; })()")     # a second later, not at once
     page.click(button)
     says(page, "Switched off.")
+    page.value("Date.now = window.__real")
     assert rules[name]["enabled"] is False
     page.click(f"[data-fw-on={json.dumps(name)}]")
     says(page, "Switched on again.")
@@ -437,7 +448,7 @@ def test_a_click_in_the_instant_the_warning_appears_is_answered_and_the_next_one
     page.value("Date.now = window.__real")
     page.press(*page.value(MIDDLE % f"'{stop}'"))
     page.until("!!document.querySelector('.scam.is-done')")
-    assert 10 not in pc.programs
+    assert 10 not in pc.programs and len(line.posts) == 1
 
 
 def test_a_program_the_owner_uses_is_quiet_until_they_want_to_be_warned_again(line, pc):
@@ -564,6 +575,7 @@ def test_notifications_off_and_on_and_what_goes_wrong(line, monkeypatch):
     monkeypatch.setattr(core, "_atomic_write", full)
     page.click("#btn-notify")
     says(page, "Not done:")
+    drawn_anew(line)
     assert page.value(pressed) == first
     monkeypatch.setattr(sentinel_app, "toast", lambda *a, **k: False)
     page.click("#btn-toast")

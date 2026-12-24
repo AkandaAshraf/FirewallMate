@@ -106,9 +106,11 @@ def test_a_loop_that_keeps_crashing_reports_blind(monkeypatch):
                          on_health=lambda change, info: heard.append(change))
     monkeypatch.setattr(poller._stop, "wait", lambda _t: time.sleep(0.01))
     poller.start()
-    time.sleep(0.4)
+    give_up = time.monotonic() + 20
+    while poller.snapshot["pollCount"] < 12 and time.monotonic() < give_up:     # it is told once, however often
+        time.sleep(0.01)
     poller.stop()
-    time.sleep(0.1)
+    poller._thread.join(20)
     assert heard == ["blind"] and poller.snapshot["blind"] is True
 
 

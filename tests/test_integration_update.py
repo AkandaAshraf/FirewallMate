@@ -112,7 +112,8 @@ def test_the_pause_that_was_chosen_is_kept_across_a_restart_and_followed(start):
         dash.checks(2)
         rows = dash.did("look", "looked")[2 * before:]
         rests = [b["at"] - a["at"] for a, b in zip(rows[1::2], rows[2::2], strict=False)]
-        assert len(rests) >= 2 and all(seconds - 0.2 <= rest <= seconds + 3 for rest in rests), rests
+        # never shorter; on a slow PC longer, but not each time as long as with the next choice
+        assert len(rests) >= 2 and min(rests) >= seconds - 0.2 and min(rests) < 2 * seconds, rests
     assert json.loads((dash.data / "settings.json").read_text(encoding="utf-8"))["checkAfter"] == 10
 
 

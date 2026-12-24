@@ -53,8 +53,8 @@ class Phone(threading.Thread):
 
 @pytest.fixture
 def rig(monkeypatch):
-    for name, value in (("OPEN_WITHIN", 60.0), ("SETTLE", 0.1), ("BLOCK_FOR", 0.5),
-                        ("BACK_WITHIN", 60.0), ("CATCH_UP", 0.5)):      # the long ones end when the phone is there
+    for name, value in (("OPEN_WITHIN", 60.0), ("SETTLE", 0.1), ("BLOCK_FOR", 2.0),     # longer than one answer takes
+                        ("BACK_WITHIN", 60.0), ("CATCH_UP", 20.0)):     # the long ones end when the phone is there
         monkeypatch.setattr(prove, name, value)
 
     class Rig:
@@ -103,6 +103,7 @@ def test_a_block_that_does_not_hold(rig):
 
 @pytest.mark.parametrize("how,why", [({"sleeps": True}, "hardly tried"), ({"comes_back": False}, "did not come back")])
 def test_silence_alone_proves_nothing(rig, monkeypatch, how, why):
+    monkeypatch.setattr(prove, "CATCH_UP", 0.5)
     if "comes_back" in how:
         monkeypatch.setattr(prove, "BACK_WITHIN", 1.0)
     rig.go(**how)
@@ -112,6 +113,7 @@ def test_silence_alone_proves_nothing(rig, monkeypatch, how, why):
 
 def test_a_phone_that_only_lost_tries_after_the_block_proves_nothing(rig, monkeypatch):
     monkeypatch.setattr(prove, "PAUSE", 0.02)
+    monkeypatch.setattr(prove, "CATCH_UP", 0.5)
     phone = Phone(rig.proof.start("127.0.0.1"), rig.blocks)
 
     def run():
