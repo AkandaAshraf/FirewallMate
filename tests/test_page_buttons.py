@@ -367,9 +367,10 @@ def pc(line, monkeypatch):
     tools = sentinel_app.remote.RemoteTools(pretend, folders=("c:\\program files\\", "c:\\windows\\"))
     tools.scan()
     monkeypatch.setattr(sentinel_app, "tools", tools)
+    monkeypatch.setattr(sentinel_app.listener, "problem", None)     # connections are told as they happen
 
-    def starts(pid, path):
-        pretend.start(pid, path)
+    def starts(pid, path, *facts):
+        pretend.start(pid, path, *facts)
         tools.scan()
         sentinel_app._on_tool()
     pretend.starts = starts
@@ -418,6 +419,36 @@ def test_a_program_the_owner_uses_is_quiet_until_they_want_to_be_warned_again(li
     assert 10 in pc.programs
     page.click('[data-tool="notmine"]')
     page.until("!!document.querySelector('.scam')")
+
+
+def test_with_somebody_perhaps_connected_the_page_asks_once_more_before_it_closes(line, pc):
+    page = line.page
+    pc.starts(10, "C:\\Users\\someone\\Downloads\\AnyDesk.exe")
+    sentinel_app._heard("tcp", "out", 10, "192.168.50.20", 50000, "203.0.113.80", 443)
+    asked = "!!document.querySelector('[data-tool=\"sure\"]')"
+    page.click('[data-tool="stop"]')
+    page.until(asked)
+    said = page.text(".scam")
+    assert "Somebody may be connected through it now." in said and "only undo this at the PC itself" in said
+    assert "Not done" not in page.text("#notice") and page.value(CONTRAST) >= 4.5 and 10 in pc.programs
+    page.click('[data-tool="leave"]')
+    page.until("!!document.querySelector('[data-tool=\"stop\"]')")
+    assert 10 in pc.programs and page.value(asked) is False
+    page.click('[data-tool="stop"]')
+    page.until(asked)
+    page.click('[data-tool="sure"]')
+    page.until("!!document.querySelector('.scam.is-done')")
+    assert 10 not in pc.programs and page.errors == []
+    assert [said.get("sure") for _, said in line.posts] == [False, False, True]
+
+
+def test_a_program_that_only_has_the_name_has_no_button_that_closes_it(line, pc):
+    page = line.page
+    pc.starts(10, "C:\\Users\\someone\\Downloads\\anydesk-export.exe", test_remote.Facts())
+    page.until("!!document.querySelector('.scam')")
+    said = page.text(".scam")
+    assert "Only the name of the file says that this is AnyDesk" in said and "Ctrl+Shift+Esc" in said
+    assert "anydesk-export.exe" in said and page.value("!document.querySelector('[data-tool=\"stop\"]')")
 
 
 def test_a_program_that_cannot_be_closed_is_not_called_closed(line, pc):

@@ -68,10 +68,10 @@ class Arrivals:
             if udp and 0 <= now - self._asked.get((lport, remote, rport), float("-inf")) < ASKED_SECONDS:
                 return
             known = rows.get(key)
-            if known:
+            if known and known["pid"] == pid:
                 known["at"] = now
                 return
-            if len(rows) >= MAX_ROWS and not (control and self._room(rows, now)):
+            if not known and len(rows) >= MAX_ROWS and not (control and self._room(rows, now)):
                 self._count(now)
                 return
         name = self._program(pid)[0]            # at once: it may have ended a second from now

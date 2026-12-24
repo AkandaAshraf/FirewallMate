@@ -1424,6 +1424,8 @@ class Detector:
                           "install or open it? If so, hang up. Banks, Microsoft and the police do not ask for this.")
             if waits:
                 detail += " It is waiting for other computers to connect."
+            if row["byName"]:
+                detail += " Only the name of its file says that it is this program."
             told = self._told_tools.get(key)
             again = told is not None and told[0] != row["since"] and now - told[1] >= self.TOOL_AGAIN_SECONDS
             if told is None or again:

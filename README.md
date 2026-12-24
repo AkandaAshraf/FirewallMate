@@ -533,9 +533,14 @@ in a box at the top of the page. **If somebody phoned you and asked you to open 
   VNC. It recognises them by the publisher in the file's signature, the details in the
   file, and its name, so a renamed copy is noticed too.
 - **Stop it now** closes the program and keeps it closed until you undo it, also
-  after a restart and when it is downloaded again. If you are using your PC through
-  that program at that moment, you lose the connection. The page then lists what to
+  after a restart and when it is downloaded again. The page then lists what to
   do if somebody was in your PC.
+- **It asks once more** when somebody is, or may be, connected through that program.
+  If that is you, working on your PC from somewhere else, you lose the connection and
+  can only undo it at the PC itself.
+- A program that only has the name, such as a file called `anydesk-something.exe` that
+  says nothing about itself, is warned about and not closed. The page says how to end it
+  in Task Manager.
 - **I use this myself** ends the warning for that installed program, or for that one
   downloaded file. **Warn me again** brings it back.
 - Nothing is ever closed without your click, and no AI can do it.

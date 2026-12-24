@@ -460,10 +460,20 @@ and never over the network.
 - **What it can close.** Only what matches its fixed list, and only after a click on
   the dashboard, for which the access key is needed. The AI helper's key does not open
   it. It ends exactly the program that was seen: same number, same file, same start time.
-  Services behind it are asked to stop first, or Windows would start them again.
+  Services behind it are asked to stop first, or Windows would start them again. Before
+  each of these steps it looks again whether you have undone it.
+- **What it does not close.** A program that only has the name of one of these: the file
+  must say it too, in its signature, its product or its original name. "Stop" holds until
+  you undo it, so a program with a similar name would be ended again and again. It is
+  warned about, and the page says how to end it yourself.
 - **A forged file.** The publisher is read, not proven. Whoever writes "AnyDesk" into
   their own program gets a warning more, and gets closed with it if you press Stop. Nobody
   can make FirewallMate close a program that does not call itself one of these.
+- **Locking you out.** If you work on this PC through such a program, closing it cuts
+  you off, and you cannot undo it from there. So the server refuses the first click when
+  a machine is connected to the program, when the program has reached the internet, or
+  when this is not known, and closes it only on a second yes. *Residual risk:* it cannot
+  see who is in, so it asks the same when it is a stranger.
 - **Turning it against you.** A program running as you could press the same button,
   or say "I use this myself" for a program. It could also close those programs itself.
 - **What is kept.** `remote-tools.json` holds what you said about which program, with the

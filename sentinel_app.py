@@ -162,16 +162,31 @@ def _on_tool() -> None:
 
 
 def _tools_view(snap: dict) -> dict:
-    """For the page: what runs, and which machines are connected to it (no proof of a sign-in)."""
+    """For the page: what runs, and which machines are connected to it (no proof of a sign-in).
+
+    `through` says whether somebody works on this PC through it now: "yes" with
+    a connection to it, "maybe" when it reached the internet (most of them go
+    through a server there, and then nobody can tell) or when it is not known.
+    """
     view = tools.view()
+    came, _ = visitors.recent()
+    known = snap.get("ok") and not snap.get("stale") and listener.problem is None
     for row in view["running"]:
         waits = set(threat.tool_ports(snap, row["pids"]))
         row["inside"] = [] if snap.get("stale") else sorted({
             norm_ip(c.get("remote")) for c in snap.get("tcp") or []
             if threat.is_live(c) and c.get("pid") in row["pids"] and c.get("lport") in waits
             and not threat.is_loopback(c.get("remote"))})[:5]
+        just_now = any(c["pid"] in row["pids"] and not threat.is_loopback(c["remote"]) for c in came)
+        row["through"] = "yes" if row["inside"] else "maybe" if row["out"] or just_now or not known else ""
         del row["pids"]
     return view
+
+
+def _through(ident: str) -> str:
+    """Whether closing this tool may cut somebody off who works on this PC through it: "yes", "maybe" or ""."""
+    found = {row["through"] for row in _tools_view(poller.snapshot)["running"] if row["tool"] == ident}
+    return "yes" if "yes" in found else "maybe" if "maybe" in found else ""
 
 
 listener = etw.Listener(_heard, connections.mine)
@@ -1168,7 +1183,8 @@ def api_hide():
 
 @app.route("/api/remote", methods=["POST"])
 def api_remote():
-    """What the owner says about a remote-control program. Nothing is closed without this click."""
+    """What the owner says about a remote-control program. Nothing is closed without this click,
+    and with somebody connected through it not without a second one (`sure`)."""
     body = _json_body()
     action, ident, place = body.get("action"), body.get("tool"), body.get("place")
     if (action not in ("stop", "undo", "read", "mine", "notmine")
@@ -1184,6 +1200,17 @@ def api_remote():
             if trial:
                 return jsonify({"ok": False, "error": "a trial copy closes no programs - use the installed "
                                                       "FirewallMate for that"}), 409
+            name = remote.NAMES[ident]
+            if tools.only_by_name(ident):
+                return jsonify({"ok": False, "error": f"only the name of the file says that this is {name}, and "
+                                                      "FirewallMate closes no program for its name alone. Close it "
+                                                      "yourself in Task Manager (Ctrl+Shift+Esc)."}), 409
+            # Whoever works on this PC through it would lock themselves out, and could not undo it from there.
+            through = _through(ident)
+            if through and body.get("sure") is not True:
+                return jsonify({"ok": False, "ask": through, "error":
+                                f"somebody {'is' if through == 'yes' else 'may be'} connected through {name}. If that "
+                                "is you, you lose the connection and can only undo this at the PC itself."}), 409
             closed, left = tools.stop(ident)
             done = {"closed": closed, "left": left}
         else:

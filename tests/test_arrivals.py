@@ -296,6 +296,14 @@ def test_with_notifications_off_nothing_piles_up_for_later(running, heard, snap,
 
 
 # ------------------------------------------------------------------ when it fails
+def test_a_visitor_who_comes_back_to_a_restarted_program_is_listed_with_that_one(heard, monkeypatch):
+    monkeypatch.setattr(arrivals, "MAX_ROWS", 1)
+    for pid in (500, 500, 600):
+        heard.add("tcp", "in", pid, LAN_IP, 3389, NEAR, 50111)
+    rows, left_out = heard.recent()
+    assert [r["pid"] for r in rows] == [600] and left_out == 0
+
+
 def test_without_the_events_the_page_is_told_so_and_why(sentinel, monkeypatch):
     client, headers = sentinel
 

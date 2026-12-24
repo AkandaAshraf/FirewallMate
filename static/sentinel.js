@@ -180,7 +180,7 @@
     } catch {
       res = { ok: false, error: "FirewallMate did not answer, so it is not known whether this was done. Look again when the page is connected." };
     }
-    if (!res.ok) notice(`Not done: ${res.error || "the request was refused"}`);
+    if (!res.ok && !res.ask) notice(`Not done: ${res.error || "the request was refused"}`);
     return res;
   }
 
@@ -1390,8 +1390,31 @@
   }
 
   /* ---------- programs that let somebody else control this PC ---------- */
+  // Closing one can lock out its owner, who then cannot undo it: the server asks back, and this is about which.
+  let toolAsk = null;
+  const toolButtons = (t) => toolAsk && toolAsk.id === t.tool && !t.byName ? `
+        <p><strong>${toolAsk.ask === "yes" ? "Somebody is connected through it now." : "Somebody may be connected through it now."}</strong>
+          If that is you, working on this PC from somewhere else: you lose the connection, and can only undo this at the PC itself.
+          If somebody phoned you, close it.</p>
+        <div class="row">
+          <button class="btn danger big" data-tool="sure" data-id="${esc(t.tool)}">Yes, close it</button>
+          <button class="btn big" data-tool="leave" data-id="${esc(t.tool)}">No, leave it running</button>
+        </div>` : `
+        <div class="row">
+          ${t.byName ? "" : `<button class="btn danger big" data-tool="stop" data-id="${esc(t.tool)}">Stop it now</button>`}
+          <button class="btn big" data-tool="mine" data-id="${esc(t.tool)}" data-place="${esc(t.place)}">I use this myself</button>
+        </div>`;
+  const toolNote = (t, twice) => t.byName
+    ? `Only the name of the file says that this is ${esc(t.name)}, so FirewallMate does not close it.
+          To close it yourself, press Ctrl+Shift+Esc, choose it in the list and press End task.<br>Where it is: ${esc(t.path)}`
+    : `Stop it now closes ${esc(t.name)} and keeps it closed until you undo it.
+          While somebody can see your screen, do not open your bank, passwords or codes.
+          If you are using this PC through it right now, you lose the connection.
+          ${t.installed && !twice ? "" : `<br>Where it is: ${esc(t.path)}`}`;
+
   function renderTools(r) {
     const asked = r.running.filter((t) => !t.mine && !t.stopped), told = r.stopped.filter((t) => !t.read);
+    if (toolAsk && !asked.some((t) => t.tool === toolAsk.id)) toolAsk = null;
     const same = (t) => r.running.filter((o) => o.tool === t.tool && !o.mine).length > 1;
     draw($("tools"), asked.map((t) => `
       <section class="scam">
@@ -1403,14 +1426,8 @@
           ? `Another computer is connected to it now (${esc(t.inside.join(", "))}).`
           : t.out ? "It has connected to the internet. That is how somebody can get in. Whether somebody is in cannot be seen from here."
           : "It has not been seen connecting to the internet yet."}</p>
-        <div class="row">
-          <button class="btn danger big" data-tool="stop" data-id="${esc(t.tool)}">Stop it now</button>
-          <button class="btn big" data-tool="mine" data-id="${esc(t.tool)}" data-place="${esc(t.place)}">I use this myself</button>
-        </div>
-        <p class="scam-small">Stop it now closes ${esc(t.name)} and keeps it closed until you undo it.
-          While somebody can see your screen, do not open your bank, passwords or codes.
-          If you are using this PC through it right now, you lose the connection.
-          ${t.installed && !same(t) ? "" : `<br>Where it is: ${esc(t.path)}`}</p>
+        ${toolButtons(t)}
+        <p class="scam-small">${toolNote(t, same(t))}</p>
       </section>`).join("") + told.map((t) => `
       <section class="scam ${t.left ? "" : "is-done"}">
         <h2>${t.left ? `${esc(t.name)} could not be closed` : `${esc(t.name)} is closed`}</h2>
@@ -1438,10 +1455,13 @@
     if (r.problem) known.push(`<span class="chip c-warn">Remote-control programs could not be looked for: ${esc(r.problem)}</span>`);
     draw($("tools-known"), known.length ? `<div class="row tools-known">${known.join("")}</div>` : "");
     [$("tools"), $("tools-known")].forEach((host) => each(host, "[data-tool]").forEach((b) => b.addEventListener("click", async () => {
-      const back = hold(b), label = b.textContent;
+      const back = hold(b), label = b.textContent, does = b.dataset.tool, id = b.dataset.id;
       b.disabled = true;
-      if (b.dataset.tool === "stop") b.textContent = "Closing it…";
-      await post("/api/remote", { action: b.dataset.tool, tool: b.dataset.id, place: b.dataset.place });
+      if (does === "sure") b.textContent = "Closing it…";
+      const sure = does === "sure";
+      const res = does === "leave" ? {}
+        : await post("/api/remote", { action: sure ? "stop" : does, tool: id, place: b.dataset.place, sure });
+      toolAsk = res.ask ? { id, ask: res.ask } : null;
       await refresh();
       b.disabled = false; b.textContent = label;
       back();

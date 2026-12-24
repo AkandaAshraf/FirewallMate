@@ -80,6 +80,8 @@ says what a ClamAV scan of these files gave; one scan cannot prove that a file i
   so, and what to do if somebody phoned you about it.
 - **Stop it now** closes it and keeps it closed until you undo it. **I use this myself**
   ends the warning. Nothing is closed without your click.
+- When somebody is or may be connected through it, it asks once more, because that may be
+  you. A program that only has the name of one of these is warned about and not closed.
 - Whether it is a fraud, and whether somebody is in, cannot be seen from here. The page
   does not claim it. It was tried with stand-ins, not with each of these programs.
 

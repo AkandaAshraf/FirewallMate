@@ -9,8 +9,11 @@ nothing is closed unless the owner presses the button.
 A program is known by what its file says about itself: the publisher in its
 signature, the product and the original name in its details, and its name. A
 copy that was renamed still carries the first three. These are read, not
-proven: whoever forges them only gets a warning more. Publishers are from
-published detection rules (Elastic, LOLRMM) and from the files themselves.
+proven, so whoever forges them can have their own program closed by the button.
+The name alone is enough for the warning and not for closing: anything can
+happen to be called anydesk-something.exe, and it would be ended again and
+again. Publishers are from published detection rules (Elastic, LOLRMM) and from
+the files themselves.
 """
 from __future__ import annotations
 
@@ -89,7 +92,15 @@ class Facts:
 
 def _stem(name: str) -> str:
     name = name.replace("/", "\\").rsplit("\\", 1)[-1].casefold()
-    return name[:-4] if name.endswith(".exe") else name
+    return name.removesuffix(".mui").removesuffix(".exe")      # Windows' own say "msra.exe.mui"
+
+
+def certain(tool: Tool, facts: Facts) -> bool:
+    """Does the file itself say that it is this program, and not only its name? Needed to close it."""
+    return (facts.signer.casefold() in tool.signers
+            or bool(facts.original and re.fullmatch(tool.files, _stem(facts.original)))
+            or bool(tool.product and any(re.match(tool.product, t.casefold())
+                                         for t in (facts.product, facts.description))))
 
 
 def recognise(path: str, facts: Facts) -> Tool | None:
@@ -98,10 +109,7 @@ def recognise(path: str, facts: Facts) -> Tool | None:
     for tool in TOOLS:
         if tool.viewers and any(re.fullmatch(tool.viewers, n) for n in names):
             continue
-        if (any(re.fullmatch(tool.files, n) for n in names)
-                or (tool.product and any(re.match(tool.product, t.casefold())
-                                         for t in (facts.product, facts.description)))
-                or facts.signer.casefold() in tool.signers):
+        if certain(tool, facts) or any(re.fullmatch(tool.files, n) for n in names):
             return tool
     return None
 
@@ -408,11 +416,11 @@ class RemoteTools:
                                              "installed": installed, "since": now, "fresh": not self._first,
                                              "out": None}
                     news = True
-                row["pids"][pid] = (path, started)
+                row["pids"][pid] = (path, started, certain(tool, facts))
                 self._by_pid[pid] = key
             self._first = False
-            again = [key for key in self._rows if key[0] in self._stopped]
-        for ident in {key[0] for key in again}:         # the owner said: keep it closed
+            again = {ident for ident in self._stopped if self._closable(ident)}
+        for ident in again:                             # the owner said: keep it closed
             closed, left = self._end(ident)
             with self._lock:
                 row = self._stopped.get(ident)
@@ -422,14 +430,30 @@ class RemoteTools:
             news = True
         return news
 
+    def _closable(self, ident: str) -> dict[int, tuple[str, int]]:
+        """Its programs that may be closed: number -> file and start time."""
+        with self._lock:
+            return {p: (path, started) for key, row in self._rows.items() if key[0] == ident
+                    for p, (path, started, sure) in row["pids"].items() if sure}
+
+    def only_by_name(self, ident: str) -> bool:
+        """It runs, and nothing but the name of its file says that it is this program."""
+        with self._lock:
+            return any(key[0] == ident for key in self._rows) and not self._closable(ident)
+
+    def _wanted(self, ident: str) -> bool:
+        """Does the owner still want it closed? Asked again before each step: an undo can come at any moment."""
+        with self._lock:
+            return ident in self._stopped
+
     def _end(self, ident: str) -> tuple[int, int]:
         """Close every copy of one tool: (how many, how many would not)."""
-        with self._lock:
-            pids = {p: at for key, row in self._rows.items() if key[0] == ident for p, at in row["pids"].items()}
-        known = {p: at for p, at in pids.items() if at[0]}
-        if known:
-            self._windows.stop_services(set(known))
-        ended = [p for p, (path, started) in known.items() if self._windows.end(p, path, started)]
+        pids, ended = self._closable(ident), []
+        if pids and self._wanted(ident):
+            self._windows.stop_services(set(pids))
+        for pid, (path, started) in pids.items():
+            if self._wanted(ident) and self._windows.end(pid, path, started):
+                ended.append(pid)
         with self._lock:
             for pid in ended:
                 key = self._by_pid.pop(pid, None)
@@ -480,12 +504,13 @@ class RemoteTools:
         for _ in range(3):                      # one part may start another while it is being closed
             closed, left = self._end(ident)
             self.scan()
-            with self._lock:
-                if not any(key[0] == ident for key in self._rows):
-                    left = 0
-                    break
+            if not self._closable(ident):
+                left = 0
+                break
         with self._lock:
-            self._stopped[ident]["left"] = left
+            row = self._stopped.get(ident)
+            if row is not None:                 # not undone meanwhile
+                row["left"] = left
         return closed, left
 
     def undo(self, ident: str) -> None:
@@ -513,7 +538,9 @@ class RemoteTools:
             rows = [{"tool": r["tool"], "name": NAMES[r["tool"]], "place": r["place"],
                      "path": clean_text(r["path"], 200), "since": r["since"],
                      "fresh": r["fresh"], "installed": r["installed"], "out": r["out"] is not None,
-                     "mine": key in self._mine, "stopped": r["tool"] in self._stopped, "pids": sorted(r["pids"])}
+                     "mine": key in self._mine, "pids": sorted(r["pids"]),
+                     "byName": not (sure := any(at[2] for at in r["pids"].values())),
+                     "stopped": sure and r["tool"] in self._stopped}
                     for key, r in self._rows.items()]
             stopped = [{"tool": k, "name": NAMES[k], "at": r["at"], "read": r["read"], "times": r.get("times", 0),
                         "last": r.get("last"), "left": r.get("left", 0)} for k, r in self._stopped.items()]
