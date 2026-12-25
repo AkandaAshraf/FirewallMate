@@ -415,6 +415,7 @@ def test_an_old_folder_left_behind_never_brings_its_state_back(pc, monkeypatch, 
         raise OSError(13, "in use")
     with monkeypatch.context() as busy:
         busy.setattr(install, "remove_tree", in_use)
+        busy.setattr(install.time, "sleep", lambda seconds: None)
         install.install(pc.new)
     assert "NOT removed completely" in capsys.readouterr().out and "/Run FirewallMate" in pc.ran
     (pc.state / "allowlist.json").write_text("newer", encoding="ascii")
@@ -672,6 +673,48 @@ def test_a_junction_is_removed_and_what_it_points_to_is_not(tmp_path):
     install.remove_tree(tree)
     install.remove_tree(tree)                                             # gone already: nothing to do
     assert not tree.exists() and (outside / "keep.txt").is_file()
+
+
+@windows
+def test_an_old_folder_that_a_program_still_holds_for_a_moment_is_removed(tmp_path, monkeypatch, capsys):
+    """What the old dashboard had started outlives it, and the folder it was started in stays until then."""
+    old = tmp_path / "ZeroTierSentinel"
+    old.mkdir()
+    monkeypatch.setattr(install, "old_tasks", list)
+    monkeypatch.setattr(install, "admin_only", lambda path: True)
+    helper = subprocess.Popen([sys.executable, "-c", "print('here', flush=True); input()"], cwd=old,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        assert helper.stdout and helper.stdout.readline().strip() == b"here"      # now it holds the folder
+        tried = []
+
+        def sleep(seconds):                               # it ends by itself after a few looks, however slow this PC is
+            tried.append(seconds)
+            if len(tried) == 3:
+                helper.communicate(b"\n", timeout=60)
+        monkeypatch.setattr(install.time, "sleep", sleep)
+        install.remove_old_program(old)
+        assert capsys.readouterr().out == f"removed {old}\n" and not old.exists() and len(tried) >= 3
+    finally:
+        helper.kill()
+        helper.wait()
+
+
+@windows
+def test_an_old_folder_that_stays_in_use_is_named_and_stops_nothing(tmp_path, monkeypatch, capsys):
+    old = tmp_path / "ZeroTierSentinel"
+    (old / "ztmon").mkdir(parents=True)
+    held = old / "ztmon" / "collect.ps1"
+    held.write_text("x", encoding="ascii")
+    monkeypatch.setattr(install, "old_tasks", list)
+    monkeypatch.setattr(install, "admin_only", lambda path: True)
+    waited = []
+    monkeypatch.setattr(install.time, "sleep", waited.append)
+    with held.open("rb"):
+        install.remove_old_program(old)
+    said = capsys.readouterr().out
+    assert said.startswith(f"NOT removed completely: {old} (") and str(held) in said and "Delete it yourself." in said
+    assert 5 <= sum(waited) <= 15
 
 
 @windows

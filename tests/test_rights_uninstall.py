@@ -148,3 +148,36 @@ def test_a_setup_that_fails_leaves_the_tasks_of_one_program_only():
     assert text.count("$registered += ") == 3 and text.count("Register-ScheduledTask @") == 1
     # the folder alone does not decide which state counts
     assert "if ($oldInUse -and (Test-LockedDir $oldDataDir) -and (Test-LockedDir $dataDir)" in text
+
+
+@pytest.mark.skipif(os.name != "nt", reason="elsewhere a folder in use can be deleted")
+@pytest.mark.parametrize("ends", [True, False])
+def test_the_zip_setup_waits_for_a_program_that_still_holds_the_old_folder(tmp_path, ends):
+    """Its waiting is replaced, so that no clock counts: the program that holds the folder ends at the third look."""
+    old = tmp_path / "ZeroTierSentinel"
+    old.mkdir()
+    script = tmp_path / "remove.ps1"
+    script.write_text(
+        "$ErrorActionPreference = 'Stop'\n"
+        ". (& $env:ZTS_LOADER -ScriptPath $env:ZTS_SETUP -Names 'Remove-OldProgram', 'Remove-Tree', 'Say')\n"
+        "function Get-OldTasks { }\n"
+        "function Test-AdminOnlyPath($path) { $true }\n"
+        "$script:looks = 0; $oldDest = $env:ZTS_OLD\n"
+        "$holder = Start-Process $env:ComSpec -ArgumentList '/c echo here > ..\\here.txt & pause' "
+        "-WorkingDirectory $oldDest -WindowStyle Hidden -PassThru\n"
+        "while (-not [IO.File]::Exists(\"$oldDest\\..\\here.txt\")) { [Threading.Thread]::Sleep(20) }\n"
+        "function Start-Sleep {\n"
+        "  $script:looks++\n"
+        "  if ($env:ZTS_ENDS -and $script:looks -eq 3) { $holder.Kill(); $holder.WaitForExit() }\n"
+        "}\n"
+        "try { Remove-OldProgram; \"looks $script:looks\" }\n"
+        "finally { if (-not $holder.HasExited) { $holder.Kill() } }\n",
+        encoding="ascii")
+    env = dict(os.environ, ZTS_LOADER=str(ROOT / "tests" / "ps" / "Import-Functions.ps1"),
+               ZTS_SETUP=str(ROOT / "setup.ps1"), ZTS_OLD=str(old), ZTS_ENDS="1" if ends else "")
+    proc = subprocess.run([SHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+                          capture_output=True, text=True, timeout=120, env=env)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert ("removed program" in proc.stdout and not old.exists()) is ends
+    assert ("NOT removed completely" in proc.stdout) is not ends
+    assert ends or "looks 19" in proc.stdout

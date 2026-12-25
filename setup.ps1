@@ -659,9 +659,15 @@ function Remove-OldProgram {
     }
     if ([IO.Directory]::Exists($oldDest)) {
         if (Test-AdminOnlyPath $oldDest) {
-            # FirewallMate is in place: a folder that is in use must not stop it
-            try { Remove-Tree $oldDest; Say "removed program   $oldDest" 'DarkGray' }
-            catch { Say "NOT removed completely: $oldDest ($($_.Exception.Message)). Delete it yourself." 'Yellow' }
+            # What the old program had started outlives it for a moment and keeps its folder open:
+            # ten seconds of patience. FirewallMate is in place, so a folder in use must not stop it.
+            for ($try = 1; $try -le 20; $try++) {
+                try { Remove-Tree $oldDest; Say "removed program   $oldDest" 'DarkGray'; break }
+                catch {
+                    if ($try -eq 20) { Say "NOT removed completely: $oldDest ($($_.Exception.Message)). Delete it yourself." 'Yellow' }
+                    else { Start-Sleep -Milliseconds 500 }
+                }
+            }
         } else { Say "NOT removed: ordinary programs can change $oldDest. Delete it yourself." 'Yellow' }
     }
 }

@@ -728,11 +728,21 @@ def remove_old_program(old: Path) -> None:
         if not admin_only(old):
             say(f"NOT removed: ordinary programs can change {old}. Delete it yourself.")
             return
-        try:                                              # FirewallMate is in place: this must not stop it
-            remove_tree(old)
-            say(f"removed {old}")
+        problem = _removed_soon(old)                      # FirewallMate is in place: this must not stop it
+        say(f"NOT removed completely: {old} ({problem}). Delete it yourself." if problem else f"removed {old}")
+
+
+def _removed_soon(path: Path) -> str:
+    """Delete a folder, with patience: the small programs that the old dashboard had started outlive it for a
+    moment, and a folder that is somebody's current one cannot be deleted. Says what was in the way at the end."""
+    for wait in (0.5,) * 20 + (0,):                       # ten seconds
+        try:
+            remove_tree(path)
+            return ""
         except OSError as exc:
-            say(f"NOT removed completely: {old} ({exc.strerror}). Delete it yourself.")
+            problem = f"{exc.strerror}: {exc.filename}" if exc.filename else str(exc.strerror)
+        time.sleep(wait)
+    return problem
 
 
 def install(folder: Path, advisor: bool = False) -> None:

@@ -61,6 +61,8 @@ says what a ClamAV scan of these files gave; one scan cannot prove that a file i
 - Reading OpenVPN configs has a time limit. What was not read is said on the page.
 - If you went back to ZeroTier Sentinel and now update again, the history and settings of the
   program you used last count. The others are kept, and the installer's last page says where.
+- After an update from ZeroTier Sentinel, its old program folder could stay behind. Setup now waits up to
+  ten seconds for programs that still use it, and names the file if it cannot be deleted.
 - Uninstall removes the helper's empty working folders, and an update no longer gives
   FirewallMate to another account. **To move it to another account, uninstall it first.**
 

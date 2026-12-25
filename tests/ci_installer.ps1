@@ -38,7 +38,23 @@ function Get-Ours {
     return @(Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' or Name='python.exe'" | Where-Object {
         $_.CommandLine -match 'Program Files\\(FirewallMate|ZeroTierSentinel)\\' })
 }
-function Stop-Ours { Get-Ours | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } }
+function Stop-Ours {
+    # And the PowerShell that reads the firewall: it outlives its dashboard and has files of the program open.
+    for ($i = 0; $i -lt 40; $i++) {
+        $left = @(Get-Ours) + @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object {
+            $_.CommandLine -match 'Program Files\\(FirewallMate|ZeroTierSentinel)\\' })
+        if (-not $left.Count) { return }
+        $left | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+        Start-Sleep -Milliseconds 500
+    }
+}
+function Remove-Soon($path) {
+    # A scanner, or a program that is just ending, can have it open for a moment.
+    for ($i = 0; $i -lt 40 -and (Test-Path $path); $i++) {
+        try { Remove-Item -Recurse -Force $path -ErrorAction Stop } catch { Start-Sleep -Milliseconds 500 }
+    }
+    if (Test-Path $path) { throw "$path could not be deleted" }
+}
 function Get-Hashes($folder) {
     $all = @{}
     Get-ChildItem -LiteralPath $folder -File | ForEach-Object { $all[$_.Name] = (Get-FileHash -LiteralPath $_.FullName).Hash }
@@ -281,9 +297,9 @@ Check 'the AI helper runs without administrator rights' ($advisor -and $advisor.
 Write-Host '== an update that was cut off, and run again'
 foreach ($name in $tasks) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
 Stop-Ours
-Remove-Item -Recurse -Force (Join-Path $new.Program 'ztmon')
-Remove-Item -Force (Join-Path $new.Program 'python\python314.zip')      # this Python cannot start any more
-Remove-Item -Force (Join-Path $new.State 'api.key')
+Remove-Soon (Join-Path $new.Program 'ztmon')
+Remove-Soon (Join-Path $new.Program 'python\python314.zip')             # this Python cannot start any more
+Remove-Soon (Join-Path $new.State 'api.key')
 Set-Content (Join-Path $new.State 'api.key.copying') 'half'
 $code = Invoke-Installer @()
 Check 'the installer repairs it' ($code -eq 0)
