@@ -465,6 +465,22 @@ def times_put_back(path):
     assert done, ctypes.get_last_error()
 
 
+def loaded_as_at_a_start(path):
+    """What Windows does with the file of a program before the program can run. Nothing in it is run here."""
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.restype = kernel.CreateFileMappingW.restype = ctypes.c_void_p
+    kernel.CreateFileW.argtypes = [ctypes.c_wchar_p, *[ctypes.c_uint32] * 2, ctypes.c_void_p, *[ctypes.c_uint32] * 2,
+                                   ctypes.c_void_p]
+    kernel.CreateFileMappingW.argtypes = [ctypes.c_void_p, ctypes.c_void_p, *[ctypes.c_uint32] * 3, ctypes.c_wchar_p]
+    kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+    handle = kernel.CreateFileW(str(path), 0xA0000000, 5, None, 3, 0, None)     # to read and to run
+    program = kernel.CreateFileMappingW(handle, None, 0x1000002, 0, 0, None)    # SEC_IMAGE, read only
+    why = ctypes.get_last_error()
+    kernel.CloseHandle(handle)
+    assert program, why
+    kernel.CloseHandle(program)
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="asks Windows")
 @pytest.mark.parametrize("way", ["written", "written through memory"])
 def test_a_file_overwritten_in_place_with_all_its_old_times_is_noticed_at_the_next_look(tmp_path, way):
@@ -481,6 +497,11 @@ def test_a_file_overwritten_in_place_with_all_its_old_times_is_noticed_at_the_ne
             with mmap.mmap(fh.fileno(), 0) as inside:
                 inside[before.st_size // 2:before.st_size // 2 + 14] = b"something else"
     times_put_back(signed)
+    if way == "written through memory":
+        # Windows may keep that to itself for a while. This asks whether it has written it to the disk, and so into
+        # the journal of the disk, once it loads the file to start it: what runs must not pass for the old file
+        loaded_as_at_a_start(signed)
+        times_put_back(signed)
     after = os.stat(signed)
     assert all(getattr(after, f"st_{name}") == getattr(before, f"st_{name}")
                for name in ("size", "mtime_ns", "ctime_ns", "ino"))

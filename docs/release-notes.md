@@ -33,7 +33,8 @@ says what a ClamAV scan of these files gave; one scan cannot prove that a file i
 - If the file with your response settings is damaged or gone, a notification says so once, and the
   page says it until you choose a mode again.
 - A program file that somebody wrote into is read again at the next look, also if its size and all
-  its times are the old ones.
+  its times are the old ones. It counts from when Windows has written the change to the disk. In our
+  tests that was at the latest when Windows loaded the file to start it.
 
 ## It misses less
 

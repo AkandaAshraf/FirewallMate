@@ -143,7 +143,10 @@ def test_a_signature_counts_only_for_the_file_that_the_program_runs_from(tmp_pat
             patiently(lambda: folder.rename(tmp_path / "out"))
             folder.mkdir()
         elif way == "second name":
-            patiently(path.unlink)
+            try:
+                patiently(path.unlink)
+            except PermissionError:                     # Windows Server 2022 lets it only be called something else
+                path.rename(folder / "third.exe")
         else:
             patiently(lambda: path.rename(folder / "old.tmp"))
         if way == "ended":

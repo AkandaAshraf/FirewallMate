@@ -189,6 +189,7 @@ def test_state_folder_holds_the_key_and_nothing_unexpected(sentinel):
     names = {n for n in names if not re.fullmatch(r"watching-\d+\.json", n)}
     assert "api.key" in names and names <= {"api.key", "helper.key", "lists.key", "own_addresses.json",
                                                     "events.jsonl", "events.jsonl.1", "allowlist.json",
+                                                    "alerts.jsonl",     # only if this PC gives a reason for one
                                                     "baseline.json", "flows.json",
                                                     "powershell-modules.cache"}     # see core.powershell_env
     assert re.fullmatch(r"[A-Za-z0-9_-]{32,}", sentinel.key)
@@ -495,15 +496,19 @@ def test_this_pcs_own_addresses_can_be_neither_trusted_nor_blocked(sentinel):
 def test_findings_are_written_to_the_history_file(sentinel):
     _, state = sentinel.json("/api/state")
     _, history = sentinel.json("/api/events?limit=50")
-    log = sentinel.data / "events.jsonl"
+    # what is serious has a file of its own; whether there is any depends on the PC, such as on its firewall rules
+    logs = {name: [json.loads(line) for line in (sentinel.data / name).read_text(encoding="utf-8").splitlines()]
+            for name in ("events.jsonl", "alerts.jsonl") if (sentinel.data / name).exists()}
+    rows = [row for log in logs.values() for row in log]
+    assert all((row["severity"] in ("warning", "critical")) is (name == "alerts.jsonl")
+               for name, log in logs.items() for row in log)
     if state["events"]:
-        assert log.exists() and history["events"]
-        rows = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        assert rows and history["events"]
         assert {r["key"] for r in rows} >= {e["key"] for e in history["events"]}
         assert {r["key"] for r in rows} >= {e["key"] for e in state["events"]}
         assert all(r["ts"] and r["kind"] and r["severity"] for r in rows)
     else:
-        assert history["events"] == [] and not log.exists()
+        assert history["events"] == [] and not logs
     assert sentinel.json("/api/events?limit=abc")[0] == 200
 
 

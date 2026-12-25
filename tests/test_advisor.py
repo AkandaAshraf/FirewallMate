@@ -306,6 +306,10 @@ def test_ollama_is_given_room_for_every_question_and_its_answer(server, size):
     assert sent.get("options", {}).get("num_ctx", 4096) >= size // 3 + 1000
 
 
+def gives_up(*_args, **_named):
+    raise RecursionError("Stack overflow while decoding a JSON array")
+
+
 def test_ollama_problems_are_explained(server, monkeypatch):
     cfg = {"provider": "ollama", "url": f"http://127.0.0.1:{server}/api/generate"}
     Stub.reply = b'{"response": ""}'
@@ -314,10 +318,18 @@ def test_ollama_problems_are_explained(server, monkeypatch):
     Stub.reply = b"not json"
     with pytest.raises(advisor.AdvisorError, match="did not answer"):
         advisor.ask(cfg, "p")
-    with monkeypatch.context() as held:                     # Python gives up on those in a way of its own. Not sent:
-        held.setattr("http.client.HTTPResponse.read", lambda *_: b"[" * 100_000)    # some PCs cut off a long answer
-        with pytest.raises(advisor.AdvisorError, match="did not answer: its answer has another form"):
+    # Brackets in brackets: how many Python can take depends on its version and on the PC. Beyond that it gives up in
+    # a way of its own, below it they are only broken. Both are said in words. Not sent: some PCs cut off a long answer
+    with monkeypatch.context() as held:
+        held.setattr("http.client.HTTPResponse.read", lambda *_: b"[" * 100_000)
+        with pytest.raises(advisor.AdvisorError,
+                           match=r"^ollama did not answer: (its answer has another form$|Expecting value: line 1 )"):
             advisor.ask(cfg, "p")
+    with monkeypatch.context() as held:                     # and here it gives up on every PC
+        held.setattr(advisor.json, "loads", gives_up)
+        with pytest.raises(advisor.AdvisorError, match=r"^ollama did not answer: its answer has another form$"):
+            advisor.ask(cfg, "p")
+    assert len(Stub.seen) == 4                              # each of them was really asked
     with pytest.raises(advisor.AdvisorError, match="did not answer"):
         advisor.ask({"provider": "ollama", "url": "http://127.0.0.1:1/api/generate"}, "p")
 
