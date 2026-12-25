@@ -3,6 +3,7 @@
 Every test runs against a throwaway state folder. The fixtures are synthetic,
 and must never land in a real alert history, allowlist or access key.
 """
+import atexit
 import os
 import shutil
 import sys
@@ -11,6 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 _TMP = tempfile.mkdtemp(prefix="ztsentinel-tests-")
+atexit.register(shutil.rmtree, _TMP, ignore_errors=True)
 os.environ["ZTSENTINEL_DATA"] = _TMP
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -18,9 +20,10 @@ import copy  # noqa: E402
 
 import pytest  # noqa: E402
 from pretend_blocks import PretendBlocks  # noqa: E402
+from pretend_windows import PretendDesktop  # noqa: E402
 
 import advisor  # noqa: E402
-from ztmon import claude_api, core, firewall  # noqa: E402
+from ztmon import claude_api, core, firewall, remote, window  # noqa: E402
 
 assert str(core.DATA) == _TMP, "tests must not touch real state"
 
@@ -44,7 +47,7 @@ BASE = {
     "firewall": [{"profile": "Public", "enabled": True, "inbound": "NotConfigured",
                   "effectiveInbound": "BlockInbound", "localRules": True}],
     "firewallAllowPorts": [], "firewallWideAllows": [], "firewallRulesScanned": True,
-    "tcp": [], "failedLogons": [], "netLogons": [], "smbSessions": [],
+    "remoteDesktopPorts": [3389], "tcp": [], "failedLogons": [], "netLogons": [], "smbSessions": [],
 }
 
 
@@ -60,22 +63,43 @@ def clean_state():
     threat._toast_state.update(failed=0, off="")
     core._storage_problems.clear()
     core._storage_notes.clear()
+    core._waiting.clear()
     firewall._cache.update(at=0.0, rules=[], off=[], error=None, recordError=None)
     older = [log.with_name(log.name + ".1") for log in (core.EVENTS_LOG, core.ALERTS_LOG)]
     for path in (core.ALLOWLIST, core.EVENTS_LOG, core.ALERTS_LOG, *older,
                  core.DATA / "trusted_sources.json", core.DATA / "baseline.json",
                  core.DATA / "respond.json", core.DATA / "flows.json", core.DATA / "firewall-off.json", core.SETTINGS,
-                 core.DATA / "remote-tools.json",
+                 core.DATA / "remote-tools.json", core.DATA / "lists.json", *core.DATA.glob("watching-*.json"),
+                 core.DATA / "own_addresses.json",
                  # a key left behind would let a test pass that forgot to make one
-                 web.key_path(), web.helper_key_path()):
+                 web.key_path(), web.helper_key_path(), web.lists_key_path()):
         try:
             path.unlink()
         except OSError:
             pass
 
 
+@pytest.fixture(autouse=True)
+def screen(monkeypatch):
+    """An empty screen. No test may find, close or move a window of whoever uses this PC, or empty their browser."""
+    desktop = PretendDesktop()
+    monkeypatch.setattr(window, "Desktop", lambda: desktop)
+    monkeypatch.setattr(window, "OPEN_SECONDS", 0.05)       # where nothing opens, nothing is waited for
+    monkeypatch.setattr("ztmon.open.forget", lambda: not desktop.did.append(("forget", None)))
+    return desktop
+
+
+@pytest.fixture
+def this_program_runs(monkeypatch):
+    """For what asks Windows whether a program still runs. Where there is no Windows, a pretend one knows this one."""
+    if os.name != "nt":
+        monkeypatch.setattr(remote, "Windows", lambda: SimpleNamespace(
+            where=lambda pid: (sys.executable, 1234567) if pid == os.getpid() else None))
+
+
 SENTINEL_KEY = "k" * 43
 HELPER_KEY = "h" * 43
+LISTS_KEY = "l" * 43
 
 
 @pytest.fixture
@@ -110,21 +134,34 @@ def sentinel(monkeypatch):
     monkeypatch.setattr(sentinel_app, "connections", sentinel_app.flows.Flows())
     monkeypatch.setattr(sentinel_app, "visitors", sentinel_app.arrivals.Arrivals(lambda pid: ("unknown", "unknown")))
     monkeypatch.setattr(sentinel_app, "tools", sentinel_app.remote.RemoteTools())     # looks only when told to
+    monkeypatch.setattr(sentinel_app, "threat_lists", sentinel_app.lists.Lists(sentinel_app._lists_chosen, "2.0.1"))
+    monkeypatch.setattr(sentinel_app, "hits", sentinel_app.lists.Hits(
+        sentinel_app.threat_lists.find, lambda pid: ("unknown", "unknown")))
+    monkeypatch.setattr(sentinel_app, "_lists_choice", None)
+    monkeypatch.setattr(sentinel_app, "_lists_choice_read", False)
+
+    def no_download():
+        raise AssertionError("a test started the real download")
+    monkeypatch.setattr(sentinel_app, "_start_fetching", no_download)
     monkeypatch.setattr(sentinel_app, "_advisor_seen", {})
     monkeypatch.setattr(sentinel_app, "_advisor_test", None)
     monkeypatch.setattr(sentinel_app, "_unanswered", {})
     monkeypatch.setattr(sentinel_app, "_advisor_wanted", None)
     monkeypatch.setattr(sentinel_app, "_advisor_backup", "none")
     monkeypatch.setattr(sentinel_app, "_latest_events", [])
+    monkeypatch.setattr(sentinel_app, "_failed_at_once", {})
     monkeypatch.setattr(sentinel_app.detector, "seen", {})
     monkeypatch.setattr(sentinel_app.detector, "_marks", {})
     monkeypatch.setattr(sentinel_app.detector, "_toasted", [])
     monkeypatch.setattr(sentinel_app.detector, "_untold", [])
     monkeypatch.setattr(sentinel_app.detector, "_told_tools", {})
+    monkeypatch.setattr(sentinel_app.detector, "_allow", None)
+    monkeypatch.setattr(sentinel_app.detector, "own_before", sentinel_app.threat.OwnBefore())
+    monkeypatch.setattr(sentinel_app.detector, "baseline", sentinel_app.threat.Baseline())
     monkeypatch.setattr(sentinel_app.detector, "notify", True)
     monkeypatch.setattr(sentinel_app.poller, "_snapshot", {"ok": False, "fatal": "starting up", "errors": {}})
     if not sentinel_app.app.config.get("_ZTS_PROTECTED"):
-        web.protect(sentinel_app.app, 5055, key=SENTINEL_KEY, helper_key=HELPER_KEY)
+        web.protect(sentinel_app.app, 5055, key=SENTINEL_KEY, helper_key=HELPER_KEY, lists_key=LISTS_KEY)
         sentinel_app.app.config["_ZTS_PROTECTED"] = True
     client = sentinel_app.app.test_client()
     headers = {"Host": "127.0.0.1:5055", web.HEADER: SENTINEL_KEY}

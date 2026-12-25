@@ -21,6 +21,7 @@ Nor does it read Block rules, or the rules another firewall product applies.
 from __future__ import annotations
 
 import ipaddress
+from collections.abc import Sequence
 
 from . import threat
 from .core import clean_text, norm_ip
@@ -145,26 +146,30 @@ _RULE_LISTS = ("firewallAllowPorts", "firewallAllowPrograms", "firewallAllowOthe
 def _may_admit(rule: dict, port: int, listener: dict, where: set[str]) -> bool:
     """Could this rule of the card's list let a connection to `port` in?"""
     named = set(rule.get("profiles") or [])
-    if rule.get("owned") or not ("Any" in named or named & where):
+    if not ("Any" in named or named & where):
         return False
+    wanted, mine = threat._program(rule.get("programPath")), threat._program(listener.get("path"))
+    if rule.get("owned") and mine and "\\windowsapps\\" not in mine:
+        return False                    # for one Store app or account, as threat._profile_verdict has it
     if not rule.get("known"):
         return True
     if str(rule.get("protocol") or "").lower() not in ("tcp", "6", "any", ""):
         return False
-    wanted, mine = threat._program(rule.get("programPath")), threat._program(listener.get("path"))
-    if wanted and mine and wanted != mine:
+    cut = wanted.endswith("…")          # a very long path, shortened for the card: the rest is not known
+    if wanted and mine and not cut and threat._same_program(wanted, mine) is False:
         return False
     ports = rule.get("ports") or []
     return (_any_port(rule) or bool(_covers(ports, frozenset({port})))
             or any(p[:1].isalpha() for p in ports))        # a keyword: RPC and the like
 
 
-def listeners(snap: dict, rules: list[dict] | None = None) -> list[dict]:
+def listeners(snap: dict, rules: Sequence[dict] | None = ()) -> list[dict]:
     """Every TCP port other machines could try, with the firewall's answer.
 
     The collector compares ports with the rules only now and then. `rules` is
     the card's newer list: a port is not called blocked when a rule in it,
-    added or switched on since, may open it.
+    added or switched on since, may open it. None says that the card's list is
+    not known: then no port is called blocked that a rule could open.
 
     `limited` is only said when everyone else is known to be kept out.
     """
@@ -174,6 +179,7 @@ def listeners(snap: dict, rules: list[dict] | None = None) -> list[dict]:
     open_to_all = {**snap, **{key: [r for r in snap.get(key) or [] if _unscoped(
         {"remoteList": r.get("remoteAddresses")}, snap)] for key in _RULE_LISTS}}
     found: dict[tuple, dict] = {}
+    desktop = threat.desktop_ports(snap)
     for c in snap.get("tcp") or []:
         port = c.get("lport")
         if c.get("state") != "Listen" or isinstance(port, bool) or not isinstance(port, int):
@@ -189,7 +195,10 @@ def listeners(snap: dict, rules: list[dict] | None = None) -> list[dict]:
             limited = others == "blocked"
             if not limited:
                 status, why = "unknown", f"certain addresses are let in, and others may be: {doubt}"
-        if status == "blocked" or limited:
+        if rules is None and where and (status == "blocked" or limited):
+            status, limited = "unknown", False
+            why = "what the rules are now is not known, and a new one may let it in"
+        elif status == "blocked" or limited:
             newer = next((r for r in rules or [] if _may_admit(r, port, c, where)
                           and not (limited and r.get("known") and not _unscoped(r, snap))), None)
             if newer:
@@ -197,9 +206,10 @@ def listeners(snap: dict, rules: list[dict] | None = None) -> list[dict]:
                 why = (f'the rule "{newer["displayName"]}" may let it in; the '
                        "ports have not been compared with it yet")
         proc = clean_text(c.get("proc") or "", 60)
-        row = {"port": port, "service": threat.SENSITIVE_PORTS.get(port, ""), "proc": proc,
+        service, control = threat.service_at(port, proc, desktop)
+        row = {"port": port, "service": service or "", "proc": proc,
                "status": status, "limited": limited, "why": clean_text(why, 300),
-               "sensitive": port in threat.CONTROL_PORTS}
+               "sensitive": control}
         # one row per port and program; the least safe answer speaks for it
         old = found.get((port, proc))
         if old is None or _safety(row) < _safety(old):
@@ -389,7 +399,8 @@ def _rule_items(rules: list[dict], snap: dict, taken_over: bool) -> list[dict]:
         items.append(_rule_item(
             "unsure", unsure, "unknown" if matters and not taken_over else "note",
             "for a program that was not looked at",
-            "It is on a network or removable drive, behind a link, or could not be opened in time. "
+            "It is on a network or removable drive, behind a link, has unusual characters in its path, or "
+            "could not be opened in time. "
             "Whether it is there, and who could replace it, is not known.", ""))
     return items
 

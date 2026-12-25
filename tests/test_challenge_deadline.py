@@ -91,3 +91,29 @@ def test_an_endless_answer_is_cut_off(monkeypatch):
         assert web.challenge(door.getsockname()[1], KEY, timeout=5.0) == web.STRANGER
     finally:
         door.close()
+
+
+@pytest.mark.parametrize("answer", [
+    b"HTTP/1.1 200 OK\r\nContent-Length: " + b"9" * 4400 + b"\r\n\r\nx",       # more digits than int() takes
+    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n-1\r\n",
+    b"HTTP/1.1 " + b"9" * 4400 + b" OK\r\n\r\n", b"\x00\xff\r\n\r\n", b"\r\n", b""])
+def test_no_answer_from_the_port_ends_the_watch(answer):
+    door = socket.create_server(("127.0.0.1", 0))
+
+    def once():
+        conn, _ = door.accept()
+        with conn:
+            conn.recv(4096)
+            conn.sendall(answer)
+    threading.Thread(target=once, daemon=True).start()
+    try:
+        assert web.challenge(door.getsockname()[1], KEY) == web.STRANGER
+    finally:
+        door.close()
+
+
+def test_whatever_goes_wrong_in_asking_the_port_it_is_a_stranger(monkeypatch):
+    def breaks(port):
+        raise ValueError("an answer nobody thought of")
+    monkeypatch.setattr(web, "already_serving", breaks)
+    assert sentinel_app._on_port(5999) == web.STRANGER

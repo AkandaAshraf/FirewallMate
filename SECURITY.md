@@ -26,9 +26,16 @@ section 5A of the [licence](LICENSE) has the exact rules. Companies ask first.
 |---|---|---|
 | `sentinel_app.py`, `sessions_app.py` | administrator (scheduled task, "highest privileges") | read the Security log, file-share sessions and firewall rules; add block rules; close a remote-control program when you ask for it |
 | `ztmon/collect.ps1` | administrator (started by the above) | the read-only collector |
+| `fetch_lists.py` (only if you switched the threat lists on) | ordinary user | downloads them once a day and ends |
 | `advisor.py` (optional) | ordinary user | talks to a language model; deliberately not elevated |
 | `ztmon/open.py` or `launch.ps1`, the browser window | ordinary user | opens the dashboard |
 | the installer, `ztmon/install.py`, `setup.ps1` | administrator (after the Windows prompt) | copies the program, locks down the state folder, registers the tasks |
+
+"Administrator" holds if the Windows account FirewallMate is installed for is an
+administrator. If it is a standard account, and somebody else's password was typed at the
+Windows prompt, the tasks run without these rights: sign-ins are not seen, nothing can be
+blocked, and after a new install the page does not open. Install it while signed in to an
+administrator account. If it is already installed for a standard account, uninstall it first.
 
 The dashboards listen on `127.0.0.1` only. There is no setting to change that.
 The one thing that ever listens on a network is the page of the block test
@@ -52,7 +59,8 @@ Windows Security log and from there in this program.
   inline script, so a missed escape would still not execute.
 - Control and bidirectional-override characters are stripped and lengths
   capped before display or logging.
-- They are never sent to the AI advisor (see below).
+- They are never sent to an AI: the advisor program reads them from the dashboard and
+  replaces them with labels, or leaves them out, before it asks one (see below).
 - Adapter names, VPN profile names and service display names are chosen by
   whoever installed the software and are treated the same way. The product
   name shown for another VPN comes from a fixed table in `ztmon/vpn.py`, and
@@ -65,9 +73,12 @@ Windows Security log and from there in this program.
   ordinary account can write (`%USERPROFILE%\OpenVPN\config`, OpenVPN
   Connect's profiles). So a planted file or link cannot turn that into a way
   to read something only administrators may: links are not followed, files
-  over 256 KB are not read, at most 64 files are read, and only a fixed list
-  of setting names leaves the collector; anything between tags (keys and
-  certificates) is skipped whole. Each file and every folder above it is
+  over 256 KB are not read, at most 64 files are read, and only the
+  settings on a fixed list leave the collector, each with at most six words of up
+  to 96 characters (a port, a protocol, an address, a server name). Of eight
+  others, such as `secret` and `plugin`, only the name does. What stands between
+  tags (keys and certificates) is skipped, except the server lines of a
+  `<connection>`; of each tag only the name is kept. Each file and every folder above it is
   checked again for a link right before it is opened, since a folder can be
   swapped for one after it was listed. A file is opened so that a program
   writing to it does not stop the read; a program that locks it outright
@@ -85,7 +96,8 @@ form (IPv4-mapped IPv6 and zone suffixes are normalised), ZeroTier membership
 is decided from the adapter's real prefix length, account names ending in `$`
 are not blanket-ignored, and a firewall rule's `RemoteAddress` scope is only
 treated as narrowing if it cannot include a ZeroTier subnet (anything
-unparseable counts as open).
+unparseable counts as open). Each check runs on its own: if something it read
+makes one fail, the others go on, and a finding says which one failed.
 
 ### 2. A web page open in your browser
 
@@ -97,8 +109,9 @@ same-origin (DNS rebinding).
 
 - requests whose `Host` header is not `127.0.0.1:<port>` or
   `localhost:<port>` are refused, which defeats DNS rebinding;
-- requests marked cross-site by the browser, or whose `Origin`/`Referer` is
-  not exactly the dashboard's own origin, are refused;
+- requests that the browser marks as coming from another site are refused, and
+  so is every request other than a reading one (GET) whose `Origin` or `Referer`
+  names anything but the dashboard's own origin;
 - every request for data or a change must be signed in, which a web page cannot
   arrange: it has neither the access key nor a session. Answered without that are
   only the page's own fixed files (`/static/`, the same in every copy) and
@@ -129,7 +142,8 @@ be handed whatever the shortcut sends.
 
 *Defence:* the access key is stored in `C:\ProgramData\FirewallMate`,
 which only SYSTEM and Administrators can write and only they and the
-installing account can read. Any account can create a folder in
+installing account can read. An update keeps that account, whoever is signed in
+when it runs. Any account can create a folder in
 `C:\ProgramData`, so setup trusts one that is already there only if it is
 already locked down: owned by SYSTEM or Administrators, inheriting no
 permissions, and granting nobody else any kind of write. Only an administrator
@@ -163,11 +177,24 @@ key, and never placed in an address or a cookie (`ztmon/web.py`):
   without its contents. The second value is handed over after the `#` of the
   address, which a browser sends to nobody, and is kept in the window's
   `sessionStorage`, which browsers keep apart for each port.
+- every answer carries a random number that is new at each start of the
+  dashboard (`X-ZTS-Run`) and opens nothing. A signed-in page repeats it, unseen,
+  at the end of its title. By that the shortcut knows a window that is still
+  signed in; it counts only in the browser that uses the dashboards' own
+  profile folder, so a page in your everyday browser with the same title is not
+  taken for it. A program running as you can start that browser with a page of
+  its own, and the shortcut would then show that one; it can change that browser
+  in other ways too. An update and the shortcut only ask the other windows of
+  the dashboards to close, and end no browser.
 - the dashboards bind their port exclusively (`SO_EXCLUSIVEADDRUSE`), so a
   second program cannot join the listening address and take it over.
 - if another program holds FirewallMate's port, FirewallMate goes on
   watching and notifying, says once that the page cannot be shown, and takes
-  the port when it is free. The sessions dashboard reports it and exits.
+  the port when it is free. The sessions dashboard reports it and exits. The
+  access key alone does not make a program a second copy of FirewallMate, for
+  which it would end: the copy that has the port writes down which process it is
+  (`watching-5055.json`, in the state folder, where only administrators can
+  write), and that process must still run.
 - idle connections are closed after about 15 seconds and up to 400 are
   accepted, so holding a hundred sockets open does not freeze the page. A
   program on this PC that keeps opening more can still slow the page or keep
@@ -210,7 +237,12 @@ administrator without a prompt.
   of yours could get its own code loaded, before anything here can prevent that. The
   tasks start it with `-E -s`, so `PYTHONPATH`,
   the other `PYTHON*` variables, per-user registry module paths and your
-  per-user site-packages folder are ignored.
+  per-user site-packages folder are ignored. Each program first drops the
+  variables that OpenSSL reads (`ztmon/clean_start.py`).
+- **The browser.** A shortcut started as administrator opens nothing and says so: a browser
+  reads settings and extensions that any program of yours can write. Where every program has
+  administrator rights anyway, because Windows' prompts are switched off or the account is
+  Windows' built-in Administrator, it starts only a browser in Program Files.
 - **The command prompt.** `cmd.exe` first runs what `AutoRun` in your account's part
   of the registry says, and any program of yours can write that. Python starts
   `cmd.exe` to learn which Windows this is: up to 3.11 always, later when Windows gives
@@ -221,8 +253,10 @@ administrator without a prompt.
   restart, and every script the dashboards run) begins by setting the module
   path to the two folders only administrators can write, so a module planted
   under your profile is never loaded. PowerShell is started from the system
-  folder Windows reports, not from `%SystemRoot%`, and the variables that make
-  the .NET runtime load a profiler are not passed on.
+  folder Windows reports, not from `%SystemRoot%`. What the dashboards start
+  (the collector and their other scripts) is given a short list of variables made
+  for it, without those that make the .NET runtime load a profiler. For setup,
+  harden and restart that is not so: see the residual risk below.
 - **State.** An installed copy keeps its state in `C:\ProgramData\FirewallMate`
   whatever `ZTSENTINEL_DATA`, `%ProgramData%` or `%ProgramFiles%` say; those
   folders are asked of Windows. See threat 3 for how that folder is trusted.
@@ -243,16 +277,21 @@ administrator without a prompt.
   switched off with 2.0.0 only the protocol, local ports, program, profiles,
   addresses and edge traversal are compared: that version wrote down no more.
   A rule whose name holds
-  a wildcard character, or is shared with another rule, is never switched;
+  a wildcard character or one that cannot be seen, is very long, or is shared
+  with another rule, is never switched;
   each switch touches exactly one inbound Allow rule in this PC's own
-  settings. Uninstalling never switches a rule on: it lists the recorded
-  rules and leaves them off.
+  settings. Uninstalling never switches a rule on: it leaves the
+  recorded rules off and names the first 15 (30 in an install from the zip).
 
 *Residual risk:* `setup.ps1 -AllowUserPython` lifts the Python check for
 people who cannot install Python for all users. A per-user Python lives in
 your profile, any program can modify it, and the elevated tasks load it. Setup
 prints a warning and continues. The files you run setup from are trusted as
 you downloaded them: check the release's checksum before installing.
+`setup.ps1`, `harden.ps1` and `restart.ps1`, which you start yourself, get the
+settings of your account from Windows, as does everything that you start as
+administrator, and they cannot leave them all out. The one-file installer starts
+no PowerShell, and the dashboards do not need these scripts to watch, warn or block.
 PowerShell, also when elevated, writes a small start-up cache
 (`StartupProfileData-NonInteractive`) in the account's own folder; no setting
 moves it. FirewallMate reads nothing from there. Temporary files of these
@@ -271,13 +310,26 @@ output being trusted.
 - the prompt is built field by field from numbers, fixed vocabularies and
   labels. Addresses, account names, host names, network ids, node ids and
   firewall rule names are replaced with labels, and free-text fields (alert
-  titles and details) are never copied in. The one text somebody else can
-  choose is the file name of a program on this PC (section 7), and only names
-  of a plain shape are passed on, and none that looks like an address or an id;
+  titles and details) are never copied in. What somebody else can
+  choose is the file name of a program on this PC, the names in its file if its
+  signature is good, and, for a program under Program Files, the names of its folders
+  there and of its Windows service (section 7). Only names of a plain shape are passed on,
+  none that looks like an address or an id, and none that holds the name of this PC or
+  of its account, also when that is joined to other words (a name of up to four letters only as a
+  word of its own). A name that is merely like it, such as a first name or a nickname, can still
+  pass, and so does an everyday word or the name of a well-known maker (*user*, *office*, *Dell*) even if
+  your account or PC is called that. One that reads like instructions
+  (two or more words such as *ignore*, *choice* or *nothing*) is replaced by *a name
+  that reads like instructions*, the page calls such a program unusual, and an AI's word that
+  nothing needs to be done is then shown to you as *worth a look*: with every warning, and for notes
+  once a day for each such name. No list of
+  such words is complete. Only somebody who can already start a program on this PC can
+  choose these names;
 - a final check refuses to send if an address or network id that was replaced
   or withheld is still present, or anything else with the form of an address, a
-  ZeroTier network id, an e-mail address, a Windows account id or a path; the `--preview` option of `advisor.py` shows the exact prompt (the
-  README has the command);
+  ZeroTier network id, an e-mail address, a Windows account id or a path; the `--preview` option of `advisor.py` shows the prompt of a review (the
+  README has the command), not the lists of connections (section 7), the questions about one
+  finding or connection, or those of the AI firewall (section 6);
 - the summary names the lists that were cut short, so that the AI does not take
   what is missing for nothing found;
 - the reply is stored as bounded plain text and rendered as text. Account names,
@@ -285,8 +337,13 @@ output being trusted.
   quotation marks and shortened, because a stranger can choose a whole sentence as
   the account it tries. Nothing in
   the program acts on it, except one word for the AI firewall (section 6);
-- the advisor process is unelevated, and the provider's tool is started
-  directly with an argument list, never through a shell;
+- the advisor process is unelevated. The prompt is handed to the AI's tool as one
+  argument or on standard input, and is never part of a command line that a shell
+  reads. If the tool is a batch file (`.cmd`), Windows runs it with `cmd.exe`; such a
+  tool gets the prompt on standard input only;
+- Ollama cannot prove who it is, so the advisor asks Windows. It connects, and sends
+  nothing until Windows has named a program of your account at the other end of that
+  connection (`ztmon/loopback.py`). If that is not certain, it says so and sends nothing;
 - the advisor has a key of its own (`helper.key`). It opens eight requests:
   reading the findings and the history, checking in, and posting answers. The
   dashboard refuses it everywhere else, so with that key nobody can choose
@@ -304,26 +361,48 @@ output being trusted.
   twice); the advisor checks in, answers, and posts plain text back. A
   question about one finding sends that finding the same way as the digest,
   field by field, with a fixed description of its kind written in
-  `advisor.py`; the finding's own key, which can hold an address, is never
-  sent;
+  `advisor.py`, and the rest of the digest as context: the other findings, the
+  connections and the history of alerts. A question about one connection sends the
+  digest along too. The finding's own key, which can hold an address, is never sent;
 - choosing an AI on the dashboard sends the advisor a name, which it accepts
   only if it is one of its own built-in setups (`agy`, `claude`, `claude-api`,
   `codex`, `ollama`). The command line always comes from the advisor's own
   table, so the dashboard, or anything holding the access key, cannot make it
   run a program of its choosing;
+- no other AI is asked than the one you chose, unless you also chose one to stand
+  in when it cannot answer. Only two can have a stand-in: Ollama (`claude`, `agy` or
+  `codex`) and the Claude API (`agy`, `codex` or `ollama`). The dashboard and
+  the advisor each refuse every other pair, also one written into `advisor.json`. With
+  Ollama alone nothing leaves the PC, and with a stand-in the same labelled summary
+  goes to that AI's company whenever Ollama cannot answer. The page says so beside
+  the choice and again while the stand-in answers, and names the AI with every
+  answer. A Test never uses a stand-in. Whatever stops Ollama, a program running as
+  you for example, brings in the stand-in: if nothing may ever leave the PC, choose none;
 - the command-line tools it can call (`agy`, `claude`, `codex`) are
   agents that can write files and run commands as you. They are started in an
   empty folder that is deleted afterwards. It is made in `C:\ProgramData`, so its
   path does not hold your account's name, and only administrators and your
-  account can open it. If it cannot be made, the AI is not asked. This keeps the
+  account can open it. If it cannot be made, the AI is not asked. Such tools also read
+  instructions for their AI (files such as `AGENTS.md`) from the folders above the one they start in,
+  up to the nearest project, and other accounts can put files into `C:\ProgramData`. So for `agy`,
+  `codex` and a command of your own the folder is marked as a Git project of its own: it holds a
+  `.git` folder without any files of a project and with a blank name and address. By the
+  documentation of `codex` and `agy` they look no further up than that; it has not been tried with
+  the tools themselves. `claude` gets no such mark: `--safe-mode` switches these files off for it. One that was left
+  behind is deleted a day later, and only if it is your account's own and closed to all
+  others in the same way. This keeps the
   account name out of the working folder only: the tool runs as you, with your
   environment variables, because it needs your profile for its sign-in, so it
   can still see that name. Variables that are a key, token or password by their
   name are left out, so that a key kept there for other work is neither handed
-  over nor billed. One exception: `claude`, and only `claude`, gets
+  over nor billed. That goes by a list of words, which is not complete: a password
+  in a variable with some other name, such as `MYSQL_PWD` or one that ends in
+  `PASSPHRASE`, is handed over. One exception: `claude`, and only `claude`, gets
   `CLAUDE_CODE_OAUTH_TOKEN` if you have set it, because that is the sign-in of
   your Claude plan. A command you wrote into `advisor.json` yourself gets all your
-  variables. The presets limit the tools (`--sandbox --mode plan` for
+  variables. `claude` and `codex` read the summary from their standard input. `agy`
+  gets it on its command line, so while it runs, other programs of your account and
+  administrators can read the summary there. The presets limit the tools (`--sandbox --mode plan` for
   `agy`; `--tools "" --strict-mcp-config --safe-mode` for `claude`, where
   `--tools ""` alone would leave your connected MCP servers and your hooks in
   place; `--sandbox read-only --ignore-user-config` for `codex`, which can
@@ -335,13 +414,17 @@ output being trusted.
 *Residual risk:* those switches belong to the tools, not to this project, and
 a tool update could change what they mean. Anything that holds the access key
 can queue questions, and each answer uses your account with that AI's
-provider; the queue is short and the advisor answers one at a time. What keeps this safe either way is
-that the prompt is built here from numbers and labels, so nothing an attacker
-controls can ask the agent to do anything. The tools also keep their own local history of prompts and replies, and
+provider; the queue is short and the advisor answers one at a time. What limits the harm is
+that the prompt is built here from fixed texts, numbers, labels and a few short names, that
+names which read like instructions are left out as far as they are recognised, that the tools
+are started with the switches above, and that their folder is closed to other accounts and has
+no instructions in it. A name that is not recognised can still try to talk to the agent.
+Instructions and settings that a tool reads from places of its own, in your profile or for the
+whole PC, are up to that tool: FirewallMate does not check them. The tools also keep their own local history of prompts and replies, and
 may add details of their own to what they send: the folder they run in, the
 version of Windows, a file with your personal instructions, your sign-in. We
 cannot see or limit that, also not for a Test. The Claude API and Ollama are
-called directly, with nothing in between.
+called directly, with nothing in between; a stand-in for them can be one of these tools.
 
 *A Claude API key* (`ztmon/claude_api.py`, only if you store one): it is typed
 at a hidden prompt, never taken from a file, a pipe or the command line, and
@@ -359,13 +442,23 @@ spending record. The limit goes by this PC's clock: setting it days ahead opens
 a new period early. A key in a workspace with its own spend limit bounds what a
 thief could spend.
 
-*What does leave your PC when enabled:* counts, ports, service names,
+*What does leave your PC when enabled* (not with Ollama, as long as it has no
+stand-in): counts, ports, service names,
 severities, dates and hours of past alerts, firewall profile state, whether
 the firewall's service is stopped, whether it is off for a network adapter
 (never which), whether another product has taken over the firewall and says it
-is on (never its name), names
+is on (this does not name it), names
 of local processes that own a connection, and the product names of other VPNs
 with whether each is connected (never their names, servers or addresses).
+For a connection with a listed address: its direction and port, the program's file name, which
+kind of list it was, how many such addresses, and whether one is this PC's router or DNS
+server, never the address.
+With the lists of connections, of each program's file: whether its signature is good and only then
+the signer, product, company and description in it, and under Program Files the folders it is in
+and its Windows service (section 7). For a remote-control program: the product's name, whether it
+is installed, whether it has connected to the internet, and whether you said that it is yours.
+The program of another firewall or security product is a program like any other here: if it has
+connections, it can be named by its file name, signer, product, folder and service.
 For OpenVPN and WireGuard: counts and settings only (how many peers or
 configs, the port and protocol a server waits on, whether it starts with
 Windows, how clients are checked, why a config could not be checked), never
@@ -373,7 +466,8 @@ tunnel or config names, peer keys, endpoints or server names; addresses and
 dotted server names are also on the list the last check before sending
 looks for. A bare word or a program's file name given as a server is not
 put on that list, so a config cannot name its server "info" to make every
-prompt look like a leak and switch the advisor off.
+prompt look like a leak and switch the advisor off. If a program here is called
+like such a server, its name goes out as "unnamed".
 
 ### 6. The AI firewall being turned against you
 
@@ -405,7 +499,9 @@ blocked; or blocks that were never made being believed.
 - blocks are inbound only and in memory only. They sit in a dynamic session
   that Windows deletes when the process ends, and each has a deadline; if one
   cannot be lifted in time, the whole session is ended;
-- unreadable or damaged settings lead to the mode that never blocks;
+- unreadable or damaged settings lead to the mode that never blocks. If Automatic
+  was on and its limits could not be saved, or are damaged, it is off after a
+  restart: a notification says so once, and the page until you choose again;
 - the block test (`ztmon/prove.py`) opens a port on one address you pick, for
   about five minutes at most. Its page has a random name; every other request
   is closed without an answer. It reads one number, runs nothing and shows
@@ -424,7 +520,9 @@ with Block on the page, because this PC may depend on it by then. The alerts abo
 it go on; the remedy is to take that machine off the network. Software running as you can use the access
 key to approve a suggestion or answer in the AI's place, within the same
 limits. The AI is asked about 6 threats an hour and 30 a day, all addresses
-together: somebody with many addresses can use that up, and then the AI firewall
+together. The last 2 of an hour and 5 of a day are kept for critical alerts, so
+warnings alone cannot use them up. Somebody with many addresses that each cause a
+critical alert can still use up all of them, and then the AI firewall
 judges and blocks nobody new until the page says it may ask again. The alerts do
 not depend on it. To fake the block test it would need a second device on the network
 that plays along.
@@ -435,7 +533,8 @@ that plays along.
 receives who, where and which port for each TCP and UDP flow, and no content.
 
 - **A flood.** Packets of a flow already seen are dropped first; past 3,000
-  different flows a second the rest are counted, not kept. Windows is asked at
+  different flows a second of one kind (TCP or UDP, in or out) the rest of that
+  kind are counted, not kept. Windows is asked at
   each pass how much it dropped before handing it over; the page says "at least",
   because a lost buffer counts as one. Groups, addresses
   and open connections all have fixed limits, and a flood cannot push out a
@@ -448,26 +547,48 @@ receives who, where and which port for each TCP and UDP flow, and no content.
 - **Alerts made from it.** Who came in is kept for ten minutes, at most 1,000
   visitors over TCP and as many over UDP, so forged UDP packets cannot push out a
   real connection. In a flood of ordinary ports a remote-control port still gets a
-  place. Between two checks there are at most four notifications for critical
-  findings and four for warnings in 30 seconds; the next check tells of the rest.
-  A UDP packet alone never leads to a question to the AI or to a block: somebody
-  could write a friend's address on it to have the friend blocked.
+  place. Of the visitors from the internet at an ordinary port only the last one is
+  kept for each port. To count the ports one address tried, visits over TCP to any port are kept
+  until the next check too, one for each address and port and at most 5,000. When there
+  are more, the port with the most visitors gives up its oldest. UDP is not counted there.
+  Between two checks, once four notifications for critical findings came within 30
+  seconds, more of them wait, and the same goes for warnings. So there are at most seven of
+  each in 30 seconds; the next check tells of the rest.
+  A UDP packet alone never leads to a question of the AI firewall or to a block: somebody
+  could write a friend's address on it to have the friend blocked. The AI may still be asked
+  about the program and the port in the list of connections, without an address.
 - **Names chosen by an attacker.** A program's file name reaches the AI only if
   it is short and made of letters, digits, dots, dashes and underscores, and
   does not look like an address. The rules that skip the AI apply only to
   programs in the Windows folder, so a copy called `svchost` elsewhere is asked
   about.
-- **What leaves the PC.** Fixed words, numbers and that file name. The advisor
-  looks for addresses once more and refuses to send if it finds one.
-- **A wrong verdict.** A verdict is shown and does nothing. *Residual risk:* an
+- **Names inside the file.** Anybody can write "Microsoft" or "this is safe" into
+  a file of their own. So the signer, product, company and description reach the AI
+  only from a file whose signature Windows finds good, and only as short plain
+  names. The page shows them for the others too, as what the file calls itself.
+  *Residual risk:* somebody with a certificate that Windows trusts can choose
+  these words. A program running as you can make Windows trust a certificate for your
+  account, so a good signature is no proof against such a program. Whether a certificate
+  was withdrawn is not looked up, because that would need a request to the internet.
+- **What leaves the PC.** Fixed words, numbers, that file name, those names, and for
+  a program under Program Files the folders it is in and its Windows service. Of any
+  other folder only its kind is told, because a path can hold the name of the account. The
+  advisor looks for addresses once more and refuses to send if it finds one.
+- **A wrong verdict.** A verdict is shown and blocks nothing. When the AI newly calls a
+  connection suspicious, a notification says so too. The page calls a verdict an
+  opinion that can be wrong. A known remote-control program and a file whose signature is not
+  valid are never called safe, whatever the AI says. A verdict given before the file
+  was looked at, or before another maker's file turned up under the same name, stays
+  on the page as an old one until the AI has answered again. *Residual risk:* an
   AI can call malware safe. A malicious program can use an ordinary name, port
-  and folder.
+  and folder, and a good signature says who made a file, not that it is harmless.
 
 ### 8. Remote-control programs
 
 `ztmon/remote.py` looks every two seconds at which programs run. For a new one it reads
 the publisher named in the file's signature and the details in the file, with Windows' own functions
-and never over the network.
+and never over the network. A file that cannot be read yet, because an antivirus is checking it,
+say, is tried three more times; until then its program is known by its name only.
 
 - **What it can close.** Only what matches its fixed list, and only after a click on
   the dashboard, for which the access key is needed. The AI helper's key does not open
@@ -486,12 +607,54 @@ and never over the network.
   a machine is connected to the program, when the program has reached the internet, or
   when this is not known, and closes it only on a second yes. *Residual risk:* it cannot
   see who is in, so it asks the same when it is a stranger.
-- **Turning it against you.** A program running as you could press the same button,
-  or say "I use this myself" for a program. It could also close those programs itself.
+- **Turning it against you.** A program running as you could press the same button, give
+  the second yes, or say "I use this myself" for a program. With the button it can do more
+  than by itself: many of these programs run as a Windows service, which normally only an
+  administrator can stop.
 - **What is kept.** `remote-tools.json` holds what you said about which program, with the
   folder or file it is in. An AI is told the product's name, whether it is installed
   or a loose download, whether it has connected to the internet, and whether you said
-  that you use it yourself, never where it is.
+  that you use it yourself. Where it is, is told only with its connections, as section 7
+  says: the kind of folder, and under Program Files the folders it is in.
+
+### 9. The threat lists
+
+*Risks:* what comes from the internet is read on a PC where the watch runs as
+administrator; a list that was tampered with, or is simply wrong, accuses or hides the
+wrong addresses; somebody learns from the download what this PC does.
+
+*Defence* (`fetch_lists.py`, `ztmon/lists.py`):
+
+- **Off until you say yes.** The page asks once. Without a yes no task is started for it and
+  nothing is downloaded.
+- **The part with administrator rights never goes online.** `fetch_lists.py` does the
+  download: a process of its own, without administrator rights, that ends when it is done. If
+  Windows would run it as administrator, it stops.
+- **Fixed addresses.** It asks three addresses for lists and one of GitHub for the number of the
+  newest release, all in `ztmon/lists.py`, over https with the certificate checked. It follows
+  no redirect, reads at most 1 MB of each, and ends after ten minutes whatever a server does.
+- **Data only.** Networks, a date and a line of copyright are taken out of what came. Nothing in
+  it is run. That line is shown only if it is in the words its owner uses; otherwise the page
+  names the owner in its own words. No other text of it is shown.
+- **Checked twice.** The administrator's part trusts nothing the download says and checks every
+  entry from the beginning. A private network, half the internet, a well-known public DNS
+  server, or a list that is suddenly more than three times as long or short, spoils the whole list. So
+  does one that names many of the addresses this PC used lately. Then the one before stays. One that
+  is still so much longer or shorter two days later is taken.
+- **It only warns.** A listed address gets a finding. Nothing is blocked because of it.
+  The AI firewall may be asked about a connection like that, and is not told that it is listed.
+- **A key of its own** (`lists.key`). It opens three requests: asking whether something is
+  wanted, handing over entries, and saying that a list is complete. The dashboard refuses it
+  everywhere else.
+- **What the other side learns.** The internet address of your PC, the time, and "FirewallMate"
+  as the name of the program, without a version. Which addresses this PC talks to is compared
+  here and sent to nobody.
+
+*Residual risk:* the download runs under your own Windows account. A program running as you
+could read `lists.key` and hand over a list of its own, within the same checks: to hide an
+address, or to accuse one. It could also make the page say that there is a newer FirewallMate
+when there is none, so take updates only from the project's page on GitHub. While a hit only warns, that gains it little. Blocking because of a
+list would need a separate account first.
 
 ## Not defended against
 
@@ -499,12 +662,17 @@ and never over the network.
   key and call the API, as it can read your other files. It could add or
   remove this app's own block rules, switch off inbound Allow rules of Windows
   Firewall (or switch those back on), change the AI firewall's mode, edit the
-  trusted list, close a remote-control program or silence its warning, or read
-  sign-in history. It cannot use the API to run commands,
-  add an Allow rule, or switch the firewall off.
+  trusted list, close a remote-control program or silence its warning, take a sign-in
+  off the page, read sign-in history, switch off the notifications or the threat lists,
+  or choose another AI, so that the summary goes to that AI's company. It cannot use the
+  API to run commands, add an Allow rule, or switch the firewall off. It can take the dashboard's port
+  first and show a page of its own there; FirewallMate then goes on watching, and a
+  notification says not to trust the page, unless that program switched the
+  notifications off before. Whether it can end FirewallMate's
+  scheduled task, and the watch with it, was not tested.
 - **An administrator or anything already elevated.** They own the machine.
 - **Tampering with the Windows logs** this tool reads.
-- **Attacks that leave no trace in what is collected** — see *Known limits* in
+- **Attacks that leave no trace in what is collected**: see *Known limits* in
   the README (most UDP, what happens between two checks if Windows reports no
   connections, no inspection of session content).
 
@@ -526,6 +694,14 @@ everything they need, from `requirements-dev.txt`. The front end loads no third-
 The collector uses only cmdlets that ship with Windows, loaded only from
 Windows' own module folders.
 
+A pinned part gets no fix by itself. So once a week CI asks PyPI whether one of
+these versions has a known security hole, and python.org and the Inno Setup
+project whether there is a newer patch release of what the installer is made
+with (`tools/check_pins.py`). It fails, and so tells the maintainer, if there is
+one or if it could not find out. GitHub switches this weekly run off after 60 days
+without a commit, so in a long pause nobody is told. The actions that CI itself uses are fixed by
+commit and not looked at.
+
 Releases are built by GitHub Actions from the tagged commit
 (`.github/workflows/release.yml`). The installer holds Python and the libraries
 as their makers published them: `tools/build_installer.py` names each version
@@ -536,17 +712,19 @@ SHA-256 that the building job itself reported, not only with the list beside
 them. The installer is not signed. The actions the workflows use are pinned to
 exact commits.
 
-Each file comes with its SHA-256 and a signed build provenance statement. The
+The installer and the zip each come with their SHA-256 and a signed build provenance
+statement. The report of the antivirus scan beside them has neither. The
 `.sha256` file shows a damaged download, nothing more: whoever could replace the
 installer on the release page could replace that file too. The statement is the
 stronger check, and strongest when it also has to name the workflow and the tag:
 
 ```powershell
-gh attestation verify FirewallMate-Setup-2.0.1.exe --repo AkandaAshraf/FirewallMate `
+gh attestation verify FirewallMate-Setup-2.1.0.exe --repo AkandaAshraf/FirewallMate `
   --signer-workflow AkandaAshraf/FirewallMate/.github/workflows/release.yml `
-  --source-ref refs/tags/v2.0.1
+  --source-ref refs/tags/v2.1.0
 ```
 
-**FirewallMate never looks for updates.** It does not tell you when a newer
-version repairs a fault, because it makes no connection of its own. Look at the
-release page now and then, or let GitHub tell you (*Watch*, *Custom*, *Releases*).
+**FirewallMate never updates itself.** If you switched the threat lists on, it asks GitHub
+with each download, so usually once a day, for the number of the newest release and tells you
+when yours is older. If you did not, it cannot know that a newer version repairs a fault. Then look at the release page
+now and then, or let GitHub tell you (*Watch*, *Custom*, *Releases*).

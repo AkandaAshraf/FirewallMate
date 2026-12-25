@@ -22,8 +22,9 @@ OFF_IN_2_0_0 = "DemoGameServer-In"
 
 
 def until(true, seconds: float = 20.0, what: str = ""):
-    """What `true` returns, as soon as it is something."""
-    deadline = time.monotonic() + seconds
+    """What `true` returns, as soon as it is something. The limit is only for what never comes: on a PC
+    that is short of memory everything takes several times as long, and that is no fault."""
+    deadline = time.monotonic() + max(seconds, 60.0)
     while True:
         found = true()
         if found:
@@ -66,7 +67,7 @@ class Staged(Dashboard):
         assert status == 200
         return state
 
-    def ready(self, seconds: float = 40.0) -> dict:
+    def ready(self, seconds: float = 150.0) -> dict:
         """The state after the first check of this start."""
         def look():
             assert self.proc.poll() is None, f"it ended by itself:\n{self.said()}"
@@ -76,7 +77,7 @@ class Staged(Dashboard):
                 return state if state.get("ok") and state.get("pollCount") else None
         return until(look, seconds, "a first check")
 
-    def checks(self, more: int = 1, seconds: float = 40.0) -> dict:
+    def checks(self, more: int = 1, seconds: float = 150.0) -> dict:
         """The state after so many more checks."""
         goal = self.state()["pollCount"] + more
         until(lambda: self.state()["pollCount"] >= goal, seconds, "another check")

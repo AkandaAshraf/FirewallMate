@@ -26,7 +26,7 @@ def rig():
 
 
 def restarted(rig):
-    return respond.Responder(PretendBlocks(), clock=lambda: rig.now, tell=lambda t, x: None)
+    return rig.responder(PretendBlocks())
 
 
 def states(rig):

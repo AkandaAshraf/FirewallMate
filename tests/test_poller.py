@@ -97,6 +97,29 @@ def test_firewall_audit_can_be_switched_off(monkeypatch):
     assert asked == [False] * 4 and "firewallRulesScanned" not in poller.snapshot
 
 
+def test_a_check_that_ran_out_of_time_gets_longer_until_one_is_quick_again(monkeypatch):
+    took, asked = iter([0, 70, 70, 10, 10]), []
+    now = [1000.0]
+
+    def fake(timeout=None, **_kw):
+        asked.append(timeout)
+        now[0] += next(took)
+        return {"ok": len(asked) > 1, "slow": len(asked) == 1, "errors": {}}
+
+    monkeypatch.setattr(core, "run_collector", fake)
+    monkeypatch.setattr(core.time, "time", lambda: now[0])
+    poller = core.Poller(firewall_rules_seconds=0)
+    for _ in range(5):
+        poller._pass()
+    assert asked == [None, 180, 180, 180, None]
+    assert max(asked[1:4]) + poller.WATCH_EVERY < poller.STUCK_AFTER          # patient, but not called stuck
+    poller._patient = True
+    poller.firewall_rules_seconds = 1800
+    took = iter([1])
+    poller._pass()
+    assert asked[-1] is None                                                  # reading the rules has more anyway
+
+
 def test_first_snapshot_failure_is_served_as_is(monkeypatch):
     monkeypatch.setattr(core, "run_collector",
                         lambda **_kw: {"ok": False, "fatal": "no powershell", "errors": {}})

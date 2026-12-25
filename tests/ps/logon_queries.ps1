@@ -1,5 +1,5 @@
 <#
-  The collector asks the Security log for sign-ins with two XPath queries. A
+  The collector asks the Security log for sign-ins with four XPath queries. A
   query the event log service rejects returns nothing, and Get-WinEvent
   reports that exactly like "no events" - the collector would look healthy
   and see no sign-ins at all. This hands the real queries to the service,
@@ -11,7 +11,8 @@
 param([Parameter(Mandatory)][string]$Repo)
 $ErrorActionPreference = 'Stop'
 . (& (Join-Path $PSScriptRoot 'Import-Functions.ps1') -ScriptPath (Join-Path $Repo 'ztmon\collect.ps1') `
-    -Names 'Get-FailedLogonXPath', 'Get-RemoteLogonXPath', 'LeafName')
+    -Names 'Get-FailedLogonXPath', 'Get-LogonXPath', 'Get-DesktopLogonXPath', 'Get-NetworkLogonXPath', `
+        'Get-NamelessLogonXPath', 'LeafName')
 
 function Test-Query([string]$xpath) {
     try {
@@ -26,12 +27,16 @@ function Test-Query([string]$xpath) {
 }
 
 $failed = Get-FailedLogonXPath 3600000
-$remote = Get-RemoteLogonXPath 3600000
+$desktop = Get-DesktopLogonXPath 3600000
+$network = Get-NetworkLogonXPath 3600000
+$nameless = Get-NamelessLogonXPath 3600000
 [ordered]@{
     failed = [ordered]@{ xpath = $failed; accepted = (Test-Query $failed) }
-    remote = [ordered]@{ xpath = $remote; accepted = (Test-Query $remote) }
+    desktop = [ordered]@{ xpath = $desktop; accepted = (Test-Query $desktop) }
+    network = [ordered]@{ xpath = $network; accepted = (Test-Query $network) }
+    nameless = [ordered]@{ xpath = $nameless; accepted = (Test-Query $nameless) }
     plain = (Test-Query '*[System[(EventID=1)]]')
-    broken = (Test-Query ($remote + ' and ((('))
+    broken = (Test-Query ($network + ' and ((('))
     unknownFunction = (Test-Query "*[System[nosuchfunction(EventID)='1']]")
     leaf = @((LeafName 'C:\Windows\System32\svchost.exe'), (LeafName '-'), (LeafName ''), (LeafName 'sshd.exe'))
 } | ConvertTo-Json -Compress -Depth 4

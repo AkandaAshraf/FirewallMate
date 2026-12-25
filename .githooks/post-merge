@@ -1,0 +1,3 @@
+#!/bin/sh
+# git runs no post-commit after a merge without conflicts, and that makes a commit too.
+exec "$(dirname "$0")/post-commit"

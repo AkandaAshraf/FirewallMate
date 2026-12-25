@@ -1,7 +1,6 @@
 """Neither page may give an all-clear, or say "live", about something it has not read."""
 import json
 import re
-import shutil
 import subprocess
 import sys
 import threading
@@ -70,11 +69,6 @@ def test_only_a_loopback_listener_is_local_only(sessions, snap, local, exposed):
 # ------------------------------------------------------------------------------ what is shown
 def shown(page: str, answers: dict, tmp_path, monkeypatch) -> str:
     """The page as a real browser draws it, given these answers from the API."""
-    if not e2e._browsers():
-        found = [b for b in map(shutil.which, ("chromium", "google-chrome", "chrome")) if b]
-        monkeypatch.setattr(e2e, "_browsers", lambda: found)
-        if sys.platform == "linux":         # in a container the browser cannot make its own sandbox
-            monkeypatch.setattr(e2e, "BROWSER_FLAGS", [*e2e.BROWSER_FLAGS, "--no-sandbox"])
     app = Flask(__name__, template_folder=str(ROOT / "templates"), static_folder=str(ROOT / "static"))
     app.add_url_rule("/", "page", lambda: render_template(page))
     for path, answer in answers.items():
@@ -93,7 +87,7 @@ def test_the_sentinel_page_before_the_first_look(sentinel, tmp_path, monkeypatch
     state = client.get("/api/state", headers=headers).get_json()
     dom = shown("sentinel.html", {"/api/state": state}, tmp_path, monkeypatch)
     assert "Not checked yet" in dom and "has not been checked yet" in dom
-    assert "Nothing suspicious is reaching into this PC" not in dom and "Nothing needs your attention" not in dom
+    assert "No alert right now" not in dom and "Nothing needs your attention" not in dom
     assert state["vpns"] == [] and "No other VPN detected" not in dom
 
 
@@ -140,8 +134,30 @@ def test_the_page_names_what_it_could_not_check_and_a_notification_that_failed(s
     state = client.get("/api/state", headers=headers).get_json()
     dom = shown("sentinel.html", {"/api/state": state}, tmp_path, monkeypatch)
     assert "Could not check network connections, sign-ins and file sharing" in dom and 'data-threat="warning"' in dom
-    assert "Partial" in dom and "not an all-clear" in dom and "Nothing suspicious is reaching" not in dom
+    assert "Partial" in dom and "not an all-clear" in dom and "No alert right now" not in dom
     assert "Windows notification could not be" in dom
+
+
+@pytest.mark.integration
+def test_a_zerotier_that_is_switched_off_is_no_fault(sentinel, snap, tmp_path, monkeypatch):
+    client, headers = sentinel
+    snap["zt"] = {"ok": False, "installed": True, "stopped": True, "networks": [], "peers": []}
+    snap["ztInterfaces"] = []
+    snap["firewallWideAllows"] = [{"rule": f"App {n}", "name": f"id-{n}", "profiles": ["Public"], "protocol": "Any",
+                                   "package": f"S-1-15-2-{n}"} for n in range(3)]
+    sentinel_app._on_snapshot(snap)
+    monkeypatch.setattr(sentinel_app.poller, "_snapshot", snap)
+    state = client.get("/api/state", headers=headers).get_json()
+    assert state["zt"]["stopped"] is True and state["errors"] == {}
+    dom = shown("sentinel.html", {"/api/state": state}, tmp_path, monkeypatch)
+    assert "Partial" not in dom
+    # and it says so where it can be seen: the class that hides the whole part is for a PC without ZeroTier
+    (body,) = re.findall(r"<body[^>]*>", dom)
+    (part,) = re.findall(r'<section class="schematic zt-only">.*?</section>', dom, re.S)
+    assert "zt-stopped" in body and "zt-off" not in body and "ZeroTier is installed but switched off" in part
+    css = (Path(sentinel_app.__file__).parent / "static" / "app.css").read_text(encoding="utf-8")
+    assert ".zt-off .zt-only, .zt-stopped .zt-only:not(.schematic) { display: none; }" in css
+    assert "3 firewall rules let one app each" in dom and "one app each</span>" in dom
 
 
 @pytest.mark.integration

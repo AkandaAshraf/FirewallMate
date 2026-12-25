@@ -29,8 +29,20 @@ The key itself never goes into an address or a cookie:
 * The server swaps the ticket for an HttpOnly, SameSite=Strict cookie holding
   a random value made when the process started. It is not the key and says
   nothing about it; restarting the dashboard ends every browser session.
+* The page, its scripts and its style stand under an address that is new at
+  every start. So nothing that the browser stored of an earlier start, or of
+  another program that had the port, is used again.
+* Every answer names the start of the dashboard it comes from (X-ZTS-Run, a
+  random number that opens nothing). So a window that is signed out knows
+  whether there was a restart.
+* An answer to a signed-in page, and no other, carries the first 8 digits of
+  HMAC-SHA256(key, "zts-window|<port>|<that number>") as X-ZTS-Window. The page
+  puts them into its title, unseen, and the shortcut works them out from the
+  key. So it knows a window that is still signed in (static/signed-in.js,
+  ztmon/window.py).
 * Scripts send the key in the X-ZTS-Key header, after the /hello check.
-* The AI helper has a second key, which opens only HELPER_ROUTES.
+* The AI helper has a second key, which opens only HELPER_ROUTES, and the part
+  that downloads the threat lists a third, which opens only LISTS_ROUTES.
 
 What this does not stop: software already running as you can read the key
 file, exactly as it can read anything else of yours.
@@ -41,19 +53,22 @@ import hashlib
 import hmac
 import http.client
 import io
+import mimetypes
 import os
 import re
 import secrets
 import socket
+import sys
 import threading
 import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from flask import Flask, jsonify, make_response, redirect, request
+from flask import Flask, g, jsonify, make_response, redirect, request
+from werkzeug.exceptions import HTTPException, InternalServerError
 
-from . import core
+from . import core, faults
 
 KEY_FILE_NAME = "api.key"
 # The AI helper has a key of its own. It opens what the helper needs to do its
@@ -64,15 +79,22 @@ HELPER_ROUTES = frozenset({
     ("GET", "/api/state"), ("GET", "/api/events"), ("POST", "/api/advice"), ("POST", "/api/advisor/poll"),
     ("POST", "/api/advisor/answer"), ("POST", "/api/advisor/connections"), ("POST", "/api/advisor/decision"),
     ("POST", "/api/advisor/tested")})
+# The part that downloads the threat lists (fetch_lists.py) has a key for that and nothing else.
+LISTS_KEY_FILE_NAME = "lists.key"
+LISTS_ROUTES = frozenset({("POST", "/api/lists/job"), ("POST", "/api/lists/part"), ("POST", "/api/lists/done")})
 HEADER = "X-ZTS-Key"
 PAGE_HEADER = "X-ZTS-Page"
+RUN_HEADER = "X-ZTS-Run"
+WINDOW_HEADER = "X-ZTS-Window"
 MAX_BODY = 16 * 1024
 
 # One prefix per purpose. A MAC made for one can never be presented as the
 # other, so the unauthenticated /hello cannot be used to mint a ticket.
 HELLO_PREFIX = "zts-hello"
 HELPER_PREFIX = "zts-hello-helper"
+LISTS_PREFIX = "zts-hello-lists"
 TICKET_PREFIX = "zts-ticket"
+WINDOW_PREFIX = "zts-window"
 TICKET_SECONDS = 60
 
 # What answers on a port, as far as a /hello challenge can tell.
@@ -90,6 +112,7 @@ CLEANUP_SECONDS = 5
 
 _NONCE = re.compile(r"[0-9a-f]{32,64}")
 _TICKET = re.compile(r"([0-9]{1,15})\.([0-9a-f]{32,64})\.([0-9a-f]{64})")
+_RUN = re.compile(r"[0-9a-f]{8}")
 
 # When this process took each port. A ticket made before that was made for
 # whatever held the port earlier, and is refused.
@@ -100,16 +123,16 @@ _CSP = ("default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'
         "form-action 'none'; frame-ancestors 'none'")
 
 _UNAUTHORISED_PAGE = """<!doctype html><meta charset="utf-8">
-<title>FirewallMate - locked</title>
+<title>%(name)s - locked</title>
 <body style="font:14px Segoe UI,sans-serif;background:#0E161D;color:#C9D6DF;padding:48px;max-width:640px">
 <h1 style="font-size:18px">This dashboard is locked</h1>
-<p>Open it from the <strong>FirewallMate</strong> desktop shortcut.
-That signs the browser in with a one-time ticket made
-from the access key, which only your Windows account can read.</p>
-<p style="color:#7B93A6">The dashboard reads sign-in history and can change
-firewall rules, so it does not answer requests that are not signed in. If this
-page was working a moment ago, the dashboard has been restarted: close this
-window and open it from the shortcut again.</p>
+<p>Open %(name)s with its shortcut on the desktop; this window can be closed.</p>
+<p><button data-close-window style="font:inherit;padding:6px 14px">Close this window</button></p>
+<p style="color:#7B93A6">The shortcut signs the browser in with a one-time ticket made
+from the access key, which only your Windows account can read. The dashboard reads
+sign-in history and can change firewall rules, so it does not answer requests that
+are not signed in, and a restart or an update signs every window out.</p>
+<script src="%(start)s/static/signed-in.js"></script>
 </body>"""
 
 
@@ -119,6 +142,10 @@ def key_path() -> Path:
 
 def helper_key_path() -> Path:
     return core.DATA / HELPER_KEY_FILE_NAME
+
+
+def lists_key_path() -> Path:
+    return core.DATA / LISTS_KEY_FILE_NAME
 
 
 def _stored_key(path: Path) -> str | None:
@@ -186,11 +213,16 @@ def _mac(key: str, *parts: object) -> str:
     return hmac.new(key.encode(), message.encode(), hashlib.sha256).hexdigest()
 
 
-def hello_answer(key: str, port: int, nonce: str, helper: bool = False) -> str:
+def hello_answer(key: str, port: int, nonce: str, helper: bool = False, lists: bool = False) -> str:
     """What a dashboard holding `key` on `port` answers to GET /hello?n=<nonce>.
 
-    With `&k=helper` it proves that it holds the helper's key instead."""
-    return _mac(key, HELPER_PREFIX if helper else HELLO_PREFIX, int(port), nonce)
+    With `&k=helper` or `&k=lists` it proves that it holds that key instead."""
+    return _mac(key, LISTS_PREFIX if lists else HELPER_PREFIX if helper else HELLO_PREFIX, int(port), nonce)
+
+
+def window_number(key: str, port: int, run: str) -> str:
+    """What a page signed in to this start of the dashboard on `port` is given for its title (ztmon/window.py)."""
+    return _mac(key, WINDOW_PREFIX, int(port), run)[:8]
 
 
 def make_ticket(key: str, port: int, now: float | None = None) -> str:
@@ -205,27 +237,44 @@ def ticket_url(key: str, port: int) -> str:
     return f"http://127.0.0.1:{int(port)}/?t={make_ticket(key, port)}"
 
 
-def challenge(port: int, key: str, timeout: float = 4.0, helper: bool = False) -> str:
+def challenge(port: int, key: str, timeout: float = 4.0, helper: bool = False, lists: bool = False) -> str:
     """Ask whatever listens on `port` to prove it holds `key`.
 
     Returns FREE, OURS or STRANGER. Nothing secret is sent: only a random
     number, which a holder of the key can sign and nobody else can. `timeout`
     is for the whole reply.
     """
+    return _greet(port, key, timeout, helper, lists)[0]
+
+
+def running(port: int, key: str) -> str:
+    """Which start of our dashboard answers on `port`, as RUN_HEADER says it, or "" if that is not known."""
+    state, run = _greet(port, key)
+    return run if state == OURS and _RUN.fullmatch(run) else ""
+
+
+def signed_in(port: int, key: str) -> str:
+    """The number in the title of a page that is signed in to what answers on `port` now, or "" if not known."""
+    run = running(port, key)
+    return window_number(key, port, run) if run else ""
+
+
+def _greet(port: int, key: str, timeout: float = 4.0, helper: bool = False, lists: bool = False) -> tuple[str, str]:
     port = int(port)
     nonce = secrets.token_hex(16)
     try:
         sock = socket.create_connection(("127.0.0.1", port), timeout=1.0)   # never through a proxy
     except OSError:
-        return FREE
+        return FREE, ""
     with sock:
         try:
-            resp = _ask(sock, f"/hello?n={nonce}{'&k=helper' if helper else ''}", port, time.monotonic() + timeout)
+            which = "&k=lists" if lists else "&k=helper" if helper else ""
+            resp = _ask(sock, f"/hello?n={nonce}{which}", port, time.monotonic() + timeout)
             answer = resp.read(65)
-        except (OSError, http.client.HTTPException):
-            return STRANGER
-    good = resp.status == 200 and hmac.compare_digest(answer, hello_answer(key, port, nonce, helper).encode())
-    return OURS if good else STRANGER
+        except Exception:       # whatever cannot be read as our answer is a stranger's: it must never end the watch
+            return STRANGER, ""
+    good = resp.status == 200 and hmac.compare_digest(answer, hello_answer(key, port, nonce, helper, lists).encode())
+    return (OURS if good else STRANGER), resp.headers.get(RUN_HEADER, "")
 
 
 class _Received:
@@ -293,7 +342,7 @@ def listen_socket(port: int) -> socket.socket:
     except OSError:
         sock.close()
         raise
-    _bound_at[sock.getsockname()[1]] = time.time()
+    _bound_at[sock.getsockname()[1]] = time.monotonic()
     return sock
 
 
@@ -342,10 +391,13 @@ def _cookie_values(header: str | None, name: str) -> list[str]:
     return values
 
 
-def protect(app: Flask, port: int, key: str | None = None, helper_key: str | None = None) -> str:
+def protect(app: Flask, port: int, key: str | None = None, helper_key: str | None = None,
+            lists_key: str | None = None, name: str = "FirewallMate") -> str:
     """Install host, origin and key checks plus security headers on `app`.
 
-    `helper_key` opens HELPER_ROUTES only; without one there is no helper."""
+    `helper_key` opens HELPER_ROUTES only, and `lists_key` LISTS_ROUTES only;
+    without one there is no helper, or no download of lists. `name` is what
+    its shortcut is called."""
     key = key or load_or_create_key()
     port = int(port)
     cookie = f"zts_{port}"
@@ -355,15 +407,34 @@ def protect(app: Flask, port: int, key: str | None = None, helper_key: str | Non
     # The page's own value stays with this port (static/signed-in.js), and
     # everything the page reads or changes needs both.
     session, page = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+    run = secrets.token_hex(4)          # tells this start of the dashboard from the one before, and opens nothing
+    # Where the page and its files are. In the path and not after a ?, because an answer that a browser
+    # stored may have said that what stands there makes no difference (No-Vary-Search).
+    start = f"/{secrets.token_hex(16)}"
     spent: dict[str, int] = {}          # ticket nonce -> when it stops mattering (ms)
     spent_lock = threading.Lock()
     allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
     app.config["MAX_CONTENT_LENGTH"] = MAX_BODY
+    # What kind of file a script is, Flask asks Python, and Python the registry, where any program
+    # of this account may have written something else. With nosniff the page would then stay dead.
+    mimetypes.add_type("text/javascript", ".js")
+    mimetypes.add_type("text/css", ".css")
+
+    inner = app.wsgi_app
+
+    def _at_this_start(environ, start_response):
+        """Take that address off before anything looks at the path, and let url_for() put it on."""
+        path = environ.get("PATH_INFO", "")
+        if path == f"{start}/" or path.startswith(f"{start}/static/"):
+            environ["PATH_INFO"] = path[len(start):]
+        environ["SCRIPT_NAME"] = start
+        return inner(environ, start_response)
+    app.wsgi_app = _at_this_start       # type: ignore[method-assign]
 
     def _refuse(code: int, message: str):
         if request.path.startswith("/api/"):
             return jsonify({"ok": False, "error": message}), code
-        return make_response(_UNAUTHORISED_PAGE, code)
+        return make_response(_UNAUTHORISED_PAGE % {"name": name, "start": start}, code)
 
     def _matches(candidate: str | None, secret: str) -> bool:
         if not candidate:
@@ -382,7 +453,8 @@ def protect(app: Flask, port: int, key: str | None = None, helper_key: str | Non
         # a little slack backwards for a clock that was just corrected
         if not (now - TICKET_SECONDS * 1000 <= made <= now + 5000):
             return False
-        if made < int(_bound_at.get(port, 0.0) * 1000):
+        # The moment of the bind on today's clock: Windows may have set the clock back since.
+        if port in _bound_at and made < int((time.time() - (time.monotonic() - _bound_at[port])) * 1000):
             return False                # made for whatever held this port before us
         with spent_lock:
             for old in [n for n, until in spent.items() if until < now]:
@@ -401,6 +473,11 @@ def protect(app: Flask, port: int, key: str | None = None, helper_key: str | Non
             if not helper_key:
                 return make_response("no helper here", 404, {"Content-Type": "text/plain; charset=utf-8"})
             return make_response(hello_answer(helper_key, port, nonce, True), 200,
+                                 {"Content-Type": "text/plain; charset=utf-8"})
+        if request.args.get("k") == "lists":
+            if not lists_key:
+                return make_response("no lists here", 404, {"Content-Type": "text/plain; charset=utf-8"})
+            return make_response(hello_answer(lists_key, port, nonce, lists=True), 200,
                                  {"Content-Type": "text/plain; charset=utf-8"})
         return make_response(hello_answer(key, port, nonce), 200,
                              {"Content-Type": "text/plain; charset=utf-8"})
@@ -440,18 +517,23 @@ def protect(app: Flask, port: int, key: str | None = None, helper_key: str | Non
         if request.method == "GET" and request.path == "/" and "t" in request.args:
             if not _ticket_ok(request.args.get("t")):
                 return _refuse(401, "that sign-in link has been used or has expired")
-            resp = redirect(f"/#page={page}")       # a browser sends nothing after # to anybody
+            resp = redirect(f"{start}/#page={page}")        # a browser sends nothing after # to anybody
             resp.set_cookie(cookie, session, httponly=True, samesite="Strict", path="/")
             return resp
-        if any(_matches(value, session) for value in _cookie_values(request.headers.get("Cookie"), cookie)) \
-                and (request.path == "/" or _matches(request.headers.get(PAGE_HEADER), page)):
-            return None
+        if any(_matches(value, session) for value in _cookie_values(request.headers.get("Cookie"), cookie)):
+            g.signed_in = _matches(request.headers.get(PAGE_HEADER), page)
+            if request.path == "/" or g.signed_in:
+                return None
         if _matches(request.headers.get(HEADER), key):
             return None
         if helper_key and _matches(request.headers.get(HEADER), helper_key):
             if (request.method, request.path) in HELPER_ROUTES:
                 return None
             return _refuse(403, "the AI helper may not do that")
+        if lists_key and _matches(request.headers.get(HEADER), lists_key):
+            if (request.method, request.path) in LISTS_ROUTES:
+                return None
+            return _refuse(403, "the part that downloads lists may not do that")
         return _refuse(401, "not signed in - open the dashboard from its shortcut")
 
     @app.after_request
@@ -461,6 +543,9 @@ def protect(app: Flask, port: int, key: str | None = None, helper_key: str | Non
         resp.headers["X-Frame-Options"] = "DENY"
         resp.headers["Referrer-Policy"] = "no-referrer"
         resp.headers["Cross-Origin-Resource-Policy"] = "same-origin"
+        resp.headers[RUN_HEADER] = run
+        if g.get("signed_in"):              # to nobody else, not even with the cookie: see ztmon/window.py
+            resp.headers[WINDOW_HEADER] = window_number(key, port, run)
         if not request.path.startswith("/static/"):
             resp.headers["Cache-Control"] = "no-store"
         return resp
@@ -468,5 +553,17 @@ def protect(app: Flask, port: int, key: str | None = None, helper_key: str | Non
     @app.errorhandler(413)
     def _too_large(_exc):
         return jsonify({"ok": False, "error": "request body too large"}), 413
+
+    @app.errorhandler(Exception)
+    def _fault(exc):
+        """A fault of our own. The page must hear that this still runs, and where it went wrong."""
+        if isinstance(exc, HTTPException):
+            return exc
+        app.log_exception(sys.exc_info())       # for whoever started this in a console
+        said = faults.note(exc)
+        if not request.path.startswith("/api/"):
+            return InternalServerError()
+        after = "" if request.method == "GET" else ", so it is not known whether this was done"
+        return jsonify({"ok": False, "error": f"a fault in FirewallMate, {said}{after}"}), 500
 
     return key

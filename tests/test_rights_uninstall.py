@@ -85,6 +85,17 @@ def test_what_stays_is_named(tmp_path, state):
 
 
 @needs_powershell
+def test_what_the_ai_helper_left_goes_if_it_is_empty_and_is_named_if_not(tmp_path, state):
+    empty, used, other = (tmp_path / f"FirewallMate-ai-{end}" for end in ("0" * 16, "12345678deadbeef", "of-mine"))
+    for folder in (empty, used, other):
+        folder.mkdir()
+    (used / "notes.txt").write_text("x", encoding="ascii")
+    out = purge(tmp_path)
+    assert not empty.exists() and (used / "notes.txt").is_file() and other.is_dir()
+    assert used.name in out and empty.name not in out and other.name not in out
+
+
+@needs_powershell
 def test_a_state_folder_others_can_write_is_not_deleted_with_our_rights(tmp_path, state):
     out = purge(tmp_path, locked=False)
     assert state.is_dir() and "NOT removed" in out and "removed state" not in out
@@ -134,6 +145,6 @@ def test_a_setup_that_fails_leaves_the_tasks_of_one_program_only():
     order = [trap.index(part) for part in ("$script:oldInUse", "Unregister-ScheduledTask", "'ZeroTier Sentinel' -Err")]
     assert order == sorted(order)
     assert "elseif ($script:updating)" in trap
-    assert text.count("$registered += ") == 2 and text.count("Register-ScheduledTask @") == 1
+    assert text.count("$registered += ") == 3 and text.count("Register-ScheduledTask @") == 1
     # the folder alone does not decide which state counts
     assert "if ($oldInUse -and (Test-LockedDir $oldDataDir) -and (Test-LockedDir $dataDir)" in text

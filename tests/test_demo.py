@@ -28,7 +28,7 @@ INTENDED = [
     ("info", "exposure", "SMB / file sharing is listening, but the firewall blocks it"),
     ("info", "inbound-rule", 'Inbound allowed without a request by "Allow ping (ICMPv4-In)"'),
     ("info", "failed-logon", "1 failed sign-in attempt at the keyboard"),
-    ("info", "failed-logon", "1 blank-password check by a web browser (msedge.exe)"),
+    ("info", "failed-logon", "A web browser checked for a blank password (msedge.exe)"),
 ]
 
 

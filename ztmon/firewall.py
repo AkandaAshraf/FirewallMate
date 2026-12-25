@@ -25,6 +25,8 @@ Some rules are left alone:
   * A rule whose name it shares with another rule, or whose name holds a
     character Windows reads as a wildcard: no switch could be sure of
     touching that one rule and no other.
+  * A rule whose name is very long, or holds a character that cannot be
+    seen. It is listed and judged like any other.
 
 Like block.py, every value reaches PowerShell through an environment
 variable, never as script text - see core.run_powershell.
@@ -562,7 +564,13 @@ def _read_rules(names: list[str]) -> list[dict]:
         data = [data]
     if not isinstance(data, list):
         raise FirewallError("the firewall rules could not be read")
-    return [d for d in data if isinstance(d, dict) and _good_name(d.get("name"))]
+    return [_row(d) for d in data]
+
+
+def _row(said) -> dict:
+    """One rule as Windows gave it. None is left out: an odd one is shown, and not switched from here."""
+    row = {"enabled": True, **(said if isinstance(said, dict) else {})}
+    return {**row, "name": str(row.get("name") or "")}
 
 
 def fingerprint(row: dict) -> str:
@@ -623,6 +631,8 @@ def _why_fixed(row: dict, twins: frozenset[str] = frozenset()) -> str:
     `twins` are the names more than one rule has (a local rule and a Group
     Policy one can share a name).
     """
+    if not _good_name(row["name"]):
+        return "its name is very long or has characters that cannot be seen, so it is not switched from here"
     if row["name"] in twins:
         return "another rule has the same name, so this one is not switched from here"
     if WILDCARDS & set(row["name"]):
@@ -660,14 +670,14 @@ def describe(row: dict, twins: frozenset[str] = frozenset()) -> dict:
     service = core.one_service(row.get("service"))
     return {
         "name": row["name"],
-        "displayName": clean_text(row.get("displayName") or row["name"], 120),
+        "displayName": clean_text(row.get("displayName"), 120) or clean_text(row["name"], 120) or "unnamed rule",
         "group": clean_text(row.get("group") or "", 80),
         "enabled": bool(row.get("enabled")),
         "profiles": profiles,
         "onPublic": any(p.lower() in ("public", "any") for p in profiles),
         # what its filters say, unless they could not be read: then no claim
         "lets": _ports_text(row) if known else "details could not be read",
-        "program": (PureWindowsPath(program).name or program)[:80] if program else "",
+        "program": (clean_text(PureWindowsPath(program).name or program, 80) or "unnamed program") if program else "",
         "programPath": clean_text(program, 260),
         "service": service,
         "from": remote,

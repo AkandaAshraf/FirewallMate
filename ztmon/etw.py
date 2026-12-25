@@ -27,9 +27,9 @@ import uuid
 from collections.abc import Callable
 from ctypes import wintypes
 from pathlib import PureWindowsPath
-from typing import Any
+from typing import Any, NamedTuple
 
-from . import core
+from . import core, faults
 from .core import to_itself
 
 PROVIDER = "7dd42a49-5329-4832-8dfd-43d979153a88"
@@ -44,7 +44,9 @@ _V6 = {28, 31, 32, 58, 59}
 ENDED = "Windows stopped the connection events"
 REPEAT_SECONDS = 20.0           # the same flow again within this says nothing new
 MAX_RECENT = 20_000
-MAX_PER_SECOND = 3_000          # different flows looked at in one second; the rest are counted only
+# Different flows looked at in one second; the rest are counted only. Of each
+# kind (TCP or UDP, in or out), so that many of one do not hide another.
+MAX_PER_SECOND = 3_000
 
 # on_flow(protocol, direction, pid, local address, local port, remote address, remote port)
 OnFlow = Callable[[str, str, int, str, int, str, int], None]
@@ -185,10 +187,12 @@ class Listener:
         self.name, self._on_flow, self._mine = name, on_flow, mine
         self.problem: str | None = "not started"
         self.skipped = 0                                   # flows not looked at, in a flood
+        self.failed, self.fault = 0, ""                    # events that could not be taken in, and the first reason
         self.lost = 0                                      # events Windows dropped before they got here, at least
         self._lost_now = 0                                 # of those, in the session that is running
         self._recent: dict[bytes, float] = {}
-        self._second, self._in_second = 0, 0
+        self._second = 0
+        self._in_second: dict[tuple[str, str], int] = {}   # of each kind of event
         self._dll: Any = None
         self._session, self._trace = ctypes.c_uint64(), ctypes.c_uint64()
         self._callback = _CALLBACK(self._event)            # kept: Windows holds only a pointer
@@ -277,55 +281,133 @@ class Listener:
             entry = record.contents
             if entry.header.ident in EVENTS:
                 self.take(entry.header.ident, ctypes.string_at(entry.data, entry.length))
-        except Exception:                                  # an error must not reach Windows' caller
-            self.skipped += 1
+        except Exception as exc:                           # an error must not reach Windows' caller
+            self.failed, self.fault = self.failed + 1, self.fault or faults.note(exc)
 
     def take(self, ident: int, raw: bytes) -> None:
         """One event. Called for every UDP packet, so the common case comes first."""
+        kind = EVENTS.get(ident)
+        if kind is None:
+            return
         now = time.monotonic()
         # Who and where. Not the size, nor what follows the ports: that differs from packet to packet.
         same = bytes((ident,)) + raw[:4] + raw[8:44 if ident in _V6 else 20]
         if now - self._recent.get(same, -REPEAT_SECONDS) < REPEAT_SECONDS:
             return
         if int(now) != self._second:
-            self._second, self._in_second = int(now), 0
-        self._in_second += 1
-        if self._in_second > MAX_PER_SECOND:
+            self._second, self._in_second = int(now), {}
+        self._in_second[kind] = self._in_second.get(kind, 0) + 1
+        if self._in_second[kind] > MAX_PER_SECOND:
             self.skipped += 1
             return
-        if len(self._recent) >= MAX_RECENT:
-            self._recent.clear()
-        self._recent[same] = now
         found, mine = decode(ident, raw), self._mine()
         if found and not mine and found[:2] == ("udp", "in"):
-            del self._recent[same]          # which end is this PC is not known yet: said when it is
-            return
+            return                          # which end is this PC is not known yet: said when it is
         ends = found and sides(found[1], found[3], found[4], mine)
         if found and ends:
             (local, lport), (remote, rport) = ends
             self._on_flow(found[0], found[1], found[2], local, lport, remote, rport)
+        if len(self._recent) >= MAX_RECENT:
+            self._recent.clear()
+        self._recent[same] = now            # last: one that failed is tried again when it is heard again
 
 
 # ------------------------------------------------------------- who is behind it
+class _Held:
+    """A program held open. Its number is given to no other program until close()."""
+
+    def __init__(self, kernel, handle: int):
+        self._kernel, self._handle = kernel, handle
+
+    def ended(self) -> bool:
+        code = wintypes.DWORD()
+        ask = self._kernel["GetExitCodeProcess"]
+        ask.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD)]
+        return not ask(self._handle, ctypes.byref(code)) or code.value != 259       # STILL_ACTIVE
+
+    def close(self) -> None:
+        handle, self._handle = self._handle, 0
+        if handle:
+            close = self._kernel["CloseHandle"]
+            close.argtypes = [ctypes.c_void_p]
+            close(handle)
+
+
+def _hold(pid: int) -> _Held | None:
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return None
+    opened = windll.kernel32["OpenProcess"]
+    opened.argtypes, opened.restype = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32], ctypes.c_void_p
+    handle = opened(0x1000, 0, pid)                        # PROCESS_QUERY_LIMITED_INFORMATION
+    return _Held(windll.kernel32, handle) if handle else None
+
+
+class _Known(NamedTuple):
+    at: float           # when Windows last said it
+    name: str
+    folder: str
+    path: str
+    held: _Held | None
+
+
 class Programs:
-    """Process id -> (file name without .exe, the kind of folder it is in)."""
+    """Process id -> (file name without .exe, the kind of folder it is in).
+
+    An event is heard up to a second after it happened, so its program may have
+    ended by then, and Windows gives the number of an ended program to a new one.
+    Windows does not do that while somebody holds the program open. So each one
+    known here is held, for `keep` seconds after its end too, and a number that
+    is not held is never answered from memory: another program's name would be
+    worse than none.
+    """
 
     def __init__(self, keep: float = 10.0):
-        self._keep, self._known = keep, {}  # type: float, dict[int, tuple[float, str, str]]
+        self._keep, self._tidied, self._lock = keep, 0.0, threading.RLock()
+        self._known: dict[int, _Known] = {}
+        self._ended: dict[int, float] = {}                  # when that was noticed
+
+    def _look(self, pid: int) -> _Known:
+        now = time.monotonic()
+        with self._lock:
+            known = self._known.get(pid)
+            if known and known.held and now - known.at <= self._keep:
+                return known
+            if now - self._tidied > self._keep or len(self._known) > 2000:
+                self._tidy(now)
+                known = self._known.get(pid)
+            held = known.held if known else _hold(pid)      # first, so that the number stays with this program
+            path = _image(pid)
+            if known and known.held and not path:           # it has ended: what it was still holds
+                return known
+            found = _Known(now, *describe(path), path, held)
+            if path:
+                self._known[pid] = found
+            else:
+                self._known.pop(pid, None)
+                if held:
+                    held.close()
+            return found
+
+    def _tidy(self, now: float) -> None:
+        """Let go of what ended a while ago, and of all when they are too many."""
+        self._tidied, crowd = now, len(self._known) > 2000
+        for pid, known in list(self._known.items()):
+            over = known.held is None or known.held.ended()
+            if crowd or (over and now - self._ended.setdefault(pid, now) > self._keep):
+                del self._known[pid]
+                self._ended.pop(pid, None)
+                if known.held:
+                    known.held.close()
 
     def __call__(self, pid: int) -> tuple[str, str]:
         if pid in (0, 4):
             return "System", "windows"
-        now = time.monotonic()
-        known = self._known.get(pid)
-        if known is None or now - known[0] > self._keep:
-            if len(self._known) > 2000:
-                self._known.clear()
-            path = _image(pid)
-            if not path and known:                         # it has ended: what it was still holds
-                return known[1], known[2]
-            known = self._known[pid] = (now, *describe(path))
-        return known[1], known[2]
+        return self._look(pid)[1:3]
+
+    def path(self, pid: int) -> str:
+        """Its whole path, or '' if Windows does not say."""
+        return "" if pid in (0, 4) else self._look(pid).path
 
 
 # Folders inside the Windows folder where an ordinary account can put a program

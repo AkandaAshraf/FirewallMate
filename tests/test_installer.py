@@ -4,8 +4,13 @@ The installer itself is only run on throwaway machines: see ci_installer.ps1.
 """
 import hashlib
 import importlib.util
+import os
 import re
+import shutil
+import socket
+import subprocess
 import sys
+import threading
 import zipfile
 from pathlib import Path
 
@@ -36,7 +41,7 @@ def staged(builder, monkeypatch, tmp_path):
         archive.writestr("python314._pth", "python314.zip\n.\n#import site\n")
     monkeypatch.setattr(builder, "fetch", lambda url, sha256, folder: package)
 
-    def packages(site):
+    def packages(site, wheels):
         info = site / "thing-1.0.dist-info"
         (info / "licenses").mkdir(parents=True)
         (info / "METADATA").write_text("Name: Thing\nVersion: 1.0\n", encoding="utf-8")
@@ -47,15 +52,76 @@ def staged(builder, monkeypatch, tmp_path):
 
 def test_the_installed_python_looks_only_in_the_program_folder(staged):
     lines = (staged / "python" / "python314._pth").read_text(encoding="ascii").splitlines()
-    assert lines == ["python314.zip", ".", "Lib\\site-packages", "..", "import site"]
-    site = staged / "python" / "Lib" / "site-packages"
-    assert (site / "zts_clean_start.py").read_bytes() == (ROOT / "ztmon" / "clean_start.py").read_bytes()
-    assert (site / "zts_clean_start.pth").read_text(encoding="ascii") == "import zts_clean_start\n"
+    assert lines == ["python314.zip", ".", "Lib\\site-packages", ".."]       # and nothing else
+    assert not list(staged.rglob("*.pth"))                                 # nothing would read one
+
+
+# Every program that something starts, and how it is started
+STARTED = [["sentinel_app.py"], ["sessions_app.py"], ["advisor.py"], ["fetch_lists.py"],
+           ["-m", "ztmon.install"], ["-m", "ztmon.open"]]
+
+
+@pytest.fixture
+def installed(staged):
+    """The same layout, but with the Python that runs this test in it, so that it can be started."""
+    base, tag = Path(sys._base_executable).parent, f"python3{sys.version_info.minor}"
+    if os.name != "nt" or not (base / f"{tag}.dll").is_file():
+        pytest.skip("needs a Python for Windows with its library beside it")
+    python = staged / "python"
+    for name in ("python.exe", f"{tag}.dll", "python3.dll", "vcruntime140.dll", "vcruntime140_1.dll"):
+        if (base / name).is_file():
+            shutil.copyfile(base / name, python / name)
+    import flask
+    # the standard library and the packages from where they are; the other lines as the installer has them
+    lines = (python / "python314._pth").read_text(encoding="ascii").replace("python314.zip", "")
+    (python / f"{tag}._pth").write_text(
+        f"{base}\\Lib\n{base}\\DLLs\n{Path(flask.__file__).parent.parent}\n{lines}", encoding="utf-8")
+    return staged
+
+
+def test_every_program_starts_with_the_installed_python_and_only_its_own_modules(installed, tmp_path):
+    marker, other = tmp_path / "ran.txt", tmp_path / "other"
+    other.mkdir()
+    (other / "sitecustomize.py").write_text(
+        f"import pathlib; pathlib.Path({str(marker)!r}).write_text('ran')\n", encoding="utf-8")
+    env = dict(os.environ, ZTSENTINEL_DATA=str(tmp_path / "state"), APPDATA=str(tmp_path), PYTHONPATH=str(other))
+    for args in STARTED:
+        done = subprocess.run([str(installed / "python" / "python.exe"), "-E", "-s", *args, "--help"], env=env,
+                              cwd=installed, capture_output=True, text=True, timeout=120)
+        assert done.returncode == 0 and "usage:" in done.stdout, done.stderr[-600:]
+        assert not marker.exists(), args
+
+
+@pytest.mark.parametrize("args", STARTED, ids=lambda args: args[-1])
+def test_every_program_cleans_its_start_before_it_loads_openssl(args, tmp_path):
+    # nothing else does it for a copy from the installer: see ztmon/clean_start.py
+    code = f"""
+import runpy, sys
+seen = []
+class Notes:
+    def find_spec(self, name, path=None, target=None):
+        if name in ("ztmon.clean_start", "_hashlib", "_ssl", "_socket"):
+            seen.append(name)
+sys.meta_path.insert(0, Notes())
+runpy.{"run_module" if len(args) > 1 else "run_path"}({args[-1]!r}, run_name="only imported")
+print(seen[0])
+"""
+    env = dict(os.environ, ZTSENTINEL_DATA=str(tmp_path), APPDATA=str(tmp_path))
+    done = subprocess.run([sys.executable, "-c", code], cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
+    assert done.stdout.strip() == "ztmon.clean_start", done.stderr[-600:]
+
+
+def test_setup_starts_python_with_a_clean_environment():
+    steps = SCRIPT[SCRIPT.index("function Steps("):SCRIPT.index("procedure InitializeWizard")]
+    assert steps.index("SetEnvironmentVariable('__PYVENV_LAUNCHER__', 0)") < steps.index("ExecAndCaptureOutput(")
+    code = SCRIPT[SCRIPT.index("[Code]"):]
+    assert len(re.findall(r"\b(?:Exec\w*|ShellExec\w*)\(", code)) == 1
 
 
 def test_the_program_and_every_licence_are_there(staged):
-    for name in ("sentinel_app.py", "sessions_app.py", "advisor.py", "ztmon/install.py", "ztmon/open.py",
-                 "ztmon/collect.ps1", "static/sentinel.ico", "templates/sentinel.html", "LICENSE", "README.md"):
+    for name in ("sentinel_app.py", "sessions_app.py", "advisor.py", "fetch_lists.py", "ztmon/install.py",
+                 "ztmon/open.py", "ztmon/collect.ps1", "static/sentinel.ico", "templates/sentinel.html", "LICENSE",
+                 "README.md"):
         assert (staged / name).read_bytes() == (ROOT / name).read_bytes()
     assert not (staged / "setup.ps1").exists() and not list(staged.rglob("__pycache__"))
     assert (staged / "licenses" / "Python.txt").read_text(encoding="utf-8") == "python licence"
@@ -89,6 +155,38 @@ def test_downloads_are_fixed_versions_over_https(builder):
     assert '"--require-hashes"' in text and '":all:"' in text and '"--isolated"' in text
 
 
+def test_an_installer_is_built_only_from_what_was_tested(builder, monkeypatch, tmp_path, capsys):
+    asked, built = [], []
+    monkeypatch.setattr(builder.local_ci, "refusal", lambda **how: asked.append(how) or why)
+    monkeypatch.setattr(builder, "build", lambda *args: built.append(args))
+    monkeypatch.setattr(builder, "stage", lambda *args: built.append(args))
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+
+    def run(*args):
+        monkeypatch.setattr(sys, "argv", ["build_installer.py", *args])
+        builder.main()
+        return capsys.readouterr().out
+    why = "commit 1234567890 is red"
+    for how in (["--iscc", "ISCC.exe"], ["--stage-only", str(tmp_path / "stage")]):
+        with pytest.raises(SystemExit, match="1234567890 is red"):
+            run(*how)
+        assert not built and asked.pop() == {"committed": True}
+        assert "UNTESTED" in run(*how, "--untested") and built.pop()
+        # on GitHub the workflow itself runs the tests, and there is no result to ask for
+        asked.clear()
+        with monkeypatch.context() as there:
+            there.setenv("GITHUB_ACTIONS", "true")
+            assert "UNTESTED" not in run(*how) and built.pop() and not asked
+    why = ""
+    names = [f.as_posix() for f in builder.build_release.package_files()]
+    monkeypatch.setattr(builder.local_ci, "git", lambda *args, **how: "\0".join(names))
+    assert "UNTESTED" not in run("--iscc", "ISCC.exe") and built.pop()
+    stranger = names.pop()          # as if git ignored it: then git status does not name it
+    with pytest.raises(SystemExit, match=f"in no commit: {re.escape(stranger)}"):
+        run("--iscc", "ISCC.exe")
+    assert not built and "UNTESTED" in run("--iscc", "ISCC.exe", "--untested") and built
+
+
 def test_the_script_starts_only_the_installed_python():
     code = "\n".join(line for line in SCRIPT.splitlines() if not line.lstrip().startswith((";", "//")))
     assert "powershell" not in code.lower() and "cmd.exe" not in code.lower()
@@ -101,6 +199,19 @@ def test_the_script_starts_only_the_installed_python():
     assert 'say(f"stopped: {exc}")' in (ROOT / "ztmon" / "install.py").read_text(encoding="utf-8")
     # only the notice is unpacked to the temporary folder
     assert re.findall(r"Source: \"([^\"]+)\"; Flags: dontcopy", code) == ["notice.txt"]
+
+
+def test_the_last_page_says_whose_it_is_when_the_update_ran_elsewhere():
+    from ztmon import install
+    assert f"Pos('{install.STAYS}', Lines.StdOut[I]) = 1" in SCRIPT
+    last = SCRIPT[SCRIPT.index("procedure CurPageChanged("):SCRIPT.index("function GetCustomSetupExitCode")]
+    assert "FinishedLabel.Caption := Stays" in last
+    # and does not offer to open what this account cannot open
+    assert re.search(r'Description: "Open FirewallMate".*; Check: OpensHere$', SCRIPT, re.MULTILINE)
+    assert "Result := not Failed and (Stays = '') and (Moved = '');" in SCRIPT
+    # and that what is shown now is not what was there before
+    assert f"Pos('{install.MOVED}', Lines.StdOut[I]) = 1" in SCRIPT
+    assert "if (Stays <> '') or (Moved <> '') then" in last and "FinishedLabel.Caption := Moved" in last
 
 
 def test_the_notice_comes_before_the_licence():
@@ -120,6 +231,9 @@ def opener(monkeypatch):
     monkeypatch.setattr(opener, "read_key", lambda: "k" * 43)
     monkeypatch.setattr(opener, "start_task", lambda name: bool(seen["started"].append(name)) or True)
     monkeypatch.setattr(opener, "show", seen["shown"].append)
+    monkeypatch.setattr(opener.web, "signed_in", lambda port, key: "")
+    monkeypatch.setattr(opener, "lent", lambda: False)             # the build machines run as administrator
+    monkeypatch.setattr(opener, "find_browser", lambda: Path("C:/Program Files/browser.exe"))     # on every machine
     monkeypatch.setattr(opener.time, "sleep", lambda s: None)
     monkeypatch.setattr(opener, "WAIT_SECONDS", 0.05)
     return opener, seen
@@ -143,6 +257,7 @@ def test_a_stopped_dashboard_is_started_first(opener):
     ("stranger", "k" * 43, True, "Another program is using port 5055"),
     ("stranger", "", True, "access key could not be read"),
     ("", "k" * 43, True, "did not start within"),
+    ("", "k" * 43, True, "Windows may have set port 5055 aside"),
     ("", "k" * 43, False, "could not be started"),
 ])
 def test_nothing_is_opened_unless_it_is_proved_to_be_ours(opener, monkeypatch, state, key, task, says):
@@ -155,6 +270,115 @@ def test_nothing_is_opened_unless_it_is_proved_to_be_ours(opener, monkeypatch, s
     monkeypatch.setattr(module, "tell", told.append)
     monkeypatch.setattr(sys, "argv", ["open"])
     assert module.main() == 1 and says in told[0]
+
+
+def test_without_the_key_no_listener_can_prove_anything(monkeypatch):
+    # one that answers with every key somebody could know, so with the one a program would fall back to
+    from ztmon import open as opener
+    door = socket.create_server(("127.0.0.1", 0))
+    port, tried, shown = door.getsockname()[1], [], []
+
+    def answer():
+        for key in ("0" * 32, ""):
+            conn, _ = door.accept()
+            with conn:
+                nonce = re.search(rb"n=([0-9a-f]+)", conn.recv(4096))[1].decode()
+                said = opener.web.hello_answer(key, port, nonce)
+                conn.sendall(f"HTTP/1.1 200 OK\r\nContent-Length: {len(said)}\r\n\r\n{said}".encode())
+                tried.append(key)
+    threading.Thread(target=answer, daemon=True).start()
+    monkeypatch.setattr(opener, "BOARDS", {"sessions": (port, "FirewallMate Active Sessions")})
+    monkeypatch.setattr(opener, "read_key", lambda: "")
+    monkeypatch.setattr(opener, "show", shown.append)
+    with door:
+        for _ in range(2):
+            assert "access key could not be read" in opener.open_board("sessions")
+    assert tried == ["0" * 32, ""] and not shown
+
+
+def test_an_administrator_without_a_safe_browser_is_told_and_nothing_is_started(opener, monkeypatch):
+    module, seen = opener
+    seen["states"] = [module.web.OURS]
+    monkeypatch.setattr(module, "find_browser", lambda: None)
+    monkeypatch.setattr(module, "elevated", lambda: True)
+    assert "without administrator rights" in module.open_board("sentinel") and not seen["shown"]
+    monkeypatch.setattr(module, "elevated", lambda: False)
+    assert module.open_board("sentinel") == "" and len(seen["shown"]) == 1
+
+
+def test_with_administrator_rights_of_its_own_no_browser_is_started_at_all(opener, monkeypatch):
+    module, seen = opener
+    seen["states"] = [module.web.OURS]
+    monkeypatch.setattr(module, "find_browser", lambda: Path("C:/Program Files/browser.exe"))
+    monkeypatch.setattr(module, "elevated", lambda: True)
+    monkeypatch.setattr(module, "lent", lambda: True)
+    assert "double-click" in module.open_board("sentinel") and not seen["shown"]
+    monkeypatch.setattr(module, "lent", lambda: False)          # every program of the account has them
+    assert module.open_board("sentinel") == "" and len(seen["shown"]) == 1
+
+
+@pytest.mark.skipif(os.name != "nt", reason="asks Windows")
+def test_windows_is_asked_whether_the_rights_are_this_programs_alone():
+    from ztmon import open as opener
+    said = subprocess.run([str(core._system_directory() / "whoami.exe"), "/groups", "/fo", "csv"],
+                          capture_output=True, text=True, errors="replace", timeout=60).stdout
+    high = "S-1-16-12288" in said or "S-1-16-16384" in said
+    assert opener.elevated() is high
+    assert high or opener.lent() is False
+
+
+# launch.ps1, from where it chooses the browser to its end. Only what is said to exist exists.
+LAUNCH = """
+function Test-Path($LiteralPath) {{ $LiteralPath -like '{exists}' }}
+function Start-Process($FilePath, $ArgumentList) {{ "started $FilePath" }}
+function Show-Message($text) {{ "told $text" }}
+$env:LOCALAPPDATA = $env:ProgramFiles = ${{env:ProgramFiles(x86)}} = 'C:\\planted'
+$isAdmin = {admin}; $lent = {lent}; $url = 'http://127.0.0.1:5055/?t=x'
+"""
+
+
+@pytest.mark.skipif(os.name != "nt", reason="needs Windows PowerShell")
+@pytest.mark.parametrize("exists, admin, does", [
+    ("*", "lent", "told .*double-click"),
+    (r"*\AppData\Local\*", "$false", r"started [A-Z]:\\.*\\AppData\\Local\\.*brave\.exe"),
+    (r"*\AppData\Local\*", "$true", "told .*without administrator rights"),
+    (r"C:\planted\*", "$true", "told .*without administrator rights"),
+    ("nothing", "$false", r"started http://127\.0\.0\.1:5055/"),
+    ("*msedge.exe", "$true", r"started [A-Z]:\\Program Files.*msedge\.exe"),
+])
+def test_launch_starts_no_program_as_administrator_that_anybody_can_replace(tmp_path, exists, admin, does):
+    text = (ROOT / "launch.ps1").read_text(encoding="ascii")
+    script = tmp_path / "launch-end.ps1"
+    lent, admin = ("$true", "$true") if admin == "lent" else ("$false", admin)
+    start = LAUNCH.format(exists=exists, admin=admin, lent=lent)
+    script.write_text(start + text[text.index("# 4. open in a browser"):], encoding="ascii")
+    done = subprocess.run([core.POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
+                           str(script)], capture_output=True, text=True, timeout=120)
+    assert re.match(does, done.stdout.replace("\n", " ")), done.stdout + done.stderr
+
+
+@pytest.mark.skipif(os.name != "nt", reason="needs Windows PowerShell")
+@pytest.mark.parametrize("python, lent, starts, does", [
+    (True, "$false", "'started'", r"^started .*\.venv\\Scripts\\pythonw\.exe -E -s -m ztmon\.open sessions in .*home$"),
+    (True, "$true", "'started'", "^went on$"),              # it says why nothing is opened
+    (False, "$false", "'started'", "^went on$"),
+    (True, "$false", "throw 'no'", "^went on$"),
+])
+def test_launch_leaves_the_window_to_the_same_program_as_the_installers_shortcut(tmp_path, python, lent, starts, does):
+    text, home = (ROOT / "launch.ps1").read_text(encoding="ascii"), tmp_path / "home"
+    if python:
+        (home / ".venv" / "Scripts").mkdir(parents=True)
+        (home / ".venv" / "Scripts" / "pythonw.exe").write_text("x", encoding="ascii")
+    script = tmp_path / "launch-hand-over.ps1"
+    script.write_text(f"""function Start-Process($FilePath, $ArgumentList, $WorkingDirectory) {{
+    $how = {starts}; "$how $FilePath $ArgumentList in $WorkingDirectory" }}
+$ErrorActionPreference = 'Stop'; $root = '{home}'; $App = 'sessions'; $lent = {lent}
+""" + text[text.index("# ztmon/open.py does the rest"):text.index("# 3. sign the browser in")] + "'went on'\n",
+                      encoding="ascii")
+    done = subprocess.run([core.POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
+                           str(script)], capture_output=True, text=True, timeout=120)
+    assert re.search(does, done.stdout.strip()), done.stdout + done.stderr
+    assert "$key" not in text[text.index("# ztmon/open.py does the rest"):text.index("# 3. sign the browser in")]
 
 
 def test_the_browser_gets_a_profile_of_its_own(monkeypatch, tmp_path):
@@ -172,7 +396,8 @@ def test_the_browser_gets_a_profile_of_its_own(monkeypatch, tmp_path):
     monkeypatch.setattr(opener, "BROWSERS", ("/".join(opener.BROWSERS[3].split("\\")),))
     opener.show("http://127.0.0.1:5055/?t=x")
     assert started[0][0] == str(browser) and "--app=http://127.0.0.1:5055/?t=x" in started[0]
-    assert f"--user-data-dir={tmp_path / 'LocalAppData' / 'FirewallMate' / 'browser'}" in started[0]
+    own = (tmp_path / "LocalAppData" / "FirewallMate" / "browser").as_posix()
+    assert f"--user-data-dir={own}" in [part.replace("\\", "/") for part in started[0]]           # for Linux too
 
 
 def test_an_administrator_never_starts_a_browser_that_anybody_can_replace(monkeypatch, tmp_path):
@@ -201,7 +426,7 @@ def test_the_key_the_task_and_the_answer_come_from_the_right_places(monkeypatch,
     monkeypatch.setattr(opener.web, "_stored_key", lambda path: "k" * 43)
     assert opener.read_key() == "k" * 43
     monkeypatch.setattr(opener.web, "challenge", lambda port, key: asked.append(key) or "stranger")
-    assert opener.listening(5055, "") == "stranger" and asked == ["0" * 32]
+    assert opener.listening(5055, "k" * 43) == "stranger" and asked == ["k" * 43]
     monkeypatch.setattr(opener.core, "_system_directory", lambda: tmp_path)
     monkeypatch.setattr(opener.subprocess, "run", lambda args, **k: ran.append(args) or
                         opener.subprocess.CompletedProcess(args, 0))

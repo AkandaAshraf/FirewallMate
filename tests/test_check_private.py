@@ -44,6 +44,7 @@ def test_each_kind_is_found_and_never_repeated(secret, kind, encoding):
 
 @pytest.mark.parametrize("text", [
     "sk-ant-...", "they start with sk-ant-", "you@example.com", "a@noreply.github.com", "noreply@anthropic.com",
+    "external 'MessageBoxW@user32.dll stdcall'",
     "-----BEGIN PRIVATE KEY-----', 'CANARY'", "task-list-of-a-long-sentence-with-many-words-in-it-indeed"])
 def test_ordinary_text_passes(text):
     assert list(check_private.problems_in("a.md", text.encode(), {})) == []
@@ -86,7 +87,8 @@ def repo(tmp_path):
     if not shutil.which("git"):
         pytest.skip("needs git")
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    env.update(CI="true", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    # as on GitHub, where a push is not asked for a test run on this PC: test_local_ci.py is about that
+    env.update(CI="true", GITHUB_ACTIONS="true", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
     here = tmp_path / "work"
 
     def git(*args, ok=True):

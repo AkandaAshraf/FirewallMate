@@ -132,6 +132,45 @@ def test_addresses_that_cannot_be_read_are_not_learned_afresh(account, monkeypat
         assert "trusted-addresses" in account.state()["errors"]["storage"]
 
 
+@pytest.mark.parametrize("how", ["busy", "cut short"])
+def test_a_trusted_list_that_cannot_be_read_costs_no_remembered_address(account, monkeypatch, how):
+    core.save_allowlist({"ips": [FRIEND], "users": ["Dana"]})
+    signed_in(account.snap, OFFICE)
+    account.snap["netLogons"].append({**account.snap["netLogons"][0], "user": "eve", "srcIp": FRIEND, "id": 9})
+    running = threat.Detector(notify=False)
+    assert reported(running, account.snap) == []
+    before = sources().read_bytes()
+    with monkeypatch.context() as during:
+        if how == "busy":
+            busy(during, core.ALLOWLIST)
+        else:
+            core.ALLOWLIST.write_text('{"users": ["Da', encoding="utf-8")
+        assert reported(running, account.snap) == []                    # it goes by the list it read last
+        assert reported(threat.Detector(notify=False), account.snap) == [OFFICE, FRIEND]     # and with none, by nobody
+        assert core.load_allowlist()["users"] == []
+        assert sources().read_bytes() == before
+    core.save_allowlist({"ips": [], "users": []})
+    running.forget("Dana")                                              # as the page does with every change
+    with monkeypatch.context() as during:
+        busy(during, core.ALLOWLIST)
+        assert reported(running, account.snap) == [OFFICE, FRIEND]      # trust that was taken away is gone at once
+    assert reported(running, account.snap) == [OFFICE, FRIEND]
+    assert threat.KnownSources().accounts == {}
+
+
+def test_a_trusted_list_that_is_held_for_a_moment_is_tried_again(account, monkeypatch):
+    read, tries = Path.read_text, []
+
+    def read_text(self, *args, **kwargs):
+        if self == core.ALLOWLIST:
+            tries.append(self)
+            if len(tries) == 1:
+                raise PermissionError(13, "in use by another program")
+        return read(self, *args, **kwargs)
+    monkeypatch.setattr(Path, "read_text", read_text)
+    assert core.load_allowlist()["users"] == ["Dana"] and core.storage_error() is None
+
+
 def test_a_crowd_of_new_addresses_pushes_out_no_confirmed_one():
     known = threat.KnownSources([f"dana|{OFFICE}"])
     known.learn("dana", OFFICE)

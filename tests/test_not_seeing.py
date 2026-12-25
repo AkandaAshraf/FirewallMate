@@ -2,16 +2,18 @@
 
 Each test here failed on the code before it.
 """
+import inspect
 import json
 import sys
+import threading
 from types import SimpleNamespace
 
 import pytest
-from test_evasion import conn, kinds, listen, logon
+from test_evasion import conn, failure, kinds, listen, logon
 
 import sentinel_app
 from conftest import LAN_IP, PEER, ZT_IP
-from ztmon import core, threat, web
+from ztmon import core, respond, threat, web
 from ztmon.threat import Detector
 
 INTERNET = "203.0.113.45"
@@ -128,6 +130,21 @@ def test_a_flood_of_warnings_does_not_push_the_history_out(snap, sent):
     assert len([r for r in rows if r["kind"] == "zt-inbound" and r["severity"] == "critical"]) == det.FLOOD_LIMIT
 
 
+def test_failed_sign_ins_from_ever_new_addresses_are_counted_too(snap, sent):
+    det = Detector(notify=True)
+    for turn in range(5):
+        snap["failedLogons"] = [failure(f"2001:db8::{turn}:{n + 1:x}", id=turn * 200 + n)
+                                for n in range(200) for _ in range(2)]
+        snap["netLogons"] = [logon(PEER, user=f"user{turn}")]
+        assert len(kinds(det.analyse(snap), "failed-logon")) == 201             # the page has them all
+    rows = history()
+    each = [r for r in rows if r["kind"] == "failed-logon" and r["meta"]["origin"] == "remote"]
+    assert len(each) == det.FLOOD_LIMIT
+    assert [r["meta"]["count"] for r in rows if r["kind"] == "summary"] == [200 - det.FLOOD_LIMIT]
+    assert len([r for r in rows if r["title"].startswith("Sign-in guessing from many")]) == 1
+    assert len([r for r in rows if r["kind"] == "remote-logon"]) == 5           # those that succeeded: one by one
+
+
 def test_what_was_left_out_is_counted_and_the_limit_ends(snap, monkeypatch):
     now = [2_000_000_000.0]
     monkeypatch.setattr(threat.time, "time", lambda: now[0])
@@ -200,7 +217,8 @@ def test_losing_sight_of_the_sign_ins_alone_is_an_alert(snap, sent):
 
 @pytest.mark.parametrize("name,what,severity", [
     ("tcp", "network connections", "critical"), ("smbSessions", "file sharing", "warning"),
-    ("localIps", "this PC's addresses", "warning"), ("firewall", "the firewall", "warning")])
+    ("localIps", "this PC's addresses", "warning"), ("firewall", "the firewall", "warning"),
+    ("rdpLog", "the Remote Desktop log", "warning")])
 def test_every_sense_that_matters_is_watched(snap, name, what, severity):
     det = Detector(notify=False)
     det.analyse(snap)
@@ -219,6 +237,189 @@ def test_what_was_never_there_and_what_needs_other_rights_is_no_alarm(snap):
     for _ in range(4):
         dark = blind({**snap, "elevated": False}, securityLog="needs an elevated collector")
         assert not kinds(det.analyse(dark), "part-blind")
+
+
+# ------------------------------------------------- a disk that does not answer
+class Disk:
+    """Every write waits, as for a file that another program holds, until the test is over."""
+
+    def __init__(self, monkeypatch):
+        self.asked, self.answers = threading.Event(), threading.Event()
+        for module, name in ((core, "append_event"), (threat, "append_event"), (sentinel_app, "append_event"),
+                             (core, "write_waiting"), (core, "_atomic_write")):
+            monkeypatch.setattr(module, name, self.write)
+
+    def write(self, *_):
+        self.asked.set()
+        self.answers.wait(60)
+
+    def told_by_then(self, sent, act):
+        """What was notified when the first write began."""
+        doing = threading.Thread(target=act, daemon=True)
+        doing.start()
+        try:
+            assert self.asked.wait(30)
+            return [title for title, *_ in sent]
+        finally:
+            self.answers.set()
+            doing.join(30)
+
+
+def finding_of(name, kind):
+    def rule(self, out, _):
+        self._emit(out, key="k", severity="critical", kind=kind, title="somebody is here", detail="d",
+                   meta={"tool": "t", "name": "n"})
+    return name, rule
+
+
+@pytest.mark.parametrize("act", ["pass", "arrived", "tools", "listed", "health", "page", "response"])
+def test_a_notification_does_not_wait_for_the_disk(snap, sent, monkeypatch, act):
+    det = Detector(notify=True)
+    monkeypatch.setattr(sentinel_app, "detector", det)
+    monkeypatch.setattr(sentinel_app, "toast", lambda title, body: sent.append((title, body)))
+    monkeypatch.setattr(sentinel_app, "_health_event", None)
+    peer = {**conn(ZT_IP, 3389, PEER, onZt=True), "heard": True, "at": 0.0}
+    responder = respond.Responder(blocks=None, tell=lambda title, text: sent.append((title, text)))
+    responder.blocks, responder._routers = SimpleNamespace(
+        active=lambda: {PEER: 60.0}, waiting=dict, remove=lambda ip: None), frozenset()
+    for name, kind in (("_remote_tools", "remote-tool"), ("_on_a_list", "listed")):
+        monkeypatch.setattr(Detector, *finding_of(name, kind))
+    does, says = {
+        "pass": (lambda: det.analyse({**snap, "netLogons": [logon(PEER)]}), "sign-in SUCCEEDED"),
+        "arrived": (lambda: det.arrived({**snap, "tcp": [listen(3389)], "heard": [peer]}, []), "peer connected to"),
+        "tools": (lambda: det.tools(snap, []), "somebody is here"),
+        "listed": (lambda: det.listed(snap, []), "somebody is here"),
+        "health": (lambda: sentinel_app._on_health("blind", {"failedPasses": 3}), "cannot see"),
+        "page": (lambda: sentinel_app._report_no_page("port-taken", "No page", "d", {"port": 1}), "No page"),
+        "response": (lambda: responder.release(lambda ip: respond.A_LIFELINE), "check your network")}[act]
+    disk = Disk(monkeypatch)
+    assert any(says in title for title in disk.told_by_then(sent, does))
+
+
+def test_that_a_sense_is_back_does_not_hold_up_the_alerts_of_that_pass(snap, sent, monkeypatch):
+    det = Detector(notify=True)
+    for _ in range(3):
+        det.analyse(blind(snap, tcp="x"))
+    sent.clear()
+    snap["smbSessions"] = [{"clientIp": PEER, "clientUser": "bob", "numOpens": 1}]        # a rule that comes after it
+    told = Disk(monkeypatch).told_by_then(sent, lambda: det.analyse(snap))
+    assert any("can see network connections again" in title for title in told)
+    assert any("File-share session open" in title for title in told)
+
+
+def test_the_page_knows_that_the_watch_is_blind_before_that_is_written_down(sent, monkeypatch):
+    monkeypatch.setattr(sentinel_app, "_health_event", None)
+    disk, known = Disk(monkeypatch), []
+    monkeypatch.setattr(threat, "append_event", lambda event: known.append(sentinel_app._health_event))
+    disk.answers.set()
+    sentinel_app._on_health("blind", {"failedPasses": 3})
+    assert known == [sentinel_app._health_event] and known[0]["key"] == "health:blind"
+
+
+# ------------------------------------------------------ one check that fails
+def failing(*_):
+    raise ValueError("odd \u202e thing")
+
+
+def needs(method):
+    return [p.name for p in inspect.signature(method).parameters.values() if p.default is p.empty]
+
+
+# a check takes the list of findings and what is known of this pass, and nothing else
+CHECKS = [name for name, method in vars(Detector).items()
+          if inspect.isfunction(method) and needs(method) in (["self", "out", "ctx"], ["self", "out", "snap"])]
+
+
+@pytest.mark.parametrize("rule", CHECKS)
+def test_a_check_that_fails_stops_no_other(snap, sent, rule):
+    det = Detector(notify=True)
+    snap["tcp"] = [listen(3389), conn(ZT_IP, 3389, PEER, onZt=True)]
+    snap["netLogons"] = [logon(PEER)]
+    snap["smbSessions"] = [{"clientIp": PEER, "clientUser": "alice"}]
+    setattr(det, rule, failing)
+    events = det.analyse(snap)
+    expected = {"zt-inbound": "_connections", "remote-logon": "_sign_ins", "smb-session": "_file_shares"}
+    for kind, by in expected.items():
+        assert bool(kinds(events, kind)) == (by != rule), kind
+    [event] = kinds(events, "part-blind")
+    assert event["title"].startswith("FirewallMate cannot check ") and "(ValueError at threat.py:" in event["detail"]
+    assert {r["kind"] for r in history()} >= {k for k, by in expected.items() if by != rule} | {"part-blind"}
+    told = len(sent)
+    assert kinds(det.analyse(snap), "part-blind") and len(sent) == told             # shown while it lasts, told once
+    assert len([r for r in history() if r["kind"] == "part-blind"]) == 1
+    delattr(det, rule)                                                              # it works again
+    assert not kinds(det.analyse(snap), "part-blind")
+
+
+def test_every_check_is_run_on_its_own():
+    assert sorted(name for name, _, _ in Detector.RULES) == sorted(CHECKS)
+
+
+def test_what_a_check_had_found_stays_while_it_fails_and_is_not_told_again(snap, sent, monkeypatch):
+    det = Detector(notify=True)
+    snap["netLogons"] = [logon(PEER)]
+    det.analyse(snap)
+    with monkeypatch.context() as broken:
+        broken.setattr(det, "_sign_ins", failing)
+        events = det.analyse(snap)
+        [before] = kinds(events, "remote-logon")
+        assert before["source"] == PEER and "new" not in before
+    sent.clear()
+    assert len(kinds(det.analyse(snap), "remote-logon")) == 1 and not sent
+
+
+@pytest.mark.parametrize("between", ["arrived", "listed", "tools"])
+def test_what_a_check_found_before_it_failed_is_told_also_between_two_passes(snap, sent, monkeypatch, between):
+    det = Detector(notify=True)
+    rule = {"arrived": "_connections", "listed": "_on_a_list", "tools": "_remote_tools"}[between]
+
+    def half(out, given, **more):
+        det._emit(out, key="x:1", severity="critical", kind="inbound", title="Somebody came in", detail="")
+        raise ValueError("odd")
+    monkeypatch.setattr(det, rule, half)
+    with pytest.raises(ValueError, match="odd"):
+        getattr(det, between)(snap, [])
+    assert [title for title, _ in sent] == ["\U0001f6a8 Somebody came in"]
+    assert [r["title"] for r in history()] == ["Somebody came in"]
+
+
+def test_a_config_with_an_odd_character_hides_no_sign_in(snap, sent, monkeypatch):
+    """The whole way: collector's answer, one pass, the findings and the page."""
+    odd = {"folder": "user", "name": "x", "file": "x.ovpn", "lines": [["dev", "tun"], ["port", "\u00b2"]]}
+    answer = core.normalise_snapshot({**snap, "netLogons": [logon(INTERNET)], "openvpnConfigs": [odd]})
+    monkeypatch.setattr(core, "run_collector", lambda **_: answer)
+    monkeypatch.setattr(sentinel_app, "detector", Detector(notify=True))
+    poller = core.Poller(on_snapshot=lambda s: sentinel_app.detector.analyse(sentinel_app._with_news(s)))
+    poller._pass()
+    assert "detector" not in poller.snapshot["errors"] and poller.snapshot["failedPasses"] == 0
+    assert any("sign-in SUCCEEDED" in title for title, _ in sent)
+    assert "remote-logon" in {r["kind"] for r in history()}
+
+
+def test_a_pass_that_judges_nothing_still_counts_as_blind(snap, monkeypatch):
+    monkeypatch.setattr(threat, "_Context", failing)
+    monkeypatch.setattr(core, "run_collector", lambda **_: dict(snap))
+    poller = core.Poller(on_snapshot=Detector(notify=False).analyse)
+    poller._pass()
+    assert "odd" in poller.snapshot["errors"]["detector"] and poller.snapshot["failedPasses"] == 1
+
+
+def test_a_sign_in_with_an_odd_record_number_is_still_one(snap, analyse):
+    snap["netLogons"] = [logon(INTERNET, id="\u00b2")]
+    assert [e["source"] for e in kinds(analyse(snap), "remote-logon")] == [INTERNET]
+    assert threat._record_id({"id": "9" * 5000}) is None and threat._record_id({"id": "17"}) == 17
+
+
+def test_the_page_stands_without_the_list_of_vpns(sentinel, snap, monkeypatch):
+    client, headers = sentinel
+    monkeypatch.setattr(sentinel_app.poller, "_snapshot", snap)
+    monkeypatch.setattr(sentinel_app, "_latest_events", [])
+    monkeypatch.setattr(sentinel_app.vpn, "detect", lambda snap: failing(None, None))
+    answer = client.get("/api/state", headers=headers)
+    assert answer.status_code == 200
+    state = answer.get_json()
+    assert state["vpns"] == [] and "ValueError" in state["errors"]["vpns"] and "other VPNs" in state["unchecked"]
+    assert state["threatLevel"] == "warning"
 
 
 # ------------------------------------------------------ notifications nobody sees
@@ -313,7 +514,8 @@ def starting(monkeypatch):
     monkeypatch.setattr(sentinel_app, "_claim_port", lambda port: did.append("port"))
     monkeypatch.setattr(web, "challenge", lambda *a, **k: web.FREE)
     monkeypatch.setattr(web, "protect",
-                        lambda app, port, key=None, helper_key=None: did.append((key, helper_key)) or key)
+                        lambda app, port, key=None, helper_key=None, lists_key=None:
+                        did.append((key, helper_key, lists_key)) or key)
     monkeypatch.setattr(sentinel_app, "toast", lambda title, text: did.append(title))
     monkeypatch.setattr(sentinel_app.detector, "notify", True)
     monkeypatch.setattr(threat, "check_notifications", lambda: None)
@@ -321,7 +523,7 @@ def starting(monkeypatch):
     return did
 
 
-def test_the_wait_for_the_port_outlives_a_key_that_is_busy(monkeypatch):
+def test_the_wait_for_the_port_outlives_a_key_that_is_busy(monkeypatch, this_program_runs):
     web.key_path().write_text("k" * 43, encoding="ascii")
     held(monkeypatch, web.KEY_FILE_NAME)
     tries = []
@@ -361,11 +563,41 @@ def test_the_watch_starts_when_the_key_cannot_be_read(starting, monkeypatch):
     assert web.key_path().read_bytes() == b"k" * 43
 
 
-def test_a_helper_key_that_cannot_be_read_switches_off_the_helper_only(starting, monkeypatch):
+@pytest.mark.parametrize("copy", [False, True])
+def test_everything_that_watches_starts_when_the_key_cannot_be_read(starting, monkeypatch, copy):
+    web.key_path().write_text("k" * 43, encoding="ascii")
+    held(monkeypatch, web.KEY_FILE_NAME)
+    monkeypatch.setattr(sentinel_app, "_is_copy", lambda port: copy)
+    for part in (sentinel_app.arrivals, sentinel_app.remote):
+        monkeypatch.setattr(part.Watcher, "start", lambda self: starting.append((self, "starts")))
+        monkeypatch.setattr(part.Watcher, "stop", lambda self: starting.append((self, "stops")))
+    waits = []
+
+    def wait(seconds):
+        if seconds < 1:                     # the short ones are between two looks at the same file
+            return
+        waits.append([type(s[0]) for s in starting if s[1:] == ("starts",)] + ["listening"] * ("listening" in starting))
+        if len(waits) == 5:
+            monkeypatch.setattr(web, "_stored_key", lambda path: "k" * 43)
+    monkeypatch.setattr(sentinel_app.time, "sleep", wait)
+    sentinel_app.main()
+    # nothing twice, and a copy that runs already keeps its events
+    assert waits == [[] if copy else [sentinel_app.arrivals.Watcher, sentinel_app.remote.Watcher,
+                                      sentinel_app.arrivals.Watcher, "listening"]] * 5
+    assert starting.count("listening") == 1
+    began = [s[0] for s in starting if s[1:] == ("starts",)]
+    assert len(began) == 3 and began == [s[0] for s in starting if s[1:] == ("stops",)]     # and all of them end
+
+
+@pytest.mark.parametrize("name, keys, said", [
+    (web.HELPER_KEY_FILE_NAME, ("k" * 43, None, "l" * 43), "AI helper"),
+    (web.LISTS_KEY_FILE_NAME, ("k" * 43, "h" * 43, None), "threat lists")])
+def test_a_helper_key_that_cannot_be_read_switches_off_that_helper_only(starting, monkeypatch, name, keys, said):
     web.key_path().write_text("k" * 43, encoding="ascii")
     web.helper_key_path().write_text("h" * 43, encoding="ascii")
-    held(monkeypatch, web.HELPER_KEY_FILE_NAME)
+    web.lists_key_path().write_text("l" * 43, encoding="ascii")
+    held(monkeypatch, name)
     sentinel_app.main()
-    assert ("k" * 43, None) in starting and starting[-1] == "port"
-    assert "AI helper" in core.storage_error()
+    assert keys in starting and starting[-1] == "port"
+    assert said in core.storage_error()
     core._storage_problems.clear()

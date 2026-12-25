@@ -18,9 +18,13 @@
 
     <div class="verdict">
       <span class="verdict-lamp" id="lamp" aria-hidden="true"></span>
-      <div class="verdict-text" role="status">
-        <div class="verdict-headline" id="headline">Starting up…</div>
-        <div class="verdict-note" id="note">Taking the first look at who is reaching into this PC.</div>
+      <div class="verdict-text">
+        <div role="status">
+          <div class="verdict-headline" id="headline">Starting up…</div>
+          <div class="verdict-note" id="note">Taking the first look at who is reaching into this PC.</div>
+        </div>
+        <!-- changes with every check, so it stands outside of what is read aloud -->
+        <div class="verdict-note" id="checked"></div>
       </div>
     </div>
 
@@ -42,16 +46,19 @@
 
   <div class="ai-help" id="trial-bar" hidden></div>
   <div id="banners"></div>
+  <div id="undrawn" role="alert"></div>
   <div id="notice" role="alert" hidden></div>
 
   <!-- a program that lets somebody else control this PC: first of all, in plain words -->
   <div id="tools" role="alert"></div>
   <div id="tools-known"></div>
+  <!-- asked once: may it download the threat lists? Below that, word of a newer version -->
+  <div id="lists-ask"></div>
 
   <!-- signature: live schematic of this PC's ZeroTier networks -->
   <section class="schematic zt-only">
     <div class="schematic-head">
-      <span class="eyebrow">ZeroTier <em>each wire is a joined network; anything reaching in pulses toward you</em></span>
+      <h2 class="eyebrow">ZeroTier <em>each wire is a joined network; anything reaching in pulses toward you</em></h2>
       <span class="eyebrow" id="schematic-legend"></span>
     </div>
     <div id="schematic-canvas"></div>
@@ -64,7 +71,7 @@
   <!-- the optional AI helper: a separate, unelevated process that answers here -->
   <section class="card" id="advice-card" style="margin-bottom:18px">
     <div class="card-head">
-      <span class="eyebrow">AI second opinion <em>optional; everything else here works without it</em></span>
+      <h2 class="eyebrow">AI second opinion <em>optional; everything else here works without it</em></h2>
       <span class="eyebrow" id="advice-meta"></span>
     </div>
     <div class="card-body pad">
@@ -79,12 +86,20 @@
       <div id="ai-answers"></div>
       <details class="ai-setup" id="ai-setup">
         <summary>Set up the AI</summary>
-        <p class="ai-help">Already use one of these? Take that one. Nothing may leave this PC? Take Ollama. Otherwise
-          stay with No AI: watching, alerts, blocking and the firewall check do not need one.</p>
-        <p class="ai-help">An AI is sent what was found, how often and when, port numbers, the names of programs, and which
-          other VPNs (WireGuard, OpenVPN, Tailscale and so on) are here with some of their settings. Addresses, account
-          names, this PC's name and network names are replaced by labels such as lan-host-2 first. Only Ollama keeps all
-          of it on this PC.</p>
+        <p class="ai-help">Already use one of these? Take that one. Nothing may leave this PC? Take Ollama, and no
+          other AI for when it cannot answer. Otherwise stay with No AI: watching, alerts, blocking and the firewall
+          check do not need one.</p>
+        <p class="ai-help">While an AI is chosen, FirewallMate asks it by itself, without a click: about new
+          threats, about the connections of this PC, and for a review when something changed and once a day.</p>
+        <p class="ai-help">It is sent what was found, how often and when, port numbers, and which programs use the network.
+          Of a program: its name, the kind of folder it is in, whether it is signed, and whether it is known for remote
+          control. If the signature is good, also who signed it, which can be a person's name, and the product, company
+          and description in the file. Inside Program Files, also its folders and its Windows service.</p>
+        <p class="ai-help">It is also sent the state of the firewall, of ZeroTier and of FirewallMate, whether you marked
+          something as trusted, blocked or your own, and which other VPNs (WireGuard, OpenVPN, Tailscale and so on) are
+          here with some of their settings. Addresses, account names, this PC's name and network names are left out or
+          replaced by labels such as lan-host-2 first. Only Ollama keeps all of it on this PC, as long as no other AI is
+          chosen to answer in its place.</p>
         <p class="ai-help">Antigravity, Claude Code and Codex are programs of their own. With every question, a
           test included, they may send their maker more than our text: the folder they run in, the version of Windows, or
           your personal instruction files. FirewallMate starts them in an empty folder without your account's name in it,
@@ -99,7 +114,7 @@
   <!-- the second layer: the AI suggests, FirewallMate checks, you decide -->
   <section class="card" id="resp-card" style="margin-bottom:18px">
     <div class="card-head">
-      <span class="eyebrow">AI firewall <em>a second layer, behind the firewall you already have</em></span>
+      <h2 class="eyebrow">AI firewall <em>a second layer, behind the firewall you already have</em></h2>
       <span class="eyebrow" id="resp-meta"></span>
     </div>
     <div class="card-body pad">
@@ -111,7 +126,7 @@
           <option value="auto">Automatic: block for a while by itself</option>
         </select>
         <button class="btn" id="resp-use">Use this mode</button>
-        <button class="btn danger" id="resp-stop">Lift all blocks and stop blocking</button>
+        <button class="btn danger" id="resp-stop">Lift all temporary blocks and stop blocking</button>
       </div>
       <div class="ai-help" id="resp-now"></div>
       <div class="ai-help" id="resp-help"></div>
@@ -129,7 +144,7 @@
   <!-- the alert history, read when it is opened -->
   <section class="card" id="past-card" style="margin-bottom:18px">
     <details id="past">
-      <summary class="card-head"><span class="eyebrow">What happened <em>in the last 7 days; press to open</em></span>
+      <summary class="card-head"><h2 class="eyebrow">What happened <em>in the last 7 days; press to open</em></h2>
         <span class="eyebrow" id="past-count"></span></summary>
       <div class="card-body pad scroll-y" id="past-rows"></div>
     </details>
@@ -138,7 +153,7 @@
   <!-- every connection, in and out, with a verdict beside each group -->
   <section class="card" id="cx-card" style="margin-bottom:18px">
     <div class="card-head">
-      <span class="eyebrow">All connections <em>in and out, on every network</em></span>
+      <h2 class="eyebrow">All connections <em>in and out, on every network</em></h2>
       <span class="eyebrow" id="cx-count"></span>
     </div>
     <div class="card-body pad">
@@ -168,11 +183,42 @@
     </div>
   </section>
 
+  <!-- known bad addresses, downloaded once a day if the owner said yes -->
+  <section class="card" id="lists-card" style="margin-bottom:18px" hidden>
+    <div class="card-head">
+      <h2 class="eyebrow">Threat lists <em>known bad addresses, compared on this PC</em></h2>
+      <span class="eyebrow" id="lists-count"></span>
+    </div>
+    <div class="card-body pad">
+      <div class="row ai-bar">
+        <span class="chip" id="lists-state">checking…</span>
+        <label class="ai-backup">Every day at <select class="inp" id="lists-at"></select></label>
+        <button class="btn" id="lists-now">Download now</button>
+        <button class="btn" id="lists-toggle">Switch on</button>
+      </div>
+      <div class="ai-help" id="lists-help" role="status"></div>
+      <table class="tbl">
+        <thead>
+          <tr><th>List</th><th class="num">Networks</th><th>Downloaded</th><th>Now</th></tr>
+        </thead>
+        <tbody id="lists-rows"></tbody>
+      </table>
+      <div class="ai-help" style="margin:8px 0 0">You are told when this PC connects to a listed address, or when one
+        connects to a program here. For the Emerging Threats list that is mostly only a note on this page, without a
+        Windows notification. Nothing is blocked because of a list. A list can be wrong, and an address that is on
+        none can still be bad. What goes through a proxy, or
+        a VPN that is only in the browser, shows only the address of that. Whoever keeps a list
+        sees the internet address of your PC, the time of the download, and that FirewallMate is asking, and nothing about
+        your connections. At the same time GitHub is asked whether there is a newer FirewallMate, and sees the same. If
+        you use an AI, it is told that a program met a listed address, never which one.</div>
+    </div>
+  </section>
+
   <div class="grid">
 
     <section class="card">
       <div class="card-head">
-        <span class="eyebrow">Reaching in now <em>over ZeroTier, another VPN or the home network</em></span>
+        <h2 class="eyebrow">Reaching in now <em>over ZeroTier, another VPN or the home network</em></h2>
         <span class="eyebrow" id="conn-count"></span>
       </div>
       <div class="card-body scroll-y">
@@ -187,7 +233,7 @@
 
     <section class="card zt-only">
       <div class="card-head">
-        <span class="eyebrow">ZeroTier networks</span>
+        <h2 class="eyebrow">ZeroTier networks</h2>
         <span class="eyebrow" id="net-count"></span>
       </div>
       <div class="card-body scroll-y">
@@ -202,7 +248,7 @@
 
     <section class="card zt-only">
       <div class="card-head">
-        <span class="eyebrow">ZeroTier devices</span>
+        <h2 class="eyebrow">ZeroTier devices</h2>
         <span class="eyebrow" id="peer-count"></span>
       </div>
       <div class="card-body scroll-y">
@@ -217,7 +263,7 @@
 
     <section class="card" id="vpn-card">
       <div class="card-head">
-        <span class="eyebrow">VPNs on this PC <em>other ways in and out</em></span>
+        <h2 class="eyebrow">VPNs on this PC <em>other ways in and out</em></h2>
         <span class="eyebrow" id="vpn-count"></span>
       </div>
       <div class="card-body scroll-y">
@@ -233,7 +279,7 @@
 
     <section class="card">
       <div class="card-head">
-        <span class="eyebrow">Trusted <em>these raise fewer alerts</em></span>
+        <h2 class="eyebrow">Trusted <em>these raise fewer alerts</em></h2>
       </div>
       <div class="card-body pad">
         <p class="fw-help">Trust stops alerts from an address or account. It opens nothing in the firewall, and a Remote
@@ -253,13 +299,14 @@
 
     <section class="card">
       <div class="card-head">
-        <span class="eyebrow">Blocked <em>until you undo it</em></span>
+        <h2 class="eyebrow">Blocked <em>until you undo it</em></h2>
         <span class="chip" id="block-count"></span>
       </div>
       <div class="card-body pad">
-        <p class="fw-help">A block here is a rule in Windows Firewall. It stops everything that comes in from that
-          address, on every network, for good, also after a restart. This PC can still connect to it. One address can be
-          shared by several people or devices, and one device can have several, above all with IPv6. Undo it with the ✕.</p>
+        <p class="fw-help">A block here is a rule in Windows Firewall. While that is in charge and switched on, the
+          block stops everything that comes in from that address, on every network, also after a restart. The card Firewall
+          below says whether it is. This PC can still connect to the address. One address can be shared by several people or
+          devices, and one device can have several, above all with IPv6. Undo it with the ✕.</p>
         <div class="ai-help warn" id="block-problem"></div>
         <div class="row" style="margin-bottom:12px">
           <input class="inp" id="block-value" placeholder="10.10.10.50" style="flex:1"
@@ -274,21 +321,22 @@
 
   <section class="card" id="fw-card" style="margin-top:18px">
     <div class="card-head">
-      <span class="eyebrow">Firewall <em>full check, and the rules that let other machines in</em></span>
+      <h2 class="eyebrow">Firewall <em>full check, and the rules that let other machines in</em></h2>
       <span class="eyebrow" id="fw-count"></span>
     </div>
     <div class="card-body pad">
       <div id="fw-check" class="fw-check"></div>
       <p class="fw-help">While Windows Firewall is in charge it blocks anything this PC did not ask
         for, except what these rules let in. Switching one off stops it letting anything in;
-        connections you open are not affected. Switch it back on here at any time.</p>
+        connections you open are not affected. You can switch it back on here, as long as nothing has
+        changed the rule meanwhile.</p>
       <div class="row fw-bar">
         <input class="inp" id="fw-search" placeholder="Search rules, programs or ports" style="flex:1"
                aria-label="Search firewall rules">
         <label class="fw-all"><input type="checkbox" id="fw-all"> show every rule</label>
         <button class="btn" id="fw-reload">Read again</button>
       </div>
-      <div class="fw-status" id="fw-status" role="status"></div>
+      <div class="fw-status" id="fw-status"></div>
       <div id="fw-off"></div>
     </div>
     <div class="card-body scroll-y fw-scroll">

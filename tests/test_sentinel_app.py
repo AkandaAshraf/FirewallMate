@@ -1,7 +1,14 @@
 """The FirewallMate dashboard's own logic: summaries, the block API and start-up."""
+import json
+import os
+
+import pytest
+
 import sentinel_app
 from conftest import LAN_IP, NWID, PEER, ZT_IP
-from ztmon import web
+from ztmon import core, remote, web
+
+pytestmark = pytest.mark.usefixtures("this_program_runs")
 
 
 # ----------------------------------------------------------- threat level
@@ -69,6 +76,17 @@ def test_only_live_zerotier_sessions_are_listed_inbound_first(snap):
     ]
     rows = sentinel_app._zt_connections(sentinel_app._live_connections(snap))
     assert [(r["remote"], r["direction"]) for r in rows] == [(PEER, "inbound"), ("10.10.10.9", "outbound")]
+
+
+@pytest.mark.parametrize("damage", [{"lport": [1]}, {"lport": {"a": 1}}, {"lport": "x"}, {"lport": 5.5},
+                                    {"lport": None}, {"proc": [1]}, {"proc": 7}, {"proc": {"a": 1}}])
+def test_a_damaged_row_does_not_take_the_other_connections_off_the_page(snap, damage):
+    rows = [{"local": ZT_IP, "lport": port, "remote": PEER, "rport": 22, "state": "Established", "onZt": True,
+             "pid": 7, "proc": "demo"} for port in (50001, 50002)]
+    for state in ("Established", "Listen"):
+        snap["tcp"] = [rows[0], {**rows[0], "state": state, **damage}, rows[1]]
+        shown = sentinel_app._live_connections(snap)
+        assert [r["lport"] for r in shown if r["lport"] in (50001, 50002) and r["proc"] == "demo"] == [50001, 50002]
 
 
 # ------------------------------------------------------------------- pages
@@ -151,10 +169,11 @@ def test_block_and_unblock_call_the_firewall_layer_and_notify(sentinel, monkeypa
     monkeypatch.setattr(sentinel_app, "toast", lambda title, body: toasts.append(body) or True)
 
     resp = client.post("/api/block", headers=h,
-                       json={"action": "block", "ip": "203.0.113.9", "reason": "noisy\x07 peer"})
+                       json={"action": "block", "ip": "203.0.113.9",
+                             "reason": "Remote sign-in SUCCEEDED as invented.name"})
     data = resp.get_json()
     assert resp.status_code == 200 and data["blocked"] == blocked_now and data["action"] == "block"
-    assert calls[0][:3] == ("block", "203.0.113.9", "noisy peer")           # control character stripped
+    assert calls[0][:3] == ("block", "203.0.113.9", "")     # every account can read a rule: no title in it
     assert ZT_IP in calls[0][3] and LAN_IP in calls[0][3]                   # own addresses are protected
     assert toasts and "203.0.113.9" in toasts[0]
 
@@ -271,6 +290,7 @@ def test_snapshot_callback_runs_the_detector(snap, monkeypatch):
 # ----------------------------------------------------------------- startup
 def test_start_refuses_to_run_a_second_copy(monkeypatch, capsys):
     started = []
+    sentinel_app._write_down(5055)              # this process plays the copy that runs already
     monkeypatch.setattr("sys.argv", ["sentinel_app.py"])
     monkeypatch.setattr(web, "already_serving", lambda port: web.OURS)
     monkeypatch.setattr(sentinel_app.poller, "start", lambda: started.append("poller"))
@@ -324,7 +344,6 @@ def stranger_on_the_port(monkeypatch, binds_after=None, becomes_ours_after=None)
 def test_a_stranger_on_the_port_is_reported_once_and_the_watch_goes_on(monkeypatch, capsys):
     """The page cannot be served, but detection must not stop: the collector
     runs, one notification says what is wrong, and the port is tried again."""
-    from ztmon import core
     started = []
     seen = stranger_on_the_port(monkeypatch, binds_after=6)
     monkeypatch.setattr("sys.argv", ["sentinel_app.py", "--port", "5959"])
@@ -349,10 +368,69 @@ def test_a_stranger_on_the_port_is_reported_once_and_the_watch_goes_on(monkeypat
     assert len(logged) == 1 and logged[0]["severity"] == "warning" and logged[0]["meta"] == {"port": 5959}
 
 
+@pytest.mark.parametrize("answers, windows_has_it", [
+    (lambda port: web.FREE, True), (lambda port: web.STRANGER, False), (OSError("the key is busy"), False)])
+def test_a_port_that_windows_keeps_back_is_not_blamed_on_a_program(monkeypatch, answers, windows_has_it):
+    """Windows can set ports aside, for Hyper-V say. Then nobody listens there, and there is nothing to close."""
+    seen = stranger_on_the_port(monkeypatch, binds_after=4)
+
+    def ask(port):
+        if isinstance(answers, OSError):
+            raise answers
+        return answers(port)
+    monkeypatch.setattr(web, "already_serving", ask)
+    monkeypatch.setattr(sentinel_app.detector, "notify", True)
+    assert sentinel_app._claim_port(5959) == "socket-for-5959"
+    [(title, body)] = seen["toasts"]
+    assert ("Windows does not give out port 5959" in title) is windows_has_it
+    assert ("Restarting the PC" in body) is windows_has_it and ("Close that program" in body) is not windows_has_it
+    assert "Alerts still work" in body and "30 seconds" in body
+    [logged] = [e for e in core.read_events() if e["kind"] == "port-taken"]
+    assert logged["title"] in title and logged["severity"] == "warning"
+
+
+def this_process(**other):
+    return json.dumps({"pid": os.getpid(), "started": remote.Windows().where(os.getpid())[1], **other})
+
+
+def test_a_program_that_only_answers_with_the_key_does_not_end_the_watch(monkeypatch, capsys):
+    """Every program of the owner's account can read the access key. One that is at the port first
+    is said, and FirewallMate goes on watching."""
+    started = []
+    seen = stranger_on_the_port(monkeypatch, binds_after=4, becomes_ours_after=0)
+    monkeypatch.setattr("sys.argv", ["sentinel_app.py", "--port", "5959"])
+    monkeypatch.setattr(web, "protect", lambda app, port, **keys: "k" * 43)
+    monkeypatch.setattr(sentinel_app.poller, "start", lambda: started.append("poller"))
+    monkeypatch.setattr(web, "serve", lambda app, port, sock=None: started.append("serve"))
+    monkeypatch.setattr(sentinel_app.detector, "notify", True)
+    sentinel_app.main()
+    assert started == ["poller", "serve"] and "already running" not in capsys.readouterr().out
+    [(title, body)] = seen["toasts"]
+    assert "Another program answers as FirewallMate" in title and "do not trust" in body and "alerts still work" in body
+    [logged] = [e for e in core.read_events() if e["kind"] == "port-taken"]
+    assert logged["title"] in title and logged["severity"] == "warning"
+    # it has the port now, and a second copy would end
+    assert (core.DATA / "watching-5959.json").read_text(encoding="utf-8") == this_process()
+
+
+@pytest.mark.parametrize("held,copy", [
+    ({}, True), ({"started": 5}, False),                        # it ended, and its number is used again
+    ({"pid": 0}, False), ({"pid": "x"}, False), ({"started": None}, False),
+    ("", False), ("[]", False), ("{}", False)])
+def test_a_copy_is_the_process_that_wrote_itself_down_and_still_runs(monkeypatch, held, copy):
+    monkeypatch.setattr(web, "already_serving", lambda port: web.OURS)
+    (core.DATA / "watching-5959.json").write_text(held if isinstance(held, str) else this_process(**held),
+                                                  encoding="utf-8")
+    assert sentinel_app._on_port(5959) == (sentinel_app.COPY if copy else web.OURS)
+    monkeypatch.setattr(web, "already_serving", lambda port: web.STRANGER)
+    assert sentinel_app._on_port(5959) == web.STRANGER
+
+
 def test_a_stranger_on_the_port_raises_no_notification_when_they_are_off(monkeypatch, capsys):
     def disk_full(event):
         raise OSError("disk full")
 
+    monkeypatch.setattr(core, "_atomic_write", lambda path, text: disk_full(text))
     seen = stranger_on_the_port(monkeypatch, binds_after=4)
     monkeypatch.setattr(sentinel_app.detector, "notify", False)
     monkeypatch.setattr(sentinel_app, "append_event", disk_full)     # an unwritable history must not matter
@@ -365,6 +443,7 @@ def test_a_second_copy_that_wins_the_port_makes_this_one_stop(monkeypatch, capsy
     other cannot tell it from a stranger. It must not cry wolf, and must stop
     once the winner answers."""
     started = []
+    sentinel_app._write_down(5959)              # this process plays the winner
     seen = stranger_on_the_port(monkeypatch, becomes_ours_after=2)
     monkeypatch.setattr("sys.argv", ["sentinel_app.py", "--port", "5959"])
     monkeypatch.setattr(web, "protect", lambda app, port, **keys: "k" * 43)

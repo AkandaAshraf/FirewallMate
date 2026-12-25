@@ -126,6 +126,26 @@ def test_what_was_learned_survives_a_restart(settled):
     assert not again.learning and again.peers[PEER]["ports"] == [8080] and "demo.exe|8080" in again.listeners
 
 
+@pytest.mark.parametrize("behind", [3600.0, 4000 * DAY])
+def test_a_wrong_clock_at_the_start_costs_nothing_that_was_learned(settled, behind):
+    right, settled.now = settled.now, settled.base.started - behind     # an empty clock battery, say
+    settled.base = novelty.Baseline()
+    assert settled.look(listen=[("demo.exe", 8080)]) == []
+    assert settled.base.view() == {"learning": True, "secondsLeft": int(novelty.LEARN_SECONDS), "peers": 1}
+    settled.now = right + novelty.LEARN_SECONDS                         # and then the time was fetched
+    assert settled.look() == []                                         # the program is not running yet
+    assert settled.look((PEER, 8080), listen=[("demo.exe", 8080)]) == []
+    assert settled.problems((OTHER, 8080)) == {"new-peer"}
+
+
+def test_a_clock_that_was_ahead_when_it_began_does_not_make_it_learn_for_years(pc):
+    pc.look((PEER, 8080))
+    pc.now -= 4000 * DAY
+    pc.look((PEER, 8080))
+    pc.now += novelty.LEARN_SECONDS + 1
+    assert pc.problems((OTHER, 8080)) == {"new-peer"}
+
+
 @pytest.mark.parametrize("text", [
     "", "junk", "[]", '{"started": "x"}', '{"started": true}', '{"started": 9e99}', '{"started": -1}',
     '{"started": 1, "peers": [1], "listeners": 5, "failures": "x"}',
@@ -180,6 +200,53 @@ def test_the_detector_uses_it(snap, monkeypatch):
     assert json.loads((core.DATA / "baseline.json").read_text(encoding="utf-8"))["failures"] == {}
 
 
+@pytest.mark.parametrize("path, severity", [
+    ("C:\\Users\\sam\\Downloads\\update.exe", "warning"),
+    ("C:\\Users\\sam\\AppData\\Local\\Temp\\update.exe", "warning"), ("C:\\Windows\\Temp\\update.exe", "warning"),
+    ("C:\\Program Files\\Demo\\update.exe", "info"), ("C:\\Windows\\System32\\update.exe", "info"), (None, "info")])
+def test_a_new_listener_from_a_folder_open_to_all_is_a_warning(settled, path, severity):
+    rows = novelty.listener_rows({"tcp": [{"state": "Listen", "local": "0.0.0.0", "lport": 4444, "proc": "update",
+                                           "path": path}]})
+    (event,) = settled.base.look([], rows, set(), set(), CONTROL, 49152)
+    assert event["severity"] == severity and event["meta"]["problem"] == "new-listener"
+    assert ("any program can put files" in event["detail"]) is (severity == "warning") is ("loose" in event["meta"])
+    settled.now += novelty.SHOWN_SECONDS + 1
+    assert settled.base.look([], rows, set(), set(), CONTROL, 49152) == []          # told once
+
+
+def test_a_program_open_to_the_internet_is_not_told_afresh_after_a_restart(snap, monkeypatch):
+    now = {"t": 1_800_000_000.0}
+    monkeypatch.setattr(novelty.time, "time", lambda: now["t"])
+    here = {"lport": 4444, "proc": "update", "path": "C:\\Program Files\\Demo\\update.exe"}
+    snap["tcp"] = [{"state": "Listen", "local": "0.0.0.0", **here},
+                   {"state": "Established", "local": "192.168.50.20", "remote": OTHER, "rport": 50001, **here}]
+
+    def told():
+        """By a dashboard that has just been started."""
+        (event,) = [e for e in Detector(notify=False).analyse(snap) if e["kind"] == "inbound"]
+        return event["severity"], bool(event["meta"].get("quiet"))
+
+    assert told() == ("warning", False)
+    now["t"] += 60
+    assert told() == ("warning", True)
+    now["t"] += DAY
+    assert told() == ("info", True)
+    now["t"] += novelty.FORGET_SECONDS
+    assert told() == ("warning", False)
+
+
+def test_a_remote_control_service_at_another_port_is_a_warning_when_it_starts(snap, monkeypatch):
+    now = {"t": 1_800_000_000.0}
+    monkeypatch.setattr(novelty.time, "time", lambda: now["t"])
+    detector = Detector(notify=False)
+    detector.analyse(snap)
+    now["t"] += novelty.LEARN_SECONDS + 1
+    snap["tcp"] = [{"state": "Listen", "local": "0.0.0.0", "lport": port, "proc": proc}
+                   for port, proc in ((2222, "sshd"), (8080, "demo"))]
+    found = {e["meta"]["port"]: e["severity"] for e in detector.analyse(snap) if e["kind"] == "unusual"}
+    assert found == {2222: "warning", 8080: "info"}
+
+
 def test_rows_with_nonsense_in_them_are_left_out():
     assert novelty.inbound_rows([{"lport": True, "remote": PEER}, {"lport": 0, "remote": PEER}, {"lport": 5}]) == []
     assert novelty.listener_rows({"tcp": [
@@ -200,6 +267,23 @@ def test_a_crowd_of_new_neighbours_hides_neither_a_scan_nor_a_new_listener():
     assert {"unusual:slow-scan:203.0.113.45", "unusual:new-listener:x|1", "unusual:new-peer:203.0.113.46"} \
         <= set(seen._shown)
     assert len(seen._shown) == novelty.MAX_SHOWN + 2
+
+
+def test_of_more_warnings_than_are_listed_the_number_is_told(pc):
+    everybody = [f"203.0.113.{n}" for n in range(novelty.MAX_SHOWN + 3)]
+
+    def look(skip=()):
+        return [e for e in pc.look(*((ip, port) for ip in everybody for port in range(6000, 6005)), skip=skip)
+                if e["meta"]["problem"] == "slow-scan"]
+    pc.look()
+    pc.now += novelty.LEARN_SECONDS + 1
+    found = look()
+    assert len(found) == novelty.MAX_SHOWN + 1 and all(e["severity"] == "warning" for e in found)
+    [rest] = [e for e in found if e["source"] is None]
+    assert rest["meta"]["more"] == 3 and rest["title"].endswith("addresses are trying one port after another")
+    assert rest["detail"].startswith("3 more than the 20")
+    [rest] = [e for e in look(skip=set(everybody[-2:])) if e["source"] is None]      # trusted by now
+    assert rest["meta"]["more"] == 1
 
 
 # ------------------------------------------------------- the log reaches back a day
@@ -228,9 +312,65 @@ def test_a_flood_of_addresses_does_not_fill_the_memory(settled):
     assert len(settled.base._touched) <= novelty.MAX_TOUCHED
 
 
+def test_a_flood_of_scanners_does_not_grow_the_file_and_hides_none_that_returns(settled, monkeypatch):
+    monkeypatch.setattr(novelty, "MAX_TOUCHED", 50)
+    ports = range(5001, 5001 + novelty.SCAN_PORTS)
+    for turn in range(1, 5):
+        settled.now += 60
+        settled.look(*[(f"2001:db8::{turn}:{n:x}", port) for n in range(1, 41) for port in ports])
+    kept = json.loads(settled.base.path.read_text(encoding="utf-8"))["scanners"]
+    assert kept == settled.base.scanners and len(kept) == 50
+    assert {f"2001:db8::4:{n:x}" for n in range(1, 41)} <= set(kept)        # the newest stay
+    first = "2001:db8::1:1"
+    assert first not in kept
+    settled.now += novelty.SHOWN_SECONDS + 1
+    found = settled.look(*[(first, port) for port in ports])
+    assert "slow-scan" in {e["meta"]["problem"] for e in found if e["source"] == first}
+    assert first in settled.base.scanners and first not in settled.base.peers       # and it is not learned as normal
+
+
 def test_a_crowd_of_addresses_does_not_hide_a_slow_scan(pc):
     found = set()
     for n in range(novelty.SCAN_PORTS):
         found |= pc.problems((OTHER, 1000 + n), *[(f"2001:db8::{n:x}:{k:x}", 445) for k in range(1000)])
         pc.now += 20
     assert "slow-scan" in found
+
+
+def crowd(pc, turn, port=8080):
+    """Between two checks, 5,200 addresses are at a web server for a moment, each once."""
+    visits = [{"remote": f"2001:db8:{turn:x}::{k:x}", "port": port, "via": "lan", "proc": "demo.exe",
+               "at": pc.now - 60 + k / 1000} for k in range(5200)]
+    return pc.base.look([], [], set(), {MINE}, CONTROL, 49152, visits=visits)
+
+
+def test_a_crowd_of_short_visits_between_the_checks_does_not_hide_a_slow_scan(pc):
+    found = []
+    for n in range(novelty.SCAN_PORTS):
+        assert "slow-scan" not in {e["meta"]["problem"] for e in found}
+        found = pc.look((OTHER, 1000 + n))
+        pc.now += 3600                              # it is gone at the next check, and the crowd was there
+        crowd(pc, n)
+        assert len(pc.base._touched) == novelty.MAX_TOUCHED and OTHER in pc.base._touched
+        pc.now += 3600
+    assert {e["source"] for e in found if e["meta"]["problem"] == "slow-scan"} == {OTHER}
+
+
+def test_a_crowd_that_is_connected_during_a_check_does_not_push_out_one_with_more_ports(pc):
+    visits = [{"remote": OTHER, "port": 1000 + n, "via": "lan", "proc": "demo.exe", "at": pc.now - 5} for n in (0, 1)]
+    pc.base.look([], [], set(), {MINE}, CONTROL, 49152, visits=visits)      # gone again before the check
+    pc.now += 60
+    pc.look(*[(f"2001:db8::{n:x}", 443) for n in range(novelty.MAX_TOUCHED + 1)])
+    pc.now += 60
+    assert "slow-scan" in pc.problems(*[(OTHER, 1002 + n) for n in range(novelty.SCAN_PORTS - 2)])
+
+
+def test_an_address_that_loses_its_place_is_forgotten_altogether(pc):
+    held = ("_touched", "_fresh", "_high", "_stayed")
+    pc.look(*[(f"2001:db8::{n:x}", 50001) for n in range(novelty.MAX_TOUCHED // 2)])
+    crowd(pc, 1, 50001)                             # and only half of these find a place
+    assert all(getattr(pc.base, name) for name in held)
+    assert all(set(getattr(pc.base, name)) <= set(pc.base._touched) for name in held)
+    pc.now += DAY + 1
+    pc.look()
+    assert [getattr(pc.base, name) for name in held] == [{}] * 4

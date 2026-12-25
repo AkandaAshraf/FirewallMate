@@ -42,4 +42,4 @@ ignore = [
 "make_icons.py" = ["E702", "E741", "B905", "RUF046"]     # a one-off drawing script
 
 [lint.isort]
-known-first-party = ["ztmon", "advisor", "sentinel_app", "sessions_app", "conftest"]
+known-first-party = ["ztmon", "advisor", "fetch_lists", "sentinel_app", "sessions_app", "conftest"]

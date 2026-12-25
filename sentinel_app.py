@@ -8,11 +8,18 @@ Run:  .venv\\Scripts\\python.exe sentinel_app.py
 """
 from __future__ import annotations
 
+from ztmon import clean_start  # noqa: F401 - before anything that loads OpenSSL or opens a socket
+
+# isort: split
 import argparse
+import contextlib
 import ipaddress
 import json
+import os
 import secrets
 import socket
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -26,9 +33,12 @@ from ztmon import (
     arrivals,
     core,
     etw,
+    faults,
     firewall,
     flows,
     fwcheck,
+    lists,
+    makers,
     measure,
     prove,
     remote,
@@ -38,7 +48,9 @@ from ztmon import (
     web,
 )
 from ztmon import block as blocker
+from ztmon import open as opener
 from ztmon.core import (
+    LEAF_LIMIT,
     VPN_ID,
     Poller,
     append_event,
@@ -56,7 +68,6 @@ from ztmon.threat import (
     classify_connection,
     clean_text,
     dynamic_port_start,
-    listening_ports,
     toast,
     toast_problem,
 )
@@ -92,8 +103,9 @@ FIXED_QUESTIONS = {"summary": "Everything on this page",
                    "ask:wrong": "Is anything wrong right now?",
                    "ask:improve": "What should I improve first?",
                    "ask:newest": "Explain the newest finding"}
-# What may stand in for the Claude API. Not "claude": see BACKUPS in advisor.py.
-ADVISOR_BACKUPS = ("none", "agy", "codex", "ollama")
+OF_CONNECTIONS = "connections:"    # and then the id of a group on the card All connections
+# What may stand in for which AI; nothing else has a stand-in. See BACKUPS in advisor.py.
+ADVISOR_BACKUPS = {"claude-api": ("agy", "codex", "ollama"), "ollama": ("claude", "agy", "codex")}
 QUESTION_LIMIT = 12
 ADVISOR_FRESH_SECONDS = 30        # checks in every few seconds while it runs
 # Longer than any AI is given to answer: a question still "working" after this
@@ -120,20 +132,55 @@ responder = respond.Responder(tell=_tell)
 # Every connection, grouped. The events need administrator rights and are
 # switched on in main(); without them the list holds what each pass finds.
 programs = etw.Programs()
-connections = flows.Flows(programs, tell=_tell)
+connections = flows.Flows(programs, tell=_tell, look=makers.Makers())
 # The same events for the alerts: who came in, also between two checks.
 visitors = arrivals.Arrivals(programs)
 # Programs that let somebody else see and control this PC, noticed as they start.
 tools = remote.RemoteTools()
 visitors.remote_control = tools.tool_of
+# What failed of all these, by its name on the page: the first fault, and how many since the start.
+_failed_at_once: dict[str, tuple[str, int]] = {}
+
+
+def _apart(who: str, tell: Callable[[], object]) -> None:
+    """Do this so that a fault in it takes nothing from what comes after it. It is counted, and the page says it."""
+    try:
+        tell()
+    except Exception as exc:
+        said = faults.note(exc)
+        first, times = _failed_at_once.get(who, (said, 0))
+        _failed_at_once[who] = first, times + 1
 
 
 def _heard(protocol: str, direction: str, pid: int, local: str, lport: int, there: str, rport: int) -> None:
-    if not proof.own_door(lport):
-        visitors.add(protocol, direction, pid, local, lport, there, rport)
-    connections.add(protocol, direction, pid, local, lport, there, rport)
-    if direction == "out" and tools.tool_of(pid) and _is_far(there):
-        tools.connected(pid)
+    """One flow, for everybody who is told at once: the alerts first, then the card.
+    A fault in one of them takes nothing from the others."""
+    def visitor() -> None:
+        if not proof.own_door(lport):
+            visitors.add(protocol, direction, pid, local, lport, there, rport)
+
+    def remote_control() -> None:
+        if direction == "out" and tools.tool_of(pid) and _is_far(there):
+            tools.connected(pid)
+
+    for who, tell in (
+            ("threat lists (at once)", lambda: hits.add(protocol, direction, pid, lport, there, rport)),
+            ("visitors (at once)", visitor), ("remote control (at once)", remote_control),
+            ("connections card", lambda: connections.add(protocol, direction, pid, local, lport, there, rport))):
+        _apart(who, tell)
+
+
+def _at_once_errors() -> dict[str, str]:
+    """What fails between two checks, for the page. The regular check goes on without it."""
+    failed = dict(_failed_at_once)
+    if listener.failed:
+        failed["connection events"] = listener.fault, listener.failed
+    said = {who: f"failed {times} time{'s' * (times != 1)} since the start, first with {first}; "
+                 "the regular check goes on" for who, (first, times) in failed.items()}
+    for who, problem in (("threat lists (at once)", hits.problem), ("visitors (at once)", visitors.problem)):
+        if problem:
+            said[who] = f"the last look between two checks failed with {problem}"
+    return said
 
 
 def _is_far(address) -> bool:
@@ -150,8 +197,20 @@ def _with_news(snap: dict) -> dict:
         if threat.is_live(c) and tools.tool_of(c.get("pid")) and _is_far(c.get("remote")):
             tools.connected(c["pid"])
     view = tools.view()
-    return {**snap, "heard": rows, "heardLeftOut": left_out, "remoteTools": view,
+    return {**snap, "heard": rows, "heardLeftOut": left_out, "remoteTools": view, "listed": hits.recent(),
+            "listedLifelines": _listed_lifelines(snap), "listsTooOld": threat_lists.too_old(),
             "remotePids": {pid: row["name"] for row in view["running"] for pid in row["pids"]}}
+
+
+def _listed_lifelines(snap: dict) -> list[dict]:
+    """This PC's routers, DNS and DHCP servers that are on a threat list, whether or not anything called them."""
+    found = {}
+    for address in snap.get("lifelines") or []:
+        listed = threat_lists.find(str(address))
+        if listed:
+            remote = threat.norm_ip(address)
+            found[remote] = {"remote": remote, "list": listed[0], "network": listed[1]}
+    return list(found.values())
 
 
 def _on_tool() -> None:
@@ -159,6 +218,84 @@ def _on_tool() -> None:
     global _latest_events
     with _looking:
         _latest_events = detector.tools(_with_news(poller.snapshot), _latest_events)
+
+
+# ---------------------------------------------------------- the threat lists
+# Off until the owner answered the question on the page. What was chosen is kept
+# here, because it is asked for every connection. This process never goes online:
+# fetch_lists.py does, without administrator rights, when it is told to.
+LISTS_TASK = "FirewallMate Lists"
+_lists_choice: dict | None = None
+_lists_choice_read = False
+_port = 5055
+
+
+def _lists_chosen() -> tuple[bool, str]:
+    choice = _lists_choice
+    return (choice["on"], choice["at"]) if choice and not trial else (False, lists.USUAL_TIME)
+
+
+def _read_lists_choice() -> None:
+    """Once; settings that another program holds at the start are read at the next try."""
+    global _lists_choice, _lists_choice_read
+    if not _lists_choice_read:
+        data, readable = core.read_kept(core.SETTINGS, "the settings")
+        if readable:
+            _lists_choice, _lists_choice_read = core.lists_choice((data or {}).get("lists")), True
+
+
+threat_lists = lists.Lists(_lists_chosen, __version__, talked_to=connections.called)
+hits = lists.Hits(threat_lists.find, programs)
+
+
+def _start_fetching() -> str:
+    """Start the part that downloads. Returns why it could not be, or ''."""
+    if core._installed():
+        try:
+            return "" if opener.start_task(LISTS_TASK) else (
+                f"the task '{LISTS_TASK}' could not be started - run the installer again to repair it")
+        except (OSError, subprocess.SubprocessError):
+            return f"the task '{LISTS_TASK}' could not be started"
+    if opener.elevated():
+        return "a copy that is not installed downloads only when it was started without administrator rights"
+    try:
+        subprocess.Popen([sys.executable, "-E", "-s", str(core.ROOT / "fetch_lists.py"), "--port", str(_port)],
+                         cwd=core.ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except OSError as exc:
+        return f"the part that downloads could not be started ({exc.strerror or exc})"
+    return ""
+
+
+def _fetch_lists(by_hand: bool = False) -> str:
+    if not threat_lists.begin(by_hand):
+        return "a download is going on, or was a moment ago"
+    why = _start_fetching()
+    if why:
+        threat_lists.give_up(why)
+    return why
+
+
+def _keep_lists() -> None:
+    """Called every half minute: is it time for a download?"""
+    _read_lists_choice()
+    if threat_lists.due():
+        _fetch_lists()
+
+
+def _on_listed() -> None:
+    """A connection with an address on a list: say so now, not at the next check."""
+    global _latest_events
+    with _looking:
+        _latest_events = detector.listed(_with_news(poller.snapshot), _latest_events)
+
+
+def _lists_view() -> dict | None:
+    """For the page. None in a trial copy, which downloads nothing."""
+    if trial:
+        return None
+    return {**threat_lists.view(), "asked": _lists_choice is not None or not _lists_choice_read,
+            "leftOut": hits.left_out}
 
 
 def _tools_view(snap: dict) -> dict:
@@ -258,8 +395,12 @@ def _look(snap: dict) -> None:
         # findings (the page marks them stale) instead of an all-clear that
         # one slow or blocked collector run would otherwise produce.
         return
-    visitors.learn(snap)
-    _latest_events = detector.analyse(_with_news(snap))
+    def compare() -> None:
+        listening, temporary = detector.listeners(snap), threat.dynamic_port_start(snap)
+        hits.snapshot(snap, lambda row: listening.take(row, temporary))
+    _apart("visitors (at once)", lambda: visitors.learn(snap))
+    _apart("threat lists (open connections)", compare)
+    _latest_events = detector.analyse({**_with_news(snap), "visits": visitors.visits()})
     _findings_at = time.time()
     responder.release(_belongs(snap), snap.get("routers"))
     responder.consider(_latest_events, _refusal(snap))
@@ -277,9 +418,10 @@ def _look(snap: dict) -> None:
 
 def _on_health(change: str, info: dict) -> None:
     """The poller's word that the watch went blind, or can see again."""
-    global _health_event
-    event = detector.health(change, info)
-    _health_event = event if change == "blind" else None
+    def show(event: dict) -> None:
+        global _health_event
+        _health_event = event if change == "blind" else None
+    detector.health(change, info, show)
 
 
 # A collector pass takes many seconds and FirewallMate runs all day, so it rests
@@ -408,6 +550,7 @@ def _summarise_zt(snap: dict) -> dict:
     return {
         "ok": bool(zt.get("ok")),
         "installed": zt.get("installed") is not False or bool(nets),
+        "stopped": zt.get("stopped") is True and not nets,
         "address": zt.get("address"),
         "online": zt.get("online"),
         "version": zt.get("version"),
@@ -423,9 +566,9 @@ def _live_connections(snap: dict) -> list[dict]:
     used (`via`) and who opened it (`direction`)."""
     mine = _local_ips(snap)
     # a port whose listener was seen a moment ago still counts as listened on
-    listening = listening_ports(snap) | set(detector._listened)
+    listening = detector.listeners(snap)
     classes = vpn.interface_classes(snap)
-    dynamic_start = dynamic_port_start(snap)
+    dynamic_start, desktop = dynamic_port_start(snap), threat.desktop_ports(snap)
     rows = []
     for c in snap.get("tcp") or []:
         # Only live sessions are connections. Windows also reports per-interface
@@ -433,10 +576,11 @@ def _live_connections(snap: dict) -> list[dict]:
         # of those is a peer.
         if not threat.is_live(c) or to_itself(norm_ip(c.get("local")), norm_ip(c.get("remote")), mine):
             continue
-        rows.append(dict(c, **classify_connection(c, listening, classes, dynamic_start)))
+        rows.append(dict(c, **classify_connection(c, listening, classes, dynamic_start),
+                         control=threat.service_at(c.get("lport"), c.get("proc"), desktop)[1]))
     # inbound first: that is what the operator needs to see
     rows.sort(key=lambda c: (c["direction"] != "inbound", str(c.get("remote") or ""),
-                             c.get("lport") or 0))
+                             c["lport"] if isinstance(c.get("lport"), int) else 0))
     return rows
 
 
@@ -452,12 +596,12 @@ def _inbound_elsewhere(live: list[dict]) -> list[dict]:
     """Connections reaching in through a door other than ZeroTier.
 
     Over another VPN, all of them. From the local network, only those to
-    remote-control and administration ports: the rest is neighbours being
+    remote-control and administration services: the rest is neighbours being
     neighbours, and belongs on the sessions dashboard.
     """
     return [c for c in live
             if c["direction"] == "inbound"
-            and (c["via"] == "vpn" or (c["via"] == "lan" and c.get("lport") in CONTROL_PORTS))]
+            and (c["via"] == "vpn" or (c["via"] == "lan" and c["control"]))]
 
 
 # Listing the block rules takes PowerShell about a second, and most of a minute
@@ -485,7 +629,7 @@ def _read_blocks(listing: Callable[[], list[dict]]) -> None:
         _blocks_known = True
     except Exception as exc:            # keep the last known list rather than claiming nothing is blocked
         known = isinstance(exc, blocker.BlockError)
-        _blocks_problem = str(exc) if known else f"unexpected error ({type(exc).__name__})"
+        _blocks_problem = str(exc) if known else f"unexpected error ({faults.note(exc)})"
     _blocks_at = time.time()
 
 
@@ -640,16 +784,31 @@ def index():
 def api_state():
     snap = poller.snapshot
     events, hidden = _split_hidden(list(_latest_events))
+    no_lists = request.args.get("without") == "lists"      # for a question whose answer can block somebody
+    if no_lists:
+        events, hidden = ([e for e in part if e["kind"] != "listed"] for part in (events, hidden))
     if _health_event and snap.get("blind"):
         events.insert(0, _health_event)     # nothing below it is current
     starting = not snap.get("ok") and not snap.get("pollCount") and not snap.get("blind")
     unchecked = [] if starting else fwcheck.unchecked(snap)
+    allowlist = load_allowlist()
+    errors = {**(snap.get("errors") or {}), **_at_once_errors()}
+
+    def made(name: str, what: str, make: Callable, instead):
+        """One odd row must not take the whole page away, and what it left out is no all-clear."""
+        try:
+            return make()
+        except Exception as exc:
+            unchecked.append(what)
+            errors[name] = f"the list of {what} could not be made ({faults.note(exc)})"
+            return instead
+    vpns = made("vpns", "other VPNs", lambda: vpn.with_expected(vpn.detect(snap), allowlist), [])
+    zt = made("zerotier", "ZeroTier networks", lambda: _summarise_zt(snap), _summarise_zt({}))
+    live = made("connections", "open connections", lambda: _live_connections(snap), [])
     level, headline = _threat_level(events, unchecked, bool(snap.get("stale")))
     if not events and not snap.get("ok"):
         # nothing was found because nothing has been looked at: no all-clear
         level, headline = ("info", "Not checked yet") if starting else ("warning", FIRST_LOOK_FAILED)
-    allowlist = load_allowlist()
-    errors = dict(snap.get("errors") or {})
     if storage_error():
         errors["storage"] = storage_error()
     try:
@@ -657,9 +816,13 @@ def api_state():
     except TrustUnknown as exc:
         errors["trusted"] = f"{exc}, so no temporary block is made"
     blocked = _with_conflicts(_blocked_cache(), snap)
+    listed = _lists_view()
+    if listed and listed["on"] and not listed["running"] and not no_lists:
+        unused = [f"{g['name']}: {g['problem']}" for g in listed["groups"] if not g["inUse"] and g["problem"]]
+        if unused:
+            errors["lists"] = "no good threat list to compare with (" + "; ".join(unused) + ")"
     if _blocks_problem:
         errors["blocks"] = f"the block rules could not be listed, so those shown can be out of date: {_blocks_problem}"
-    live = _live_connections(snap)
     over_zt, elsewhere = _zt_connections(live), _inbound_elsewhere(live)
     return jsonify({
         "ok": bool(snap.get("ok")),
@@ -677,7 +840,8 @@ def api_state():
         "checkAfter": {"seconds": poller.every(), "choices": core.CHECK_AFTER, "fixed": not callable(poller.interval),
                        **poller.reached(),
                        # whether who comes in between two checks is heard, and if not, why
-                       "atOnce": listener.problem is None, "atOnceProblem": listener.problem or ""},
+                       "atOnce": listener.problem is None and not visitors.problem,
+                       "atOnceProblem": listener.problem or visitors.problem},
         "blind": bool(snap.get("blind")),
         "failedPasses": snap.get("failedPasses") or 0,
         "findingsAgeSeconds": (max(0, int(time.time() - _findings_at))
@@ -692,7 +856,7 @@ def api_state():
         },
         "events": events[:ROWS_SHOWN],          # the most serious come first
         "eventsLeftOut": max(0, len(events) - ROWS_SHOWN),
-        "zt": _summarise_zt(snap),
+        "zt": zt,
         "ztConnections": over_zt[:ROWS_SHOWN],
         "inboundElsewhere": elsewhere[:ROWS_SHOWN],
         "connectionsLeftOut": max(0, len(over_zt) - ROWS_SHOWN) + max(0, len(elsewhere) - ROWS_SHOWN),
@@ -703,7 +867,7 @@ def api_state():
         "smbSessions": snap.get("smbSessions") or [],
         "smbShares": snap.get("smbShares") or [],
         "firewall": snap.get("firewall") or [],
-        "vpns": vpn.with_expected(vpn.detect(snap), allowlist),
+        "vpns": vpns,
         "allowlist": allowlist,
         "accountAddresses": _account_addresses(allowlist),
         "blocked": blocked,
@@ -714,6 +878,7 @@ def api_state():
         "hidden": hidden,
         "notify": detector.notify,
         "version": __version__,
+        "lists": listed,
         "response": {**responder.view(fwcheck.first_layer(snap)), "baseline": detector.baseline.view(),
                      "lifelinesRead": snap.get("lifelinesRead") is True,
                      "test": {**proof.view(), "addresses": _test_addresses(snap)}},
@@ -773,6 +938,7 @@ def _advisor_view() -> dict:
         "error": seen.get("error"),
         "wanted": wanted,
         "backup": seen.get("backup"),
+        "backupFor": seen.get("backupFor"),
         "standin": seen.get("standin"),
         "spend": seen.get("spend"),
         "choices": choices,
@@ -840,8 +1006,8 @@ def api_events():
     # the newest alerts are returned however many notes were written since.
     wanted = {s for s in request.args.get("severity", "").split(",")
               if s in ("critical", "warning", "info")}
-    return jsonify({"events": read_events(limit=max(1, min(limit, 2000)),
-                                          severities=wanted or None)})
+    rows = read_events(limit=max(1, min(limit, 2000)), severities=wanted or None)
+    return jsonify({"events": [{**row, "mistaken": core.mistaken(row)} for row in rows]})
 
 
 @app.route("/api/allowlist", methods=["POST"])
@@ -950,8 +1116,8 @@ def api_block():
             if norm_ip(ip) in {norm_ip(a) for a in snap.get("lifelines") or []}:
                 return jsonify({"ok": False, "error": f"{norm_ip(ip)} is this PC's router, DNS or DHCP server, and "
                                 "without it this PC could lose its network. Nothing was blocked."}), 400
-            res = blocker.block(ip, reason=_text(body.get("reason"), 200),
-                                protected=_protected_ips())
+            # Every account on this PC can read a rule, so the finding's title, which can name an account, stays out.
+            res = blocker.block(ip, protected=_protected_ips())
         else:
             res = blocker.unblock(ip)
     except blocker.BlockError as exc:
@@ -983,8 +1149,10 @@ def _rule_concerns(events: list[dict]) -> tuple[dict, dict]:
     by_label: dict[str, list[str]] = {}
     for e in events:
         meta = e.get("meta") or {}
-        if e.get("kind") == "inbound-rule" and isinstance(meta.get("name"), str):
-            by_name.setdefault(meta["name"], []).append(e.get("title") or "")
+        if e.get("kind") == "inbound-rule":
+            for name in [meta.get("name"), *(meta.get("names") or [])]:
+                if isinstance(name, str):
+                    by_name.setdefault(name, []).append(e.get("title") or "")
         elif e.get("kind") == "exposure" and meta.get("reachable") == "open":
             why = str(meta.get("firewall") or "")
             for part in why.split('"')[1::2]:
@@ -997,7 +1165,8 @@ def _firewall_view(force: bool = False) -> dict:
     by_name, by_label = _rule_concerns(list(_latest_events))
     rules = []
     for rule in view["rules"]:
-        found = by_name.get(rule["name"], []) + by_label.get(rule["displayName"], [])
+        # a finding has the name as it is cleaned in every snapshot
+        found = by_name.get(clean_text(rule["name"], LEAF_LIMIT), []) + by_label.get(rule["displayName"], [])
         rules.append({**rule, "concerns": list(dict.fromkeys(t for t in found if t))[:3]})
     # the ones a finding points at first
     rules.sort(key=lambda r: not r["concerns"])
@@ -1015,7 +1184,7 @@ def api_firewall():
     name} switches one rule; only ever on a click on the page. "on" is only
     for a rule switched off here and unchanged since.
     """
-    if request.method == "GET":
+    if request.method != "POST":            # HEAD comes here too, and is a look like GET
         return jsonify(_firewall_view(force=request.args.get("fresh") == "1"))
     body = _json_body()
     action = body.get("action")
@@ -1090,9 +1259,11 @@ def api_ask():
     else:
         shown = list(_latest_events) + ([_health_event] if _health_event else [])
         event = next((e for e in shown if isinstance(key, str) and e.get("key") == key), None)
-        if event is None:
+        title = clean_text(event.get("title"), 200) if event else (
+            connections.title(key.removeprefix(OF_CONNECTIONS))
+            if isinstance(key, str) and key.startswith(OF_CONNECTIONS) else "")
+        if not title:
             return jsonify({"ok": False, "error": "that finding is no longer on the page"}), 400
-        title = clean_text(event.get("title"), 200)
     with _ai_lock:
         current = next((q for q in _questions.values() if q["key"] == key), None)
         stuck = (current is not None and current["state"] == "working"
@@ -1243,6 +1414,81 @@ def api_notify():
     return jsonify({"ok": True, "notify": on})
 
 
+@app.route("/api/lists/choose", methods=["POST"])
+def api_lists_choose():
+    """The owner's answer: whether threat lists are downloaded, and at what time of the day."""
+    global _lists_choice, _lists_choice_read
+    body = _json_body()
+    on, at = body.get("on"), body.get("at", _lists_chosen()[1])
+    choice = core.lists_choice({"on": on, "at": at})
+    if choice is None:
+        return jsonify({"ok": False, "error": "on must be true or false, and the time like 12:00"}), 400
+    if trial:
+        return jsonify({"ok": False, "error": "a trial copy downloads nothing"}), 409
+    try:
+        core.change_settings(lambda data: data.update(lists=choice))
+    except OSError as exc:
+        return jsonify({"ok": False, "error": f"could not be saved: {exc.strerror or 'disk error'}"}), 500
+    _lists_choice, _lists_choice_read = choice, True
+    _on_listed()
+    return jsonify({"ok": True, "lists": _lists_view()})
+
+
+@app.route("/api/lists/now", methods=["POST"])
+def api_lists_now():
+    """Download now. Not more often than the owners of the lists allow."""
+    if not _lists_chosen()[0]:
+        return jsonify({"ok": False, "error": "the threat lists are switched off"}), 409
+    view = threat_lists.view()
+    if view["running"]:
+        return jsonify({"ok": False, "error": "a download is going on"}), 409
+    if view["wait"]:
+        return jsonify({"ok": False, "error": "the owners of the lists ask for a pause between two downloads - try "
+                                              f"again in {view['wait'] // 60 + 1} minutes"}), 409
+    why = _fetch_lists(by_hand=True)
+    return jsonify({"ok": not why, "error": why, "lists": _lists_view()}), 409 if why else 200
+
+
+@app.route("/api/lists/job", methods=["POST"])
+def api_lists_job():
+    """The part that downloads asks what is wanted."""
+    return jsonify({"ok": True, **(threat_lists.job() or {})})
+
+
+@app.route("/api/lists/part", methods=["POST"])
+def api_lists_part():
+    body = _json_body()
+    try:
+        threat_lists.part(body.get("run"), body.get("list"), body.get("entries"))
+    except lists.NotAsked as exc:           # switched off since: fetch_lists.py ends then
+        return jsonify({"ok": False, "error": str(exc)}), 410
+    except lists.ListError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 409
+    return jsonify({"ok": True})
+
+
+@app.route("/api/lists/done", methods=["POST"])
+def api_lists_done():
+    """One list, or the number of the newest version, is complete; or why it could not be had."""
+    body = _json_body()
+    run, ident = body.get("run"), body.get("list")
+    try:
+        if "error" in body:
+            threat_lists.failed(run, ident, body["error"])
+        elif ident == "release":
+            newer = threat_lists.release(run, body.get("version"))
+            if newer:
+                _tell(f"FirewallMate {newer} is out", f"You have {__version__}. Nothing was downloaded: the dashboard "
+                      "has the link to it.")
+        else:
+            threat_lists.done(run, ident, body.get("count"), body.get("made"), body.get("note"))
+    except lists.NotAsked as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 410
+    except lists.ListError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 409
+    return jsonify({"ok": True})
+
+
 @app.route("/api/check-after", methods=["POST"])
 def api_check_after():
     """How long to rest after each check. Counts at once, also on the sessions page."""
@@ -1258,6 +1504,10 @@ def api_check_after():
     return jsonify({"ok": True, "checkAfter": seconds})
 
 
+def _may_stand_in(backup, preset) -> bool:
+    return isinstance(preset, str) and backup in ADVISOR_BACKUPS.get(preset, ())
+
+
 @app.route("/api/advisor/choose", methods=["POST"])
 def api_advisor_choose():
     """Ask the advisor to switch to one of its built-in setups, by name, or to none."""
@@ -1266,10 +1516,12 @@ def api_advisor_choose():
     preset, backup = body.get("preset"), body.get("backup", "none")
     if preset not in (*ADVISOR_PRESETS, ADVISOR_OFF):
         return jsonify({"ok": False, "error": f"choose one of {', '.join(ADVISOR_PRESETS)}, or {ADVISOR_OFF}"}), 400
-    if backup not in ADVISOR_BACKUPS:
-        return jsonify({"ok": False, "error": f"the stand-in is one of {', '.join(ADVISOR_BACKUPS)}"}), 400
+    if backup != "none" and not _may_stand_in(backup, preset):
+        others = ADVISOR_BACKUPS.get(preset)
+        return jsonify({"ok": False, "error": f"the stand-in for {preset} is one of none, {', '.join(others)}" if others
+                        else f"nothing can stand in for {preset}"}), 400
     with _ai_lock:
-        _advisor_wanted, _advisor_backup = preset, backup if preset == "claude-api" else "none"
+        _advisor_wanted, _advisor_backup = preset, backup
     return jsonify({"ok": True, "advisor": _advisor_view()})
 
 
@@ -1278,16 +1530,20 @@ def api_advisor_poll():
     """The advisor checking in: its status in; waiting questions and any new choice out."""
     global _advisor_wanted
     body = _json_body()
-    backup = body.get("backup") if body.get("backup") in ADVISOR_BACKUPS else "none"
     ready = body.get("enabled") is True and body.get("ready") is not False
     preset = body.get("preset") if body.get("preset") in (*ADVISOR_PRESETS, "custom") else None
+    # Whose stand-in it is. The preset does not always say: an Ollama set up by hand
+    # is "custom", and there is none while the AI is off, though the choice is kept.
+    backup, of = body.get("backup"), body.get("backupFor", preset)
+    if not _may_stand_in(backup, of):
+        backup, of = "none", None
     error = body.get("error")
     with _ai_lock:
         _advisor_seen.update({
             "at": time.time(), "enabled": body.get("enabled") is True, "preset": preset,
             "provider": _text(body.get("provider"), 40) or None,
             "error": _text(error, 300) or None,
-            "backup": backup, "standin": _text(body.get("standin"), 300) or None,
+            "backup": backup, "backupFor": of, "standin": _text(body.get("standin"), 300) or None,
             "spend": _spend(body.get("spend")),
         })
         if "choices" in body:
@@ -1302,7 +1558,9 @@ def api_advisor_poll():
             job["given"], test = True, {"id": job["id"], "preset": job["preset"]}
         # a check-in from an advisor busy answering only says it is alive
         waiting = [] if body.get("busy") is True else [
-            {"id": q["id"], "key": q.get("about") or q["key"], "past": bool(q.get("about"))}
+            {"id": q["id"], "key": q.get("about") or q["key"], "past": bool(q.get("about")),
+             **({"connections": connections.about(q["key"].removeprefix(OF_CONNECTIONS))}
+                if q["key"].startswith(OF_CONNECTIONS) else {})}
             for q in _questions.values() if q["state"] == "waiting"]
         wanted, wanted_backup = _advisor_wanted, _advisor_backup
     # one threat at a time, and only for an AI that is switched on, usable and
@@ -1392,7 +1650,7 @@ def api_respond():
         if action == "mode":
             responder.set_mode(body.get("mode"), first)
         elif action == "approve":
-            responder.approve(body.get("id"), _refusal(snap))
+            responder.approve(body.get("id"), _refusal(snap), first[1])
         elif action == "dismiss":
             responder.dismiss(body.get("id"))
         elif action == "lift":
@@ -1463,6 +1721,7 @@ def api_acknowledge():
 
 
 def main() -> None:
+    global _port
     ap = argparse.ArgumentParser(description="FirewallMate dashboard")
     ap.add_argument("--port", type=int, default=5055)
     ap.add_argument("--interval", type=float,
@@ -1473,33 +1732,28 @@ def main() -> None:
     detector.notify = not args.no_notify and core.load_settings()["notify"]
     if args.interval is not None:
         poller.interval = max(args.interval, 5.0)
-    key = _access_key()
-    # Only a listener that proves it holds the access key is another copy.
-    if _another_copy(args.port):
+    key, watchers = _access_key(args.port)
+    if _on_port(args.port) == COPY:
         print(f"FirewallMate is already running on 127.0.0.1:{args.port} "
               "- not starting a second collector.")
+        _stop_watchers(watchers)
         return
 
-    web.protect(app, args.port, key=key, helper_key=_helper_key())
+    _port = args.port
+    _read_lists_choice()
+    web.protect(app, args.port, key=key, helper_key=_helper_key(), lists_key=_lists_key())
     # Watching matters more than the page: the collector and the notifications
     # run whether or not the port can be had.
     if not _watching:
         poller.start()
-    listener.name = f"FirewallMate-connections-{args.port}"
-    if listener.start():            # says on the page why, if it cannot
-        connections.began()
-    watcher = arrivals.Watcher(visitors, _on_arrival)
-    watcher.start()
-    looker = remote.Watcher(tools, _on_tool)
-    looker.start()
+    watchers, keeper = watchers or _start_watchers(args.port), lists.Keeper(_keep_lists)
     sock = _claim_port(args.port)
     if sock is None:
-        watcher.stop()
-        looker.stop()
-        listener.stop()
+        _stop_watchers(watchers)
         return
     # For running by hand. The link signs one browser in, once, within a minute.
     print(f"FirewallMate: {web.ticket_url(key, args.port)}", flush=True)
+    keeper.start()                  # it needs the page: the lists are handed in there
     # Loopback only, always. These endpoints run elevated; there is no option
     # to serve them to the network.
     web.serve(app, args.port, sock)
@@ -1508,23 +1762,45 @@ def main() -> None:
 _watching = False       # started early, because the access key could not be had
 
 
-def _access_key() -> str:
-    """The access key, waiting for as long as its file cannot be read.
+def _start_watchers(port: int) -> list[arrivals.Watcher | remote.Watcher]:
+    """What watches beside the collector. None of it needs the access key or the port."""
+    listener.name = f"FirewallMate-connections-{port}"
+    if listener.start():            # says on the page why, if it cannot
+        connections.began()
+    watchers: list[arrivals.Watcher | remote.Watcher] = [
+        arrivals.Watcher(visitors, _on_arrival), remote.Watcher(tools, _on_tool), arrivals.Watcher(hits, _on_listed)]
+    for watcher in watchers:
+        watcher.start()
+    return watchers
+
+
+def _stop_watchers(watchers: list[arrivals.Watcher | remote.Watcher]) -> None:
+    for watcher in watchers:
+        watcher.stop()
+    if watchers:
+        listener.stop()
+
+
+def _access_key(port: int) -> tuple[str, list[arrivals.Watcher | remote.Watcher]]:
+    """The access key, waiting for as long as its file cannot be read, and what was started meanwhile.
 
     Watching needs no key, so it does not wait: a program that holds the file
     open must not be able to keep FirewallMate from starting.
     """
     global _watching
-    failures = 0
+    failures, watchers = 0, []      # type: int, list[arrivals.Watcher | remote.Watcher]
     while True:
         try:
-            return web.load_or_create_key()
+            return web.load_or_create_key(), watchers
         except OSError as exc:
             failures += 1
             why = exc.strerror or exc.__class__.__name__
         if not _watching:
             _watching = True
             poller.start()
+        if not watchers and not _is_copy(port):     # one that runs already would lose its connection events to this
+            _read_lists_choice()
+            watchers = _start_watchers(port)
         if failures == PORT_STRIKES:
             _report_no_page("no-key", "FirewallMate cannot show its page",
                             f"Its access key ({web.key_path()}) cannot be read: {why}. Another program may be "
@@ -1533,18 +1809,65 @@ def _access_key() -> str:
         time.sleep(PORT_RETRY_SECONDS if failures >= PORT_STRIKES else 2.0)
 
 
-def _another_copy(port: int) -> bool:
+COPY = "copy"           # what _on_port says of a running copy of this program
+UNKNOWN = "unknown"     # and when it could not ask
+
+
+def _on_port(port: int) -> str:
+    """What has the port: COPY, or what web.already_serving says.
+
+    An answer with the access key does not make it a copy. Every program of the
+    owner's account can read that key, and the watch must not end because one of
+    them was at the port first.
+    """
     try:
-        return web.already_serving(port) == web.OURS
+        found = web.already_serving(port)
     except OSError:             # a key that cannot be read now tells nothing
+        return UNKNOWN
+    except Exception:           # nothing a program at the port says may end the watch
+        return web.STRANGER
+    return COPY if found == web.OURS and _is_copy(port) else found
+
+
+def _holder(port: int) -> Path:
+    return core.DATA / f"watching-{port}.json"
+
+
+def _write_down(port: int) -> None:
+    """Which process has the port, for a second copy to read. In the state folder of an
+    installed copy only administrators can write, so no ordinary program can claim to be it."""
+    pid = os.getpid()
+    with contextlib.suppress(OSError):      # then a second copy goes on watching as well: too much, not too little
+        where = remote.Windows().where(pid)
+        core._atomic_write(_holder(port), json.dumps({"pid": pid, "started": where[1] if where else None}))
+
+
+def _is_copy(port: int) -> bool:
+    """Does the process that wrote itself down for this port still run?"""
+    try:
+        held = json.loads(_holder(port).read_text(encoding="utf-8"))
+        pid, started = held["pid"], held["started"]
+    except (OSError, ValueError, LookupError, TypeError):
         return False
+    where = remote.Windows().where(pid) if type(pid) is int else None
+    return where is not None and where[1] == started        # Windows uses the numbers again
 
 
 def _helper_key() -> str | None:
     """The AI helper's key. Without it there is no helper, and everything else goes on."""
-    what = "cannot read the AI helper's key, so the AI helper cannot connect until FirewallMate starts again"
+    return _other_key(web.helper_key_path(), "cannot read the AI helper's key, so the AI helper cannot connect until "
+                                             "FirewallMate starts again")
+
+
+def _lists_key() -> str | None:
+    """The key of the part that downloads the threat lists."""
+    return _other_key(web.lists_key_path(), "cannot read the key for the threat lists, so none are downloaded until "
+                                            "FirewallMate starts again")
+
+
+def _other_key(path: Path, what: str) -> str | None:
     try:
-        key = web.load_or_create_key(web.helper_key_path())
+        key = web.load_or_create_key(path)
     except OSError as exc:
         core._storage(what, exc)
         return None
@@ -1566,40 +1889,54 @@ def _claim_port(port: int) -> socket.socket | None:
     failures = 0
     while True:
         try:
-            return web.listen_socket(port)
+            sock = web.listen_socket(port)
         except OSError:
             failures += 1
-        if _another_copy(port):
+        else:
+            _write_down(port)       # before anything is answered there
+            return sock
+        there = _on_port(port)
+        if there == COPY:
             print(f"FirewallMate is already running on 127.0.0.1:{port} - stopping this copy.")
             return None
         # Two copies started together look like this for a moment, until the
         # one that got the port begins answering. Say something only once it
         # has clearly not turned into that.
         if failures == PORT_STRIKES:
-            _report_port_taken(port)
+            _report_port_taken(port, there)
         time.sleep(PORT_RETRY_SECONDS if failures >= PORT_STRIKES else 2.0)
 
 
-def _report_port_taken(port: int) -> None:
-    """Say, once, that the dashboard page cannot be served."""
+def _report_port_taken(port: int, there: str) -> None:
+    """Say, once, that the dashboard page cannot be served. `there` is what _on_port found."""
     title = f"Another program is using port {port}"
     detail = (f"FirewallMate cannot show its dashboard: another program is listening on "
               f"127.0.0.1:{port} and is not this app. Alerts still work. Close that program; "
               f"the dashboard will take the port back within {int(PORT_RETRY_SECONDS)} seconds.")
+    if there == web.FREE:
+        title = f"Windows does not give out port {port}"
+        detail = (f"FirewallMate cannot show its dashboard: it was refused port {port}, and no program answers there. "
+                  "Windows may have set the port aside for Hyper-V, WSL or Docker. Restarting the PC often helps. "
+                  f"Alerts still work, and FirewallMate tries again every {int(PORT_RETRY_SECONDS)} seconds.")
+    if there == web.OURS:
+        title = "Another program answers as FirewallMate"
+        detail = (f"Until it is gone, do not trust the page that the shortcut opens: it comes from that program, on "
+                  f"127.0.0.1:{port}. FirewallMate goes on watching, and its alerts still work. The program has "
+                  "FirewallMate's access key, so it runs under your account or as administrator. Find out what it is "
+                  f"and close it; the dashboard will take the port back within {int(PORT_RETRY_SECONDS)} seconds.")
     _report_no_page("port-taken", title, detail, {"port": port})
 
 
 def _report_no_page(kind: str, title: str, detail: str, meta: dict) -> None:
     print(f"FirewallMate: {title}. {detail}", flush=True)
-    try:
+    if detector.notify:
+        toast(f"⚠️ {title}", detail)
+    with contextlib.suppress(OSError):      # written last: a disk that does not answer must not keep the alert back
         append_event({"key": ":".join([kind, *map(str, meta.values())]), "severity": "warning", "kind": kind,
                       "title": title, "detail": detail, "source": None, "meta": meta,
                       "ts": datetime.now(timezone.utc).astimezone().isoformat(), "new": True})
-    except OSError:
-        pass  # the notification below still says it
-    if detector.notify:
-        toast(f"⚠️ {title}", detail)
 
 
 if __name__ == "__main__":
+    faults.begin("dashboard", lambda: core.DATA / "faults.log")
     main()

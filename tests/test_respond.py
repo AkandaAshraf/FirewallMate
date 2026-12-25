@@ -38,8 +38,13 @@ def allowed(ip):
 
 class Rig:
     def __init__(self):
-        self.now, self.told, self.blocks = 1000.0, [], PretendBlocks()
-        self.r = respond.Responder(self.blocks, clock=lambda: self.now, tell=lambda t, x: self.told.append(t))
+        self.now, self.told, self.blocks, self.clock_set_by = 1000.0, [], PretendBlocks(), 0
+        self.r = self.responder(self.blocks)
+
+    def responder(self, blocks):
+        """As the program starts it. The time that passes is one thing, what the PC's clock says is another."""
+        return respond.Responder(blocks, clock=lambda: self.now, tell=lambda t, x: self.told.append(t),
+                                 wall=lambda: self.now + self.clock_set_by)
 
     def decide(self, choice, event=None, refused=allowed, auto_problem="", reason="because"):
         self.r.consider([event or finding()], allowed)
@@ -269,7 +274,10 @@ def test_a_suggestion_can_be_dismissed_or_grows_old(rig):
 
 @pytest.mark.parametrize("text,mode", [("junk", "advise"), ("[]", "advise"), ('{"mode": "all"}', "advise"),
                                        ('{"mode": "auto"}', "ask"), ('{"mode": "auto", "proven": 1}', "ask"),
-                                       ('{"mode": "auto", "proven": "x"}', "auto"), ('{"mode": "ask"}', "ask")])
+                                       ('{"mode": "auto", "proven": "x"}', "ask"),
+                                       ('{"mode": "auto", "proven": "x", "asked": [], "auto": [], "spared": {}}',
+                                        "auto"),
+                                       ('{"mode": "ask"}', "ask")])
 def test_damaged_settings_lead_to_the_careful_mode(text, mode):
     (core.DATA / "respond.json").write_text(text, encoding="utf-8")
     assert respond.Responder(PretendBlocks()).mode == mode
@@ -313,7 +321,7 @@ def held(monkeypatch):
 
 def test_settings_that_were_held_at_the_start_count_again_once_they_can_be_read(held):
     path, before = core.DATA / "respond.json", (core.DATA / "respond.json").read_bytes()
-    r = respond.Responder(PretendBlocks(), clock=lambda: NOW)
+    r = respond.Responder(PretendBlocks(), clock=lambda: NOW, wall=lambda: NOW)
     assert r.mode == "advise" and "cannot read the response settings" in core.storage_error()
     r.consider([finding()], allowed)
     r.taken(r.next_case()["id"])                        # wants to write how many questions were asked
@@ -329,7 +337,7 @@ def test_settings_that_were_held_at_the_start_count_again_once_they_can_be_read(
 
 @pytest.mark.parametrize("choose", ["mode", "stop", "a failed test"])
 def test_a_choice_made_while_the_settings_were_held_is_not_undone_by_them(held, choose):
-    r = respond.Responder(PretendBlocks(), clock=lambda: NOW)
+    r = respond.Responder(PretendBlocks(), clock=lambda: NOW, wall=lambda: NOW)
     if choose == "a failed test":
         r.tested(False, GOOD_LAYER)
     else:
@@ -339,7 +347,7 @@ def test_a_choice_made_while_the_settings_were_held_is_not_undone_by_them(held, 
     held.clear()
     r.consider([], allowed)
     assert r.mode == "advise" and set(r._spared) == {"203.0.113.8", "203.0.113.9"} and r._auto == [NOW - 40, NOW - 5]
-    assert respond.Responder(PretendBlocks(), clock=lambda: NOW).mode == "advise"
+    assert respond.Responder(PretendBlocks(), clock=lambda: NOW, wall=lambda: NOW).mode == "advise"
 
 
 def test_a_full_disk_does_not_stop_the_stop_button(rig, monkeypatch):
@@ -471,6 +479,33 @@ def test_from_finding_to_block_and_back(whole):
     assert whole.post(action="approve", id=case["id"]).status_code == 200
     assert [b["ip"] for b in whole.state()["blocks"]] == [BAD]
     assert whole.post(action="lift", ip=BAD).status_code == 200 and whole.state()["blocks"] == []
+
+
+@pytest.mark.parametrize("more", [[], [finding(key="login", kind="remote-logon", user="alice")]])
+def test_a_finding_the_owner_hid_is_judged_like_any_other(whole, sentinel, monkeypatch, more):
+    # with a second one from the same address, which is on the page: both are one question
+    client, headers = sentinel
+    known = {**finding(), "mark": 7}
+    listed = finding(None, key="listed:viewer", kind="listed", severity="warning")
+    monkeypatch.setattr(whole.app, "_latest_events", [known, *more, listed])
+    shown = client.get("/api/state", headers=headers).get_json()["events"][0]
+    assert client.post("/api/hide", json={"key": known["key"], "hide": True, "as": shown["hideAs"]},
+                       headers=headers).status_code == 200
+    whole.see(known, *more, listed)
+    assert known["key"] in [e["key"] for e in client.get("/api/state", headers=headers).get_json()["hidden"]]
+    (prompt,) = whole.prompts
+    assert json.loads(prompt[len(advisor.DECIDE):])["finding"]["kind"] == "failed-logon"
+    assert '"listed"' not in prompt and BAD not in prompt
+    (case,) = whole.state()["cases"]
+    assert case["state"] == "suggested"
+
+
+def test_a_kind_that_is_left_out_is_left_out_of_what_was_hidden_too(monkeypatch):
+    state = {"events": [], "hidden": [finding(None, key="a", kind="listed"), finding(key="b")]}
+    monkeypatch.setattr(advisor, "_api", lambda port, path: state if path.startswith("/api/state") else {"events": []})
+    assert advisor._picture(5055, "b", lists=False)[0]["kind"] == "failed-logon"
+    with pytest.raises(advisor.FindingGone):
+        advisor._picture(5055, "a", lists=False)
 
 
 def test_without_the_ai_installed_a_case_waits_and_the_page_says_why(whole, monkeypatch, sentinel):
@@ -677,21 +712,46 @@ def test_an_ai_that_fails_is_asked_again_later_and_not_for_ever(rig):
     assert rig.r.view(GOOD_LAYER)["cases"][0]["state"] == "closed"
 
 
-def test_the_limits_and_a_lifted_block_outlast_a_restart(rig):
+@pytest.mark.parametrize("set_by", [0, -120, -864_000])
+def test_the_limits_and_a_lifted_block_outlast_a_restart(rig, set_by):
     rig.auto()
     assert rig.decide("block_hour")["state"] == "blocked"
     rig.r.lift(BAD)
-    rig.r = respond.Responder(PretendBlocks(), clock=lambda: rig.now, tell=lambda t, x: None)
+    rig.clock_set_by = set_by
+    rig.r = rig.responder(PretendBlocks())
     assert rig.r.view(GOOD_LAYER)["asksLeft"] == respond.ASKS_PER_HOUR - 1
     assert "you lifted" in rig.decide("block_hour")["note"]
 
 
-@pytest.mark.parametrize("junk", ['"x"', "5", "{}", '[true, "x", null, 9e99, 2000]', '{"203.0.113.45": "x"}'])
+@pytest.mark.parametrize("set_by", [-120, -864_000, 7200, 864_000])
+def test_setting_the_clock_frees_no_limit(rig, set_by):
+    rig.auto()
+    for n in range(respond.AUTO_BLOCKS_PER_HOUR):
+        assert rig.decide("block_hour", finding(f"203.0.113.{n + 1}"))["state"] == "blocked"
+    rig.clock_set_by = set_by
+    case = rig.decide("block_hour", finding("203.0.113.8"))
+    assert case["state"] == "suggested" and "limit for automatic blocks" in case["note"]
+    rig.r.consider([finding("203.0.113.9")], allowed)               # and that was the last question of this hour
+    assert rig.r.next_case() is None and "again in about 60 minute(s)" in rig.r.view(GOOD_LAYER)["askLimit"]
+    rig.r = rig.responder(PretendBlocks())
+    assert len(rig.r._auto) == respond.AUTO_BLOCKS_PER_HOUR and rig.r.view(GOOD_LAYER)["asksLeft"] == 0
+    rig.now += 3600
+    assert rig.decide("block_hour", finding("203.0.113.10"))["state"] == "blocked"
+
+
+@pytest.mark.parametrize("junk", ['"x"', "5", "{}", '[true, "x", null, NaN]', '{"203.0.113.45": "x"}'])
 def test_nonsense_in_the_saved_limits_is_ignored(junk):
     (core.DATA / "respond.json").write_text(f'{{"mode": "ask", "asked": {junk}, "auto": {junk}, "spared": {junk}}}',
                                             encoding="utf-8")
-    r = respond.Responder(PretendBlocks(), clock=lambda: 1000.0)
+    r = respond.Responder(PretendBlocks(), clock=lambda: 1000.0, wall=lambda: 1000.0)
     assert (r._asked, r._auto, r._spared) == ([], [], {})
+
+
+def test_what_was_saved_while_the_clock_was_ahead_counts_as_made_now():
+    (core.DATA / "respond.json").write_text('{"mode": "ask", "asked": [900, 2000, 2000, 9e99], "auto": [2000, 2000]}',
+                                            encoding="utf-8")
+    r = respond.Responder(PretendBlocks(), clock=lambda: 50.0, wall=lambda: 1000.0)
+    assert (r._asked, r._auto) == ([-50, 50, 50, 50], [50, 50])
 
 
 @pytest.mark.parametrize("name", ["severity", "SEVERITY", "context", "network", "host-1", "internet-host-1", "password",

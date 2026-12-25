@@ -114,6 +114,37 @@ def test_a_loop_that_keeps_crashing_reports_blind(monkeypatch):
     assert heard == ["blind"] and poller.snapshot["blind"] is True
 
 
+def test_a_regular_check_that_ended_is_told_once_and_begun_again(monkeypatch):
+    import time
+    heard, begun = [], []
+    poller = poller_with(monkeypatch, [GOOD], on_health=lambda change, info: heard.append(
+        (change, info.get("reason"), info["failedPasses"], poller.snapshot)))
+    goes_on = poller._loop
+
+    def loop():
+        begun.append(1)
+        if len(begun) == 1:
+            poller._pass()                                              # one good pass, and the thread is gone
+        else:
+            goes_on()
+
+    monkeypatch.setattr(poller, "_loop", loop)
+    monkeypatch.setattr(poller, "_pause", lambda: time.sleep(0.01))
+    monkeypatch.setattr(poller, "WATCH_EVERY", 0.01)
+    poller.start()
+    give_up = time.monotonic() + 20
+    while poller.snapshot["pollCount"] < 4 and time.monotonic() < give_up:
+        time.sleep(0.01)
+    poller.stop()
+    poller._thread.join(20)
+    assert poller.snapshot["pollCount"] >= 4 and len(begun) == 2, "the checks go on"
+    assert [row[0] for row in heard] == ["blind", "recovered"]
+    _, reason, failed, page = heard[0]
+    assert "ended by itself" in reason and failed == 1
+    assert page["ok"] and page["stale"] and page["blind"] and page["staleReason"] == reason    # not "live" meanwhile
+    assert heard[1][2] == 1 and not poller.snapshot.get("stale")
+
+
 def test_blind_and_recovered_are_notified_and_kept(monkeypatch):
     sent = []
     monkeypatch.setattr(threat, "_toast_async", lambda title, body: sent.append((title, body)))
@@ -381,6 +412,11 @@ def test_the_sentinel_page_gets_connections_by_door(sentinel, monkeypatch, snap)
     elsewhere = {(c["remote"], c["via"], c["lport"]) for c in state["inboundElsewhere"]}
     assert elsewhere == {("192.168.50.77", "lan", 3389), ("100.90.1.2", "vpn", 8080)}
     assert 3389 in state["sensitivePorts"] and 8888 not in state["sensitivePorts"]
+    snap["tcp"] = [{"state": "Listen", "local": "0.0.0.0", "lport": 2222, "proc": "sshd"},
+                   {"state": "Established", "local": LAN_IP, "lport": 2222, "remote": "192.168.50.77", "rport": 51001,
+                    "proc": "sshd"}]
+    (row,) = client.get("/api/state", headers=headers).get_json()["inboundElsewhere"]
+    assert row["lport"] == 2222 and row["control"] is True      # moved, and shown like at its usual port
 
 
 def test_the_sessions_page_says_which_door_each_connection_used(monkeypatch, snap):

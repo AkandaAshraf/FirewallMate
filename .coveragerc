@@ -3,6 +3,7 @@ branch = True
 source =
     ztmon
     advisor
+    fetch_lists
     sentinel_app
     sessions_app
 

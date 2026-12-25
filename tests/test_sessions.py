@@ -98,10 +98,12 @@ def test_connections_are_split_grouped_and_ordered(api, monkeypatch, snap):
 
 
 def test_a_listener_on_a_zerotier_address_is_exposed(api, monkeypatch, snap):
-    snap["tcp"] = [{"local": f"::ffff:{ZT_IP}", "lport": 445, "state": "Listen", "pid": 4}]
+    snap["tcp"] = [{"local": f"::ffff:{ZT_IP}", "lport": 445, "state": "Listen", "pid": 4},
+                   {"local": ZT_IP, "lport": 2222, "state": "Listen", "pid": 9, "proc": "sshd"}]
     serve(monkeypatch, snap)
-    row = api().get_json()["listening"][0]
+    row, moved = api().get_json()["listening"]
     assert row["exposed"] is True and row["local"] == ZT_IP and row["scope"] == "zerotier"
+    assert moved["service"] == "SSH"            # at another port than the usual one
 
 
 def test_repeated_logon_rows_are_collapsed_and_console_comes_first(api, monkeypatch, snap):
@@ -155,7 +157,7 @@ def test_start_serves_on_loopback_with_a_sane_interval(monkeypatch, capsys):
     started = []
     monkeypatch.setattr("sys.argv", ["sessions_app.py", "--port", "5957", "--interval", "0.1"])
     monkeypatch.setattr(web, "already_serving", lambda port: web.FREE)
-    monkeypatch.setattr(web, "protect", lambda app, port: "the-key-" + "k" * 40)
+    monkeypatch.setattr(web, "protect", lambda app, port, **keys: "the-key-" + "k" * 40)
     monkeypatch.setattr(web, "listen_socket", lambda port: f"socket-for-{port}")
     monkeypatch.setattr(sessions_app.poller, "start", lambda: started.append("poller"))
     monkeypatch.setattr(web, "serve", lambda app, port, sock=None: started.append(("serve", port, sock)))
@@ -167,10 +169,13 @@ def test_start_serves_on_loopback_with_a_sane_interval(monkeypatch, capsys):
     assert "http://127.0.0.1:5957/?t=" in out and "the-key" not in out and "?k=" not in out
 
 
-@pytest.mark.parametrize("probe", [web.STRANGER, web.FREE])
-def test_start_reports_a_stranger_on_the_port_and_fails(monkeypatch, capsys, probe):
-    """Something else holds the port (whether or not it answers at all). That
-    is not "already running": say so, start nothing, and exit with an error."""
+@pytest.mark.parametrize("probe, says", [
+    (web.STRANGER, "another program is using 127.0.0.1:5957"),
+    (web.FREE, "port 5957 was refused, and no program answers there. Windows may have set it aside"),
+])
+def test_start_reports_a_stranger_on_the_port_and_fails(monkeypatch, capsys, probe, says):
+    """Something else holds the port, or Windows itself does. That is not
+    "already running": say so, start nothing, and exit with an error."""
     started = []
 
     def taken(port):
@@ -183,5 +188,5 @@ def test_start_reports_a_stranger_on_the_port_and_fails(monkeypatch, capsys, pro
     monkeypatch.setattr(web, "serve", lambda app, port, sock=None: started.append("serve"))
     assert sessions_app.main() == 1
     out = capsys.readouterr()
-    assert started == [] and "another program is using 127.0.0.1:5957" in out.err
+    assert started == [] and says in out.err and ("lose that program" in out.err) is (probe == web.STRANGER)
     assert "already running" not in out.out + out.err and "/?t=" not in out.out + out.err

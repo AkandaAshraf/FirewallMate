@@ -5,6 +5,10 @@ Each dashboard runs on a spare port with its own throwaway state folder, so
 nothing here touches an installed copy. No test adds a firewall rule or raises
 a notification. Windows only. Skip with:  pytest -m "not integration"
 """
+import atexit
+import contextlib
+import functools
+import http.client
 import http.cookiejar
 import json
 import os
@@ -17,6 +21,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -88,6 +93,11 @@ class Dashboard:
                 return resp.status, resp.headers, resp.read().decode("utf-8", "replace")
         except urllib.error.HTTPError as err:
             return err.code, err.headers, err.read().decode("utf-8", "replace")
+        except http.client.BadStatusLine as exc:
+            # nobody listens there yet, and the call was given that very port to come from: it hears itself
+            if exc.line.startswith(f"{method} "):
+                raise ConnectionRefusedError(f"nobody at port {self.port} yet") from exc
+            raise
 
     def json(self, path, **kwargs):
         status, _, body = self.request(path, key=True, **kwargs)
@@ -175,7 +185,10 @@ def test_it_listens_on_loopback_only(sentinel):
 
 def test_state_folder_holds_the_key_and_nothing_unexpected(sentinel):
     names = {p.name for p in sentinel.data.iterdir()}
-    assert "api.key" in names and names <= {"api.key", "helper.key", "events.jsonl", "events.jsonl.1", "allowlist.json",
+    assert f"watching-{sentinel.port}.json" in names
+    names = {n for n in names if not re.fullmatch(r"watching-\d+\.json", n)}
+    assert "api.key" in names and names <= {"api.key", "helper.key", "lists.key", "own_addresses.json",
+                                                    "events.jsonl", "events.jsonl.1", "allowlist.json",
                                                     "baseline.json", "flows.json",
                                                     "powershell-modules.cache"}     # see core.powershell_env
     assert re.fullmatch(r"[A-Za-z0-9_-]{32,}", sentinel.key)
@@ -204,7 +217,7 @@ def test_the_shortcut_flow_swaps_a_ticket_for_a_session_cookie(sentinel):
     from ztmon import web
     ticket = web.make_ticket(sentinel.key, sentinel.port)
     status, headers, _ = sentinel.request(f"/?t={ticket}")
-    assert status == 302 and headers["Location"].startswith("/#page=")
+    assert status == 302 and re.match(r"/[0-9a-f]{32}/#page=", headers["Location"])
     page = {"X-ZTS-Page": headers["Location"].partition("=")[2]}          # what the window keeps besides the cookie
     cookie = headers["Set-Cookie"]
     assert f"zts_{sentinel.port}=" in cookie and "HttpOnly" in cookie and "SameSite=Strict" in cookie
@@ -230,7 +243,8 @@ def test_the_shortcut_flow_swaps_a_ticket_for_a_session_cookie(sentinel):
     with browser.open(sentinel.sign_in_url(), timeout=30) as opened:
         html = opened.read().decode()
         address, _, value = opened.url.partition("#page=")
-        assert opened.status == 200 and address == sentinel.base + "/"     # the ticket has left the address
+        assert opened.status == 200                                       # the ticket has left the address
+        assert re.fullmatch(re.escape(sentinel.base) + "/[0-9a-f]{32}/", address)
     assert "<title>" in html and "sentinel.js" in html and sentinel.key not in html
     assert [c.value for c in jar] and all(c.value != sentinel.key for c in jar)
     with browser.open(urllib.request.Request(f"{sentinel.base}/api/state", headers={"X-ZTS-Page": value}),
@@ -313,7 +327,9 @@ def test_static_files_are_public_but_confined(sentinel):
     status, headers, body = sentinel.request("/static/sentinel.js")
     assert status == 200 and "fetch(" in body and headers["X-Content-Type-Options"] == "nosniff"
     assert "script-src 'self'" in headers["Content-Security-Policy"]
-    assert sentinel.request("/static/app.css")[0] == 200
+    assert headers["Content-Type"].startswith("text/javascript")
+    status, headers, _ = sentinel.request("/static/app.css")
+    assert status == 200 and headers["Content-Type"].startswith("text/css")
     for escape in ("/static/../sentinel_app.py", "/static/..%2f..%2fsentinel_app.py",
                    "/static/..%5csentinel_app.py", "/static/%2e%2e/ztmon/core.py"):
         assert sentinel.request(escape)[0] in (401, 403, 404), escape
@@ -677,16 +693,36 @@ def find_browser():
     return next((b for b in installed if _try(b)), installed[0] if installed else None)
 
 
+def _chosen_browser() -> str:
+    """The one browser for the tests, or "none". Without it any that is installed is taken, which not everybody wants.
+
+    FM_TEST_BROWSER, or for every run in this clone: git config firewallmate.testbrowser "none"
+    """
+    said = os.environ.get("FM_TEST_BROWSER")
+    if said is None:
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            said = subprocess.run([shutil.which("git") or "git", "-C", str(ROOT), "config", "--get",
+                                   "firewallmate.testbrowser"], capture_output=True, text=True, timeout=20,
+                                  check=False).stdout
+    return (said or "").strip()
+
+
+@functools.lru_cache(maxsize=1)
 def _browsers() -> list[str]:
+    chosen = _chosen_browser()
+    if chosen:
+        return [] if chosen == "none" else [chosen]
     pf, pf86, local = (os.environ.get(v, "") for v in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"))
-    candidates = [
+    candidates = [      # first the one that somebody chose to install, then those that are there anyway
+        rf"{pf}\BraveSoftware\Brave-Browser\Application\brave.exe",
+        rf"{local}\BraveSoftware\Brave-Browser\Application\brave.exe",
         rf"{pf86}\Microsoft\Edge\Application\msedge.exe", rf"{pf}\Microsoft\Edge\Application\msedge.exe",
         rf"{pf}\Google\Chrome\Application\chrome.exe", rf"{pf86}\Google\Chrome\Application\chrome.exe",
         rf"{local}\Google\Chrome\Application\chrome.exe",
-        rf"{pf}\BraveSoftware\Brave-Browser\Application\brave.exe",
-        rf"{local}\BraveSoftware\Brave-Browser\Application\brave.exe",
         rf"{pf}\Chromium\Application\chrome.exe",
     ]
+    if os.name != "nt":
+        candidates = [shutil.which(name) or "" for name in ("chromium", "google-chrome", "chrome")]
     return [c for c in candidates if c and os.path.isfile(c)]
 
 
@@ -695,7 +731,8 @@ def _browsers() -> list[str]:
 # --do-not-de-elevate keeps it in this process.
 BROWSER_FLAGS = ["--headless=new", "--do-not-de-elevate", "--disable-gpu", "--no-first-run",
                  "--no-default-browser-check", "--disable-extensions",
-                 "--disable-background-networking"]
+                 "--disable-background-networking",
+                 *(["--no-sandbox"] if sys.platform == "linux" else [])]     # in a container it cannot make its own
 _PASSWORD_CHECK: dict[str, dict | None] = {}
 _PRINTS: dict[str, bool] = {}
 
@@ -726,6 +763,7 @@ def _try(browser: str) -> bool:
             pass
         finally:
             shutil.rmtree(seed, ignore_errors=True)
+            atexit.register(shutil.rmtree, seed, ignore_errors=True)    # the browser lets go of its last files late
     return _PRINTS[browser]
 
 
@@ -738,12 +776,17 @@ def _seed(browser: str, profile: Path) -> None:
                                              encoding="utf-8")
 
 
-def render(url: str, profile: Path) -> tuple[str, str]:
-    """The page's DOM after its scripts have run, and the browser's log."""
+def render(where: str | Callable[[], str], profile: Path) -> tuple[str, str]:
+    """The page's DOM after its scripts have run, and the browser's log.
+
+    An address with a ticket in it is given as the function that makes it: a ticket lives a minute, and trying out
+    a browser can take as long.
+    """
     browser = find_browser()
     if not browser:
-        pytest.skip("no Chromium-family browser installed")
+        pytest.skip("no browser for the tests")
     _seed(browser, profile)
+    url = where if isinstance(where, str) else where()
     proc = subprocess.run(
         [browser, *BROWSER_FLAGS, f"--user-data-dir={profile}", "--enable-logging=stderr", "--v=0",
          "--virtual-time-budget=12000", "--dump-dom", url],
@@ -757,7 +800,7 @@ def text_of(dom: str, element_id: str) -> str:
 
 
 def test_sentinel_page_renders_live_data_in_a_real_browser(sentinel, tmp_path):
-    dom, log = render(sentinel.sign_in_url(), tmp_path / "profile")
+    dom, log = render(sentinel.sign_in_url, tmp_path / "profile")
     assert "This dashboard is locked" not in dom
     headline = text_of(dom, "headline")
     assert headline and headline != "Locked", f"the page did not render: {dom[:400]}"
@@ -771,7 +814,7 @@ def test_sentinel_page_renders_live_data_in_a_real_browser(sentinel, tmp_path):
 def test_sentinel_page_shows_the_full_firewall_check(sentinel, tmp_path):
     wait_for_next_pass(sentinel)
     sentinel.json("/api/firewall")          # takes seconds as administrator; the page then gets the kept answer
-    dom, _ = render(sentinel.sign_in_url(), tmp_path / "fw")
+    dom, _ = render(sentinel.sign_in_url, tmp_path / "fw")
     assert 'class="fw-verdict"' in dom
     for question in ("owner", "service", "profiles", "listening"):
         assert f'data-fw-item="{question}"' in dom
@@ -784,7 +827,7 @@ def vpn_card(dom: str) -> str:
 
 
 def test_sentinel_page_shows_the_ai_firewall(sentinel, tmp_path):
-    dom, _ = render(sentinel.sign_in_url(), tmp_path / "profile")
+    dom, _ = render(sentinel.sign_in_url, tmp_path / "profile")
     assert text_of(dom, "resp-first").startswith("first firewall: ")
     assert "Still learning what is normal here" in text_of(dom, "resp-help")
     assert re.search(r'<option value="auto"[^>]* disabled', dom)            # no block has been proven here
@@ -793,7 +836,7 @@ def test_sentinel_page_shows_the_ai_firewall(sentinel, tmp_path):
 
 def test_sentinel_page_shows_the_vpn_card(sentinel, tmp_path):
     _, before = sentinel.json("/api/state")
-    dom, log = render(sentinel.sign_in_url(), tmp_path / "profile")
+    dom, log = render(sentinel.sign_in_url, tmp_path / "profile")
     _, after = sentinel.json("/api/state")
     card = vpn_card(dom)
     assert "VPNs on this PC" in card
@@ -824,7 +867,7 @@ def test_markup_planted_in_the_expected_vpn_list_never_reaches_the_page(sentinel
             attack, "tailscale<script>document.title='PWNED-VPN'</script>", "\"><b>PWNED-VPN</b>",
             "example-vpn:planted-by-the-test"]}), encoding="utf-8")
         _, state = sentinel.json("/api/state")
-        dom, log = render(sentinel.sign_in_url(), tmp_path / "profile")
+        dom, log = render(sentinel.sign_in_url, tmp_path / "profile")
     finally:
         listing.write_text(json.dumps({"ips": [], "users": [], "vpns": []}), encoding="utf-8")
 
@@ -885,14 +928,15 @@ def test_a_window_left_open_across_a_restart_says_it_is_signed_out(tmp_path):
         creationflags=NO_WINDOW)
     try:
         dash.wait_until_ready(timeout=60)
-        dom, log = render(dash.sign_in_url(), tmp_path / "profile")
+        dom, log = render(dash.sign_in_url, tmp_path / "profile")
     finally:
         dash.stop()
     # the page itself loaded (the ticket was good), then its first request for data was refused
     assert "sentinel.js" in dom and "This dashboard is locked" not in dom
     assert text_of(dom, "headline") == "Locked" and 'data-locked="1"' in dom
-    assert "Signed out" in dom and "desktop shortcut" in text_of(dom, "note")
-    assert "no longer signed in" in " ".join(dom.split())
+    assert "Signed out" in dom and "no longer signed in" in text_of(dom, "note")
+    assert "Open FirewallMate with its shortcut on the desktop; this window can be closed." in " ".join(dom.split())
+    assert "restarted or updated" not in dom                   # it was never signed in, so it cannot know
     assert "STAGED-PC" not in dom                              # nothing was shown as if it were current
     assert "Uncaught" not in log and "Content Security Policy" not in log
 
@@ -932,7 +976,7 @@ def test_hostile_vpn_names_are_shown_as_text_and_never_run(tmp_path):
         creationflags=NO_WINDOW)
     try:
         state = dash.wait_until_ready(timeout=60)
-        dom, log = render(dash.sign_in_url(), tmp_path / "profile")
+        dom, log = render(dash.sign_in_url, tmp_path / "profile")
     finally:
         dash.stop()
 
@@ -968,7 +1012,7 @@ def test_hostile_text_is_shown_as_text_and_never_runs(sentinel, tmp_path):
         assert sentinel.json("/api/allowlist", method="POST",
                              body={"action": "add", "bucket": "users", "value": attack})[0] == 200
         assert sentinel.json("/api/advice", method="POST", body={"text": script, "provider": "<i>x</i>"})[0] == 200
-        dom, log = render(sentinel.sign_in_url(), tmp_path / "profile")
+        dom, log = render(sentinel.sign_in_url, tmp_path / "profile")
     finally:
         sentinel.json("/api/allowlist", method="POST", body={"action": "remove", "bucket": "users", "value": attack})
         sentinel.json("/api/advice", method="DELETE")
@@ -990,7 +1034,7 @@ def test_a_trusted_account_containing_a_separator_keeps_its_whole_name_on_its_bu
     body = {"action": "add", "bucket": "users", "value": name}
     try:
         assert sentinel.json("/api/allowlist", method="POST", body=body)[0] == 200
-        dom, log = render(sentinel.sign_in_url(), tmp_path / "profile")
+        dom, log = render(sentinel.sign_in_url, tmp_path / "profile")
     finally:
         status, payload = sentinel.json("/api/allowlist", method="POST", body=dict(body, action="remove"))
     assert status == 200 and payload["allowlist"]["users"] == []       # the API always could; the page now can
@@ -1023,7 +1067,7 @@ def test_sessions_dashboard_end_to_end(sessions, tmp_path):
     assert sessions.request("/api/sessions", key=True, headers={"Host": "attacker.example"})[0] == 403
     assert sessions.request("/api/state", key=True)[0] == 404              # each app has its own API
 
-    dom, log = render(sessions.sign_in_url(), tmp_path / "profile")
+    dom, log = render(sessions.sign_in_url, tmp_path / "profile")
     assert "This dashboard is locked" not in dom
     assert socket.gethostname().lower() in text_of(dom, "foot-host").lower()
     assert "Content Security Policy" not in log and "Refused to" not in log

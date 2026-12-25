@@ -4,9 +4,12 @@ Nothing here reads or changes a firewall. Snapshots are made up, and the rule
 rows go through firewall.describe, so a change to what one module hands the
 other shows up here.
 """
+import re
+from types import SimpleNamespace
+
 import pytest
 
-from ztmon import firewall, fwcheck
+from ztmon import firewall, fwcheck, threat
 
 SUITE = "Example Security"
 
@@ -358,6 +361,12 @@ def test_a_lesser_port_is_named_but_not_sensitive(healthy):
     assert row["service"] == "Jupyter / dev server" and row["sensitive"] is False
     # the findings warn about it, so the check does not say that all is well
     assert item(healthy, "listening")["state"] == "warn"
+
+
+def test_a_service_that_was_moved_to_another_port_is_still_sensitive(healthy):
+    healthy.update(tcp=[{**listener(2222), "proc": "sshd"}, {**listener(3390), "proc": "svchost"}],
+                   remoteDesktopPorts=[3390])
+    assert [(r["service"], r["sensitive"]) for r in fwcheck.listeners(healthy)] == [("SSH", True), ("RDP", True)]
 
 
 def test_names_from_outside_are_cleaned_and_cut(healthy):
@@ -899,8 +908,65 @@ def test_a_rule_newer_than_the_port_list_is_not_overlooked(healthy, extra, statu
     result = fwcheck.check(healthy, [rule(**{"localPorts": ["3389"], **extra})])
     assert result["listeners"][0]["status"] == status
     assert (items(result)["listening"]["state"] == "ok") is (status == "blocked")
-    # a list that failed to load says nothing about it
-    assert fwcheck.check(healthy, [rule(localPorts=["3389"])], "failed")["listeners"][0]["status"] == "blocked"
+
+
+@pytest.mark.parametrize("path, status", [
+    ("C:\\Program Files\\WindowsApps\\Example_1.0\\app.exe", "unknown"), ("", "unknown"), (None, "unknown"),
+    ("C:\\Demo\\app.exe", "blocked")])
+def test_a_newer_rule_for_one_store_app_may_be_for_the_one_that_listens(healthy, path, status):
+    healthy["tcp"] = [{**listener(8443, proc="app.exe"), "path": path}]
+    result = fwcheck.check(healthy, [rule(localPorts=["8443"], owned=True)])
+    assert result["listeners"][0]["status"] == status
+    assert (items(result)["listening"]["state"] == "ok") is (status == "blocked")
+    result = fwcheck.check(healthy, [rule(localPorts=["8444"], owned=True)])        # another port
+    assert result["listeners"][0]["status"] == "blocked"
+
+
+@pytest.mark.parametrize("known", [("failed", True), (None, False)])
+@pytest.mark.parametrize("allowed", [[], [allow(3389, remoteAddresses=ONE_HOST)]])
+def test_no_port_is_called_blocked_while_the_rules_are_not_known(healthy, known, allowed):
+    """The collector's comparison can be half an hour old, and the card's list is what would mend it."""
+    healthy.update(tcp=[listener(3389)], firewallAllowPorts=allowed)
+    result = fwcheck.check(healthy, [], *known)
+    row = result["listeners"][0]
+    assert (row["status"], row["limited"]) == ("unknown", False) and "not known" in row["why"]
+    assert items(result)["listening"]["state"] == "unknown"
+    healthy["firewall"][2]["allowRules"] = False                # where everything is blocked no rule opens anything
+    assert fwcheck.check(healthy, [], *known)["listeners"][0]["status"] == "blocked"
+
+
+def test_the_paths_of_rules_and_listeners_are_looked_at_once_each(healthy, monkeypatch):
+    """Not once for every pair of them, on a PC with many rules."""
+    asked = []
+
+    def counted(what):
+        return lambda *args: asked.append(args) or what(*args)
+    monkeypatch.setattr(threat, "re", SimpleNamespace(match=counted(re.match), search=counted(re.search)))
+    paths = [f"C:\\Once\\program{n}.exe" for n in range(100)]
+    healthy["tcp"] = [{**listener(8000 + n), "path": path} for n, path in enumerate(paths[:20])]
+    healthy["firewallAllowPrograms"] = [
+        {"program": path, "profiles": ["Public"], "rule": path[-8:], "service": "Any", "remoteAddresses": ["Any"]}
+        for path in paths[10:]]
+    said = {row["port"]: row["status"] for row in fwcheck.listeners(healthy)}
+    assert said == {8000 + n: "open" if n >= 10 else "blocked" for n in range(20)}
+    assert 0 < len(asked) <= 2 * len(paths)
+
+
+DEEP = "C:\\Program Files\\" + "Folder\\" * 40 + "app.exe"
+
+
+@pytest.mark.parametrize("path, program, status", [
+    ("C:\\Program Files\\App\\app.exe", "C:\\Program Files\\App\\app.exe", "unknown"),
+    ("C:\\Program Files\\App\\app.exe", "C:\\PROGRA~1\\App\\app.exe", "unknown"),
+    ("C:\\Program Files\\App\\longer name.exe", "C:\\PROGRA~1\\App\\LONGER~1.EXE", "unknown"),
+    (DEEP, DEEP, "unknown"),                                                # the card shows its first 260 characters
+    ("C:\\Program Files\\App\\app.exe", "C:\\Program Files\\Other\\app.exe", "blocked"),
+    ("C:\\Program Files\\App\\app.exe", "C:\\PROGRA~1\\App\\other.exe", "blocked")])
+def test_a_newer_rule_for_the_same_program_by_another_path(healthy, path, program, status):
+    """What cannot be told apart is not called another program; what can, still is."""
+    healthy["tcp"] = [{**listener(8443, proc="app.exe"), "path": path}]
+    result = fwcheck.check(healthy, [rule(localPorts=["8443"], program=program)])
+    assert result["listeners"][0]["status"] == status
 
 
 def test_a_newer_rule_does_not_matter_where_everything_is_blocked(healthy):

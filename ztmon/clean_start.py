@@ -1,8 +1,9 @@
-"""Runs before anything else in the installed copy's own Python environment.
+"""Runs before anything else: every program that is started imports this first.
 
-setup.ps1 copies this file into that environment as `zts_clean_start.py`, with
-a .pth file beside it that makes Python import it at every start, before the
-program and before any library.
+In an install from the zip it runs even earlier. setup.ps1 copies this file into
+the Python environment as `zts_clean_start.py`, with a .pth file beside it that
+makes Python import it at every start: pip runs there too. The installer's own
+Python reads no .pth files (see tools/build_installer.py).
 
 The tasks start Python with -E and -s, so it ignores PYTHONPATH and its other
 variables. OpenSSL, which Python loads for `hashlib` and `ssl`, reads variables

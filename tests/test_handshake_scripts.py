@@ -201,3 +201,22 @@ def test_restart_sends_the_key_only_after_the_challenge():
     # the branch that refuses leaves the loop body before the key is used
     refusal = loop[refuse:send]
     assert "continue" in refusal and "the access key was not sent" in refusal
+
+
+@pytest.mark.parametrize("status", ["200 OK", "302 Found", "307 Again"])
+def test_restart_takes_the_key_to_no_other_address(stranger, status):
+    """The script's own line, asked of a stand-in: what answers there cannot send the key on to somebody else."""
+    [line] = [text.strip() for text in (ROOT / "restart.ps1").read_text(encoding="ascii").splitlines()
+              if "'X-ZTS-Key'" in text]
+    elsewhere = stranger(lambda req: http("200 OK", '{"ok": true}'))
+    right = stranger(lambda req: http(f"{status}\r\nLocation: http://127.0.0.1:{elsewhere.port}/x",
+                                      '{"ok": true}' if status == "200 OK" else '{"ok": false}'))
+    line = line.replace(":5055/", f":{right.port}/")
+    assert "5055" not in line                   # never the dashboard of this PC
+    proc = subprocess.run(
+        [core.POWERSHELL, "-NoProfile", "-NonInteractive", "-Command",
+         f"$ErrorActionPreference = 'Stop'; $key = '{KEY}'; try {{ {line}; [string]$r.ok }} catch {{ 'refused' }}"],
+        capture_output=True, text=True, timeout=60)
+    right.wait_for(1)
+    assert ("True" in proc.stdout) is (status == "200 OK"), proc.stdout + proc.stderr
+    assert elsewhere.received == [] and right.everything.count(KEY.encode()) == 1

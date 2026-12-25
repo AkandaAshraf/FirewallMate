@@ -1,10 +1,15 @@
 #!/bin/sh
-# Stops keys, private files and this PC's own details from leaving it.
+# Stops keys, private files and this PC's own details from leaving it, and
+# commits whose tests did not pass on this PC (tools/local_ci.py).
 # On:  git config core.hooksPath .githooks
 top=$(git rev-parse --show-toplevel) || exit 1
+refs=$(cat)     # git's list of what goes out; both checks read it
 for python in "$top/.venv/Scripts/python.exe" "$top/.venv/bin/python" python3 python; do
     if "$python" -c "" >/dev/null 2>&1; then
-        exec "$python" "$top/tools/check_private.py" --push "$1"
+        printf '%s\n' "$refs" | "$python" "$top/tools/check_private.py" --push "$1" || exit 1
+        [ -z "$GITHUB_ACTIONS" ] || exit 0      # there the workflow runs the tests
+        printf '%s\n' "$refs" | "$python" "$top/tools/local_ci.py" need --push || exit 1
+        exit 0
     fi
 done
 echo "no Python found, so nothing was checked and nothing goes out" >&2

@@ -2,7 +2,9 @@
 that an ordinary program can set: the collector and restart.ps1 run elevated,
 and which folder a program is in decides whether the AI is asked about it.
 """
+import json
 import re
+import sys
 from pathlib import Path
 
 import pytest
@@ -21,6 +23,19 @@ def code(name):
 @pytest.mark.parametrize("name", ["ztmon/collect.ps1", "restart.ps1"])
 def test_elevated_scripts_do_not_ask_a_variable_where_windows_is(name):
     assert not re.search(r"\$\{?env:(SystemRoot|windir)\b", code(name), re.I)
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell only")
+def test_the_name_of_this_pc_is_not_what_a_variable_says():
+    """How bad a failed sign-in is depends on whether it came from another PC's name."""
+    [name] = re.findall(r"^  host = (.+)$", code("ztmon/collect.ps1"), re.M)
+    done = core.run_powershell("ConvertTo-Json -Compress ([ordered]@{\n  host = " + name
+                               + "\n  variable = $env:COMPUTERNAME\n  windows = [Net.Dns]::GetHostName()\n})",
+                               {"COMPUTERNAME": "ANOTHER-PC"}, timeout=60)
+    said = json.loads(done.stdout)
+    assert said["variable"] == "ANOTHER-PC"             # the trap was set
+    assert said["host"].upper() == said["windows"][:15].upper()
 
 
 def test_the_collector_starts_windows_programs_by_full_path():

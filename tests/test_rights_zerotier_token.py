@@ -5,6 +5,7 @@ can listen on the port while the service is stopped.
 The collector's own ZeroTier section runs here against a pretend listener. The
 commands that would look at this PC are replaced, so nothing real is read.
 """
+import contextlib
 import http.server
 import os
 import re
@@ -25,7 +26,6 @@ TOKEN = "PRETEND-ZEROTIER-TOKEN"
 STAND_INS = r"""
 $ErrorActionPreference = 'Stop'
 function NewList { return ,(New-Object System.Collections.Generic.List[object]) }
-function AsArray($v) { if ($null -eq $v) { return @() }; return @($v) }
 function Note($key, $msg) { [Console]::Out.WriteLine("NOTE $msg") }
 function Get-Content {
   param($Path, [switch]$Raw, $EA)
@@ -37,13 +37,17 @@ function Get-NetTCPConnection { param($State, $LocalPort, $EA) LISTENERS }
 """
 
 
-@pytest.fixture
-def listener():
-    heard = []
-
+@contextlib.contextmanager
+def pretend_service(heard, sends_on=None):
+    """Answers as ZeroTier does, but for the addresses in `sends_on`: those it says are elsewhere."""
     class Listener(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             heard.append(self.headers.get("X-ZT1-Auth"))
+            if self.path in (sends_on or {}):
+                self.send_response(302)
+                self.send_header("Location", sends_on[self.path])
+                self.end_headers()
+                return
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
@@ -54,9 +58,18 @@ def listener():
 
     server = http.server.HTTPServer(("127.0.0.1", 0), Listener)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    yield server.server_port, heard
-    server.shutdown()
-    server.server_close()
+    try:
+        yield server.server_port
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.fixture
+def listener():
+    heard = []
+    with pretend_service(heard) as port:
+        yield port, heard
 
 
 def collect(tmp_path, port, service, listeners):
@@ -64,8 +77,10 @@ def collect(tmp_path, port, service, listeners):
     rows = ", ".join(f"[PSCustomObject]@{{ LocalAddress = '{a}'; OwningProcess = {pid} }}" for a, pid in listeners)
     section = COLLECT[COLLECT.index("ZeroTier API\n"):COLLECT.index("- sockets\n")]
     section = section[section.index("\n"):section.rindex("\n")]
-    stand_ins = (STAND_INS.replace("TOKEN", TOKEN).replace("PORT", str(port)).replace("SERVICE", str(service))
-                 .replace("LISTENERS", f"@({rows})"))
+    as_array = COLLECT[COLLECT.index("function AsArray("):]         # the collector's own
+    stand_ins = as_array[:as_array.index("\n}\n") + 3] + STAND_INS
+    for word, value in (("TOKEN", TOKEN), ("PORT", str(port)), ("SERVICE", str(service)), ("LISTENERS", f"@({rows})")):
+        stand_ins = stand_ins.replace(word, value)
     script = tmp_path / "section.ps1"
     script.write_text(stand_ins + section + "\n\"ok=$($zt.ok)\"\n", encoding="ascii")
     proc = subprocess.run([SHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)],
@@ -98,6 +113,17 @@ def test_the_service_itself_is_still_asked(tmp_path, listener, listeners):
     port, heard = listener
     assert "ok=True" in collect(tmp_path, port, 70, listeners)
     assert set(heard) == {TOKEN}
+
+
+@needs_powershell
+@pytest.mark.parametrize("path, asked", [("/status", 1), ("/network", 2), ("/peer", 3)])
+def test_the_token_goes_to_no_other_address_that_an_answer_names(tmp_path, listener, path, asked):
+    elsewhere, there = listener
+    here = []
+    with pretend_service(here, {path: f"http://127.0.0.1:{elsewhere}{path}"}) as port:
+        out = collect(tmp_path, port, 70, [("127.0.0.1", 70)])
+    assert (there, here) == ([], [TOKEN] * asked), out
+    assert "NOTE " in out and TOKEN not in out
 
 
 def test_where_the_token_and_port_are_is_not_asked_of_a_variable():

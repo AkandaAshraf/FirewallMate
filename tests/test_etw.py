@@ -3,6 +3,7 @@ import ctypes
 import ipaddress
 import os
 import struct
+import subprocess
 import sys
 
 import pytest
@@ -91,9 +92,65 @@ def test_a_flood_is_counted_and_does_not_grow(heard, monkeypatch):
     assert len(heard.seen) == 51 and len(heard._recent) <= 60
 
 
-def test_an_error_never_reaches_windows(heard):
+TCP_OUT, TCP_IN, UDP_OUT, UDP_IN = 12, 15, 42, 43
+
+
+@pytest.mark.parametrize("many, one", [
+    (UDP_IN, TCP_IN), (UDP_IN, TCP_OUT), (UDP_OUT, TCP_IN), (TCP_OUT, TCP_IN), (28, TCP_IN), (59, 31),
+    (TCP_IN, TCP_OUT), (TCP_IN, UDP_IN)])
+def test_many_events_of_one_kind_do_not_hide_another_in_the_same_second(heard, monkeypatch, many, one):
+    monkeypatch.setattr(etw.time, "monotonic", lambda: 1000.0)
+    monkeypatch.setattr(etw, "MAX_PER_SECOND", 50)
+
+    def flow(ident, port):
+        return event(MINE6, port, SERVER6, 50000) if ident in etw._V6 else event(MINE, port, FRIEND, 50000)
+    for port in range(1, 201):
+        heard.take(many, flow(many, port))
+    assert len(heard.seen) == 50 and heard.skipped == 150
+    heard.take(one, flow(one, 3389))
+    assert len(heard.seen) == 51 and heard.seen[-1][:2] == etw.EVENTS[one] and heard.skipped == 150
+
+
+def test_ip_version_4_and_6_share_the_places_of_their_kind(heard, monkeypatch):
+    monkeypatch.setattr(etw.time, "monotonic", lambda: 1000.0)
+    monkeypatch.setattr(etw, "MAX_PER_SECOND", 50)
+    for port in range(1, 41):
+        heard.take(43, event(MINE, port, FRIEND, 50000))
+        heard.take(59, event(MINE6, port, SERVER6, 50000))
+    assert len(heard.seen) == 50 and heard.skipped == 30
+
+
+def test_an_error_never_reaches_windows_and_is_not_called_a_flood(heard):
+    assert (heard.failed, heard.fault) == (0, "")
     heard._event(None)
-    assert heard.skipped == 1
+    heard._event(None)
+    assert heard.skipped == 0 and heard.failed == 2 and heard.fault.startswith("AttributeError at etw.py:")
+
+
+def test_an_event_that_failed_is_taken_when_it_is_heard_again(heard):
+    raw, works = event(FRIEND, 50100, MINE, 3389), []
+
+    def on_flow(*flow):
+        if not works:
+            raise ValueError("odd")
+        works.append(flow)
+    heard._on_flow = on_flow
+    with pytest.raises(ValueError):
+        heard.take(15, raw)
+    works.append("now")
+    heard.take(15, raw)
+    heard.take(15, raw)
+    assert works[1:] == [("tcp", "in", 77, MINE, 3389, FRIEND, 50100)]
+
+
+def test_which_end_is_this_pc_not_known_yet_is_no_reason_to_forget_the_flow():
+    seen, mine = [], set()
+    listener = etw.Listener(lambda *flow: seen.append(flow), lambda: mine)
+    listener.take(43, event(MINE, 3389, FRIEND, 50003))
+    assert not seen
+    mine.add(MINE)
+    listener.take(43, event(MINE, 3389, FRIEND, 50003))
+    assert len(seen) == 1
 
 
 class Library:
@@ -193,19 +250,92 @@ def test_what_is_said_about_a_program(monkeypatch, path, name, folder):
     assert etw.describe(path) == (name, folder)
 
 
-def test_programs_are_remembered_for_a_while(monkeypatch):
-    now, paths = [0.0], {7: "D:\\x\\seven.exe"}
-    monkeypatch.setattr(etw.time, "monotonic", lambda: now[0])
-    monkeypatch.setattr(etw, "_image", lambda pid: paths.get(pid, ""))
+class Numbers:
+    """Windows' process numbers: one is free for another program when its program has ended and nobody holds it."""
+
+    def __init__(self):
+        self.paths, self.holds = {}, {}             # what runs; pid -> how many hold it
+
+    def hold(self, pid):
+        if pid not in self.paths:
+            return None
+        self.holds[pid] = self.holds.get(pid, 0) + 1
+        numbers = self
+
+        class Held:
+            def ended(self):
+                return pid not in numbers.paths
+
+            def close(self):
+                numbers.holds[pid] -= 1
+        return Held()
+
+    def start(self, pid, path):
+        assert pid not in self.paths
+        if self.holds.get(pid):
+            return False                            # Windows gives the new program another number
+        self.paths[pid] = path
+        return True
+
+
+@pytest.fixture
+def numbers(monkeypatch):
+    numbers, numbers.now = Numbers(), [100.0]
+    monkeypatch.setattr(etw.time, "monotonic", lambda: numbers.now[0])
+    monkeypatch.setattr(etw, "_image", lambda pid: numbers.paths.get(pid, ""))
+    monkeypatch.setattr(etw, "_hold", numbers.hold)
+    return numbers
+
+
+def test_a_program_that_ended_is_known_for_a_while_and_its_number_is_no_other_programs(numbers):
     who = etw.Programs()
+    assert numbers.start(7, "D:\\x\\seven.exe")
     assert who(4) == ("System", "windows") and who(7)[0] == "seven" and who(8) == ("unknown", "unknown")
-    paths[7] = "D:\\x\\other.exe"
-    assert who(7)[0] == "seven"
-    now[0] = 61
-    assert who(7)[0] == "other"             # the number was given to another program
-    del paths[7]
-    now[0] = 200
-    assert who(7)[0] == "other"             # it has ended
+    del numbers.paths[7]
+    for later in (0, 5, 9):                         # the last events of a program come after its end
+        numbers.now[0] = 100 + later
+        assert who(7)[0] == "seven" and who.path(7) == "D:\\x\\seven.exe"
+        assert not numbers.start(7, "D:\\x\\other.exe")
+    numbers.now[0] = 150
+    assert who(7)[0] == "seven"                     # its end is noticed only now
+    numbers.now[0] = 200
+    who(8)                                          # anything that is asked tidies up
+    assert not numbers.holds[7] and numbers.start(7, "D:\\x\\other.exe")
+    assert who(7)[0] == "other" and who.path(7) == "D:\\x\\other.exe"
+    numbers.now[0] = 5000                           # one that still runs stays held, whether it is asked for or not
+    who(8)
+    assert numbers.holds[7] == 1 and who(7)[0] == "other"
+
+
+def test_a_number_that_is_not_held_is_never_answered_from_memory(numbers, monkeypatch):
+    monkeypatch.setattr(etw, "_hold", lambda pid: None)
+    who = etw.Programs()
+    numbers.start(7, "C:\\Windows\\System32\\svchost.exe")
+    assert who(7) == ("svchost", "windows")
+    del numbers.paths[7]
+    assert who(7) == ("unknown", "unknown") and who.path(7) == ""
+    numbers.start(7, "D:\\x\\other.exe")
+    assert who(7)[0] == "other"
+
+
+def test_a_crowd_of_programs_leaves_nothing_held(numbers):
+    who = etw.Programs()
+    for pid in range(5, 5005):
+        numbers.start(pid, f"D:\\x\\{pid}.exe")
+        assert who(pid)[0] == str(pid)
+        assert sum(numbers.holds.values()) == len(who._known) <= 2001
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows processes")
+def test_a_real_program_that_ended_is_still_known_and_is_let_go():
+    who = etw.Programs(keep=-1.0)
+    with subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE) as child:
+        name = who(child.pid)[0]
+        assert name.lower().startswith("python") and not who._known[child.pid].held.ended()
+        child.communicate(b"\n")
+    assert who._known[child.pid].held.ended()
+    who(os.getpid())                        # with no time to keep them, whatever is asked next lets go of it
+    assert child.pid not in who._known and who(child.pid)[0] != name
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows processes")

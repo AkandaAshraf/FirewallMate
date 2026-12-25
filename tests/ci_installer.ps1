@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
   The one-file installer for real, on a throwaway machine: over ZeroTier
-  Sentinel 1.5.0 and 1.6.0 and FirewallMate 2.0.0, an update in place, the way back, and uninstall.
+  Sentinel 1.5.0 and 1.6.0 and FirewallMate 2.0.0 and 2.0.1, an update in place, the way back, and uninstall.
 
 .DESCRIPTION
   Run by the "installer" job in .github/workflows/tests.yml. It needs
@@ -145,6 +145,8 @@ function Test-Running($python, $program, $state) {
         -RedirectStandardOutput $out -RedirectStandardError "$out.err"
     $probe = Join-Path $work 'probe.py'
     Set-Content -Encoding ascii $probe @"
+import os
+os.environ.pop('OPENSSL_CONF', None)        # this script is not on trial, and the next line would read it
 import json, sys, time, urllib.request
 sys.path.insert(0, r'$program')
 from ztmon import core, web
@@ -165,6 +167,12 @@ print(json.dumps({'data': str(core.DATA), 'verdict': verdict, 'ok': bool(state.g
     $r = $r | ConvertFrom-Json
     Check "it runs and proves it holds the key (state in $state)" ($r.verdict -eq 'ours' -and $r.ok -and $r.elevated -and $r.data -eq $state)
     if (-not $r.ok) { Get-Content $out, "$out.err" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "    | $_" } }
+    if (Test-Path "$program\fetch_lists.py") {
+        # Nobody answered the question on the page, so it is told that nothing is wanted, and goes nowhere.
+        $said = [string](& $python -E -s "$program\fetch_lists.py" --port $port)
+        Check 'the part that downloads lists gets in with its own key and is told to do nothing' ($LASTEXITCODE -eq 0 -and $said -match 'Nothing is wanted')
+        Check 'no list was downloaded' (-not (Test-Path (Join-Path $state 'lists.json')))
+    }
     if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
     Stop-Ours
 }
@@ -178,7 +186,8 @@ function Install-Old($version) {
         if ($LASTEXITCODE -ne 0) { throw "tag v$version is missing" }
         Expand-Archive "$src.zip" $src
     }
-    $keep = $env:OPENSSL_CONF, $env:PYTHONHOME          # the old versions are not on trial here
+    # the old versions are not on trial here
+    $keep = $env:OPENSSL_CONF, $env:PYTHONHOME
     $env:OPENSSL_CONF = $null; $env:PYTHONHOME = $null
     & $psExe -NoProfile -ExecutionPolicy Bypass -File "$src\setup.ps1" -NoPause | ForEach-Object { Write-Host "    | $_" }
     $code = $LASTEXITCODE
@@ -199,6 +208,10 @@ function Test-Replaced($before) {
         Check "task '$name' runs the installed Python, elevated" ($task -and $task.Actions[0].Execute -like "$($new.Program)\*" -and
             $task.Actions[0].Arguments -match '^-E -s ' -and $task.Principal.RunLevel -eq 'Highest')
     }
+    $lists = Get-ScheduledTask -TaskName 'FirewallMate Lists' -ErrorAction SilentlyContinue
+    Check 'the part that downloads lists runs without administrator rights, and only when asked to' ($lists -and
+        $lists.Principal.RunLevel -eq 'Limited' -and -not @($lists.Triggers | Where-Object { $_ }).Count -and
+        $lists.Actions[0].Execute -like "$($new.Program)\*" -and $lists.Actions[0].Arguments -match '^-E -s ')
     Check 'no old copy is running' (@(Get-Ours | Where-Object { $_.CommandLine -match 'ZeroTierSentinel' }).Count -eq 0)
     # With administrator rights nothing is touched there: ztmon.open tidies it up without them.
     Check "the account's own desktop was left alone" (Test-Path (Join-Path ([Environment]::GetFolderPath('Desktop')) 'ZeroTier Sentinel.lnk'))
@@ -255,9 +268,12 @@ Check 'the licences are there' ((Test-Path "$($new.Program)\licenses\Python.txt"
 Write-Host '== update in place'
 Set-Content (Join-Path $new.Program 'ztmon\left_over.py') 'x = 1'
 $keyBefore = (Get-FileHash (Join-Path $new.State 'api.key')).Hash
+Register-ScheduledTask -TaskName $oldTasks[0] -Action (New-ScheduledTaskAction -Execute 'cmd.exe' -Argument '/c rem sentinel_app.py') | Out-Null
 $code = Invoke-Installer @('/TASKS=advisor')
 Check 'the second run exits 0' ($code -eq 0)
 Check 'the key survived' ((Get-FileHash (Join-Path $new.State 'api.key')).Hash -eq $keyBefore)
+Check 'a task with the old name does not put the state aside' (-not @(Get-ChildItem $pd -Directory -Filter 'FirewallMate.set-aside-*').Count)
+Check 'that task is gone' (-not (Test-Task $oldTasks[0]))
 Check 'files of the earlier version are gone' (-not (Test-Path (Join-Path $new.Program 'ztmon\left_over.py')))
 $advisor = Get-ScheduledTask -TaskName 'FirewallMate Advisor' -ErrorAction SilentlyContinue
 Check 'the AI helper runs without administrator rights' ($advisor -and $advisor.Principal.RunLevel -eq 'Limited')
@@ -281,12 +297,14 @@ Write-Host '== the zip refuses to install over it'
 Check 'setup.ps1 stops' ($LASTEXITCODE -ne 0)
 
 function Uninstall-New([string[]]$more) {
+    Remove-Item $marker -ErrorAction SilentlyContinue
     $run = Start-Process "$($new.Program)\unins000.exe" -Wait -PassThru -ArgumentList (@('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') + $more)
     Check 'the uninstaller exits 0' ($run.ExitCode -eq 0)
+    Check 'nothing planted was loaded by the uninstaller' (-not (Test-Path $marker))
     for ($i = 0; $i -lt 60 -and (Test-Path $new.Program); $i++) { Start-Sleep -Milliseconds 500 }
     Check 'the program folder is gone' (-not (Test-Path $new.Program))
     Check 'the name for its notifications is gone' (-not (Test-Path $toast))
-    foreach ($name in $tasks + 'FirewallMate Advisor') { Check "task '$name' is gone" (-not (Test-Task $name)) }
+    foreach ($name in $tasks + 'FirewallMate Advisor' + 'FirewallMate Lists') { Check "task '$name' is gone" (-not (Test-Task $name)) }
     Check 'nothing of it is running' (@(Get-Ours).Count -eq 0)
     Check 'the shortcuts are gone' (-not (Test-Path (Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) 'FirewallMate.lnk')))
 }
@@ -314,7 +332,7 @@ $held.Dispose()
 Check 'a failed install does not exit 0' ($code -ne 0)
 Check 'the old program was started again' ((Get-Content (Join-Path $work 'setup.log') -Raw) -match 'ZeroTier Sentinel was started again')
 Check 'the old program is still there' ((Test-Path "$($old.Program)\sentinel_app.py") -and (Test-Task $oldTasks[0]))
-foreach ($name in $tasks) { Check "no task '$name' was left" (-not (Test-Task $name)) }
+foreach ($name in $tasks + 'FirewallMate Lists') { Check "no task '$name' was left" (-not (Test-Task $name)) }
 $code = Invoke-Installer @()
 Check 'the installer exits 0' ($code -eq 0)
 foreach ($name in $tasks) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
@@ -342,22 +360,25 @@ Test-Replaced $before
 Check 'everything is gone' (-not (Test-Path $new.Program) -and -not (Test-Path $new.State) -and -not (Test-Path $old.State))
 
 # ------------------------------------- the published FirewallMate 2.0.0, updated
-Write-Host '== FirewallMate 2.0.0 as it was published'
-$published = Join-Path $work 'FirewallMate-Setup-2.0.0.exe'
-Invoke-WebRequest -UseBasicParsing -OutFile $published `
-    -Uri 'https://github.com/AkandaAshraf/FirewallMate/releases/download/v2.0.0/FirewallMate-Setup-2.0.0.exe'
-if ((Get-FileHash $published).Hash -ne 'C8C50C796926604E3F43D57C3DE2329202FFED2812DB1074DC3D1C4F67D272BB') {
-    throw 'the published 2.0.0 is not the file it was'
-}
-$keep = $env:OPENSSL_CONF, $env:PYTHONHOME, $env:PYTHONPATH      # 2.0.0 is not on trial here
-$env:OPENSSL_CONF = $null; $env:PYTHONHOME = $null; $env:PYTHONPATH = $null
-$run = Start-Process $published -Wait -PassThru -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
-$env:OPENSSL_CONF, $env:PYTHONHOME, $env:PYTHONPATH = $keep
-Check '2.0.0 installs' ($run.ExitCode -eq 0)
-foreach ($name in $tasks) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
-Start-Sleep 2; Stop-Ours
 $versionFile = Join-Path $new.Program 'ztmon\__init__.py'
-Check 'it is 2.0.0' ((Get-Content $versionFile -Raw) -match '2\.0\.0')
+$mine = (Get-Content (Join-Path $repo 'ztmon\__init__.py') | Select-String '^__version__').Line
+function Install-Published($version, $hash) {
+    Write-Host "== FirewallMate $version as it was published"
+    $published = Join-Path $work "FirewallMate-Setup-$version.exe"
+    Invoke-WebRequest -UseBasicParsing -OutFile $published `
+        -Uri "https://github.com/AkandaAshraf/FirewallMate/releases/download/v$version/FirewallMate-Setup-$version.exe"
+    if ((Get-FileHash $published).Hash -ne $hash) { throw "the published $version is not the file it was" }
+    # the old version is not on trial here
+    $keep = $env:OPENSSL_CONF, $env:PYTHONHOME, $env:PYTHONPATH
+    $env:OPENSSL_CONF = $null; $env:PYTHONHOME = $null; $env:PYTHONPATH = $null
+    $run = Start-Process $published -Wait -PassThru -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+    $env:OPENSSL_CONF, $env:PYTHONHOME, $env:PYTHONPATH = $keep
+    Check "$version installs" ($run.ExitCode -eq 0)
+    foreach ($name in $tasks) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
+    Start-Sleep 2; Stop-Ours
+    Check "it is $version" ((Get-Content $versionFile -Raw) -match [regex]::Escape($version))
+}
+Install-Published '2.0.0' 'C8C50C796926604E3F43D57C3DE2329202FFED2812DB1074DC3D1C4F67D272BB'
 $values = @{
     'api.key' = ('ci-key-' + ('m' * 40)); 'allowlist.json' = '{"ips": ["203.0.113.79"], "users": ["dana"]}'
     'alerts.jsonl' = '{"ts": "2026-01-02T00:00:00+00:00", "kind": "note", "severity": "warning", "title": "ci-200-alert"}'
@@ -374,8 +395,9 @@ foreach ($name in 'api.key', 'allowlist.json', 'firewall-off.json', 'respond.jso
     Check "$name is as it was in 2.0.0" ((Get-FileHash (Join-Path $new.State $name)).Hash -eq $before[$name])
 }
 Check 'the history of 2.0.0 is still there' ((Get-Content (Join-Path $new.State 'alerts.jsonl') -Raw) -match 'ci-200-alert')
-Check 'the program is the new one' ((Get-Content $versionFile -Raw) -notmatch '2\.0\.0')
+Check 'the program is the new one' ((Get-Content $versionFile) -contains $mine)
 Test-Running "$($new.Program)\python\python.exe" $new.Program $new.State
+Check 'nothing planted was loaded by the updated dashboard' (-not (Test-Path $marker))
 $helper = Join-Path $new.State 'helper.key'
 Check 'the AI helper has a key of its own now' ((Test-Path $helper) -and (Get-FileHash $helper).Hash -ne $before['api.key'])
 $acl = Get-Acl -LiteralPath $helper
@@ -383,6 +405,42 @@ $readers = @($acl.Access | Where-Object { $_.AccessControlType -eq 'Allow' } | F
     $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } | Sort-Object -Unique)
 $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 Check 'only administrators and the owner can open it' (-not @($readers | Where-Object { $_ -notin 'S-1-5-32-544', 'S-1-5-18', $me }).Count)
+
+Write-Host '== an update from the desktop of an account that it does not belong to'
+$other = New-LocalUser -Name 'fm-ci-other' -NoPassword
+& icacls $new.State /grant "*$($other.SID.Value):(OI)(CI)RX" /Q | Out-Null
+& icacls $new.State /remove:g "*$me" /Q | Out-Null
+$keyBefore = (Get-FileHash (Join-Path $new.State 'api.key')).Hash
+$code = Invoke-Installer @()
+Check 'that update exits 0' ($code -eq 0)
+Check 'it says whose it stays' ((Get-Content (Join-Path $work 'setup.log') -Raw) -match 'FirewallMate stays with .*fm-ci-other')
+foreach ($name in $tasks) {
+    Check "task '$name' stays with that account" ((Export-ScheduledTask -TaskName $name) -match "<UserId>($($other.SID.Value)|.*fm-ci-other)</UserId>")
+}
+Check 'the key stays, because nobody else can read it now' ((Get-FileHash (Join-Path $new.State 'api.key')).Hash -eq $keyBefore)
+$readers = @((Get-Acl -LiteralPath $new.State).Access | ForEach-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value })
+Check 'only that account and administrators can read the state' ($readers -contains $other.SID.Value -and $readers -notcontains $me)
+$workplace = Join-Path $pd "FirewallMate-ai-$('0' * 16)"           # as the AI helper leaves one when it is ended
+New-Item -ItemType Directory $workplace | Out-Null
+Uninstall-New @('/PURGE')
+Check 'the empty folder of the AI helper is gone' (-not (Test-Path $workplace))
+Remove-LocalUser -Name 'fm-ci-other'
+
+# ------------------------------------- the published FirewallMate 2.0.1, updated
+Install-Published '2.0.1' '6A2940DF4FBD4B2037E604405A46C032E6E528D785D24ED8D26EBE0634F8AB3C'
+foreach ($name in $values.Keys) { [IO.File]::WriteAllText((Join-Path $new.State $name), $values[$name] + "`n") }
+$before = Get-Hashes $new.State
+$code = Invoke-Installer @()
+Check 'the update from 2.0.1 exits 0' ($code -eq 0)
+foreach ($name in $tasks) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
+Stop-Ours
+foreach ($name in 'api.key', 'allowlist.json', 'firewall-off.json', 'respond.json', 'settings.json') {
+    Check "$name is as it was in 2.0.1" ((Get-FileHash (Join-Path $new.State $name)).Hash -eq $before[$name])
+}
+Check 'the program is the new one' ((Get-Content $versionFile) -contains $mine)
+Check 'the task for the threat lists is there now' (Test-Task 'FirewallMate Lists')
+Test-Running "$($new.Program)\python\python.exe" $new.Program $new.State
+Check 'nothing planted was loaded by the updated dashboard' (-not (Test-Path $marker))
 Uninstall-New @('/PURGE')
 
 Write-Host ''

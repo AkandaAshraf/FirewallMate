@@ -71,7 +71,7 @@ Root: HKLM64; Subkey: "SOFTWARE\Classes\AppUserModelId\FirewallMate"; ValueType:
 Root: HKLM64; Subkey: "SOFTWARE\Classes\AppUserModelId\FirewallMate"; ValueType: string; ValueName: "IconUri"; ValueData: "{app}\static\sentinel.ico"
 
 [Run]
-Filename: "{app}\python\pythonw.exe"; Parameters: "-E -s -m ztmon.open sentinel"; WorkingDir: "{app}"; Description: "Open FirewallMate"; Flags: postinstall nowait skipifsilent runasoriginaluser; Check: Worked
+Filename: "{app}\python\pythonw.exe"; Parameters: "-E -s -m ztmon.open sentinel"; WorkingDir: "{app}"; Description: "Open FirewallMate"; Flags: postinstall nowait skipifsilent runasoriginaluser; Check: OpensHere
 
 [UninstallDelete]
 ; what Python wrote beside the program, and what an install from the zip left
@@ -80,12 +80,15 @@ Type: filesandordirs; Name: "{app}"
 [Code]
 var
   Failed: Boolean;
-  Output: String;
+  Output, Stays, Moved: String;
 
-function Worked: Boolean;
+function OpensHere: Boolean;
 begin
-  Result := not Failed;
+  Result := not Failed and (Stays = '') and (Moved = '');
 end;
+
+function SetEnvironmentVariable(Name: String; Nothing: NativeInt): BOOL;
+external 'SetEnvironmentVariableW@kernel32.dll stdcall';
 
 function Steps(const What: String): Boolean;
 var
@@ -93,11 +96,19 @@ var
   Lines: TExecOutput;
 begin
   Output := '';
+  // The Python started here needs nothing from the account's environment.
+  SetEnvironmentVariable('__PYVENV_LAUNCHER__', 0);
   Result := ExecAndCaptureOutput(ExpandConstant('{app}\python\python.exe'), '-E -s -m ztmon.install ' + What,
     ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, Code, Lines);
   for I := 0 to GetArrayLength(Lines.StdOut) - 1 do begin
     Log(Lines.StdOut[I]);
     Output := Output + Lines.StdOut[I] + #13#10;
+    // ztmon/install.py: this was an update from the desktop of another account
+    if Pos('FirewallMate stays with ', Lines.StdOut[I]) = 1 then
+      Stays := Lines.StdOut[I];
+    // and this: what is on the dashboard now is not what was there before
+    if Pos('An earlier state folder was set aside: ', Lines.StdOut[I]) = 1 then
+      Moved := Lines.StdOut[I];
   end;
   for I := 0 to GetArrayLength(Lines.StdErr) - 1 do
     Log(Lines.StdErr[I]);
@@ -143,8 +154,16 @@ end;
 
 procedure CurPageChanged(CurPageID: Integer);
 begin
-  if (CurPageID = wpFinished) and Failed then
-    WizardForm.FinishedLabel.Caption := 'FirewallMate is NOT running. Fix the problem that was shown and run this installer again.';
+  if CurPageID <> wpFinished then Exit;
+  if Failed then
+    WizardForm.FinishedLabel.Caption := 'FirewallMate could not be set up, and may not be running. Fix the problem that was shown and run this installer again.'
+  else if (Stays <> '') or (Moved <> '') then begin
+    if Moved <> '' then
+      WizardForm.FinishedLabel.Caption := Moved + #13#10#13#10 + WizardForm.FinishedLabel.Caption;
+    if Stays <> '' then
+      WizardForm.FinishedLabel.Caption := Stays + #13#10#13#10 + WizardForm.FinishedLabel.Caption;
+    WizardForm.AdjustLabelHeight(WizardForm.FinishedLabel);
+  end;
 end;
 
 function GetCustomSetupExitCode: Integer;
@@ -170,7 +189,7 @@ begin
   What := '--uninstall';
   if PurgeAsked then
     What := What + ' --purge'
-  else if not UninstallSilent and (MsgBox('Also delete the alert history, the trusted list and the blocks you added?' + #13#10#13#10 +
+  else if not UninstallSilent and (MsgBox('Also delete the alert history, the trusted list, the settings of the dashboards and the blocks you added?' + #13#10#13#10 +
       'This cannot be undone. If you choose No they are kept for a later install, and the blocks go on working in Windows Firewall without FirewallMate.', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES) then
     What := What + ' --purge';
   if not Steps(What) then begin

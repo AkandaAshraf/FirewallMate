@@ -2,6 +2,7 @@ name: tests
 
 on:
   push:
+    branches: ["**"]      # not tags: release.yml tests those
   pull_request:
   workflow_call:          # release.yml runs all of this first
     outputs:
@@ -12,9 +13,18 @@ on:
 permissions:
   contents: read
 
+# A newer push to a branch or pull request stops the run of the older one. On
+# main and for a release (a tag) every run has a group of its own: none is stopped.
+concurrency:
+  group: tests-${{ (github.ref_type == 'tag' || github.ref == 'refs/heads/main') && github.run_id || github.ref }}
+  cancel-in-progress: true
+
+# The time limits are well above what a job was seen to need. Without one, a
+# test that hangs holds a machine for six hours.
 jobs:
   lint:
     runs-on: windows-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -33,6 +43,7 @@ jobs:
   # start the dashboards, run the collector and render the pages in a browser.
   windows:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -59,6 +70,7 @@ jobs:
   # a 2.0.0 on 3.10, which setup does not take any more.
   install:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -109,6 +121,7 @@ jobs:
   # publishes: release.yml takes this very file.
   build-installer:
     runs-on: windows-2025
+    timeout-minutes: 20
     outputs:
       built: ${{ steps.built.outputs.sums }}
     steps:
@@ -146,6 +159,7 @@ jobs:
   antivirus-scan:
     needs: build-installer
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
@@ -173,11 +187,13 @@ jobs:
           path: scan/*
           if-no-files-found: error
 
-  # On a throwaway machine: over ZeroTier Sentinel 1.5.0 and 1.6.0, updated,
-  # back to 1.6.0, and removed, with planted libraries and variables around it.
+  # On a throwaway machine: over ZeroTier Sentinel 1.5.0 and 1.6.0 and FirewallMate
+  # 2.0.0 and 2.0.1, updated, back to 1.6.0, and removed, with planted libraries
+  # and variables around it.
   installer:
     needs: build-installer
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -210,6 +226,7 @@ jobs:
   # honest and proves the Windows-only tests skip cleanly.
   portable:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:

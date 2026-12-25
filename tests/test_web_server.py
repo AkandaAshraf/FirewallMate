@@ -6,6 +6,7 @@ sent, so the tests can show that the key never reaches it.
 """
 import json
 import os
+import re
 import socket
 import threading
 import time
@@ -84,6 +85,24 @@ def test_the_advisor_takes_only_the_proof_made_with_its_own_key(stranger, key_on
     assert_nothing_secret_reached(wrong)
 
 
+@pytest.mark.parametrize("payload", [None, {"text": "PRIVATE-NOTE-FOR-THE-DASHBOARD"}], ids=["reading", "telling"])
+@pytest.mark.parametrize("status", ["301 Moved", "302 Found", "303 See Other", "307 Again", "308 For Good"])
+def test_the_advisor_follows_nobody_to_another_address(stranger, key_on_disk, status, payload):
+    """Its key goes to the port that has just proved itself, and what another one says is not the dashboard's word."""
+    elsewhere = stranger(lambda req: http("200 OK", '{"events": []}'))
+
+    def respond(req):
+        if b"/hello?" in req:
+            return http("200 OK", web.hello_answer(HELPER_KEY, right.port, nonce_of(req), helper=True))
+        return (f"HTTP/1.1 {status}\r\nLocation: http://127.0.0.1:{elsewhere.port}/api/state\r\n"
+                "Content-Length: 0\r\nConnection: close\r\n\r\n").encode()
+    right = stranger(respond)
+    with pytest.raises(advisor.AdvisorError, match="did not answer"):
+        advisor._api(right.port, "/api/advice" if payload else "/api/state", payload)
+    assert elsewhere.received == []
+    assert right.everything.count(HELPER_KEY.encode()) == 1
+
+
 def test_the_advisor_says_so_when_nothing_is_listening(key_on_disk):
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
@@ -151,7 +170,7 @@ def test_the_real_server_answers_the_challenge_and_only_for_its_own_port_and_key
 
 def test_a_ticket_signs_in_over_real_http_once(live):
     status, headers, _ = live.request(f"/?t={web.make_ticket(KEY, live.port)}")
-    assert status == 302 and headers["Location"].startswith("/#page=")
+    assert status == 302 and re.match(r"/[0-9a-f]{32}/#page=", headers["Location"])
     page = {web.PAGE_HEADER: headers["Location"].partition("=")[2]}
     cookie = headers["Set-Cookie"].split(";")[0]
     assert KEY not in headers["Set-Cookie"]
@@ -162,8 +181,9 @@ def test_a_ticket_signs_in_over_real_http_once(live):
 
 
 def test_a_ticket_made_before_the_server_took_the_port_is_refused_over_real_http(live):
-    assert web._bound_at[live.port] <= time.time()
-    stale = web.make_ticket(KEY, live.port, now=web._bound_at[live.port] - 0.5)
+    since = time.monotonic() - web._bound_at[live.port]
+    assert since >= 0
+    stale = web.make_ticket(KEY, live.port, now=time.time() - since - 0.5)
     assert live.request(f"/?t={stale}")[0] == 401
 
 

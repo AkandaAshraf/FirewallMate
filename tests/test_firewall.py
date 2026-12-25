@@ -13,7 +13,7 @@ import uuid
 
 import pytest
 
-from ztmon import core
+from ztmon import core, fwcheck
 from ztmon import firewall as fw
 
 
@@ -81,6 +81,16 @@ def rules(monkeypatch):
     return r
 
 
+@pytest.fixture
+def healthy(snap):
+    """A PC whose Windows Firewall is on, with nothing to report."""
+    snap["firewall"] = [{"profile": p, "enabled": True, "effectiveInbound": "BlockInbound", "allowRules": True,
+                         "localRules": True} for p in fwcheck.PROFILES]
+    snap.update(firewallOwners=[], firewallOwnersRead=True, firewallActiveProfiles=["Public"],
+                firewallServices={"mpssvc": "Running", "BFE": "Running"}, errors={})
+    return snap
+
+
 # ----------------------------------------------------------------- scripts
 def test_the_scripts_take_their_values_from_the_environment_only():
     for script in (fw._LIST, fw._PROGRAMS, fw._SWITCH):
@@ -113,11 +123,42 @@ def test_listing_passes_the_recorded_names_and_reads_the_reply(powershell):
 @pytest.mark.parametrize("stdout,names", [
     ("", []),
     (json.dumps(rule()), ["Demo-In"]),                       # one rule comes back unwrapped
-    (json.dumps([rule(), {"name": ""}, {"name": 5}, "x", rule("bad\nname")]), ["Demo-In"]),
+    (json.dumps([rule(), {"name": ""}, {"name": 5}, "x", rule("bad\nname")]), ["Demo-In", "", "5", "", "bad\nname"]),
 ])
-def test_listing_keeps_only_well_formed_rules(powershell, stdout, names):
+def test_listing_leaves_no_rule_out(powershell, stdout, names):
     powershell.reply = Result(stdout)
-    assert [r["name"] for r in fw._read_rules([])] == names
+    rows = fw._read_rules([])
+    assert [r["name"] for r in rows] == names and all(r["enabled"] for r in rows)
+    assert all(fw.describe(r)["displayName"] for r in rows)
+
+
+ODD_NAMES = ["App\u3000Demo", "App\u00a0Demo", "App\u200bDemo", "App\u202eDemo", "\u200b", "x" * 401]
+
+
+@pytest.mark.parametrize("name", ODD_NAMES)
+def test_a_rule_with_an_odd_name_is_listed_and_judged_and_never_switched(powershell, monkeypatch, healthy, name):
+    """Windows puts a program's path into such a name, so it can hold whatever a folder's name can."""
+    monkeypatch.setattr(fw, "_look_at_programs", lambda rows: None)
+    genuine = rule("AppDemo", "Genuine")
+    powershell.reply = Result(json.dumps([rule(name, name, localPorts=["3389"]), genuine]))
+    listed = fw.snapshot()["rules"]
+    [shown] = [r for r in listed if r["name"] != "AppDemo"]
+    assert shown["displayName"] and shown["displayName"].isprintable() and len(shown["displayName"]) <= 120
+    assert not shown["switchable"] and "its name" in shown["fixed"]
+    [other] = [r for r in listed if r["name"] == "AppDemo"]
+    assert other["switchable"]                              # one that only looks the same changes nothing for it
+    found = {i["id"]: i for i in fwcheck.check(healthy, listed)["items"]}
+    assert found["sensitive"]["state"] == "warn" and found["sensitive"]["rules"] == [shown["name"]]
+    powershell.calls.clear()
+    with pytest.raises(fw.FirewallError):
+        fw.switch_off(shown["name"])
+    assert powershell.calls == []
+
+
+def test_a_programs_name_is_shown_without_characters_that_deceive():
+    d = fw.describe(rule(program="C:\\Demo\\app\u202etxt.exe"))
+    assert d["program"] == "apptxt.exe" and d["programPath"] == "C:\\Demo\\apptxt.exe"
+    assert fw.describe(rule(program="C:\\Demo\\\u200b"))["program"] == "unnamed program"      # not "any program"
 
 
 @pytest.mark.parametrize("reply,message", [
@@ -373,12 +414,18 @@ def test_the_card_names_the_findings_that_point_at_a_rule(sentinel, rules, monke
     import sentinel_app
     client, headers = sentinel
     rules.add(rule("Plain-In", "Plain"))
+    rules.add(rule("App-In", "Some app"))
     rules.add(rule("RemoteDesktop-UserMode-In-TCP", "Remote Desktop - User Mode (TCP-In)",
                    localPorts=["3389"]))
     rules.add(rule("{GUID}", "Demo Media Server", localPorts=["Any"], protocol="Any"))
+    rules.add(rule("Odd\u200b-In", "Odd"))
     monkeypatch.setattr(sentinel_app, "_latest_events", [
         {"kind": "inbound-rule", "title": 'Inbound allowed without a request by "Demo Media Server"',
          "meta": {"name": "{GUID}", "rule": "Demo Media Server"}},
+        {"kind": "inbound-rule", "title": "2 firewall rules let one app each be reached without a request",
+         "meta": {"rules": 2, "names": ["App-In", None], "scoped": True}},
+        {"kind": "inbound-rule", "title": 'Inbound allowed without a request by "Odd"',
+         "meta": {"name": core.clean_text("Odd\u200b-In"), "rule": "Odd"}},
         {"kind": "exposure", "title": "Remote Desktop is reachable over ZeroTier",
          "meta": {"reachable": "open",
                   "firewall": 'Public: allowed by "Remote Desktop - User Mode (TCP-In)"'}},
@@ -391,6 +438,8 @@ def test_the_card_names_the_findings_that_point_at_a_rule(sentinel, rules, monke
     by = {r["name"]: r["concerns"] for r in body["rules"]}
     assert by == {"{GUID}": ['Inbound allowed without a request by "Demo Media Server"'],
                   "RemoteDesktop-UserMode-In-TCP": ["Remote Desktop is reachable over ZeroTier"],
+                  "App-In": ["2 firewall rules let one app each be reached without a request"],
+                  "Odd\u200b-In": ['Inbound allowed without a request by "Odd"'],
                   "Plain-In": []}
     assert body["rules"][-1]["name"] == "Plain-In"          # the ones pointed at come first
 
@@ -428,6 +477,18 @@ def test_requests_the_page_never_sends_are_refused(sentinel, rules, body, messag
     resp = client.post("/api/firewall", headers=headers, json=body)
     assert resp.status_code == 400 and message in resp.get_json()["error"]
     assert rules.switched == []
+
+
+def test_asking_only_for_the_headers_is_a_look_and_switches_nothing(sentinel, rules):
+    """HEAD is GET without the content. A server and a browser take it for a look, and so must this."""
+    client, headers = sentinel
+    rules.add(rule())
+    for body in ({"action": "off", "name": "Demo-In"}, {"action": "on", "name": "Demo-In"}, None):
+        got = client.head("/api/firewall", headers=headers, json=body)
+        assert rules.switched == [] and fw.load_record() == []
+        assert (got.status_code, got.data) == (200, b"")
+    assert client.post("/api/firewall", headers=headers, json={"action": "off", "name": "Demo-In"}).status_code == 200
+    assert rules.switched == [("Demo-In", False)]
 
 
 def test_the_firewall_card_needs_the_key_like_everything_else(sentinel, rules):

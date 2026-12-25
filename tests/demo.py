@@ -206,13 +206,13 @@ def build_snapshot(now: datetime | None = None, started: datetime | None = None,
         ],
         "logonEventsCapped": {"failed": False, "succeeded": False, "cap": 400},
         "rdpEvents": [
-            {"time": ago(12), "kind": "logon",
+            {"id": 712, "time": ago(12), "kind": "logon", "user": USER, "address": PEER_RDP,
              "msg": ("Remote Desktop Services: Session logon succeeded: "
                      f"User: {USER} Session ID: 3 Source Network Address: {PEER_RDP}")},
-            {"time": ago(11.9), "kind": "shell-start",
+            {"id": 713, "time": ago(11.9), "kind": "shell-start", "user": USER, "address": PEER_RDP,
              "msg": ("Remote Desktop Services: Shell start notification received: "
                      f"User: {USER} Session ID: 3 Source Network Address: {PEER_RDP}")},
-            {"time": ago(190), "kind": "disconnect",
+            {"id": 698, "time": ago(190), "kind": "disconnect", "user": USER, "address": LAN_PEER,
              "msg": ("Remote Desktop Services: Session has been disconnected: "
                      f"User: {USER} Session ID: 2 Source Network Address: {LAN_PEER}")},
         ],
@@ -319,10 +319,10 @@ def build_snapshot(now: datetime | None = None, started: datetime | None = None,
              "blocks": ["ca", "cert", "key", "tls-crypt"]},
             {"folder": "system", "name": "office", "file": "office\\office.ovpn",
              "tooBig": False, "unreadable": False,
-             "lines": [["dev", "tun"], ["config"]], "blocks": []},
+             "lines": [["dev", "tun"], ["config", ""]], "blocks": []},
         ],
         "openvpnAutoStart": True,
-        "lifelines": ["192.168.77.1"], "lifelinesRead": True,
+        "lifelines": ["192.168.77.1"], "lifelinesRead": True, "remoteDesktopPorts": [3389],
         "openvpnProcesses": [
             {"pid": 4410, "path": f"{OPENVPN}\\bin\\openvpn.exe",
              "commandLine": (f'"{OPENVPN}\\bin\\openvpn.exe" --config '
@@ -494,6 +494,30 @@ DEMO_FLOWS = [
 DEMO_PROGRAMS = {1: ("browser", "program files"), 2: ("svchost", "windows"),
                  3: ("invoice_viewer", "user-writable folder"),
                  4: ("zerotier-one_x64", "user-writable folder"), 5: ("python", "another folder")}
+# What their files say, invented too: path, signature, signer, product, what it is, Windows service.
+DEMO_FILES = {
+    1: ("C:\\Program Files\\Example Browser\\browser.exe", "valid", "Example Browser Ltd.", "Example Browser",
+        "Example Browser", ""),
+    2: ("C:\\Windows\\System32\\svchost.exe", "valid", "Microsoft Windows", "Windows", "Host for services", "Dnscache"),
+    3: ("C:\\Users\\casey\\Downloads\\invoice_viewer.exe", "none in the file", "", "Invoice Viewer", "", ""),
+    5: ("C:\\tools\\python.exe", "valid", "Example Software Foundation", "Python", "Python", "")}
+
+
+class DemoPrograms:
+    """Stands in for etw.Programs, which would ask Windows."""
+
+    def __call__(self, pid: int) -> tuple[str, str]:
+        return DEMO_PROGRAMS.get(pid, ("unknown", "unknown"))
+
+    def path(self, pid: int) -> str:
+        return DEMO_FILES[pid][0] if pid in DEMO_FILES else ""
+
+
+def demo_look(path: str, pid: int) -> dict:
+    """Stands in for makers.Makers, which would read the files."""
+    path, signature, signer, product, about, service = DEMO_FILES[pid]
+    return {"path": path, "signature": signature, "signer": signer, "product": product, "company": signer,
+            "about": about, "service": service, "tool": ""}
 
 
 class DemoProof:
@@ -524,12 +548,29 @@ def demo_trust() -> None:
                        json.dumps({"accounts": {"casey": ["192.168.77.52", "10.147.20.64"]}}))
 
 
+def demo_lists(app_module) -> None:
+    """Invented threat lists, downloaded two hours ago. One of them names an address the demo connects to."""
+    import ipaddress
+    now = time.time() - 7200
+    for ident, network, note in (("drop4", "198.51.100.66/32", "invented for the demo"),
+                                 ("drop6", "2001:db8:bad::/48", "invented for the demo"),
+                                 ("hosts", "192.0.2.200/32", "invented for the demo")):
+        app_module.threat_lists._parts[ident] = {
+            "nets": [ipaddress.ip_network(network)], "at": now, "made": int(now), "note": note}
+    app_module.threat_lists._build()
+    app_module.core.change_settings(lambda settings: settings.update(lists={"on": True, "at": "12:00"}))
+    app_module._read_lists_choice()
+
+
 def demo_connections(app_module) -> None:
     """Put invented connections on the page."""
-    app_module.connections._programs = lambda pid: DEMO_PROGRAMS.get(pid, ("unknown", "unknown"))
+    app_module.connections._programs, app_module.connections._look = DemoPrograms(), demo_look
+    app_module.hits._program = app_module.connections._programs
     app_module.listener.problem = None
-    for flow in DEMO_FLOWS:
-        app_module.connections.add(*flow)
+    for protocol, direction, pid, own, lport, there, rport in DEMO_FLOWS:
+        app_module.connections.add(protocol, direction, pid, own, lport, there, rport)
+        app_module.hits.add(protocol, direction, pid, lport, there, rport)
+    app_module.connections._look_at_files()
 
 
 def demo_verdict(group: dict) -> dict:
@@ -574,6 +615,7 @@ def patches(echo_toasts: bool = True) -> list[tuple[object, str, object]]:
         (rules_module, "_read_limits", rules.limits),
         (sentinel_app.responder, "blocks", PretendBlocks()),
         (sentinel_app, "proof", DemoProof()),
+        (sentinel_app, "_start_fetching", lambda: "the demo downloads nothing"),
         (wfp, "_library", refuse_powershell),
         (etw, "_library", no_events),
         (threat, "toast", toasts),
@@ -626,8 +668,12 @@ def demo_advisor(app_module, stop: threading.Event) -> None:
             app_module._advisor_seen.update({"at": time.time(), "enabled": preset != "none",
                                              "preset": preset if preset != "none" else None,
                                              "provider": preset, "error": None, "backup": backup,
-                                             "standin": (f"{backup} answers for now: the Claude spending limit is "
-                                                         "reached ($5.00 in 24 hours)") if backup != "none" else None,
+                                             "backupFor": preset if backup != "none" else None,
+                                             "standin": None if backup == "none" else
+                                                 ("Ollama is installed but not running. Another AI answers for "
+                                                  "now, and what is asked goes to its maker." if preset == "ollama" else
+                                                  f"{backup} answers for now: the Claude spending limit is reached "
+                                                  "($5.00 in 24 hours)"),
                                              "spend": {"day": 4_930_000, "dayLimit": 5_000_000, "month": 21_400_000,
                                                        "monthLimit": 150_000_000} if preset == "claude-api" else None})
             waiting = [q for q in app_module._questions.values() if q["state"] == "waiting"]
@@ -695,8 +741,9 @@ def main() -> None:
 
     print("Demo server: invented data only. Nothing is read from or changed on this PC.")
     print(f"State folder: {data}")
+    # no key for the part that downloads lists: the demo's are invented
     key = web.protect(sentinel_app.app, args.port, helper_key=web.load_or_create_key(web.helper_key_path()))
-    web.protect(sessions_app.app, args.sessions_port, key=key)
+    web.protect(sessions_app.app, args.sessions_port, key=key, name="Active Sessions")
 
     def print_links() -> None:
         # Each link signs one browser in, once, within a minute.
@@ -710,6 +757,7 @@ def main() -> None:
     for app_module, port in ((sentinel_app, args.port), (sessions_app, args.sessions_port)):
         app_module.poller.start()
         if app_module is sentinel_app:
+            demo_lists(sentinel_app)
             demo_connections(sentinel_app)
         threading.Thread(target=web.serve, args=(app_module.app, port, sockets[port]),
                          name=f"demo-{port}", daemon=True).start()

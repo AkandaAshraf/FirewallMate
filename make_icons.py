@@ -37,7 +37,7 @@ def _rounded_rect(x, y, w, h, r):
     return inside
 
 
-def render_sentinel(n: int) -> bytes:
+def render_sentinel(n: int) -> list[bytes]:
     """Return RGBA bytes for an n x n sentinel icon."""
     S = n * SS
     cx = cy = S / 2

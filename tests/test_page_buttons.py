@@ -187,7 +187,7 @@ def test_used_up_questions_do_not_look_like_a_short_wait(line):
     line.post("/api/advisor/poll", {"enabled": True, "preset": "agy", "ready": True, "choices": rows})
     responder.consider([finding(BAD)], lambda ip: "")
     page.until("document.getElementById('resp-cases').textContent.includes('waiting for the AI')")
-    assert "all the questions" not in page.text("#resp-help")
+    assert "all the questions" not in page.text("#resp-help") and "No AI is answering" not in page.text("#resp-help")
     responder._asked = [responder._clock() - n for n in range(respond.ASKS_PER_HOUR)]
     page.until("document.getElementById('resp-cases').textContent.includes('not judged yet, limit reached')")
     assert "had all the questions it may get for now" in page.text("#resp-help")
@@ -196,6 +196,7 @@ def test_used_up_questions_do_not_look_like_a_short_wait(line):
 def test_the_mode_in_use_is_always_said(line, monkeypatch):
     page, responder = line.page, sentinel_app.responder
     page.until("document.getElementById('resp-now').textContent === 'In use now: Ask first: I approve each block'")
+    assert "No AI is answering now" in page.text("#resp-help")      # nobody is there to suggest one
     page.value("(() => { const e = document.getElementById('resp-mode'); e.value = 'advise'; "
                "e.dispatchEvent(new Event('change')); })()")
     page.until("document.getElementById('resp-now').textContent.includes('not in use yet')")
@@ -471,7 +472,8 @@ def test_with_somebody_perhaps_connected_the_page_asks_once_more_before_it_close
     page.until(asked)
     said = page.text(".scam")
     assert "Somebody may be connected through it now." in said and "only undo this at the PC itself" in said
-    assert "Stop it now" not in said and "Once closed, it stays closed until you undo it." in said
+    assert "Stop it now" not in said
+    assert "Once closed, it stays closed until you undo it, while FirewallMate runs." in said
     assert "Not done" not in page.text("#notice") and page.value(CONTRAST) >= 4.5 and 10 in pc.programs
     page.click('[data-tool="leave"]')
     page.until("!!document.querySelector('[data-tool=\"stop\"]')")
@@ -549,6 +551,16 @@ def test_thousands_of_notes_do_not_push_an_alert_out_of_the_week(line):
     assert page.text("#past-count").lower() == "2001+ entries"
 
 
+def test_an_old_alarm_that_was_most_likely_false_says_so(line):
+    row = {"ts": datetime.now().astimezone().isoformat(), "kind": "unusual", "severity": "warning",
+           "key": "unusual:slow-scan:8.8.4.4", "source": "8.8.4.4", "meta": {"problem": "slow-scan"},
+           "title": "8.8.4.4 is trying one port after another"}
+    core.ALERTS_LOG.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    line.page.click("#past > summary")
+    line.page.until("document.getElementById('past-rows').textContent.includes('8.8.4.4 is trying')")
+    assert "Most likely a false alarm: the version of then" in line.page.text("#past-rows")
+
+
 @pytest.mark.parametrize("down", [True, 500])
 def test_a_history_that_cannot_be_read_is_not_an_empty_one(line, down):
     line.down = down
@@ -608,6 +620,96 @@ def test_connections_are_filtered_and_searched(line):
     page.until(f"{rows} === 2")
 
 
+def test_a_worrying_connection_shows_its_file_and_can_be_asked_about(line, monkeypatch):
+    flow = sentinel_app.connections
+    files = {7: ("C:\\Program Files\\Example\\VpnSvc.exe", "valid", "Example Security Ltd."),
+             8: ("C:\\Users\\casey\\x<b>.exe", "not valid", "")}
+
+    def facts(path, pid):
+        _, signature, signer = files[pid]
+        return {"path": path, "signature": signature, "signer": signer, "product": "Example <i>VPN</i>",
+                "company": signer, "about": "", "service": "Example VPN" if pid == 7 else "", "tool": ""}
+
+    class Programs:
+        def __call__(self, pid):
+            return "VpnSvc" if pid == 7 else "x", "program files"
+
+        def path(self, pid):
+            return files[pid][0]
+    monkeypatch.setattr(flow, "_programs", Programs())
+    monkeypatch.setattr(flow, "_look", facts)
+    monkeypatch.setattr(sentinel_app, "ADVISOR_FRESH_SECONDS", 3600)
+    ready = {"enabled": True, "preset": "agy", "ready": True, "choices": [
+        {"name": n, "state": "ready", "why": "", "test": None} for n in sentinel_app.ADVISOR_PRESETS]}
+    line.post("/api/advisor/poll", ready)
+    flow.add("tcp", "out", 7, "192.168.50.20", 50001, "203.0.113.80", 7500)
+    flow.add("tcp", "out", 8, "192.168.50.20", 50002, "203.0.113.80", 443)
+    flow._look_at_files()
+    batch = flow.next_batch()
+    flow.answered(batch["id"], [{"n": g["n"], "verdict": "suspicious" if g["program"] == "VpnSvc" else "safe",
+                                 "why": "an odd name"} for g in batch["groups"]], "agy")
+    page, cell = line.page, "document.getElementById('cx-rows').textContent"
+    page.until(f"{cell}.includes('Opinion of agy')")
+    text = page.text("#cx-rows")
+    for part in ("Example <i>VPN</i>; signed by Example Security Ltd., signature valid; Windows service Example VPN",
+                 "C:\\Program Files\\Example\\VpnSvc.exe", "calls itself Example <i>VPN</i>; signature not valid",
+                 "It can be wrong.", "The AI called it safe"):
+        assert part in text, part
+    assert "From before." not in text and page.value("document.querySelectorAll('#cx-rows .cx-bad').length") == 1
+
+    ident = next(g["id"] for g in flow.view()["groups"] if g["program"] == "VpnSvc")
+    button = f'#cx-rows [data-ask="connections:{ident}"]'
+    page.click(button)
+    page.until(f"{cell}.includes('waiting for the AI helper')")
+    assert line.posts[-1] == ("ask", {"key": f"connections:{ident}"})
+    (question,) = line.post("/api/advisor/poll", ready).get_json()["questions"]
+    line.post("/api/advisor/answer", {"id": question["id"], "state": "answered", "provider": "agy",
+                                      "text": "It is a VPN <b>service</b>."})
+    page.until(f"{cell}.includes('It is a VPN <b>service</b>.')")
+    assert "It can be wrong: check it before you act on it." in page.text("#cx-rows")
+
+    for group in flow._groups.values():                 # as an earlier version left it
+        del group["verdict"]["basis"]
+    drawn_anew(line)
+    page.until(f"{cell}.includes('From before.')")
+    assert "The AI is asked again; until then this stays" in page.text("#cx-rows")
+
+
+def test_nothing_that_a_program_or_an_ai_wrote_becomes_a_part_of_the_page(line, monkeypatch):
+    flow = sentinel_app.connections
+    bad = "\"'><img src=x onerror=\"document.title='PWNED'\"><script>document.title='PWNED'</script>"
+
+    class Programs:
+        def __call__(self, pid):
+            return bad, "program files"
+
+        def path(self, pid):
+            return f"C:\\Program Files\\{bad}\\{pid}.exe"
+    monkeypatch.setattr(flow, "_programs", Programs())
+    monkeypatch.setattr(flow, "_look", lambda path, pid: {
+        "path": path, "signature": "valid" if pid == 7 else "not valid", "signer": bad, "product": bad,
+        "company": f"{bad}2", "about": bad, "service": bad, "tool": bad if pid == 7 else ""})
+    monkeypatch.setattr(sentinel_app, "ADVISOR_FRESH_SECONDS", 3600)
+    line.post("/api/advisor/poll", {"enabled": True, "preset": "agy", "ready": True, "choices": [
+        {"name": n, "state": "ready", "why": "", "test": None} for n in sentinel_app.ADVISOR_PRESETS]})
+    for pid in (7, 8):
+        flow.add("tcp", "out", pid, "192.168.50.20", 50000 + pid, "203.0.113.80", 7500)
+    flow._look_at_files()
+    batch = flow.next_batch()
+    assert line.post("/api/advisor/connections", {"id": batch["id"], "state": "answered", "provider": bad, "verdicts": [
+        {"n": 1, "verdict": "suspicious", "why": bad}]}).status_code == 200
+    (group,) = flow.view()["groups"]
+    line.post("/api/ask", {"key": f"connections:{group['id']}"})
+    reply = line.post("/api/advisor/poll", {"enabled": True, "preset": "agy", "ready": True})
+    (question,) = reply.get_json()["questions"]
+    line.post("/api/advisor/answer", {"id": question["id"], "state": "answered", "provider": bad, "text": bad})
+    page = line.page
+    drawn_anew(line)
+    page.until("document.getElementById('cx-rows').textContent.split('onerror=').length > 12")
+    assert page.value("document.title.includes('PWNED')") is False
+    assert page.value("document.querySelectorAll('#cx-rows img, #cx-rows script, #cx-rows [onerror]').length") == 0
+
+
 def test_the_connections_card_says_what_is_missing_and_what_is_a_guess(line, monkeypatch):
     flow = sentinel_app.connections
     flow.began()
@@ -634,6 +736,43 @@ def test_no_ai_is_a_choice(line):
     page.click('[data-ai-use="none"]')
     says(page, "No AI from now on.")
     assert line.posts[-1] == ("advisor/choose", {"preset": "none", "backup": "none"})
+
+
+def test_another_ai_for_when_ollama_cannot_answer_is_a_choice_of_its_own(line, monkeypatch):
+    monkeypatch.setattr(sentinel_app, "ADVISOR_FRESH_SECONDS", 3600)
+    page = line.page
+    rows = [{"name": n, "state": "ready", "why": "", "test": None} for n in sentinel_app.ADVISOR_PRESETS]
+    choice = """document.querySelector('[data-ai-backup="ollama"]')"""
+
+    def helper(**says):
+        line.post("/api/advisor/poll", {"enabled": True, "ready": True, "choices": rows, **says})
+
+    def pick(name):
+        page.value(f"{choice}.value = '{name}'; {choice}.dispatchEvent(new Event('change'))")
+    helper(preset="agy")
+    page.until("!document.querySelector('[data-fixed=\"ask:wrong\"]').disabled")
+    page.click("#ai-setup > summary")
+    assert page.value(f"{choice}.value") == "none"              # nothing leaves the PC unless the owner says so
+    assert "what is asked is sent to its maker whenever Ollama cannot answer" in page.text("#ollama-note")
+    assert "Claude Code uses your Claude plan" in page.text("#ollama-note")
+    pick("claude")
+    drawn_anew(line)
+    assert line.posts == [] and page.value(f"{choice}.value") == "claude"       # Ollama is not in use yet
+    page.click('[data-ai-use="ollama"]')
+    says(page, "Chosen: Ollama, and Claude Code when it cannot answer.")
+    assert line.posts[-1] == ("advisor/choose", {"preset": "ollama", "backup": "claude"})
+    helper(preset="ollama", backup="claude", backupFor="ollama", standin="<b>Ollama</b> is not running.")
+    page.until("document.getElementById('ai-status').textContent === 'AI helper: Claude Code, for Ollama'")
+    assert page.text("#ai-help") == "<b>Ollama</b> is not running."             # as text
+    line.down = 500
+    pick("none")
+    says(page, "Not done:")
+    line.down = False
+    drawn_anew(line)
+    page.until(f"{choice}.value === 'claude'")                  # it is still in use, so the list may not say otherwise
+    pick("none")
+    says(page, "Chosen: Ollama.")
+    assert line.posts[-1] == ("advisor/choose", {"preset": "ollama", "backup": "none"})
 
 
 def test_a_signed_out_page_says_so_and_comes_back(line):
@@ -665,11 +804,11 @@ def sessions(tmp_path, monkeypatch):
     def answer():
         assert request.method == "GET"
         if state["down"]:
-            return Response("no", state["down"])
+            return Response(state.get("said", "no"), state["down"])
         with sessions_app.app.test_request_context():
             return Response(json.dumps(dict(json.loads(sessions_app.api_sessions().get_data()), **state["body"])),
                             content_type="application/json")
-    page = Browser(browser_program(monkeypatch), tmp_path / "profile", f"http://127.0.0.1:{served(app)}/")
+    page = Browser(browser_program(), tmp_path / "profile", f"http://127.0.0.1:{served(app)}/")
     page.state = state
     try:
         yield page
@@ -707,7 +846,7 @@ def test_the_sessions_page_tabs_filter_and_failure_states(sessions, snap, monkey
     page.until("document.getElementById('banners').textContent.includes('5 minutes old')")
     assert page.text("#foot-live").lower() == "stale" and "failed" in page.text("#headline")
     state["body"] = {}
-    state["down"] = 500
+    state["down"] = 502
     page.until("document.getElementById('headline').textContent === 'Not connected'")
     state["down"] = 401
     page.until("document.getElementById('headline').textContent === 'Locked'")

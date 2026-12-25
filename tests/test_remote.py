@@ -7,6 +7,7 @@ import copy
 import json
 import os
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -21,6 +22,26 @@ DOWNLOADS = "C:\\Users\\someone\\Downloads\\"
 INSTALLED = "C:\\Program Files\\"
 ANYDESK = Facts("AnyDesk", "AnyDesk", "", "AnyDesk Software GmbH")
 NX = Facts("", "", "", "NoMachine S.a.r.l.")
+
+
+def test_waiting_to_tell_does_not_put_off_the_next_look():
+    looks, over = [], threading.Event()
+
+    class Tools:
+        problem = ""
+
+        def scan(self):
+            looks.append(time.monotonic())
+            if len(looks) == 2:
+                over.set()
+            return len(looks) == 1
+
+    watcher = remote.Watcher(Tools(), lambda: time.sleep(0.6))      # the regular check has the lock that long
+    watcher.PAUSE = 0.01
+    watcher.start()
+    assert over.wait(30)
+    watcher.stop()
+    assert looks[1] - looks[0] < 5.0                                # it was more than ten times the wait
 
 
 class Pretend:
@@ -116,8 +137,32 @@ def page(sentinel, snap, pc, monkeypatch):
     (DOWNLOADS + "a.exe", Facts(product="LogMeIn Rescue"), "goto"),
     (INSTALLED + "LogMeIn Hamachi\\hamachi-2-ui.exe", Facts("LogMeIn Hamachi", "Hamachi Client"), None),    # a VPN
     (INSTALLED + "Splashtop\\strwinclt.exe", Facts("Splashtop Business", signer="Splashtop Inc."), None),
+    *((INSTALLED + f"VNC\\{name}.exe", Facts(), "vnc") for name in (
+        "tvnserver", "winvnc", "winvnc4", "uvnc_service", "vncserver", "vncserverui", "vncservice")),
     # and what is none
+    (INSTALLED + "Acme\\WinService.exe", Facts("Acme Backup", "Acme Backup", "WinService.exe", "Acme"), None),
+    (INSTALLED + "Acme\\updater.exe", Facts("Acme Backup", "", "WinServiceHost.exe"), None),
+    (DOWNLOADS + "WinServer.exe", Facts(), None), (DOWNLOADS + "winservices_helper.exe", Facts(), None),
     (INSTALLED + "NoMachine\\bin\\nxplayer.exe", Facts("NoMachine Player", signer=NX.signer), None),   # looks at others
+    # as the real files say it
+    (INSTALLED + "NoMachine\\bin\\nxplayer.exe",
+     Facts("NoMachine Player", "NoMachine Player", "nxplayer.exe", NX.signer), None),
+    (INSTALLED + "NoMachine\\bin\\nxrunner.exe",
+     Facts("NoMachine Client", "NoMachine Client", "nxrunner.exe", NX.signer), None),
+    (DOWNLOADS + "x.exe", Facts("NoMachine Player", "NoMachine Player", "nxplayer.exe", NX.signer), None),  # renamed
+    (INSTALLED + "Remote Utilities - Viewer\\rutview.exe",
+     Facts("Remote Utilities", "Remote Utilities - Viewer", signer="Remote Utilities LLC"), None),
+    (INSTALLED + "Remote Utilities - Viewer\\rutview.exe", Facts(), None),            # not read yet, or never
+    # the part that lets others in, under the name of the one that only looks
+    (DOWNLOADS + "nxplayer.exe", NX, "nomachine"),                      # nxserver.exe says no more than that
+    (DOWNLOADS + "nxplayer.exe", Facts("NoMachine NX Server", "NoMachine NX Server", "nxd.exe", NX.signer),
+     "nomachine"),
+    (DOWNLOADS + "nxrunner.exe", Facts("NoMachine Display Monitor", "", "nxdisplay.exe", NX.signer), "nomachine"),
+    (DOWNLOADS + "nxserver.exe", Facts("NoMachine NX Server", original="nxplayer.exe"), "nomachine"),   # says both
+    (DOWNLOADS + "strwinclt.exe", Facts("Splashtop Streamer", signer="Splashtop Inc."), "splashtop"),
+    (DOWNLOADS + "strwinclt.exe", Facts(signer="Splashtop Inc."), "splashtop"),
+    (DOWNLOADS + "rutview.exe", Facts("Remote Utilities", "Remote Utilities - Host"), "remoteutilities"),
+    (DOWNLOADS + "rutview.exe", Facts(original="rutserv.exe"), "remoteutilities"),
     (INSTALLED + "Google\\Chrome\\Application\\chrome.exe", Facts("Google Chrome", signer="Google LLC"), None),
     ("C:\\Windows\\System32\\notepad.exe", Facts(signer="Microsoft Corporation"), None),
     (INSTALLED + "Zoom\\bin\\Zoom.exe", Facts("Zoom Workplace", signer="Zoom Communications, Inc."), None),
@@ -543,6 +588,103 @@ def test_a_file_that_is_still_locked_is_read_again(pc):
     assert tools.view()["running"] == []
     pc.files[DOWNLOADS + "invoice.exe"] = ANYDESK
     assert tools.scan() is True and tools.view()["running"]
+
+
+def test_one_whose_file_was_locked_at_the_first_look_can_be_closed_after_the_next(page):
+    page.pc.start(10, DOWNLOADS + "AnyDesk.exe", Facts())           # known by its name, and an antivirus holds the file
+    page.look()
+    assert page.state()["remote"]["running"][0]["byName"] and page.say("stop", sure=True)[0] == 409
+    page.pc.files[DOWNLOADS + "AnyDesk.exe"] = ANYDESK
+    assert page.tools.scan() is True                                # the page gets its button
+    app._on_tool()
+    [row], [event] = page.state()["remote"]["running"], page.found()
+    assert not row["byName"] and "Only the name of its file" not in event["detail"] and len(page.told) == 1
+    assert page.tools.scan() is False                               # and that is told once
+    assert page.say("stop")[0] == 200 and 10 not in page.pc.programs
+
+
+def test_keep_it_closed_also_closes_one_whose_file_was_locked_at_first(page):
+    page.pc.start(10, DOWNLOADS + "AnyDesk.exe")
+    page.look()
+    page.say("stop")
+    page.pc.start(11, DOWNLOADS + "AnyDesk (1).exe", Facts())       # "download it again", says the voice
+    page.look()
+    assert 11 in page.pc.programs
+    page.pc.files[DOWNLOADS + "AnyDesk (1).exe"] = ANYDESK
+    page.look()
+    assert 11 not in page.pc.programs and page.state()["remote"]["running"] == []
+
+
+def test_a_file_that_stays_locked_is_read_a_few_times_and_its_program_leaves_the_list_when_it_ends(pc, monkeypatch):
+    tools, reads = watched(pc), []
+    monkeypatch.setattr(pc, "facts", lambda path: reads.append(path) or Facts())
+    pc.start(10, DOWNLOADS + "AnyDesk.exe")
+    for _ in range(8):
+        tools.scan()
+    assert len(reads) == 4 and tools.view()["running"][0]["byName"]
+    pc.start(11, DOWNLOADS + "RustDesk.exe")
+    tools.scan()
+    del pc.programs[10], pc.programs[11]                            # one of them while it is still being tried
+    assert tools.scan() is True and tools.view()["running"] == []
+    pc.start(11, DOWNLOADS + "RustDesk.exe")                        # its number is used again: tried from the start
+    del reads[:]
+    for _ in range(8):
+        tools.scan()
+    assert len(reads) == 4
+
+
+def test_a_file_that_was_exchanged_and_looks_the_same_is_read_again_after_half_a_day(pc, tmp_path):
+    path, clock = tmp_path / "notes.exe", [1_800_000_000.0]
+    path.write_bytes(b"harmless")
+    seen = os.stat(path)
+    tools = RemoteTools(pc, clock=lambda: clock[0], folders=("c:\\program files\\",))
+    pc.start(10, str(path), Facts("Notes", "Notes", "", "Example Ltd"))
+    tools.scan()
+    assert tools.view()["running"] == []
+    del pc.programs[10]
+    path.write_bytes(b"anydesk!")                                    # the same size, file number and time
+    os.utime(path, ns=(seen.st_atime_ns, seen.st_mtime_ns))
+    clock[0] += 12 * 3600
+    pc.start(11, str(path), ANYDESK)
+    tools.scan()
+    assert [r["tool"] for r in tools.view()["running"]] == ["anydesk"]
+
+
+@pytest.mark.parametrize("name,says,left", [
+    ("teamviewer-setup.exe", ANYDESK, ["anydesk"]),                 # another one than its name says
+    ("nxserver.exe", Facts(original="nxplayer.exe"), [])])          # and one that only looks at other computers
+def test_what_the_file_says_later_corrects_the_entry(pc, name, says, left):
+    tools = watched(pc)
+    pc.start(10, DOWNLOADS + name, Facts())
+    tools.scan()
+    assert len(tools.view()["running"]) == 1
+    pc.files[DOWNLOADS + name] = says
+    assert tools.scan() is True and [r["tool"] for r in tools.view()["running"]] == left
+    del pc.programs[10]
+    assert tools.scan() is bool(left) and tools.view()["running"] == []
+
+
+@pytest.mark.parametrize("name", ["AnyDesk.exe", "help.exe"])
+@pytest.mark.parametrize("asked", ["where", "facts"])
+def test_a_fault_at_the_first_look_hides_neither_that_program_nor_the_others(pc, monkeypatch, asked, name):
+    tools, real, failing = watched(pc), getattr(pc, asked), [True]
+
+    def answer(what):
+        if failing and what in (5000, DOWNLOADS + name):
+            raise MemoryError("no room")
+        return real(what)
+    monkeypatch.setattr(pc, asked, answer)
+    pc.start(5000, DOWNLOADS + name)
+    pc.start(5001, DOWNLOADS + "x.exe", Facts(product="RustDesk"))
+    for _ in range(6):                                              # however long it lasts
+        tools.scan()
+        assert "rustdesk" in [r["tool"] for r in tools.view()["running"]]
+        assert "MemoryError" in tools.view()["problem"]
+    failing.clear()
+    assert tools.scan()
+    row = next(r for r in tools.view()["running"] if r["tool"] == "anydesk")
+    assert row["pids"] == [5000] and not row["byName"] and not tools.view()["problem"]
+    assert not tools.scan()
 
 
 def test_the_warning_comes_within_a_few_seconds_and_a_failed_look_is_said(page):

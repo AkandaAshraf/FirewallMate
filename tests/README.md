@@ -3,11 +3,12 @@
 ```powershell
 .venv\Scripts\python.exe -m pip install --require-hashes -r requirements.txt
 .venv\Scripts\python.exe -m pip install --require-hashes --only-binary :all: -r requirements-dev.txt
-.venv\Scripts\python.exe -m pytest                          # everything, about two minutes
-.venv\Scripts\python.exe -m pytest -m "not integration"     # the fast ones, about 20 seconds
+.venv\Scripts\python.exe -m pytest                          # everything, about an hour
+.venv\Scripts\python.exe -m pytest -m "not integration"     # the fast ones, about 20 minutes
 .venv\Scripts\python.exe -m pytest --cov                    # with a coverage report
 .venv\Scripts\python.exe -m ruff check .                    # lint
 .venv\Scripts\python.exe -m mypy                            # type check
+.venv\Scripts\python.exe tools\check_private.py --history   # no key or private detail in any commit
 ```
 
 No test needs administrator rights. Every test uses a throwaway state folder,
@@ -36,10 +37,17 @@ belongs to nobody (192.0.2.7) for a moment.
 | `test_fwcheck.py` | unit | the full check: every answer it can give, that nothing unread or out of date is called fine, and whether a Block or switch is in force |
 | `test_firewall_owner.py` | unit | another product in charge of the firewall: reachability, findings, the dashboard's warnings, and that the product's name never reaches the advisor |
 | `test_fwcheck_windows.py` | Windows | who could replace a rule's program, on real files with real permissions, links and a file held to stall the check; the collector's answer for made-up products; one elevated test with a rule of its own |
-| `test_novelty.py` | unit | what is learned as normal and what is pointed out: new addresses, ports, hours and listeners, slow scans, returning failures; damaged or full state files |
+| `test_recall.py`, `recall_cases.py` | unit, on a clock of its own | how much is noticed: a fixed set of attack cases, each through the real detector on a PC nobody watched before, with the least it must be reported as; a list of those known to be missed, with the reason; and how many false alarms five days of an ordinary PC give, with a number that must not grow. See below |
+| `test_novelty.py` | unit | what is learned as normal and what is pointed out: new addresses, ports, hours and listeners (worse from a folder open to all), slow scans, returning failures; damaged or full state files |
 | `test_etw.py` | unit | connection events byte by byte: IPv4 and IPv6, TCP and UDP, both directions; floods, damaged events, and an event session that cannot start |
+| `test_makers.py` | unit + Windows | who made a program: a signed, a changed and an unsigned file as Windows sees them, what the AI is told of a file and what never, a verdict given without these facts kept until the new one is there, remote control and a changed file never simply safe, a question about one group |
+| `test_address_spellings.py` | unit | one machine in every way its address is written, with zones, brackets and an IPv4 address inside an IPv6 one: told of, trusted, never blocked and blocked alike; and where the networks of the lists begin and end |
+| `test_malformed.py` | unit + Windows | connection events of any length with anything in them, rows of the wrong type beside good ones, and floods: nothing stops, nothing is hidden, and every store keeps to its limit |
+| `test_hostile_facts.py`, `test_hostile_answers.py` | unit + Windows | what programs, callers and a turned AI can try: names that speak to the AI, files that pass for others, too much text to send, and the worst each answer can do in each mode |
 | `test_flows.py` | unit | grouping, limits, what is kept on disk, what the AI is told and how its verdicts are read, and the way from a connection to a verdict on the page |
 | `test_check_private.py` | unit | the check that keeps keys, private files and personal details out of commits and pushes, with a real git repository |
+| `test_local_ci.py` | Windows, real git repositories | the tests that run by themselves after a commit (`tools/local_ci.py`): what is green and what never is (cut off, a file left out, changes not committed), a newer commit, two runs at once, little memory, and the hooks |
+| `test_check_built.py` | unit, integration | the check of the built program (`tools/check_built.py`) notices a file that was left out, and is not run as administrator |
 | `test_prove.py` | unit + real connections to this PC | the block test with a pretend device: holds, leaks, a device that went to sleep or did not come back, strangers, stopping it half-way. No filter is made |
 | `test_trial.py` | unit | the trial run: false alarms, load and memory are counted right, no address in the report, Windows Firewall left alone, one question from Windows, starting and stopping |
 | `test_reliability.py` | unit | faults that show only over time: repeated or silenced alerts, a clock set back, a look at the PC that never ends, a rule scan that fails, a flood that hides a slow scan |
@@ -49,11 +57,15 @@ belongs to nobody (192.0.2.7) for a moment.
 | `test_rights_zerotier_token.py`, `test_rights_openvpn_links.py`, `test_rights_history_copy.py`, `test_rights_uninstall.py` | unit + PowerShell | ZeroTier's token goes only to ZeroTier; links are not followed; setup copies only alerts, and says what removing leaves behind |
 | `test_challenge_deadline.py`, `test_key_race.py`, `test_slow_firewall_list.py` | unit, real sockets | a program on the port that never finishes its answer; two dashboards starting at once; a slow list of block rules |
 | `test_pages_say_what_they_know.py` | unit + a real browser | no all-clear, "live" or "local only" about something that was not read |
-| `test_docs.py`, `test_pins.py` | unit | commands in the documents work as typed; every pinned package exists for every supported Python |
+| `test_docs.py`, `test_pins.py` | unit | commands in the documents work as typed; every pinned package exists for every supported Python; a tag is tested once, no release run is stopped, every job has a time limit; no program file is left out of the type check or the coverage |
+| `test_check_pins.py` | unit | the weekly look for security fixes of the pinned parts (`tools/check_pins.py`), with invented answers: what could not be found out is never "fine" |
 | `test_respond.py` | unit | the AI firewall: who is never blocked, the three modes, limits, unclear or late answers, prompt injection from finding to block, and the check for a firewall underneath |
 | `test_wfp.py` | unit | temporary blocks, against a stand-in for Windows' filtering library: scope, deadlines, failures, a restart of the service. With administrator rights, one real filter for a documentation address. `live_block.py` tries one real block by hand; it is not part of the suite |
 | `test_core.py`, `test_core_edges.py`, `test_poller.py` | unit | state files, the PowerShell bridge, every way the collector can fail, the background loop |
+| `test_faults.py` | unit | the program's own faults are written down by kind and line, never with what they held, in a small file |
 | `test_web.py`, `test_web_plumbing.py` | unit | the access key, host and origin checks, security headers |
+| `test_every_route.py` | unit | who may use each address of both dashboards. The addresses come from the programs, so a new one fails until somebody writes down who may use it. A page of another site is refused at each, nobody else is told that they may ask, and looking at a page changes no choice, block, question or file. Run it as a program to see the table |
+| `test_own_name_only.py` | unit, real sockets + integration | every other name than their own is refused by the real server, however it is spelt, also for the sign-in and the style sheet; each dashboard listens on one port of this PC and nothing else; the two helpers listen on nothing, and ask who answers before every message |
 | `test_failures.py` | unit | what happens when something fails: no all-clear after a failed check, Stop with a full disk, a PC that slept, blocks Windows will not lift, no PowerShell, a clock set back, a silent AI, thousands of connections |
 | `test_first_look.py` | integration | both pages in a real browser after a first look that failed: nothing is claimed that nobody checked |
 | `test_helper_key.py` | unit | the AI helper's own key: every route of the dashboard is tried with it, and all but eight refuse it |
@@ -62,19 +74,25 @@ belongs to nobody (192.0.2.7) for a moment.
 | `test_handshake_scripts.py` | Windows | `launch.ps1` and `restart.ps1` run their own check against the stand-in: a right answer is accepted, a wrong one refused, and the key never sent |
 | `test_sentinel_app.py`, `test_sessions.py` | unit | both dashboards' APIs and start-up paths |
 | `test_redact.py`, `test_redact_edges.py` | unit | nothing identifying reaches the AI advisor, including planted canary values; what looks like an address or an id stops the sending; lists cut short are said; a name cannot pass for the AI's words |
-| `test_advisor.py` | unit + real child process | advisor configuration, providers (including Codex), the check-in loop: questions about one finding with the rest as context, reviews, switching to a built-in setup by name only, errors reported to the page |
+| `test_advisor.py` | unit + real child process | advisor configuration, providers (including Codex), the check-in loop: questions about one finding with the rest as context, reviews, switching to a built-in setup by name only, errors reported to the page; the AI that stands in for Ollama: only one chosen beforehand, when it is asked and when not, the pause after Ollama did not answer in time, and what the page is told |
 | `test_claude_api.py` | unit + a pretend service on this PC | the Claude API: the spending limit over 24 hours and 31 days, across restarts and at the same moment; every kind of failure; which model is asked; the stand-in; and that the key appears in nothing written, shown or stored. No test reaches the real service |
-| `test_ai_questions.py` | unit | the dashboard side of "Ask AI": only findings on the page, no question asked twice, a bounded list, plain bounded answers, only built-in setups can be chosen, other sites and callers without the key refused |
+| `test_ai_questions.py` | unit | the dashboard side of "Ask AI": only findings on the page, no question asked twice, a bounded list, plain bounded answers, only built-in setups can be chosen, which AI may stand in for which, other sites and callers without the key refused |
 | `test_first_use.py` | unit | what somebody meets first: what each AI still needs, the Test button (one fixed sentence, once, its result kept), "no AI" as a choice, the fixed questions, hiding a sign-in of one's own until it happens again and never one that is newer than the page, notifications on and off, the router and DNS refused as a block, commands that are right for the installer and the zip |
 | `test_clamav_scan.py` | unit | the antivirus scan of a release, with ClamAV made up: a file found, skipped, too large or not read stops the release, and so does a scanner that notices nothing |
 | `test_remote.py` | unit + Windows | programs that let somebody else in, with a pretend Windows: known when renamed, told once in plain words, closed on a click only and kept closed, a second yes when somebody may be connected through it, an undo in the middle of closing, a program that only has the name left alone, a damaged or full disk; Windows' own `ping` plays one that is really closed |
-| `test_arrivals.py` | unit | alerts for who comes in between two checks: told once, without waiting for a check; a scan and a flood as a few lines; UDP with its doubt and never blocked; a limit on notifications that keeps nothing quiet; what the page says when Windows gives no events |
+| `test_arrivals.py` | unit | alerts for who comes in between two checks: told once, without waiting for a check; a scan and a flood as a few lines; a port scan made of short visits, and what only looks like one; a program that the internet reaches, told once; UDP with its doubt and never blocked; a limit on notifications that keeps nothing quiet; what the page says when Windows gives no events |
+| `test_lists.py` | unit, on a clock the test moves | the threat lists: both formats, every entry that spoils a list, when a download is due and when not, the old list that stays, what is kept of a connection with a listed address |
+| `test_lists_hostile.py` | unit, with made-up servers on this PC only | what a hostile list, server or a stolen key for the lists can try: redirects, endless and cut answers, a server that cannot prove who it is, false entries, words for the page, weighing in on a question that can block |
+| `test_lists_dashboard.py` | unit | the question and the answer, the third key and what it opens, a whole download from a pretend server, the finding |
+| `test_page_lists.py` | browser | the question, the card and its buttons |
 | `test_check_after.py` | unit, on a clock the test moves | the pause after each check: only the offered values, a damaged setting is 20 seconds, it counts at once, two checks never overlap, the page shows what was measured, and nothing is counted in checks that should be counted in time |
 | `test_unnoticed.py` | unit | places that could be broken on purpose without any test failing, see below: whose case a click closes, which limits outlast a restart, when a failed change counts as failed, what is held back from an AI |
 | `test_rules_for_a_service.py` | unit + PowerShell on made-up rules | a rule for one Windows service is not open to everybody, on the page, in the check and in `harden.ps1`; what `harden.ps1` closes its undo puts back; services that cannot be read change nothing; Windows' own Core Networking rules are never chosen; short paths are compared in full |
 | `test_page_clicks.py` | integration, real browser | a real mouse on the real page (`real_mouse.py`): a second click never lands on the next threat, a click as the page moves presses nothing whoever moved it, a change elsewhere swallows no click, alerts stand above the AI cards, lifting everything takes two clicks, a page without its program says so and so does every click, nothing is drawn again while nothing changes, nothing is cut off or squeezed on a narrow screen, an address of a trusted account claimed and given back, a test of a block stopped |
 | `test_page_buttons.py` | integration, real browser | what the other browser tests leave out: every button that changes something on either page, what it says when it is refused or fails, a list still being read, a held-down key, the mode in use, a sign-in that has ended, thousands of rows on the sessions page |
-| `test_page_signin.py` | integration, real browser | what a signed-in window gives away to a program on another port of this PC: nothing that opens a dashboard |
+| `test_page_faults.py` | integration, real browser | what both pages do when something fails: a card that cannot be drawn takes no finding with it, an old answer never replaces a newer one, a slow or faulty program is not called gone; and while nothing happens: text stays selected, a screen reader hears nothing, a page that nobody sees has no rules read |
+| `test_page_signin.py` | integration, real browser | what a signed-in window gives away to a program on another port of this PC: nothing that opens a dashboard; what a signed-out one says, how seldom it asks again, and its button |
+| `test_window.py` | unit, some on Windows only | one window for each dashboard: which windows on the screen count and which never do, what the shortcut and an update do with them, two clicks at once. The windows are made up (`pretend_windows.py`), or made by the test on a desktop that nobody sees |
 | `test_not_seeing.py` | unit | what used to be missed, or seen and not said: shared network cards, half-closed connections, one lost sense, muted notifications, a flood that pushes alerts out |
 | `test_outside_reviews.py`, `ps/harden_choice.ps1` | unit + Windows | faults found by outside reviews: which rules `harden.ps1` picks, short file names, an unsure answer, older history, addresses hidden from the AI |
 | `test_second_look.py`, `ps/no_events.ps1` | unit + Windows | faults found in the repairs themselves: an empty log on a Windows in another language, a finding that gets worse, going blind twice, an answer that is not plainly sure |
@@ -86,8 +104,8 @@ belongs to nobody (192.0.2.7) for a moment.
 | `test_rights_keys_and_desktop.py` | unit + PowerShell | keys are renewed for another account, and nothing on a desktop an ordinary program controls is deleted or written with administrator rights |
 | `test_demo.py` | unit | the demo server (`demo.py`): its invented data raises the findings it is meant to show, uses only reserved addresses, and its stand-ins keep the dashboards away from the machine |
 | `test_install_steps.py` | unit, some on Windows only | what the installer's own Python does: folder rights, scheduled tasks, taking over from ZeroTier Sentinel, an interrupted copy, removal. Nothing on the machine is changed |
-| `test_installer.py` | unit | what goes into the one-file installer, its fixed downloads, that it starts nothing but its own Python, and the program behind the shortcuts |
-| `ci_installer.ps1` | a throwaway machine only | the built installer for real: over 1.5.0 and 1.6.0, an update, the way back, removal, planted files |
+| `test_installer.py` | unit | what goes into the one-file installer, its fixed downloads, that it is built only from what was tested, that it starts nothing but its own Python, and the program behind the shortcuts |
+| `ci_installer.ps1` | a throwaway machine only | the built installer for real: over 1.5.0, 1.6.0, 2.0.0 and 2.0.1, an update, the way back, removal, planted files |
 | `test_powershell.py` | Windows | every script parses; the installer's permission code on a real folder; the real collector's output |
 | `test_integration.py` | Windows, end to end | both dashboards started as real processes, reached over real HTTP, rendered in a real browser |
 | `test_integration_update.py` | Windows, end to end | FirewallMate as a started process on a folder as 2.0.0 left it: nothing is lost, nothing is switched on. State files that are damaged, empty or held by another program; the pause between checks; ended in the middle of a write or of a check |
@@ -100,7 +118,7 @@ skipped if no such browser is installed.
 
 `tests/ps/` holds small PowerShell helpers. `Import-Functions.ps1` lifts named
 functions out of `setup.ps1`, `launch.ps1` and `restart.ps1` so they can be
-tested without running the installer. `pretend_blocks.py`, `stand_in.py` and
+tested without running the installer. `pretend_blocks.py`, `pretend_windows.py`, `stand_in.py` and
 `real_mouse.py` are stand-ins and helpers, not tests.
 
 In `test_integration_update.py` and `test_integration_actions.py` the program is the
@@ -109,6 +127,20 @@ the filters, the running programs and the connection events, and refuses anythin
 gets past them. The program itself has no switch for this. So they show what
 FirewallMate asks Windows to do, not that Windows does it. `state_2_0_0.json` is what
 version 2.0.0 itself wrote, by `make_state_2_0_0.py`, on invented data.
+
+## How much is noticed
+
+A missed attack is worse here than a false alarm with an explanation. So whoever makes
+false alarms fewer sees at once what it costs:
+
+```powershell
+.venv\Scripts\python.exe tests\test_recall.py        # one line: how many cases are flagged, how many false alarms
+```
+
+A new way in that is found goes into `recall_cases.py` as a case, with the severity it ought
+to have. If it is not noticed yet, it goes on the list `MISSED` there with the reason. Once it
+is noticed, the test asks for that line to be taken out. The cases begin where the collector
+ends: what `collect.ps1` leaves out, or what Windows does not write down, is not measured.
 
 ## Broken on purpose
 

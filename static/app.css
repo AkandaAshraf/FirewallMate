@@ -1,4 +1,4 @@
-/* FirewallMate — instrument-panel UI.
+/* FirewallMate: instrument-panel UI.
    Colour logic: cool hues describe the system, warm hues describe threat.
    Nothing warm appears on screen unless something warrants attention. */
 
@@ -43,7 +43,7 @@ body {
   overflow-x: hidden;
 }
 
-/* Ambient threat tint — peripheral vision catches this before you read a word. */
+/* Ambient threat tint: peripheral vision catches this before you read a word. */
 body::after {
   content: "";
   position: fixed;
@@ -239,6 +239,8 @@ body[data-threat="info"] .verdict-headline { color: var(--violet); }
   color: var(--ink-faint);
   font-weight: 600;
 }
+
+h2.eyebrow { margin: 0; }
 
 .eyebrow em {
   font-style: normal;
@@ -519,7 +521,8 @@ body[data-threat="info"] .verdict-headline { color: var(--violet); }
 
 /* ---------- setting up the AI ---------- */
 a.btn { text-decoration: none; }
-.zt-off .zt-only { display: none; }
+/* switched off: the picture of the networks stays, and says so */
+.zt-off .zt-only, .zt-stopped .zt-only:not(.schematic) { display: none; }
 .ai-help.warn { color: var(--amber); }
 .btn[disabled] { opacity: 0.45; cursor: default; }
 details > summary { cursor: pointer; }
@@ -693,6 +696,9 @@ body[data-offline] .readouts { opacity: 0.45; }
 .resp-row { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-top: 1px solid var(--rule); }
 .resp-row .resp-why { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .cx-why { min-width: 220px; overflow-wrap: anywhere; }
+.cx-why .btn { margin-top: 4px; }
+.cx-prog { max-width: 340px; overflow-wrap: anywhere; }
+.tbl .cx-bad { color: var(--red); }
 #cx-scroll { max-height: 460px; }
 .resp-row em { display: block; opacity: 0.75; font-style: normal; font-size: 12px; }
 
@@ -734,6 +740,16 @@ body[data-offline] .readouts { opacity: 0.45; }
 .scam .scam-small { font-size: 15px; color: var(--ink-dim); margin: 0; overflow-wrap: anywhere; }
 .tools-known { margin-bottom: 14px; gap: 8px; flex-wrap: wrap; }
 .tools-known .btn { margin-left: 8px; }
+
+/* ---------- the question about the threat lists ---------- */
+.lists-ask { padding: 18px 24px; margin-bottom: 18px; font: 15px/1.5 var(--prose); color: var(--ink); }
+.lists-ask h2 { font: 600 20px/1.25 var(--prose); margin: 0 0 8px; }
+.lists-ask p { margin: 0 0 10px; max-width: 72ch; }
+.lists-ask .row { gap: 12px; flex-wrap: wrap; margin: 14px 0; }
+.lists-ask .btn { color: var(--ink); text-transform: none; letter-spacing: 0; font: 600 16px var(--prose); padding: 10px 20px; }
+.lists-ask .ai-help { margin: 0; }
+.lists-ask a, #lists-ask a, #lists-rows a { color: var(--cyan); }
+#lists-ask .chip, #lists-state { text-transform: none; }        /* whole sentences */
 
 /* the hidden attribute must win over component display rules */
 [hidden] { display: none !important; }

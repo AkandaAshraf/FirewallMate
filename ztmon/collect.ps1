@@ -33,6 +33,8 @@ $auditpolExe = Join-Path $sys32 'auditpol.exe'
 
 $errors = [ordered]@{}
 function Note($key, $msg) { if (-not $errors.Contains($key)) { $errors[$key] = [string]$msg } }
+# That a part was left out weighs more than one file that could not be opened.
+function Note-LeftOut($key, $msg) { $errors[$key] = [string]$msg }
 
 # PowerShell renders a 1-element array as a bare object and an empty one as {};
 # core.py normalises that, but emitting real arrays keeps the payload honest.
@@ -232,24 +234,29 @@ try {
 # An OpenVPN config file can hold private keys and certificates between
 # <tags>. Nothing between tags leaves this script (only the tag's name does,
 # so the Python side knows a static key is there), and of the settings outside
-# tags only those named below. Some are passed as their name alone: their
-# arguments can name a password file or carry a plugin's settings.
+# tags only those named below. Of some only the name and how many words follow
+# it: those can name a password file or carry a plugin's settings.
 #
 # The file is read the way OpenVPN reads it (options.c), because a config that
 # reads one way here and another way to OpenVPN would let a server pass for a
 # client: 255 bytes at a time, so a longer line is several lines; words split
 # by parse_line's rules; a block opened by a line that is one word in <>,
 # however quoted, and closed only by a line starting with exactly </name>;
-# setting names matched exactly, case included.
+# setting names matched exactly, case included. White space is what C calls so:
+# to .NET it is more, such as the non-breaking space. And -ceq, -ccontains and
+# StartsWith pass over a soft hyphen, so names are matched as patterns, or only
+# after it is known that they hold nothing unusual.
 function Split-OvpnLine([string]$line) {
   # One line as OpenVPN's parse_line splits it: words between whitespace,
   # "double quotes" with backslash escapes, 'single quotes' without, a
   # backslash escaping the next character, and a # or ; at the start of a word
   # ending the line. $null for a line OpenVPN refuses (an unclosed quote).
-  $words = New-Object Collections.Generic.List[string]
+  # not New-Object, which takes many times as long: a file can have thousands of lines
+  $words = [Collections.Generic.List[string]]::new()
+  $blank = [char[]](9, 10, 11, 12, 13, 32)
   if ($line.IndexOfAny([char[]]'"''\') -lt 0) {
-    foreach ($w in ($line -split '\s+')) {
-      if ($w -eq '') { continue }
+    foreach ($w in $line.Split($blank)) {
+      if ($w.Length -eq 0) { continue }
       if ($w[0] -eq '#' -or $w[0] -eq ';') { break }
       $words.Add($w)
     }
@@ -261,7 +268,7 @@ function Split-OvpnLine([string]$line) {
   foreach ($ch in ($line + ' ').ToCharArray()) {
     if (-not $escape -and $ch -eq '\' -and $state -ne 4) { $escape = $true; continue }
     $out = $null
-    $space = [char]::IsWhiteSpace($ch)
+    $space = $blank -contains $ch
     if ($state -eq 0) {
       if (-not $space) {
         if ($ch -eq '#' -or $ch -eq ';') { break }
@@ -287,7 +294,11 @@ function Split-OvpnLine([string]$line) {
 function Read-OvpnText([string]$text) {
   # The settings of one config file that say what it sets up, each as its
   # words, at the place of its last appearance (the last one is the one that
-  # counts); the first few `remote` lines; and the names of its blocks.
+  # counts); the last few `local` and the first few `remote` lines; the names of its blocks; and whether
+  # OpenVPN may have read something else. The same setting with another number
+  # of words is kept as well: OpenVPN takes only one of them, and which one is
+  # for the Python side to say. `waits` is set when any place it names, in a
+  # <connection> or after the first few too, is one where it waits for TCP.
   $keepWords = @('client', 'tls-client', 'tls-server', 'pull', 'mode', 'server', 'server-ipv6',
                  'server-bridge', 'port', 'lport', 'proto', 'dev', 'dev-type', 'local',
                  'management', 'verify-client-cert', 'client-cert-not-required', 'duplicate-cn',
@@ -296,44 +307,63 @@ function Read-OvpnText([string]$text) {
                 'plugin', 'management-client-auth', 'config')
   $settings = New-Object Collections.Specialized.OrderedDictionary
   $remotes = NewList
+  $locals = NewList
   $blocks = NewList
+  $blank = [char[]](9, 10, 11, 12, 13, 32)
   $block = $null
   $nested = $null
+  # OpenVPN stops reading a line at the first of these and may stop reading the
+  # file at the second. Neither belongs in a config.
+  $unclear = $text.IndexOfAny([char[]](0, 26)) -ge 0
+  $waits = $false
   foreach ($raw in $text.Split("`n")) {
+    if ($ovpnClock -and $ovpnClock.ElapsedMilliseconds -gt $ovpnMs) {
+      throw "reading the OpenVPN config files took more than $($ovpnMs / 1000) seconds, so not all of them were read"
+    }
     for ($at = 0; $at -eq 0 -or $at -lt $raw.Length; $at += 255) {
       $chunk = ''
       if ($raw.Length -gt $at) { $chunk = $raw.Substring($at, [Math]::Min(255, $raw.Length - $at)) }
-      $trimmed = $chunk.TrimStart()
-      if ($block) {
-        if ($trimmed.StartsWith("</$block>", [StringComparison]::Ordinal)) { $block = $null; $nested = $null; continue }
+      $trimmed = $chunk.TrimStart($blank)
+      if ($null -ne $block) {
+        if ($trimmed.StartsWith("</$block>", [StringComparison]::Ordinal)) {
+          if ($null -ne $nested) { $unclear = $true }
+          $block = $null; $nested = $null
+          continue
+        }
         # key or certificate material; only a <connection> holds settings
-        if ($block -cne 'connection') { continue }
-        if ($nested) {
+        if ($block -cnotmatch '^connection\z') { continue }
+        if ($null -ne $nested) {
           if ($trimmed.StartsWith("</$nested>", [StringComparison]::Ordinal)) { $nested = $null }
           continue
         }
       }
-      $words = Split-OvpnLine $chunk.Trim()
+      $words = Split-OvpnLine $chunk.Trim($blank)
       if ($null -eq $words -or $words.Count -eq 0) { continue }
       # OpenVPN drops a leading -- before it looks for a tag or a setting
-      if ($words[0].Length -ge 3 -and $words[0].StartsWith('--')) { $words[0] = $words[0].Substring(2) }
+      if ($words[0] -cmatch '^--.') { $words[0] = $words[0].Substring(2) }
       $first = $words[0]
-      if ($words.Count -eq 1 -and $first.Length -ge 2 -and $first.StartsWith('<') -and $first.EndsWith('>')) {
+      if ($words.Count -eq 1 -and $first -cmatch '^<.*>\z') {
         $tag = $first.Substring(1, $first.Length - 2)
-        if ($block) { $nested = $tag }
+        # a closing tag where nothing is open: OpenVPN takes it for the start of a block, and so does this
+        if ($tag -cmatch '^/') { $unclear = $true }
+        if ($null -ne $block) { $nested = $tag }
         else {
           $block = $tag
-          if ($blocks.Count -lt 32) { $blocks.Add($(if ($tag.Length -gt 32) { $tag.Substring(0, 32) } else { $tag })) }
+          if ($blocks.Count -lt 32 -and $tag -cmatch '^[a-z0-9-]{1,32}\z') { $blocks.Add($tag) }
         }
         continue
       }
       # "setenv opt" applies the setting after it, if OpenVPN knows it
-      if ($words.Count -gt 2 -and $first -ceq 'setenv' -and $words[1] -ceq 'opt') {
+      if ($words.Count -gt 2 -and $first -cmatch '^setenv\z' -and $words[1] -cmatch '^opt\z') {
         $words = @($words[2..($words.Count - 1)])
       }
       $name = $words[0]
+      if ($name -cnotmatch '^[a-z0-9-]+\z') { continue }
+      if (($name -ceq 'remote' -and $words.Count -eq 4 -and $words[3] -cmatch '-server\z') -or
+          ($block -and $name -ceq 'proto' -and $words.Count -eq 2 -and $words[1] -cmatch '-server\z')) { $waits = $true }
       $kept = $null
-      if ($name -ceq 'remote' -or ($keepWords -ccontains $name -and -not $block)) {
+      if ($name -ceq 'remote' -or ($name -ceq 'float' -and $block) -or
+          ($keepWords -ccontains $name -and -not $block)) {
         $kept = NewList
         $kept.Add($name)
         foreach ($w in @($words | Select-Object -Skip 1 -First 6)) {
@@ -342,20 +372,29 @@ function Read-OvpnText([string]$text) {
       } elseif ($nameOnly -ccontains $name -and -not $block) {
         $kept = NewList
         $kept.Add($name)
+        foreach ($w in @($words | Select-Object -Skip 1 -First 6)) { $kept.Add('') }
       }
       if ($null -eq $kept) { continue }
       if ($name -ceq 'remote') {
         if ($remotes.Count -lt 8) { $remotes.Add($kept.ToArray()) }
         continue
       }
-      if ($settings.Contains($name)) { $settings.Remove($name) }
-      $settings.Add($name, $kept.ToArray())
+      if ($name -ceq 'local') {       # OpenVPN 2.7 waits at each of them
+        if ($locals.Count -ge 8) { $locals.RemoveAt(0) }
+        $locals.Add($kept.ToArray())
+        continue
+      }
+      $key = "$name $($kept.Count)"
+      if ($settings.Contains($key)) { $settings.Remove($key) }
+      $settings.Add($key, $kept.ToArray())
     }
   }
+  if ($null -ne $block) { $unclear = $true }      # never closed: OpenVPN refuses such a file
   $lines = NewList
   foreach ($v in $settings.Values) { $lines.Add($v) }
+  foreach ($v in $locals) { $lines.Add($v) }
   foreach ($v in $remotes) { $lines.Add($v) }
-  return [ordered]@{ lines = AsArray $lines; blocks = AsArray $blocks }
+  return [ordered]@{ lines = AsArray $lines; blocks = AsArray $blocks; unclear = $unclear; waits = $waits }
 }
 
 function Read-OvpnFile([string]$path, [int]$maxBytes) {
@@ -402,6 +441,7 @@ function Read-OvpnFolder([string]$dir, [string]$kind, $into, [string[]]$extensio
   # link; everything from there down is checked, not only what is in $dir.
   if (-not $dir) { return }
   $maxFiles = 64
+  $maxEntries = 2000
   $maxBytes = 262144
   $base = (New-Object IO.DirectoryInfo $dir).FullName.TrimEnd('\')
   $top = (New-Object IO.DirectoryInfo $top).FullName.TrimEnd('\')
@@ -412,12 +452,24 @@ function Read-OvpnFolder([string]$dir, [string]$kind, $into, [string[]]$extensio
   $pending = New-Object Collections.Queue
   $pending.Enqueue(@($base, 0))
   while ($pending.Count -gt 0) {
+    if ($ovpnClock -and $ovpnClock.ElapsedMilliseconds -gt $ovpnMs) {
+      Note-LeftOut 'openvpnConfigs' "looking through the OpenVPN config folders took more than $($ovpnMs / 1000) seconds, so not all of them were read"
+      return
+    }
     $item = $pending.Dequeue()
     $info = New-Object IO.DirectoryInfo ([string]$item[0])
     if (-not $info.Exists -or ($info.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
-    $entries = @()
-    try { $entries = @($info.GetFileSystemInfos() | Sort-Object Name) }
-    catch { Note 'openvpnConfigs' $_.Exception.Message; continue }
+    $entries = NewList
+    try {
+      foreach ($entry in $info.EnumerateFileSystemInfos()) {
+        if ($entries.Count -ge $maxEntries) {
+          Note-LeftOut 'openvpnConfigs' "more than $maxEntries files in one config folder; the rest were not looked at"
+          break
+        }
+        $entries.Add($entry)
+      }
+    } catch { Note 'openvpnConfigs' $_.Exception.Message; continue }
+    $entries = @($entries | Sort-Object Name)
     foreach ($entry in $entries) {
       if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
       if ($entry -is [IO.DirectoryInfo]) {
@@ -425,11 +477,11 @@ function Read-OvpnFolder([string]$dir, [string]$kind, $into, [string[]]$extensio
         continue
       }
       if ($extensions -notcontains $entry.Extension) { continue }
-      if ($into.Count -ge $maxFiles) { Note 'openvpnConfigs' "more than $maxFiles config files; the rest were not read"; return }
+      if ($into.Count -ge $maxFiles) { Note-LeftOut 'openvpnConfigs' "more than $maxFiles config files; the rest were not read"; return }
       $row = [ordered]@{
         folder = $kind; name = $entry.BaseName
         file = $entry.FullName.Substring($base.Length).TrimStart('\'); path = $entry.FullName
-        lines = @(); blocks = @(); tooBig = $false; unreadable = $false
+        lines = @(); blocks = @(); unclear = $false; waits = $false; tooBig = $false; late = $false; unreadable = $false
       }
       try {
         if (-not (Test-NoLinkBetween $top $entry.FullName)) { continue }
@@ -437,17 +489,24 @@ function Read-OvpnFolder([string]$dir, [string]$kind, $into, [string[]]$extensio
         if ($null -eq $text) { $row.tooBig = $true }
         else {
           $parsed = Read-OvpnText $text
-          $row.lines = $parsed.lines; $row.blocks = $parsed.blocks
+          $row.lines = $parsed.lines; $row.blocks = $parsed.blocks; $row.unclear = $parsed.unclear
+          $row.waits = $parsed.waits
         }
       } catch {
         $row.unreadable = $true
-        Note 'openvpnConfigs' $_.Exception.Message
+        $row.late = [bool]($ovpnClock -and $ovpnClock.ElapsedMilliseconds -gt $ovpnMs)
+        if ($row.late) { Note-LeftOut 'openvpnConfigs' $_.Exception.Message }
+        else { Note 'openvpnConfigs' $_.Exception.Message }
       }
       $into.Add($row)
     }
   }
 }
 
+# Any program of the account can put files there. However many and long they
+# are, the rest of this check must still be done in time.
+$ovpnMs = 15000
+$ovpnClock = [Diagnostics.Stopwatch]::StartNew()
 $openvpnConfigs = NewList
 $openvpnAutoStart = $false
 $ovpnExtensions = @('.ovpn')
@@ -599,14 +658,14 @@ try {
   if (-not (Test-ZeroTierListens $port)) { throw "port $port is not held by the ZeroTier service, so nothing was sent to it" }
   $hdr  = @{ 'X-ZT1-Auth' = $token }
   $base = "http://127.0.0.1:$port"
-  $status = Invoke-RestMethod -Uri "$base/status" -Headers $hdr -TimeoutSec 5 -EA Stop
+  $status = Invoke-RestMethod -Uri "$base/status" -Headers $hdr -MaximumRedirection 0 -TimeoutSec 5 -EA Stop
   $zt.ok      = $true
   $zt.address = $status.address
   $zt.version = $status.version
   $zt.online  = [bool]$status.online
 
   $nets = NewList
-  foreach ($n in AsArray (Invoke-RestMethod -Uri "$base/network" -Headers $hdr -TimeoutSec 5 -EA Stop)) {
+  foreach ($n in AsArray (Invoke-RestMethod -Uri "$base/network" -Headers $hdr -MaximumRedirection 0 -TimeoutSec 5 -EA Stop)) {
     $nets.Add([ordered]@{
       nwid = $n.id; name = $n.name; status = $n.status; type = $n.type
       assignedAddresses = AsArray $n.assignedAddresses
@@ -617,7 +676,7 @@ try {
   $zt.networks = AsArray $nets
 
   $peers = NewList
-  foreach ($p in AsArray (Invoke-RestMethod -Uri "$base/peer" -Headers $hdr -TimeoutSec 5 -EA Stop)) {
+  foreach ($p in AsArray (Invoke-RestMethod -Uri "$base/peer" -Headers $hdr -MaximumRedirection 0 -TimeoutSec 5 -EA Stop)) {
     $active = @($p.paths | Where-Object { $_.active })
     $pathAddr = $null
     if ($active.Count -gt 0) { $pathAddr = $active[0].address }
@@ -635,7 +694,8 @@ try {
   try { $ztState = [string](Get-Service ZeroTierOneService -EA Stop).Status } catch { }
   # ZeroTier is one of the things watched, not something this PC must have
   if (-not $ztState) { $zt.installed = $false }
-  elseif ($ztState -ne 'Running') { Note 'zt' "the ZeroTier service is $ztState, so there is no mesh to watch" }
+  elseif ($ztState -eq 'Stopped') { $zt.stopped = $true }
+  elseif ($ztState -ne 'Running') { Note 'zt' "the ZeroTier service is $ztState, so there is no ZeroTier network to watch" }
   else { Note 'zt' ('the ZeroTier API did not answer: ' + $ztErr) }
 }
 
@@ -779,22 +839,42 @@ function Get-FailedLogonXPath([int64]$ms) {
 # Which successful sign-ins are worth reading. Everything is decided inside the
 # query, because the budget applies to what the query returns: filtering
 # afterwards let SYSTEM's own sign-ins use up the budget.
-#   - never SYSTEM (S-1-5-18) or ANONYMOUS LOGON (S-1-5-7);
+#   - never SYSTEM (S-1-5-18), and ANONYMOUS LOGON (S-1-5-7) by itself below;
 #   - network (3), remote desktop (10) and unlock (7) sign-ins that name a
-#     source address;
+#     source address, and the last two also as Windows records them when it
+#     checked the password against its own copy (12 and 13);
 #   - every cleartext network sign-in (8): a password given to an SSH or web
 #     server on this PC, which often records no address at all;
 #   - network sign-ins without an address that no program on this PC asked for
 #     (the subject is the null SID), which is how a remote sign-in looks when
 #     Windows did not keep where it came from.
-function Get-RemoteLogonXPath([int64]$ms) {
+# Remote desktop has a query, and so a budget, of its own: network sign-ins can
+# come by the hundred within seconds, and must not push one of those out.
+# So have sessions without an account (ANONYMOUS LOGON), which need no password.
+# They matter when they come from outside the home network; the detector knows
+# which address is where.
+function Get-LogonXPath([int64]$ms, [string]$which) {
   return "*[System[(EventID=4624) and TimeCreated[timediff(@SystemTime) <= $ms]]" +
     " and EventData[Data[@Name='TargetUserSid']!='S-1-5-18' and Data[@Name='TargetUserSid']!='S-1-5-7'" +
-    " and (((Data[@Name='LogonType']='3' or Data[@Name='LogonType']='10' or Data[@Name='LogonType']='7')" +
-    " and Data[@Name='IpAddress']!='-')" +
-    " or Data[@Name='LogonType']='8'" +
-    " or (Data[@Name='LogonType']='3' and Data[@Name='IpAddress']='-'" +
-    " and Data[@Name='SubjectUserSid']='S-1-0-0'))]]"
+    " and ($which)]]"
+}
+
+function Get-DesktopLogonXPath([int64]$ms) {
+  return Get-LogonXPath $ms ("(Data[@Name='LogonType']='10' or Data[@Name='LogonType']='12'" +
+    " or Data[@Name='LogonType']='7' or Data[@Name='LogonType']='13')" +
+    " and Data[@Name='IpAddress']!='-'")
+}
+
+function Get-NetworkLogonXPath([int64]$ms) {
+  return Get-LogonXPath $ms ("Data[@Name='LogonType']='8' or (Data[@Name='LogonType']='3'" +
+    " and (Data[@Name='IpAddress']!='-' or Data[@Name='SubjectUserSid']='S-1-0-0'))")
+}
+
+function Get-NamelessLogonXPath([int64]$ms) {
+  return "*[System[(EventID=4624) and TimeCreated[timediff(@SystemTime) <= $ms]]" +
+    " and EventData[Data[@Name='TargetUserSid']='S-1-5-7' and Data[@Name='LogonType']='3'" +
+    " and Data[@Name='IpAddress']!='-' and Data[@Name='IpAddress']!='127.0.0.1'" +
+    " and Data[@Name='IpAddress']!='::1']]"
 }
 
 function LeafName([string]$path) {
@@ -822,8 +902,8 @@ try {
     $failedLogons.Add([ordered]@{
       id = [int64]$r.RecordId
       time = $r.TimeCreated.ToString('o'); user = [string]$x[5].Value
-      srcIp = [string]$x[19].Value; workstation = [string]$x[13].Value
-      logonType = [string]$x[10].Value
+      srcIp = [string]$x[19].Value; srcPort = [string]$x[20].Value
+      workstation = [string]$x[13].Value; logonType = [string]$x[10].Value
       # asked for by a program on this PC (a subject other than the null SID)
       localCaller = [bool]([string]$x[0].Value -ne 'S-1-0-0')
       process = LeafName ([string]$x[18].Value)
@@ -831,19 +911,25 @@ try {
       logonProcess = ([string]$x[11].Value).Trim()
     })
   }
-  $found = @(Read-SecurityEvents (Get-RemoteLogonXPath $lookbackMs))
-  $logonEventsCapped.succeeded = [bool]($found.Count -ge $MaxEvents)
-  foreach ($r in $found) {
-    $x = $r.Properties
-    $netLogons.Add([ordered]@{
-      id = [int64]$r.RecordId
-      time = $r.TimeCreated.ToString('o'); user = [string]$x[5].Value
-      srcIp = [string]$x[18].Value; workstation = [string]$x[11].Value
-      logonType = [string]$x[8].Value
-      remoteCaller = [bool]([string]$x[0].Value -eq 'S-1-0-0')
-      process = LeafName ([string]$x[17].Value)
-      logonProcess = ([string]$x[9].Value).Trim()
-    })
+  $nameless = Get-NamelessLogonXPath $lookbackMs
+  foreach ($xpath in (Get-DesktopLogonXPath $lookbackMs), (Get-NetworkLogonXPath $lookbackMs), $nameless) {
+    $found = @(Read-SecurityEvents $xpath)
+    # a chatty device at home opens hundreds without an account in a day: no news
+    if ($found.Count -ge $MaxEvents -and $xpath -ne $nameless) { $logonEventsCapped.succeeded = $true }
+    foreach ($r in $found) {
+      $x = $r.Properties
+      $netLogons.Add([ordered]@{
+        id = [int64]$r.RecordId
+        time = $r.TimeCreated.ToString('o'); user = [string]$x[5].Value
+        srcIp = [string]$x[18].Value; srcPort = [string]$x[19].Value
+        workstation = [string]$x[11].Value; logonType = [string]$x[8].Value
+        remoteCaller = [bool]([string]$x[0].Value -eq 'S-1-0-0')
+        # by its number, because the name ANONYMOUS LOGON is translated
+        nameless = [bool]([string]$x[4].Value -eq 'S-1-5-7')
+        process = LeafName ([string]$x[17].Value)
+        logonProcess = ([string]$x[9].Value).Trim()
+      })
+    }
   }
 } catch {
   if ($elevated) { Note 'securityLog' $_.Exception.Message }
@@ -851,6 +937,9 @@ try {
 }
 
 # ----------------------------------------------------------------- RDP log
+# The third field is the address a session came from, or a word (LOCAL) for one
+# at this PC's own screen. The Security log can write the same for both, so the
+# detector needs this one to tell them apart.
 $rdpEvents = NewList
 try {
   $map = @{ 21 = 'logon'; 22 = 'shell-start'; 23 = 'logoff'; 24 = 'disconnect'; 25 = 'reconnect' }
@@ -860,8 +949,12 @@ try {
       } -MaxEvents 100 -EA Stop)) {
     $kind = [string]$r.Id
     if ($map.ContainsKey([int]$r.Id)) { $kind = $map[[int]$r.Id] }
+    $x = $r.Properties
     $rdpEvents.Add([ordered]@{
+      id = [int64]$r.RecordId
       time = $r.TimeCreated.ToString('o'); kind = $kind
+      user = $(if ($x.Count -gt 0) { [string]$x[0].Value } else { '' })
+      address = $(if ($x.Count -gt 2) { [string]$x[2].Value } else { '' })
       msg  = ($r.Message -replace '\s+', ' ').Trim()
     })
   }
@@ -921,6 +1014,7 @@ $typeNames = @{
   0 = 'System'; 2 = 'Interactive'; 3 = 'Network'; 4 = 'Batch'; 5 = 'Service'
   7 = 'Unlock'; 8 = 'NetworkCleartext'; 9 = 'NewCredentials'
   10 = 'RemoteInteractive (RDP)'; 11 = 'CachedInteractive'
+  12 = 'CachedRemoteInteractive (RDP)'; 13 = 'CachedUnlock'
 }
 try {
   $byId = @{}
@@ -944,7 +1038,7 @@ try {
   }
   # Interactive/RDP sign-ins only: the closest stand-in for quser's output.
   $userSessions = AsArray (@($logonSessions |
-    Where-Object { $_.typeNum -eq 2 -or $_.typeNum -eq 10 -or $_.typeNum -eq 11 } |
+    Where-Object { $_.typeNum -eq 2 -or $_.typeNum -eq 10 -or $_.typeNum -eq 11 -or $_.typeNum -eq 12 } |
     Group-Object { $_.account } | ForEach-Object {
       $first = @($_.Group | Sort-Object { $_.startTime })[0]
       [ordered]@{ user = $_.Name; type = $first.type; typeNum = $first.typeNum
@@ -1271,9 +1365,10 @@ if ($IncludeFirewallRules) {
           }
           foreach ($spec in $specs) {
             $lo = $null; $hi = $null
-            if ($spec -match '^(\d+)-(\d+)$') { $lo = [int]$matches[1]; $hi = [int]$matches[2] }
-            elseif ($spec -match '^\d+$') { $lo = [int]$spec; $hi = $lo }
-            elseif ($spec -eq 'RPC-EPMap') { $lo = 135; $hi = 135 }
+            if ($spec -match '^([0-9]{1,5})-([0-9]{1,5})$') { $lo = [int]$matches[1]; $hi = [int]$matches[2] }
+            elseif ($spec -match '^[0-9]{1,5}$') { $lo = [int]$spec; $hi = $lo }
+            # netsh and the registry write it with a dash, the cmdlets without
+            elseif ($spec -in 'RPC-EPMap', 'RPCEPMap') { $lo = 135; $hi = 135 }
             if ($null -ne $lo) {
               $row = [ordered]@{
                 lo = $lo; hi = $hi; profiles = AsArray $profiles; rule = [string]$r.DisplayName
@@ -1307,7 +1402,7 @@ if ($IncludeFirewallRules) {
   # this PC to somewhere else.
   try {
     foreach ($line in @(& $netshExe interface portproxy show all)) {
-      if ([string]$line -match '^\s*(\S+)\s+(\d+)\s+(\S+)\s+(\d+)\s*$') {
+      if ([string]$line -match '^\s*(\S+)\s+([0-9]{1,5})\s+(\S+)\s+([0-9]{1,5})\s*$') {
         $portProxies.Add([ordered]@{
           listen = $matches[1]; lport = [int]$matches[2]
           connect = $matches[3]; cport = [int]$matches[4]
@@ -1352,7 +1447,7 @@ try { $console = (Get-CimInstance Win32_ComputerSystem -EA Stop).UserName } catc
 $payload = [ordered]@{
   ok = $true
   ts = (Get-Date).ToString('o')
-  host = $env:COMPUTERNAME
+  host = [Environment]::MachineName    # asked of Windows: any program of the account can set a variable
   elevated = $elevated
   currentUser = ('{0}\{1}' -f $env:USERDOMAIN, $env:USERNAME)
   consoleUser = $console

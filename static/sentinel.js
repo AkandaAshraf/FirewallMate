@@ -1,4 +1,4 @@
-/* FirewallMate — dashboard controller. */
+/* FirewallMate: dashboard controller. */
 (() => {
   "use strict";
 
@@ -11,14 +11,17 @@
 
   // Until this PC was looked at once, an empty list says nothing, and 0 is no count.
   let looked = true;
-  const none = (text) => (looked ? text : "Not known yet: this PC has not been looked at.");
+  const none = (text, failed) => (failed ? "Not known: this list could not be made."
+    : looked ? text : "Not known yet: this PC has not been looked at.");
   const count = (n) => (looked ? n : "–");
 
   const SEV_CHIP = { critical: "c-crit", warning: "c-warn", info: "c-info" };
 
   // Only findings that name a real remote party can be allowlisted. Exposure
-  // and firewall notes describe this PC's own posture — there is nobody to trust.
-  const TRUSTABLE = new Set(["zt-inbound", "inbound", "failed-logon", "remote-logon", "smb-session", "unusual"]);
+  // and firewall notes describe this PC's own posture: there is nobody to trust.
+  const TRUSTABLE = new Set(["zt-inbound", "inbound", "failed-logon", "remote-logon", "smb-session", "unusual", "listed"]);
+  // A block stops what comes in. It would do nothing about a program here that calls out.
+  const blockable = (e) => e.kind !== "listed" || (e.meta.direction === "in" && !e.meta.lifeline);
   // The chip shown where a Trust button would go. It has to track what the
   // finding actually says: "close the port" on a port the firewall already
   // blocks, or "at the keyboard" on a probe this PC aimed at itself, is the
@@ -32,11 +35,13 @@
                       "vpn-unread": "check the config",
                       "remote-logon": "no source address",
                       "conn-flood": "find what is connecting",
+                      "inbound": "find out what the program is",
                       "log-limit": "counts are low",
                       "audit-policy": "turn auditing on",
                       "port-proxy": "remove the forwarder",
                       "unusual": "find out what it is",
                       "remote-tool": "see the top of the page",
+                      "listed": "find out what the program is",
                       "sentinel-blind": "restart the PC" };
 
   function sideHint(e) {
@@ -45,12 +50,14 @@
       if (m.origin === "self") return "this PC itself";
       if (m.origin === "program") return "a program on this PC";
       if (m.origin === "browser") return "a browser's own check";
-      if (m.origin === "unrecorded") return "source not recorded";
+      if (m.origin === "tunnel") return "a tunnel on this PC";
+      if (m.origin === "unrecorded" || m.origin === "service") return "source not recorded";
       if (m.origin === "aggregate") return "many sources";
       return "at the keyboard";
     }
+    if (e.kind === "log-limit" && m.which === "missed") return "find what signs in";
     if (e.kind === "inbound-rule") {
-      return m.scoped ? "only one app" : "see the Firewall card";
+      return m.rules ? "one app each" : m.scoped ? "only one app" : "see the Firewall card";
     }
     if (e.kind === "firewall") {
       if (m.problem === "other-product") return m.state === "on" ? "check it there" : "switch it on";
@@ -100,8 +107,27 @@
     drawn.set(host, html);
     if (back) back();
   }
+  // The same for a line of text: a screen reader reads out what is put in again, also when it is the same.
+  const say = (id, text) => { if ($(id).textContent !== text) $(id).textContent = text; };
   // The new elements of a part, once each: what was not drawn again is wired already.
   const each = (host, sel) => [...host.querySelectorAll(sel)].filter((el) => !wired.has(el) && wired.add(el));
+
+  // One part that cannot be drawn must not take the others with it, least of all
+  // the findings. What stands there is then an old state, so it is named.
+  const undrawn = new Set();
+  function part(name, make, instead) {
+    try {
+      make();
+      undrawn.delete(name);
+    } catch (e) {
+      console.error(`${name}:`, e);
+      undrawn.add(name);
+      if (instead) instead();
+    }
+    draw($("undrawn"), undrawn.size ? `<div class="banner err"><span class="banner-k">Not shown</span><span>
+      Could not be drawn, and may be out of date or missing: <strong>${esc([...undrawn].join(", "))}</strong>.
+      </span></div>` : "");
+  }
 
   // A click that lands on a button that has just come to stand there was meant
   // for what stood there before: a second "No" must not dismiss the next threat.
@@ -162,6 +188,9 @@
     noticeTimer = setTimeout(() => { box.hidden = true; }, good ? 5000 : 15000);
   }
 
+  // How long a question to the program may take. One that waits for ever holds a line that others need.
+  const WAIT_MS = 20000;
+
   // Every change goes through here. The reply is always read, and a page that
   // has lost its program says so instead of pretending.
   async function post(url, body) {
@@ -172,7 +201,7 @@
                                       body: JSON.stringify(body || {}), signal: AbortSignal.timeout(60000) });
       if (resp.status === 401) {
         showLocked();
-        res = { ok: false, error: "This window is signed out. Reopen it from the FirewallMate desktop shortcut." };
+        res = { ok: false, error: "This window is signed out. Open FirewallMate with its shortcut on the desktop." };
       } else {
         res = await resp.json();
         if (!resp.ok) res.ok = false;
@@ -193,7 +222,9 @@
     if (!nets.length) {
       draw(host, `<div class="empty">${state.zt.installed === false
         ? "ZeroTier is not on this PC, and does not have to be. The other networks and every connection are watched as usual."
-        : none("No ZeroTier networks joined.")}</div>`);
+        : state.zt.stopped
+        ? "ZeroTier is installed but switched off, so there is no ZeroTier network to watch. The other networks and every connection are watched as usual."
+        : none("No ZeroTier networks joined.", (state.errors || {}).zerotier)}</div>`);
       $("schematic-legend").textContent = "";
       return;
     }
@@ -224,7 +255,7 @@
     nets.forEach((n, i) => {
       const y = 26 + i * rowH;
       const peers = byNet.get(n.nwid) || [];
-      const hot = peers.some((p) => p.direction === "inbound" && SENSITIVE.has(p.lport));
+      const hot = peers.some((p) => p.direction === "inbound" && isControl(p));
       const anyIn = peers.some((p) => p.direction === "inbound");
       const wire = anyIn ? (hot ? "url(#wire-hot)" : "url(#wire)") : "#1F2F3B";
 
@@ -240,7 +271,7 @@
 
       if (!peers.length) {
         svg += `<text x="${railX0 + 12}" y="${y - 9}" fill="#748DA1"
-                  font-family="Segoe UI, sans-serif" font-size="10.5">quiet — no inbound connections</text>`;
+                  font-family="Segoe UI, sans-serif" font-size="10.5">quiet: no inbound connections</text>`;
       }
 
       // peers as nodes on the wire, plus an inward pulse
@@ -248,7 +279,7 @@
       peers.slice(0, 8).forEach((p, k) => {
         const px = railX0 + 26 + (peers.length === 1 ? span * 0.45 : (span * k) / Math.max(peers.length - 1, 1)) * 0.86;
         const isIn = p.direction === "inbound";
-        const isHot = isIn && SENSITIVE.has(p.lport);
+        const isHot = isIn && isControl(p);
         // warm = reaching in, cool = we opened it
         const col = isHot ? "#FF4B5C" : isIn ? "#FFB020" : "#3FD3C6";
         svg += `<circle cx="${px}" cy="${y}" r="${isIn ? 5 : 3.5}" fill="${col}" opacity="${isIn ? 0.9 : 0.55}"/>`;
@@ -283,10 +314,10 @@
       }
     });
 
-    // the hub — this PC
+    // the hub: this PC
     const midY = 26 + ((nets.length - 1) * rowH) / 2;
     const inbound = conns.filter((c) => c.direction === "inbound");
-    const anyHot = inbound.some((c) => SENSITIVE.has(c.lport));
+    const anyHot = inbound.some(isControl);
     const hubCol = anyHot ? "#FF4B5C" : inbound.length ? "#FFB020" : "#3FD3C6";
     svg += `<line x1="${hubX}" y1="26" x2="${hubX}" y2="${26 + (nets.length - 1) * rowH}"
               stroke="#30485B" stroke-width="1"/>`;
@@ -309,6 +340,8 @@
   // comes with every state reply (threat.py is the only place it is kept);
   // these are only what is shown before the first reply.
   let SENSITIVE = new Set([3389, 445, 139, 5985, 5986, 22, 5900, 1433, 3306, 5432, 6379, 27017]);
+  // Such a service can use another port. The backend knows it by its program too.
+  const isControl = (c) => c.control === true || SENSITIVE.has(c.lport);
 
   // Addresses the firewall is already blocking. Kept at module scope so an
   // alert can show "blocked" instead of offering the button a second time.
@@ -338,8 +371,11 @@
       return `<div class="alert-ai is-failed"><span class="chip c-warn">AI</span> could not answer: ${esc(q.error)}</div>`;
     }
     return `<div class="alert-ai"><span class="chip c-info">AI · ${esc(q.provider)} · ${esc(fmtWhen(q.answered))}</span>
-      <div class="alert-ai-text">${esc(q.text)}</div></div>`;
+      <div class="alert-ai-text">${esc(q.text)}</div>
+      <div class="faint">${AI_CAN_BE_WRONG}</div></div>`;
   }
+
+  const AI_CAN_BE_WRONG = "This is an AI's opinion, not a fact. It can be wrong: check it before you act on it.";
 
   function askButton(e) {
     if (!aiState.running || !aiState.enabled) return "";      // nobody to ask
@@ -374,7 +410,8 @@
       draw(host, `<div class="card"><div class="empty">${checked && unsure
         ? "Nothing was found in what could be read. That is not an all-clear: see above for what could not be checked."
         : checked
-        ? "Nothing suspicious is reaching into this PC. FirewallMate keeps watching."
+        ? "No alert right now. FirewallMate keeps watching. Verdicts on single connections are in the card All " +
+          "connections."
         : starting
         ? "This PC has not been checked yet. The first look can take a minute or two."
         : "The first look at this PC failed, so nothing is known about it yet. FirewallMate keeps trying."}</div></div>`);
@@ -395,12 +432,13 @@
         <div class="alert-side">
           ${TRUSTABLE.has(e.kind) && e.source
             ? `${trustedIps.has(e.source) ? `<span class="chip c-good">trusted</span>` : `<button class="btn" data-trust="${esc(e.source)}"
-                 title="Undo it in the Trusted card. This opens nothing in the firewall.">Trust: stop alerts from ${esc(e.source)}</button>`}
-               ${blockedIps.has(e.source)
+                 title="${e.kind === "listed" ? "Only if you know whose address this is: it is on a threat list. Once trusted it raises no alert any more, also when it connects to this PC, and the AI firewall never blocks it. " : ""}Undo it in the Trusted card. This opens nothing in the firewall.">${
+                 e.kind === "listed" ? "I know this address: stop alerts from" : "Trust: stop alerts from"} ${esc(e.source)}</button>`}
+               ${!blockable(e) ? "" : blockedIps.has(e.source)
                  ? (blockProblem ? `<span class="chip c-warn" title="${esc(blockProblem)}">block saved, not known to work</span>`
                                  : `<span class="chip c-good">blocked until you undo it</span>`)
                  : `<button class="btn danger" data-block="${esc(e.source)}"
-                      data-reason="${esc(e.title)}" title="Stops everything that comes in from this address, on every network, until you undo it in the Blocked card. Several people or devices can share one address."
+                      data-reason="${esc(e.title)}" title="While Windows Firewall is in charge and switched on, this stops everything that comes in from this address, on every network, until you undo it in the Blocked card. Several people or devices can share one address."
                       >Block ${esc(e.source)} until I undo it</button>`}`
             : `<span class="chip">${esc(sideHint(e))}</span>`}
           ${e.kind === "inbound-rule" && e.meta && e.meta.name
@@ -426,6 +464,12 @@
       b.addEventListener("click", () => askAI(b.dataset.ask, b)));
     each(host, "[data-fw-find]").forEach((b) =>
       b.addEventListener("click", () => fwFind(b.dataset.fwFind, b.dataset.fwLabel)));
+  }
+
+  // Instead of what stood there, which may have been an all-clear.
+  function renderTitles(events) {
+    draw($("alerts"), `<div class="card"><div class="empty">What was found could not be shown in full:
+      ${[].concat(events || []).map((e) => `<br>${esc(e && e.severity)}: ${esc(e && e.title)}`).join("") || "it is not known what."}</div></div>`);
   }
 
   /* ---------- the firewall card ---------- */
@@ -514,7 +558,7 @@
       if (!r.switchable) return `<span class="fw-fixed">${esc(r.fixed)}</span>`;
       const armed = fwIsArmed(r.name);
       return `<button class="btn danger" data-fw-off="${esc(r.name)}"${fwSwitching ? " disabled" : ""}
-        aria-label="Switch off ${esc(r.displayName)}">${armed ? "Click again to switch off" : "Switch off"}</button>`;
+        aria-label="${armed ? "Click again to switch off" : "Switch off"} ${esc(r.displayName)}">${armed ? "Click again to switch off" : "Switch off"}</button>`;
     };
     draw($("fw-rows"), shown.length ? shown.map((r) => `
       <tr>
@@ -531,7 +575,8 @@
         <td>${action(r)}</td>
       </tr>`).join("")
       : `<tr><td colspan="6" class="empty">${q ? "No rule matches that search."
-          : d.rules.length ? `No rule lets traffic in on public networks without naming a program.
+          : d.rules.length ? `No rule that can be switched off here is known to let traffic in on public networks
+             without naming a program, an app or a service.
              Tick “show every rule” to see all ${d.rules.length}.`
           : d.error ? "" : "No inbound Allow rule is switched on."}</td></tr>`);
 
@@ -559,14 +604,27 @@
       b.addEventListener("click", () => fwSwitch(b.dataset.fwOn, "on", b)));
   }
 
+  // Each reading keeps Windows busy for a while, so none for a page that nobody sees.
+  const fwKeep = () => { if (signedIn.due() && !document.hidden) fwLoad(false); };
+
   async function fwLoad(fresh) {
     try {
-      const resp = await signedIn.fetch("/api/firewall" + (fresh ? "?fresh=1" : ""), { cache: "no-store" });
+      const resp = await signedIn.fetch("/api/firewall" + (fresh ? "?fresh=1" : ""),
+        { cache: "no-store", signal: AbortSignal.timeout(WAIT_MS) });
       if (resp.status === 401 || resp.status === 403) { showLocked(); return; }
       if (!resp.ok) throw new Error("no answer");
       fwData = await resp.json();
-    } catch {
-      if (fresh) notice("The rules were not read again: FirewallMate did not answer. The list below is the old one.");
+    } catch (e) {
+      // Reading them all can take longer than a request may. It goes on without us, so ask again for the result.
+      const slow = e.name === "TimeoutError";
+      if (fresh) {
+        notice(slow ? "The rules are still being read. The list changes when that is done."
+          : "The rules were not read again: FirewallMate did not answer. The list below is the old one.", slow);
+      }
+      if (slow) {
+        clearTimeout(fwAgain);
+        fwAgain = setTimeout(fwKeep, 3000);
+      }
       return;
     }
     if (fresh) {
@@ -574,16 +632,16 @@
       else if (fwData.busy) notice("The rules are being read already. The list changes when that is done.", true);
       else notice(`The list is up to date: read at ${new Date(fwData.readAt * 1000).toLocaleTimeString()}.`, true);
     }
-    renderFirewall();
+    part("Firewall", renderFirewall);
     // the rules are being read for someone else, or their programs are still
     // being looked at: ask again shortly
     clearTimeout(fwAgain);
-    if (fwData.busy || fwData.checking) fwAgain = setTimeout(() => fwLoad(false), 3000);
+    if (fwData.busy || fwData.checking) fwAgain = setTimeout(fwKeep, 3000);
   }
 
   async function fwSwitch(name, action, btn) {
     if (fwSwitching) return;
-    const back = hold(btn);
+    const back = hold(btn), label = btn && btn.textContent;
     fwArmed = null;
     fwSwitching = true;
     if (btn) { btn.disabled = true; btn.textContent = action === "off" ? "Switching off…" : "…"; }
@@ -597,6 +655,7 @@
       else await fwLoad(false);
     } finally {
       fwSwitching = false;
+      if (btn) { btn.disabled = false; btn.textContent = label; }       // it is only drawn again where something changed
       renderFirewall();
       back();
     }
@@ -618,7 +677,7 @@
   // over ZeroTier. The product name is from the backend's fixed table.
   const VIA_LABEL = { vpn: "other VPN", lan: "local network" };
 
-  function renderConns(zt, elsewhere, leftOut) {
+  function renderConns(zt, elsewhere, leftOut, failed) {
     const rows = zt.concat(elsewhere);
     const inbound = rows.filter((c) => c.direction === "inbound").length;
     $("conn-count").textContent = rows.length
@@ -627,7 +686,7 @@
     draw($("conn-rows"), rows.length
       ? rows.map((c) => {
           const isIn = c.direction === "inbound";
-          const svc = isIn && SENSITIVE.has(c.lport);
+          const svc = isIn && isControl(c);
           return `<tr>
             <td><span class="ip ${svc ? "hot" : ""}">${esc(c.remote)}</span>
               <span class="chip ${isIn ? "c-warn" : ""}">${isIn ? "inbound" : "outbound"}</span>
@@ -636,14 +695,16 @@
             <td>${isIn
               ? `<span class="addr-dim">${esc(c.local)}</span><span class="port">:${esc(c.lport)}</span>`
               : `<span class="addr-dim">their</span><span class="port">:${esc(c.rport)}</span>`}</td>
-            <td>${svc ? `<span class="chip c-crit">sensitive</span>` : `<span class="faint">—</span>`}</td>
+            <td>${svc ? `<span class="chip c-crit">sensitive</span>` : `<span class="faint">-</span>`}</td>
             <td class="dim">${esc(c.proc || "?")}</td>
           </tr>`;
         }).join("")
-      : `<tr><td colspan="4"><div class="empty">${none("No peer is connected to this PC right now.")}</div></td></tr>`);
+      : `<tr><td colspan="4"><div class="empty">${none("Nobody is connected over ZeroTier or another VPN, nor from the " +
+          "home network or the internet to a remote-control or administration service. Every other connection is in the " +
+          "card All connections.", failed)}</div></td></tr>`);
   }
 
-  function renderNets(nets) {
+  function renderNets(nets, failed) {
     $("net-count").textContent = nets.length ? `${nets.length} joined` : "";
     draw($("net-rows"), nets.length
       ? nets.map((n) => {
@@ -653,14 +714,14 @@
             <td><span class="addr">${esc(n.nwid)}</span></td>
             <td class="dim">${esc(n.name)}
               ${risky ? `<span class="chip c-warn" title="This network can route all your internet traffic">default route</span>` : ""}</td>
-            <td>${(n.ips || []).map((i) => `<span class="ip">${esc(i)}</span>`).join("<br>") || `<span class="faint">—</span>`}</td>
+            <td>${(n.ips || []).map((i) => `<span class="ip">${esc(i)}</span>`).join("<br>") || `<span class="faint">-</span>`}</td>
             <td><span class="chip ${ok ? "c-good" : "c-warn"}">${esc(n.status || n.adapterStatus || "?")}</span></td>
           </tr>`;
         }).join("")
-      : `<tr><td colspan="4"><div class="empty">${none("No networks joined.")}</div></td></tr>`);
+      : `<tr><td colspan="4"><div class="empty">${none("No networks joined.", failed)}</div></td></tr>`);
   }
 
-  function renderPeers(peers, installed) {
+  function renderPeers(peers, zt, failed) {
     const real = peers.filter((p) => !p.controllerFor).length;
     $("peer-count").textContent = peers.length
       ? `${real} node${real === 1 ? "" : "s"} · ${peers.length - real} controller${peers.length - real === 1 ? "" : "s"}`
@@ -670,10 +731,11 @@
           <td><span class="addr" style="${p.controllerFor ? "opacity:.6" : ""}">${esc(p.address)}</span>
             ${p.controllerFor ? `<span class="chip" title="Runs network ${esc(p.controllerFor)}">controller</span>` : ""}</td>
           <td class="dim">${esc(p.pathAddress || "relayed")}</td>
-          <td class="num dim">${p.latency >= 0 ? esc(p.latency) + " ms" : "—"}</td>
+          <td class="num dim">${p.latency >= 0 ? esc(p.latency) + " ms" : "-"}</td>
           <td><span class="chip ${p.pathActive && !p.controllerFor ? "c-good" : ""}">${p.pathActive ? "direct" : "relay"}</span></td>
         </tr>`).join("")
-      : `<tr><td colspan="4"><div class="empty">${installed === false ? "ZeroTier is not on this PC." : none("No peers visible. ZeroTier API needs admin rights.")}</div></td></tr>`);
+      : `<tr><td colspan="4"><div class="empty">${zt.installed === false ? "ZeroTier is not on this PC."
+        : zt.stopped ? "ZeroTier is switched off." : none("No peers visible. ZeroTier API needs admin rights.", failed)}</div></td></tr>`);
   }
 
   /* ---------- other VPNs ---------- */
@@ -701,9 +763,12 @@
                  none: "nothing checks who connects" };
   const UNREAD = { unreadable: "could not be opened",
                    "too big": "too big to be a config, not read",
+                   unclear: "has a tag without its end, or characters that do not belong there",
                    includes: "pulls in another file, not followed",
+                   late: "not read, because reading all the configs takes too long",
                    elsewhere: "runs from outside OpenVPN's folders",
-                   "command line": "started with a command too long to read in full" };
+                   missed: "not found, and not all of OpenVPN's folders could be looked at",
+                   "command line": "started with a command that could not be read for certain" };
   function vpnDetails(v) {
     const d = v.details;
     if (!d || typeof d !== "object") return "";
@@ -772,7 +837,7 @@
                    user: "your OpenVPN folder", connect: "OpenVPN Connect",
                    process: "running" };
 
-  function renderVpns(rows, al) {
+  function renderVpns(rows, al, failed) {
     const connected = rows.filter((v) => v.status === "connected").length;
     $("vpn-count").textContent = rows.length
       ? `${connected} connected · ${rows.length - connected} idle`
@@ -787,21 +852,21 @@
               ${v.name && v.name !== v.product ? `<span class="vpn-name">${esc(v.name)}</span>` : ""}</td>
             <td><span class="chip ${on ? (v.expected ? "c-good" : "c-warn") : ""}">${on ? (server || unread ? "running" : "connected") : "idle"}</span>
               ${v.fullTunnel ? `<span class="chip c-warn" title="All of this PC's traffic goes through this VPN">full tunnel</span>` : ""}</td>
-            <td>${(v.ips || []).map((i) => `<span class="ip">${esc(i)}</span>`).join("<br>") || `<span class="faint">—</span>`}</td>
+            <td>${(v.ips || []).map((i) => `<span class="ip">${esc(i)}</span>`).join("<br>") || `<span class="faint">-</span>`}</td>
             <td class="num"><button class="btn vpn-toggle ${v.expected ? "is-on" : ""}"
               data-vpn="${esc(v.id)}" data-vpn-action="${v.expected ? "remove" : "add"}"
               
-              title="${v.expected ? "Expected: it raises no alert. Click to be alerted about it again."
+              title="${v.expected ? "Expected: that it is here raises no alert. Dangerous settings and connections over it still do. Click to be alerted about it again."
                                   : "Not expected: it raises an alert. Click if this VPN is meant to be here."}"
               >${v.expected ? "Expected: undo" : "Mark as expected"}</button></td>
           </tr>${vpnDetails(v)}`;
         }).join("")
-      : `<tr><td colspan="4"><div class="empty">${none("No other VPN detected on this PC.")}</div></td></tr>`);
+      : `<tr><td colspan="4"><div class="empty">${none("No other VPN detected on this PC.", failed)}</div></td></tr>`);
 
     // A VPN marked as expected that is not here right now would otherwise be
     // invisible, with no way to take the mark back.
     const seen = new Set(rows.map((v) => v.id));
-    const gone = (al.vpns || []).filter((id) => !seen.has(id));
+    const gone = failed ? [] : (al.vpns || []).filter((id) => !seen.has(id));
     const stale = $("vpn-stale");
     stale.hidden = !gone.length;
     draw(stale, gone.length
@@ -886,7 +951,7 @@
     if (state.ok && !state.elevated) {
       out.push(`<div class="banner err"><span class="banner-k">Blind spot</span><span>
         Running without admin rights, so the ZeroTier API, sign-in history and file-share sessions
-        are all unreadable — FirewallMate can only see raw connections.
+        are all unreadable. FirewallMate can only see raw connections.
         Close this and launch from the <strong>FirewallMate</strong> desktop shortcut to get the full picture.
       </span></div>`);
     }
@@ -903,7 +968,7 @@
       </span></div>`);
     } else if (state.ok && state.stale) {
       out.push(`<div class="banner"><span class="banner-k">Stale</span><span>
-        Showing the last good reading${age ? `, ${esc(age)} old` : ""} — the most recent look
+        Showing the last good reading${age ? `, ${esc(age)} old` : ""}: the most recent look
         did not complete (${esc(state.staleReason || "unknown")}). The next one may recover on
         its own; if this goes on, restart the PC.
       </span></div>`);
@@ -942,13 +1007,14 @@
       text = adv.wanted === "none" ? "AI helper: switching off…" : `AI helper: switching to ${aiLabel(adv.wanted)}…`;
     } else if (!adv.enabled) {
       text = "No AI";
-      help = "Nothing is sent to anybody. These questions need an AI; everything else on this page works without one.";
+      help = "Nothing is sent to an AI. These questions, the AI firewall's suggestions and most verdicts on connections " +
+             "need one; everything else on this page works without.";
     } else if (adv.error) {
       text = `AI helper: ${adv.provider || aiLabel(adv.preset)} has a problem`;
       cls = "c-warn";
       help = adv.error;
     } else if (adv.standin) {
-      text = `AI helper: ${aiLabel(adv.backup)}, for the Claude API`;
+      text = `AI helper: ${aiLabel(adv.backup)}, for ${adv.backupFor === "ollama" ? "Ollama" : "the Claude API"}`;
       cls = "c-warn";
       help = adv.standin;
     } else {
@@ -968,7 +1034,7 @@
       b.title = on ? "" : "Choose an AI first, under Set up the AI";
     });
     if (failed && failed.state === "failed" && failed.error !== help) help = `The review could not be done: ${failed.error}. ${help}`;
-    $("ai-help").textContent = help;
+    say("ai-help", help);
     draw($("ai-answers"), ["ask:wrong", "ask:improve", "ask:newest"].map((k) => aiQuestions.get(k)).filter(Boolean)
       .map((q) => `<div class="ai-help"><strong>${esc(q.title)}</strong></div>${aiBlock(q)}`).join(""));
     renderSetup(adv);
@@ -1005,13 +1071,26 @@
       test: PLAN, steps: () => [`Install it, in PowerShell: ${cmd('powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"')}`,
         `Start it once and choose Sign in with ChatGPT: ${cmd("codex")}`, `Come back here and press Test. ${link("https://learn.chatgpt.com/docs/codex/cli", "OpenAI's guide")}`] },
     { name: "ollama", title: "Ollama", what: "A smaller AI that runs on this PC itself. Its answers are simpler, and slow without a good graphics card.",
-      cost: "Free. The model is a download of about 2 GB.", where: "nobody: it stays on this PC", untried: true,
+      cost: "Free. The model is a download of about 2 GB.",
+      where: "nobody: it stays on this PC, unless you choose another AI below for when Ollama cannot answer", untried: true,
       test: "One short fixed sentence. It costs nothing and stays on this PC.",
       steps: () => [`Download and install it from ${link("https://ollama.com/download/windows", "ollama.com")}.`,
         `Get the model, in PowerShell: ${cmd("ollama pull llama3.2")}`, "Come back here and press Test."] },
   ];
-  const AI_BACKUPS = [["none", "no other AI"], ["agy", "Antigravity (sends to Google)"], ["codex", "Codex (sends to OpenAI)"],
-                      ["ollama", "Ollama (stays on this PC)"]];
+  // What may stand in for which AI. The server refuses anything else.
+  const AI_BACKUPS = {
+    "claude-api": [["none", "no other AI"], ["agy", "Antigravity (sends to Google)"], ["codex", "Codex (sends to OpenAI)"],
+                   ["ollama", "Ollama (stays on this PC)"]],
+    ollama: [["none", "no other AI"], ["claude", "Claude Code (sends to Anthropic)"], ["agy", "Antigravity (sends to Google)"],
+             ["codex", "Codex (sends to OpenAI)"]],
+  };
+  // Stands beside the list, so that it is read before anything is chosen there.
+  const OLLAMA_NOTE = `With "no other AI", nothing leaves this PC. If you choose one here, what is asked is sent to its maker
+    whenever Ollama cannot answer, also for the reviews, threats and connections that are asked about without a click.
+    Claude Code uses your Claude plan.`;
+  const aiPicked = {};              // chosen in a list and not in use yet: kept while the rows are drawn again
+  const aiBackup = (adv, name) => (adv.backupFor === name && adv.backup) || "none";     // what is in use
+  const aiList = (name) => document.querySelector(`[data-ai-backup="${name}"]`);
 
   function aiRowState(adv, row, c) {
     if (!adv.running) return ["", "AI helper not running", ""];
@@ -1034,19 +1113,24 @@
   function renderSetup(adv) {
     const off = !adv.running || (!adv.enabled && !adv.wanted) || adv.wanted === "none";
     const choices = new Map((adv.choices || []).map((c) => [c.name, c]));
+    const other = AI_ROWS.find((r) => r.name === adv.backup);
     const own = adv.enabled && adv.preset === "custom"
       ? `<div class="ai-row is-used"><div class="ai-row-main"><strong>Your own setup</strong><span class="chip c-good">in use</span>
-          <div>From advisor.json, made by hand. Choosing another keeps a copy of it.</div></div></div>` : "";
+          <div>From advisor.json, made by hand. Choosing another keeps a copy of it.${other
+            ? ` If it cannot answer, ${other.title} is asked, and what is asked goes to ${other.where}.` : ""}</div></div></div>` : "";
+    if (!adv.wanted) delete aiPicked[adv.preset];       // it is in use now
     const html = `<div class="ai-row${off ? " is-used" : ""}"><div class="ai-row-main"><strong>No AI</strong>
           ${off ? `<span class="chip c-good">in use</span>` : ""}
-          <div>Every alert comes from fixed rules. Nothing is sent to anybody and it costs nothing. You do without the
-            second opinion, the answers to questions, and the AI firewall's suggestions.</div></div>
+          <div>Every alert comes from fixed rules. Nothing is sent to an AI and it costs nothing. You do without the
+            second opinion, the answers to questions, the AI firewall's suggestions and most verdicts on
+            connections.</div></div>
         <div class="ai-row-side">${off ? "" : `<button class="btn" data-ai-use="none">Use no AI</button>`}</div></div>` + own +
       AI_ROWS.map((row) => {
         const c = choices.get(row.name), used = !off && (adv.wanted || adv.preset) === row.name;
         const [cls, word, why] = aiRowState(adv, row, c);
         const usable = adv.running && c && c.state === "ready";
         const s = row.name === "claude-api" && used && adv.spend, usd = (n) => `$${(n / 1e6).toFixed(2)}`;
+        const backup = aiPicked[row.name] || aiBackup(adv, row.name);
         return `<div class="ai-row${used ? " is-used" : ""}"><div class="ai-row-main"><strong>${row.title}</strong>
             ${used ? `<span class="chip c-good">in use</span>` : ""} <span class="chip ${cls}">${word}</span>
             <div>${row.what} ${row.cost} <em>Data goes to ${row.where}.</em></div>
@@ -1054,8 +1138,10 @@
             ${s ? `<div class="faint">Spent: ${usd(s.day)} of ${usd(s.dayLimit)} in the last 24 hours, ${usd(s.month)} of
               ${usd(s.monthLimit)} in the last 31 days. At either limit it is not asked; the alerts carry on.</div>` : ""}
             <div class="faint">What a test sends: ${row.test}</div>
-            ${row.name === "claude-api" ? `<label class="ai-backup">If it cannot answer, use <select class="inp" id="ai-backup">
-              ${AI_BACKUPS.map(([v, l]) => `<option value="${v}"${v === (adv.backup || "none") ? " selected" : ""}>${l}</option>`).join("")}
+            ${row.name === "ollama" ? `<div class="faint" id="ollama-note">${OLLAMA_NOTE}</div>` : ""}
+            ${AI_BACKUPS[row.name] ? `<label class="ai-backup">If it cannot answer, use <select class="inp"
+              data-ai-backup="${row.name}"${row.name === "ollama" ? ` aria-describedby="ollama-note"` : ""}>
+              ${AI_BACKUPS[row.name].map(([v, l]) => `<option value="${v}"${v === backup ? " selected" : ""}>${l}</option>`).join("")}
               </select></label>` : ""}</div>
           <div class="ai-row-side"><button class="btn" data-ai-test="${row.name}"${usable && !adv.testing ? "" : " disabled"}
               aria-label="Test ${row.title}">Test</button>
@@ -1067,7 +1153,7 @@
       }).join("");
     // Drawn again only when something changed, and never under somebody's hands.
     const host = $("ai-rows");
-    if (html === aiDrawn || (document.activeElement && document.activeElement.id === "ai-backup")) return;
+    if (html === aiDrawn || (document.activeElement && document.activeElement.matches("[data-ai-backup]"))) return;
     const open = new Set([...host.querySelectorAll("details[open]")].map((d) => d.dataset.aiSteps));
     aiDrawn = html;
     draw(host, html);
@@ -1076,10 +1162,14 @@
       respondTo({ preset: b.dataset.aiTest }, b, "/api/advisor/test", "The test has started. The answer appears beside its name.")));
     each(host, "[data-ai-use]").forEach((b) => b.addEventListener("click", () => chooseAI(b.dataset.aiUse, b)));
     each(host, "[data-copy]").forEach((b) => b.addEventListener("click", () => copy(b)));
-    $("ai-backup").addEventListener("change", (e) => {
-      e.target.blur();
-      if (aiState.preset === "claude-api") chooseAI("claude-api");      // in use: the change counts at once
-    });
+    each(host, "[data-ai-backup]").forEach((s) => s.addEventListener("change", async () => {
+      const name = s.dataset.aiBackup;
+      s.blur();
+      aiPicked[name] = s.value;
+      if (aiState.preset !== name || await chooseAI(name)) return;      // in use: the change counts at once
+      delete aiPicked[name];            // refused: the list shows what is in use, not what was wanted
+      aiList(name).value = aiBackup(aiState, name);
+    }));
   }
 
   async function copy(btn) {
@@ -1109,7 +1199,8 @@
     const lists = [];
     try {
       for (const which of ["critical,warning", "info"]) {
-        const resp = await signedIn.fetch(`/api/events?limit=${PAST_ROWS}&severity=${which}`, { cache: "no-store" });
+        const resp = await signedIn.fetch(`/api/events?limit=${PAST_ROWS}&severity=${which}`,
+          { cache: "no-store", signal: AbortSignal.timeout(WAIT_MS) });
         if (resp.status === 401) { showLocked(); return; }
         if (!resp.ok) throw new Error("no answer");
         lists.push((await resp.json()).events);
@@ -1127,7 +1218,7 @@
       if (isNaN(d) || d < since) continue;
       const day = d.toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "long" });
       if (!days.has(day)) days.set(day, new Map());
-      const seen = days.get(day), id = `${e.severity}|${e.title}`;
+      const seen = days.get(day), id = `${e.severity}|${e.title}|${e.mistaken}`;
       if (seen.has(id)) seen.get(id).times += 1;
       else seen.set(id, { e, at: d, times: 1 });
     }
@@ -1137,7 +1228,8 @@
       ${esc(fmtWhen(cut[i]))} are not listed here: there are too many.</div>` : "")).join("") + ([...days].map(([day, seen]) => `<div class="past-day"><h3>${esc(day)}</h3>${[...seen.values()].map((r) =>
       `<div class="past-row"><span>${esc(r.at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }))}</span>
         <span><span class="chip ${SEV_CHIP[r.e.severity] || ""}">${esc(r.e.severity)}</span></span>
-        <span>${esc(r.e.title)}${r.times > 1 ? ` <span class="faint">and ${r.times - 1} more that day</span>` : ""}</span></div>`).join("")}</div>`).join("")
+        <span>${esc(r.e.title)}${r.times > 1 ? ` <span class="faint">and ${r.times - 1} more that day</span>` : ""}${
+          r.e.mistaken ? `<div class="faint">${esc(r.e.mistaken)}</div>` : ""}</span></div>`).join("")}</div>`).join("")
       || `<div class="empty">Nothing was found in the last 7 days.</div>`);
   }
 
@@ -1175,6 +1267,10 @@
                 "and one of them must never be blocked.");
     }
     if (r.askLimit && aiOn()) help.unshift(r.askLimit);
+    if (!aiOn()) {
+      help.unshift("No AI is answering now. So no new threat is judged, and no block is suggested or made by itself, " +
+                   "whatever the mode. The alerts carry on.");
+    }
     if (r.baseline && r.baseline.learning) {
       help.push(`Still learning what is normal here, for about ${Math.ceil(r.baseline.secondsLeft / 86400)} more day(s). A quiet page does not prove a clean PC yet, `
         + "and whoever is inside already is learned as normal.");
@@ -1198,7 +1294,7 @@
     const open = (r.cases || []).filter((c) => c.state === "suggested").length;
     $("resp-meta").textContent = open ? `${open} waiting for you` : "";
     draw($("resp-blocks"), (r.blocks || []).map((b) => `<div class="resp-row">
-      <span class="chip c-good">blocked</span> <span class="ip">${esc(b.ip)}</span>
+      <span class="chip ${b.shownToHold ? "c-good" : "c-warn"}" title="${b.shownToHold ? "" : "The block was added. Whether blocks hold on this PC, with the firewall now in charge, has not been tested: use Test that blocks hold."}">${b.shownToHold ? "blocked" : "block added, not shown to hold"}</span> <span class="ip">${esc(b.ip)}</span>
       <span class="resp-why">${b.secondsLeft > 0 ? esc(fmtLeft(b.secondsLeft)) : "past its time, but Windows has not lifted it"} · ${esc(b.why)}</span>
       <button class="btn" data-lift="${esc(b.ip)}">Unblock now</button></div>`).join(""));
     draw($("resp-cases"), (r.cases || []).filter((c) => c.state !== "blocked")
@@ -1206,7 +1302,7 @@
       <div class="resp-row">
         <span class="chip ${RESP_CHIP[c.state] || ""}">${esc(c.state === "waiting" && !aiOn() ? "not judged, no AI" : c.state === "waiting" && r.askLimit ? "not judged yet, limit reached"
           : RESP_STATE[c.state] || "closed")}</span>
-        <span class="resp-why"><strong>${esc(c.title)}</strong>${c.source && !String(c.title).includes(c.source) ? ` <span class="ip">${esc(c.source)}</span>` : ""}${c.reason ? ` — ${esc(c.provider)}: ${esc(c.reason)}` : ""}
+        <span class="resp-why"><strong>${esc(c.title)}</strong>${c.source && !String(c.title).includes(c.source) ? ` <span class="ip">${esc(c.source)}</span>` : ""}${c.reason ? `. ${esc(c.provider)}: ${esc(c.reason)}` : ""}
           ${c.note ? `<em>${esc(c.note)}</em>` : ""}</span>
         ${c.state === "suggested" ? `<button class="btn danger" data-approve="${esc(c.id)}">${esc(RESP_CHOICE[c.choice] || "Block")}</button>
           <button class="btn" data-dismiss="${esc(c.id)}">No</button>` : ""}
@@ -1214,7 +1310,7 @@
     each($("resp-blocks"), "[data-lift]").forEach((b) =>
       b.addEventListener("click", () => respondTo({ action: "lift", ip: b.dataset.lift }, b, "/api/respond", `No longer blocked: ${b.dataset.lift}.`)));
     each($("resp-cases"), "[data-approve]").forEach((b) =>
-      b.addEventListener("click", () => respondTo({ action: "approve", id: b.dataset.approve }, b, "/api/respond", "Blocked. It ends by itself, also when FirewallMate stops, and is listed above with Unblock now.")));
+      b.addEventListener("click", () => respondTo({ action: "approve", id: b.dataset.approve }, b, "/api/respond", "The block was added. It ends by itself, also when FirewallMate stops, and is listed above with Unblock now.")));
     each($("resp-cases"), "[data-dismiss]").forEach((b) =>
       b.addEventListener("click", () => respondTo({ action: "dismiss", id: b.dataset.dismiss }, b, "/api/respond", "Closed. Nothing was blocked.")));
   }
@@ -1232,8 +1328,32 @@
     return s < 129600 ? `${Math.round(s / 3600)} h ago` : `${Math.round(s / 86400)} days ago`;
   }
 
+  // Who made the program, by the signature in its file, and where the file is.
+  function cxFile(f) {
+    const by = f.signature === "valid" ? `signed by ${f.signer || "somebody"}, signature valid`
+      : f.signature === "not valid" ? `signature not valid${f.signer ? `, it names ${f.signer}` : ""}`
+        : f.signature === "none in the file" ? "no signature in the file"
+          : f.signature === "not checked, the file is very large" ? "file too large to check its signature" : "file not read";
+    const what = [f.about || f.product, f.company !== f.signer ? f.company : ""].filter(Boolean).join(", ");
+    const says = what && f.signature !== "valid" ? `calls itself ${what}` : what;
+    return `<div class="faint${f.signature === "not valid" ? " cx-bad" : ""}">${esc([says, by].filter(Boolean).join("; "))}${
+      f.service ? `; Windows service ${esc(f.service)}` : ""}${f.tool ? `; remote control: ${esc(f.tool)}` : ""}</div>
+      <div class="faint cx-path">${esc(f.path)}</div>`;
+  }
+
+  // Somebody has selected text in the table, to copy it. That holds the table still, but not
+  // for long: a selection that was forgotten must not keep a new verdict from being seen.
+  const CX_SELECTED_MS = 60000;
+  let cxSelected = { text: "", since: 0 };
+  function cxInUse() {
+    const s = document.getSelection();
+    const text = s.rangeCount && $("cx-rows").contains(s.getRangeAt(0).commonAncestorContainer) ? s.toString() : "";
+    if (text !== cxSelected.text) cxSelected = { text, since: Date.now() };
+    return Boolean(text) && Date.now() - cxSelected.since < CX_SELECTED_MS;
+  }
+
   // Program names and the AI's reasons are untrusted text: esc() keeps them text.
-  function renderConnections() {
+  function renderConnections(leaveRows) {
     const d = cxData;
     if (!d) return;
     $("cx-live").textContent = d.live ? "live: TCP and UDP connections" : "snapshots only";
@@ -1253,30 +1373,47 @@
     const words = $("cx-search").value.trim().toLowerCase();
     const rows = d.groups.filter((g) => (which === "all" || g.direction === which
         || (which === "new" && g.new) || (which === "look" && ["unusual", "suspicious"].includes(g.verdict.verdict)))
-      && (!words || [g.program, g.folder, g.network, g.service, g.protocol, g.port, ...g.remotes].join(" ").toLowerCase().includes(words)));
+      && (!words || [g.program, g.folder, g.network, g.service, g.protocol, g.port, ...g.remotes,
+        ...g.files.flatMap((f) => [f.path, f.signer, f.product, f.company, f.service])].join(" ").toLowerCase().includes(words)));
     $("cx-count").textContent = `${Math.min(rows.length, CX_ROWS)} of ${d.groups.length} groups`;
+    if (leaveRows) return;
     draw($("cx-rows"), rows.slice(0, CX_ROWS).map((g) => {
       const v = g.verdict;
-      const by = v.by === "rules" ? "checked by rules" : v.by ? `${v.by}, ${cxAgo(v.at)}` : "";
+      const by = v.by === "rules" ? "checked by rules" : v.by ? `Opinion of ${v.by}, ${cxAgo(v.at)}. It can be wrong.` : "";
+      const ask = { key: `connections:${g.id}` };
       return `<tr>
         <td><span class="chip ${g.direction === "in" ? "c-warn" : "c-net"}">${g.direction === "in" ? "in" : g.guessed ? "out?" : "out"}</span>
           ${g.guessed ? `<div class="faint">looked like an answer; its start was not seen</div>` : ""}</td>
-        <td>${esc(g.program)}${g.new ? ` <span class="chip c-info">new</span>` : ""}<div class="faint">${esc(g.folder)}</div></td>
+        <td class="cx-prog">${esc(g.program)}${g.new ? ` <span class="chip c-info">new</span>` : ""}<div class="faint">${esc(g.folder)}</div>
+          ${g.files.map(cxFile).join("")}</td>
         <td>${esc(g.network)}<div class="faint ip">${g.remotes.slice(0, 2).map(esc).join(", ")}${g.remoteCount > 2 ? ` and ${g.remoteCount - 2}${g.remoteCount >= 50 ? "+" : ""} more` : ""}</div></td>
         <td>${esc(g.protocol.toUpperCase())} ${esc(g.port === -1 ? "many ports" : g.port || "random")}<div class="faint">${g.service ? `usually ${esc(g.service)}` : ""}</div></td>
         <td>${esc(cxAgo(g.last))}<div class="faint">${esc(g.times)} seen</div></td>
         <td class="cx-why"><span class="chip ${CX_CHIP[v.verdict] || ""}">${esc(v.verdict === "waiting" && !aiOn() ? "not judged, no AI" : CX_WORD[v.verdict] || v.verdict)}</span> ${esc(v.why)}
-          <div class="faint">${esc(by)}</div></td></tr>`;
+          <div class="faint">${esc(by)}${g.old ? ` ${v.verdict === "safe" ? "" : "<strong>From before.</strong> "}It was given without ${
+            g.files.length ? "all that is known now about who made this program" : "knowing who made this program"}${
+            aiOn() && g.files.length ? ". The AI is asked again; until then this stays" : ""}.` : ""}</div>
+          ${["unusual", "suspicious"].includes(v.verdict) ? askButton(ask) : ""}${aiBlock(aiQuestions.get(ask.key))}</td></tr>`;
     }).join("") || `<tr><td colspan="6" class="empty">${words || which !== "all" ? "No connection matches that." : "Nothing here yet."}</td></tr>`);
+    each($("cx-rows"), "[data-ask]").forEach((b) => b.addEventListener("click", () => askAI(b.dataset.ask, b)));
   }
 
+  // One at a time: a browser has only six lines to the program, and the findings need one.
+  let cxAsked = false;
   async function loadConnections() {
+    if (cxAsked) return;
+    cxAsked = true;
     try {
-      const resp = await signedIn.fetch("/api/connections", { cache: "no-store" });
-      if (!resp.ok) return;
+      const resp = await signedIn.fetch("/api/connections", { cache: "no-store", signal: AbortSignal.timeout(WAIT_MS) });
+      if (resp.status === 401) return;                          // the whole page says so
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       cxData = await resp.json();
-      renderConnections();
-    } catch { /* the next refresh tries again */ }
+      part("All connections", () => renderConnections(cxInUse()));
+    } catch (e) {                                               // the next refresh tries again; until then it is old
+      part("All connections", () => { throw e; });
+    } finally {
+      cxAsked = false;
+    }
   }
 
   async function respondTo(body, btn, where = "/api/respond", done = "") {
@@ -1307,7 +1444,9 @@
           : `, so there is one about every ${c.everySeconds} s.`)
         + (c.passSeconds > 2 * c.seconds ? " With this pause it is checking most of the time." : ""))
       + " Checking more often finds things sooner and uses more of the processor. "
-      + (c.atOnce ? "Who connects to this PC is told within seconds, whatever you choose here."
+      + (c.atOnce ? "Who comes in over ZeroTier or another VPN, or at a remote-control or administration service, is told " +
+          "within seconds, whatever you choose here. Sign-ins, wrong passwords, opened shares, new VPNs and firewall rules " +
+          "wait for the next check."
         : `A connection that is over before the next check can still be missed (${c.atOnceProblem || "not known why"}).`);
   }
 
@@ -1319,23 +1458,22 @@
   // Shown once the server stops accepting this browser's session: the
   // dashboard was restarted (a session lasts as long as its process), or the
   // page was opened without the shortcut. What is on screen is no longer
-  // being updated, so say so where it cannot be missed. The page keeps
-  // asking, but only a window opened from the shortcut is signed in: each window
-  // holds a value of its own.
+  // being updated, so say so where it cannot be missed. The page asks again now
+  // and then, but only a window opened from the shortcut is signed in: each
+  // window holds a value of its own.
   let locked = false;
   function showLocked() {
     locked = true;
     delete document.body.dataset.offline;
     document.body.dataset.threat = "clear";
     document.body.dataset.locked = "1";
-    $("headline").textContent = "Locked";
-    $("note").textContent = "Reopen this dashboard from the FirewallMate desktop shortcut.";
+    say("headline", "Locked");
+    say("note", "This window is no longer signed in.");
+    $("checked").textContent = "";
     $("foot-live").textContent = "locked";
-    document.title = "Signed out - FirewallMate";
     draw($("banners"),
-      `<div class="banner err"><span class="banner-k">Signed out</span><span>The dashboard was
-       restarted, so this window is no longer signed in and what it shows is out of date.
-       Reopen it from the FirewallMate desktop shortcut.</span></div>`);
+      `<div class="banner err" role="alert"><span class="banner-k">Signed out</span><span>${
+        signedIn.out("FirewallMate")}</span></div>`);
   }
 
   /* ---------- actions ---------- */
@@ -1351,12 +1489,16 @@
   async function chooseAI(preset, btn) {
     const back = hold(btn);
     if (btn) btn.disabled = true;
-    const res = await post("/api/advisor/choose",
-                           { preset, backup: preset === "claude-api" ? $("ai-backup").value : "none" });
-    if (res.ok) notice(preset === "none" ? "No AI from now on." : `Chosen: ${aiLabel(preset)}.`, true);
+    const backup = aiList(preset) ? aiList(preset).value : "none";
+    const res = await post("/api/advisor/choose", { preset, backup });
+    if (res.ok) {
+      notice(preset === "none" ? "No AI from now on." : `Chosen: ${aiLabel(preset)}${
+        backup === "none" ? "" : `, and ${aiLabel(backup)} when it cannot answer`}.`, true);
+    }
     if (btn) btn.disabled = false;
     await refresh();
     back();
+    return res.ok;
   }
 
   async function trust(bucket, value, action = "add") {
@@ -1408,8 +1550,8 @@
   const toolNote = (t, twice) => t.byName
     ? `Only the name of the file says that this is ${esc(t.name)}, so FirewallMate does not close it.
           To close it yourself, press Ctrl+Shift+Esc, choose it in the list and press End task.<br>Where it is: ${esc(t.path)}`
-    : `${askedTwice(t) ? "Once closed, it stays closed until you undo it."
-          : `Stop it now closes ${esc(t.name)} and keeps it closed until you undo it.`}
+    : `${askedTwice(t) ? "Once closed, it stays closed until you undo it, while FirewallMate runs."
+          : `Stop it now closes ${esc(t.name)} and keeps it closed until you undo it, while FirewallMate runs.`}
           While somebody can see your screen, do not open your bank, passwords or codes.
           ${askedTwice(t) ? "" : "If you are using this PC through it right now, you lose the connection."}
           ${t.installed && !twice ? "" : `<br>Where it is: ${esc(t.path)}`}`;
@@ -1470,45 +1612,104 @@
     })));
   }
 
+  /* ---------- threat lists ---------- */
+  const RELEASES = "https://github.com/AkandaAshraf/FirewallMate/releases/latest";
+  const out = (href, text) => `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(text)}</a>`;
+  let listsOn = false;
+
+  function renderLists(l, version) {
+    $("lists-card").hidden = !l;
+    if (!l) { draw($("lists-ask"), ""); return; }
+    listsOn = l.on;
+    draw($("lists-ask"), (l.asked ? "" : `
+      <section class="card lists-ask">
+        <h2>Warn me about known bad addresses?</h2>
+        <p>FirewallMate can download public lists of addresses that criminals use, once a day. It then tells you when
+          this PC connects to one of them, or when one connects to this PC. For the Spamhaus list that is a
+          warning. For the Emerging Threats list it is mostly only a note on this page, without a Windows notification. It
+          blocks nothing by itself.</p>
+        <p>The lists come from Spamhaus and Emerging Threats. Like every website, they see the internet address of your
+          PC and the time, and also that FirewallMate is asking. Your connections are not sent: they are compared here,
+          on this PC. At the same time it asks GitHub whether there is a newer FirewallMate, and tells you. It installs
+          nothing.</p>
+        <div class="row">
+          <button class="btn big" data-lists="yes">Yes, once a day</button>
+          <button class="btn big" data-lists="no">No</button>
+        </div>
+        <p class="ai-help">You can change this later in the card Threat lists, also the time of day.</p>
+      </section>`) + (l.on && l.release.newer ? `
+      <div class="row tools-known"><span class="chip c-info">FirewallMate ${esc(l.release.latest)} is out. You have
+        ${esc(version)}. ${out(RELEASES, "See what is new")}</span></div>` : ""));
+    each($("lists-ask"), "[data-lists]").forEach((b) => b.addEventListener("click", () =>
+      respondTo({ on: b.dataset.lists === "yes" }, b, "/api/lists/choose", b.dataset.lists === "yes"
+        ? "On. The first download starts within a few minutes." : "Off. Nothing is downloaded.")));
+
+    const used = l.groups.filter((g) => g.inUse).length;
+    $("lists-count").textContent = l.on ? `${l.groups.reduce((n, g) => n + (g.inUse ? g.entries : 0), 0)} in use` : "off";
+    $("lists-state").textContent = !l.on ? "off: nothing is downloaded or compared"
+      : l.running ? "downloading…" : used === l.groups.length ? "on" : used ? "on, but one list is missing" : "on, no list yet";
+    $("lists-state").className = `chip ${l.on && used === l.groups.length ? "c-good" : l.on && !l.running ? "c-warn" : ""}`;
+    const hours = [...Array(24).keys()].map((h) => `${String(h).padStart(2, "0")}:00`);
+    const times = hours.includes(l.at) ? hours : [...hours, l.at].sort();
+    draw($("lists-at"), times.map((t) => `<option value="${esc(t)}">${esc(t)}</option>`).join(""));
+    if (document.activeElement !== $("lists-at")) $("lists-at").value = l.at;
+    $("lists-at").disabled = !l.on;
+    $("lists-now").hidden = !l.on;
+    $("lists-now").disabled = l.running || l.wait > 0;
+    $("lists-now").title = l.wait > 0
+      ? `The owners of the lists ask for a pause between two downloads: ${Math.ceil(l.wait / 60)} minutes left` : "";
+    $("lists-toggle").textContent = l.on ? "Switch off" : "Switch on";
+    say("lists-help", [
+      l.on ? "If this PC is off at that time, the download comes soon after the next start." : "",
+      l.on && l.release.problem ? `Whether there is a newer FirewallMate could not be found out: ${l.release.problem}.`
+        : l.on && l.release.latest && !l.release.newer ? "There is no newer FirewallMate." : "",
+      l.leftOut ? `${l.leftOut} more connections with listed addresses did not fit in the list.` : ""].filter(Boolean).join(" "));
+    draw($("lists-rows"), l.groups.map((g) => `<tr>
+      <td>${out(g.link, g.name)}<br><span class="dim">${esc(g.about)}. ${esc(g.note || g.credit)}</span></td>
+      <td class="num">${g.entries || "–"}</td>
+      <td>${g.age === null ? "never" : esc(agoSeconds(Date.now() / 1000 - g.age))}</td>
+      <td>${!l.on ? "not used" : g.inUse ? "in use" : g.age === null ? "none yet" : "too old, not used"}${
+        g.problem && l.on ? `<br><span class="dim">Last download: ${esc(g.problem)}${g.inUse ? ". The one before stays in use" : ""}.</span>` : ""}</td>
+    </tr>`).join(""));
+  }
+
   /* ---------- main loop ---------- */
-  // An all-clear that nobody stands behind any more is worse than none.
-  function showOffline() {
+  // An all-clear that nobody stands behind any more is worse than none. With a
+  // fault it runs, and what is wrong is only that it could not make this page.
+  function showOffline(fault) {
     if (locked) return;
     document.body.dataset.threat = "clear";
     document.body.dataset.offline = "1";
-    $("headline").textContent = "Not connected";
-    $("note").textContent = "FirewallMate does not answer. This page is out of date.";
-    $("foot-live").textContent = "reconnecting…";
-    document.title = "Not connected - FirewallMate";
+    say("headline", fault ? "This page could not be made" : "Not connected");
+    say("note", fault ? `FirewallMate runs, but could not make this page: ${fault}. What it shows is out of date.`
+      : "FirewallMate does not answer. This page is out of date.");
+    $("checked").textContent = "";
+    $("foot-live").textContent = fault ? "out of date" : "reconnecting…";
+    signedIn.title(`${fault ? "Out of date" : "Not connected"} - FirewallMate`);
   }
 
-  async function refresh() {
-    let state;
-    try {
-      const resp = await signedIn.fetch("/api/state", { cache: "no-store", signal: AbortSignal.timeout(20000) });
-      if (resp.status === 401 || resp.status === 403) { showLocked(); return; }
-      if (!resp.ok) throw new Error("no answer");
-      state = await resp.json();
-    } catch {
-      showOffline();
-      return;
-    }
-
+  function renderHead(state) {
     delete document.body.dataset.offline;
     if (locked) { locked = false; delete document.body.dataset.locked; }
     document.body.dataset.threat = state.threatLevel;
     looked = Boolean(state.ok);
-    $("headline").textContent = state.headline;
+    say("headline", state.headline);
+    // In the title too, so that a minimised window still signals trouble.
+    const crit = state.counts.critical;
+    signedIn.title(crit ? `(${crit}) ⚠ FirewallMate` : "FirewallMate");
     document.body.classList.toggle("zt-off", state.zt.installed === false);
+    document.body.classList.toggle("zt-stopped", state.zt.installed !== false && Boolean(state.zt.stopped));
 
     const c = state.counts, missed = (state.unchecked || []).length;
     const note = !state.ok && !state.events.length
       ? (state.starting ? "Waiting for the first look at this PC." : "Nothing is known about this PC yet. FirewallMate keeps trying.")
       : state.threatLevel === "clear"
-      ? `Watching this PC. Last checked at ${new Date(state.ts || Date.now()).toLocaleTimeString()}.`
+      ? "Watching this PC."
       : `${c.critical} critical · ${c.warning} warning · ${c.info} note${c.info === 1 ? "" : "s"}` +
         (missed ? ` · ${missed} thing${missed === 1 ? "" : "s"} not checked` : "");
-    $("note").textContent = note;
+    say("note", note);
+    $("checked").textContent = state.threatLevel === "clear"
+      ? `Last checked at ${new Date(state.ts || Date.now()).toLocaleTimeString()}.` : "";
 
     const set = (id, v, cls) => {
       const el = $(id);
@@ -1526,40 +1727,63 @@
     $("foot-host").textContent =
       `${state.host || "?"} · ${state.elevated || !state.ok ? "" : "without administrator rights · "}${new Date(state.ts || Date.now()).toLocaleTimeString()}`;
     $("foot-live").textContent = state.stale || !(state.ok || state.starting) ? "stale" : "live";
+  }
 
-    renderCheckAfter(state.checkAfter);
+  // The timer waits its turn while a request is under way; what follows a click
+  // does not. So answers can come in another order than they were asked for, and
+  // one that a newer answer has overtaken is not shown, whatever it says.
+  let asked = 0, shown = 0, waiting = 0;
+  async function refresh() {
+    const mine = ++asked;
+    let state = null, out = false, fault = "";
+    waiting += 1;
+    try {
+      const resp = await signedIn.fetch("/api/state", { cache: "no-store", signal: AbortSignal.timeout(WAIT_MS) });
+      out = resp.status === 401 || resp.status === 403;
+      if (resp.status === 500) fault = (await resp.json()).error;
+      if (resp.ok) state = await resp.json();
+    } catch { /* no answer */ } finally {
+      waiting -= 1;
+    }
+    if (mine < shown) return;
+    shown = mine;
+    if (out) { showLocked(); return; }
+    if (!state) { showOffline(fault); return; }
+
+    part("the top of the page", () => renderHead(state));
+    part("Check again after", () => renderCheckAfter(state.checkAfter));
+    part("Threat lists", () => renderLists(state.lists, state.version));
     $("foot-version").textContent = `FirewallMate ${state.version || ""}`;
     $("btn-notify").textContent = state.notify ? "Notifications: on" : "Notifications: off";
     $("btn-notify").setAttribute("aria-pressed", String(Boolean(state.notify)));
     $("btn-notify").title = state.notify ? "Press to switch them off. This page and the history go on." : "Press to switch them on";
     blockProblem = state.blockProblem || "";
     aiState = state.advisor || {};
-    renderBanners(state);
-    renderHidden(state.hidden || []);
-    aiQuestions = new Map((state.questions || []).map((q) => [q.key, q]));
-    renderTrial(state.trial);
+    part("what could not be checked", () => renderBanners(state));
+    part("hidden findings", () => renderHidden(state.hidden || []));
+    part("answers of the AI", () => { aiQuestions = new Map((state.questions || []).map((q) => [q.key, q])); });
+    part("the trial", () => renderTrial(state.trial));
     trustedIps = new Set((state.allowlist || {}).ips || []);
-    renderBlocked(state.blocked || [], state.blockedKnown);
-    if (state.remote) renderTools(state.remote);
-    renderAlerts(state.events, state.ok, state.stale || (state.unchecked || []).length > 0, state.eventsLeftOut, state.starting);
-    drawSchematic(state);
+    part("Blocked", () => renderBlocked(state.blocked || [], state.blockedKnown));
+    part("remote-control programs", () => { if (state.remote) renderTools(state.remote); });
+    part("what was found", () => renderAlerts(state.events, state.ok, state.stale || (state.unchecked || []).length > 0,
+      state.eventsLeftOut, state.starting), () => renderTitles(state.events));
+    const unmade = state.errors || {};
+    part("ZeroTier", () => drawSchematic(state));
     if (Array.isArray(state.sensitivePorts)) SENSITIVE = new Set(state.sensitivePorts);
-    renderConns(state.ztConnections || [], state.inboundElsewhere || [], state.connectionsLeftOut);
-    renderNets(state.zt.networks);
-    renderPeers(state.zt.peers, state.zt.installed);
-    renderVpns(state.vpns || [], state.allowlist || {});
-    renderAllowlist(state.allowlist, state.accountAddresses || []);
-    renderAdvice(state.advice, state.advisor);
-    renderResponse(state.response);
+    part("Reaching in now", () => renderConns(state.ztConnections || [], state.inboundElsewhere || [], state.connectionsLeftOut,
+      unmade.connections));
+    part("ZeroTier networks", () => renderNets(state.zt.networks, unmade.zerotier));
+    part("ZeroTier devices", () => renderPeers(state.zt.peers, state.zt, unmade.zerotier));
+    part("VPNs on this PC", () => renderVpns(state.vpns || [], state.allowlist || {}, unmade.vpns));
+    part("Trusted", () => renderAllowlist(state.allowlist, state.accountAddresses || []));
+    part("AI second opinion", () => renderAdvice(state.advice, state.advisor));
+    part("AI firewall", () => renderResponse(state.response));
     loadConnections();
-
-    // Retitle the tab so a minimised window still signals trouble.
-    const crit = c.critical;
-    document.title = crit ? `(${crit}) ⚠ FirewallMate` : "FirewallMate";
   }
 
-  $("cx-which").addEventListener("change", renderConnections);
-  $("cx-search").addEventListener("input", renderConnections);
+  $("cx-which").addEventListener("change", () => renderConnections());
+  $("cx-search").addEventListener("input", () => renderConnections());
   $("resp-mode").addEventListener("change", () => { respTouched = Date.now(); });
   $("resp-use").addEventListener("click", (e) => {
     const pick = $("resp-mode");
@@ -1590,6 +1814,15 @@
   $("past").addEventListener("toggle", () => { if ($("past").open) loadPast(); });
   $("btn-notify").addEventListener("click", (e) =>
     respondTo({ on: e.currentTarget.getAttribute("aria-pressed") !== "true" }, e.currentTarget, "/api/notify"));
+
+  $("lists-at").addEventListener("change", (e) =>
+    respondTo({ on: true, at: e.currentTarget.value }, e.currentTarget, "/api/lists/choose",
+      `From now on at ${e.currentTarget.value}.`));
+  $("lists-now").addEventListener("click", (e) =>
+    respondTo({}, e.currentTarget, "/api/lists/now", "The download has started."));
+  $("lists-toggle").addEventListener("click", (e) =>
+    respondTo({ on: !listsOn }, e.currentTarget, "/api/lists/choose", listsOn
+      ? "Off. Nothing is downloaded or compared any more." : "On. The first download starts within a few minutes."));
 
   $("check-after").addEventListener("change", (e) =>
     respondTo({ seconds: Number(e.currentTarget.value) }, e.currentTarget, "/api/check-after",
@@ -1638,7 +1871,8 @@
   });
 
   refresh();
-  setInterval(refresh, 4000);
+  setInterval(() => { if (signedIn.due() && !waiting) refresh(); }, 4000);
   fwLoad(false);
-  setInterval(() => fwLoad(false), 60000);
+  setInterval(fwKeep, 60000);
+  document.addEventListener("visibilitychange", fwKeep);
 })();

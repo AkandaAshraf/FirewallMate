@@ -144,8 +144,36 @@ def test_a_running_vpn_service_alone_is_an_idle_vpn(name, display, product):
     assert row["sources"] == ["service"] and row["name"] == display
 
 
+@pytest.mark.parametrize("name, display", [
+    ("SEVPNSERVER", "SoftEther VPN Server"), ("SEVPNBRIDGE", "SoftEther VPN Bridge"),
+    ("SEVPNSERVERDEV", "Example"), ("Renamed", "SoftEther VPN Server")])
+def test_a_running_softether_server_is_in_use_and_not_covered_by_the_mark_on_the_client(snap, name, display):
+    row = only(found(services=[service(name, display)]))
+    assert (row["id"], row["status"], row["sources"]) == ("softether-server", "connected", ["service"])
+    both = found(services=[service("SEVPNCLIENT", "SoftEther VPN Client"), service(name, display)])
+    assert {r["id"]: r["status"] for r in both} == {"softether": "idle", "softether-server": "connected"}
+    core.save_allowlist({"vpns": ["softether"]})
+    snap["runningServices"] = [service("SEVPNCLIENT", "SoftEther VPN Client"), service(name, display)]
+    event, = [e for e in Detector(notify=False).analyse(snap) if e["kind"] == "other-vpn"]
+    assert (event["severity"], event["meta"]["vpn"]) == ("warning", "softether-server")
+    assert "is connected" in event["detail"] and "not connected" not in event["detail"]
+
+
+def test_the_services_are_compared_with_the_table_once(monkeypatch):
+    """As many as are read at most: none may push out another that the next look needs."""
+    asked, real = [], vpn.Signature.matches_service
+    monkeypatch.setattr(vpn.Signature, "matches_service", lambda sig, *names: asked.append(names) or real(sig, *names))
+    monkeypatch.setattr(vpn, "SIGNATURES", vpn.SIGNATURES[:2])          # for less work; the answers stay the same
+    many = [service(f"Once{n}", f"Asked once {n}") for n in range(vpn.MAX_SERVICES - 1)]
+    first = found(services=[*many, service("OnceTailscale", "Tailscale")])
+    assert only(first)["productId"] == "tailscale" and len(asked) >= vpn.MAX_SERVICES
+    asked.clear()
+    assert found(services=[*many, service("OnceTailscale", "Tailscale")]) == first and not asked
+    assert only(found(services=[service("OnceNord", "NordVPN")]))["productId"] == "nordvpn" and asked
+
+
 def test_every_product_in_the_table_is_exercised():
-    tested = {product for *_, product in ADAPTERS + SERVICES}
+    tested = {product for *_, product in ADAPTERS + SERVICES} | {"softether-server"}
     assert tested == {sig.id for sig in vpn.SIGNATURES} | {"windows", "unknown"}
     ids = [sig.id for sig in vpn.SIGNATURES]
     assert len(ids) == len(set(ids)) and all(core.VPN_ID.fullmatch(i) for i in ids)

@@ -1,0 +1,14 @@
+#!/bin/sh
+# Tests the new commit in the background and returns at once (tools/local_ci.py).
+# Whatever goes wrong here, the commit stands. Off:  set FM_NO_LOCAL_CI to anything
+# On:  git config core.hooksPath .githooks
+[ -z "$FM_NO_LOCAL_CI$GITHUB_ACTIONS" ] || exit 0
+top=$(git rev-parse --show-toplevel) || exit 0
+for python in "$top/.venv/Scripts/python.exe" "$top/.venv/bin/python" python3 python; do
+    if "$python" -c "" >/dev/null 2>&1; then
+        "$python" "$top/tools/local_ci.py" start || echo "the tests of this commit were not started" >&2
+        exit 0
+    fi
+done
+echo "no Python found, so the tests of this commit were not started" >&2
+exit 0

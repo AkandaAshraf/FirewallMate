@@ -91,7 +91,7 @@ class PretendPowerShell:
         return subprocess.CompletedProcess(cmd, 0, answer(env or {}), "")
 
     def look(self, rules: bool) -> str:
-        self.stage.did("look", rules=rules)
+        self.stage.did("look", rules=rules, pid=os.getpid())
         time.sleep(self.stage.read("look-takes.json", 0))
         snap = self.stage.read("snap.json", {})
         snap.update(ts=datetime.now().astimezone().isoformat(), auditPass=rules, firewallRulesScanned=rules)
@@ -240,6 +240,11 @@ def stage_dashboard(stage: Stage) -> None:
         threading.Thread(target=hear, name="pretend-events", daemon=True).start()
         return True
     app.listener.start, app.listener.stop = start, lambda: None
+
+    def fetch() -> str:
+        stage.did("fetch")
+        return "nothing goes online from the stage"
+    app._start_fetching = fetch
 
 
 def main() -> None:

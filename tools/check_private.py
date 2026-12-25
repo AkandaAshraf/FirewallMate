@@ -40,13 +40,14 @@ SHAPES: dict[str, re.Pattern[str]] = {
     "a private key": re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----\s+[A-Za-z0-9+/=]{40,}"),
 }
 EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})")
-# Addresses that name nobody: reserved example domains and no-reply senders
-OPEN_MAIL = re.compile(r"(?:.*\.)?(?:example(?:\.(?:com|org|net))?|test|invalid|noreply\.github\.com)", re.I)
+# Addresses that name nobody: reserved example domains and no-reply senders. And what the
+# installer's script calls a function of Windows: Name@library.dll. No mail goes to a .dll.
+OPEN_MAIL = re.compile(r"(?:.*\.)?(?:example(?:\.(?:com|org|net))?|test|invalid|noreply\.github\.com|dll)", re.I)
 NO_REPLY = {"noreply@anthropic.com", "noreply@github.com", "git@github.com"}
 
 # State the program writes at run time. It describes a real machine.
 FILES = re.compile(r"""(?:^|/)(?:data/.*|\.env(?:\..*)?|.*\.(?:key|pem|pfx|jsonl(?:\..*)?)
-    |(?:allowlist|trusted_sources|firewall-off|baseline|respond|flows|settings|trial|harden-log|advisor(?:-tests)?|claude-spend)\.json(?:\..*)?
+    |(?:allowlist|trusted_sources|own_addresses|firewall-off|baseline|respond|flows|settings|lists|trial|harden-log|advisor(?:-tests)?|claude-spend)\.json(?:\..*)?
     |claude-key\..*|private-words\.txt)$""", re.I | re.X)
 
 

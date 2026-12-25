@@ -1,5 +1,6 @@
 """The pieces around the access checks: the single-instance probe, the server
 binding, origin comparison and the key file."""
+import re
 import socket
 
 import pytest
@@ -126,7 +127,7 @@ def test_locked_page_is_html_and_api_refusal_is_json(client):
 def test_cookie_is_scoped_to_its_port_and_not_readable_by_scripts(client):
     resp = client.get(f"/?t={web.make_ticket(KEY, PORT)}", headers={"Host": HOST})
     cookie = resp.headers["Set-Cookie"]
-    assert resp.status_code == 302 and resp.headers["Location"].startswith("/#page=")
+    assert resp.status_code == 302 and re.match(r"/[0-9a-f]{32}/#page=", resp.headers["Location"])
     assert cookie.startswith(f"zts_{PORT}=") and "HttpOnly" in cookie and "SameSite=Strict" in cookie
     assert KEY not in cookie and KEY not in resp.headers["Location"]
 

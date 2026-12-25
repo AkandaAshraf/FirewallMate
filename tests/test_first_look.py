@@ -1,6 +1,4 @@
 """Both pages, in a real browser, after a first look at this PC that failed."""
-import shutil
-import sys
 import threading
 
 import pytest
@@ -33,11 +31,9 @@ def test_the_page_says_that_the_first_look_failed(sentinel, tmp_path, monkeypatc
     app = Flask(__name__, template_folder=str(ROOT / "templates"), static_folder=str(ROOT / "static"))
     app.add_url_rule("/", "page", lambda: render_template(page))
     app.add_url_rule(path, "state", lambda: jsonify(state))
-    program = e2e.find_browser() or next(filter(None, map(shutil.which, ("chromium", "google-chrome", "chrome"))), None)
+    program = e2e.find_browser()
     if not program:
-        pytest.skip("no Chromium-family browser installed")
-    if sys.platform == "linux":
-        monkeypatch.setattr(e2e, "BROWSER_FLAGS", [*e2e.BROWSER_FLAGS, "--no-sandbox"])
+        pytest.skip("no browser for the tests")
     sock = web.listen_socket(0)
     port = sock.getsockname()[1]
     threading.Thread(target=web.serve, args=(app, port, sock), daemon=True).start()
@@ -50,6 +46,6 @@ def test_the_page_says_that_the_first_look_failed(sentinel, tmp_path, monkeypatc
     print(text)
     assert threat == "warning" and "the first look at this pc failed" in text.lower()
     for wrong in ("admin", "Waiting for the first look", "not been checked yet", "last good reading", "0 connections",
-                  "No peer", "No networks", "No other VPN", "No outbound", "Nothing is listening", "Nobody has",
-                  "No remote desktop", "\n0\n", "live\n"):
+                  "No peer", "Nobody is connected", "No networks", "No other VPN", "No outbound",
+                  "Nothing is listening", "Nobody has", "No remote desktop", "\n0\n", "live\n"):
         assert wrong.lower() not in text.lower(), wrong

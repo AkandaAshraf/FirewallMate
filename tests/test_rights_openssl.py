@@ -46,7 +46,7 @@ def test_the_installed_python_does_not_let_a_variable_configure_openssl(tmp_path
     python = made / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     if ask(python, planted).returncode == 0:
         pytest.skip("this Python's OpenSSL does not read OPENSSL_CONF")
-    packages = Path(sysconfig.get_path("purelib", vars={"base": str(made), "platbase": str(made)}))
+    packages = Path(sysconfig.get_path("purelib", "venv", {"base": str(made), "platbase": str(made)}))
     if put := put_there_by_setup():
         source, name, pth, line = put
         shutil.copy(source, packages / name)

@@ -1,6 +1,6 @@
 """What the one-file installer does after it has put the files in place.
 
-    python.exe -m ztmon.install --install | --stop | --uninstall [--purge]
+    python.exe -m ztmon.install --install | --stop | --close | --uninstall [--purge]
 
 The installer (installer/FirewallMate.iss) copies the program and its own
 Python to Program Files and then runs this, with administrator rights and from
@@ -14,6 +14,9 @@ administrators can have put anything into it.
 """
 from __future__ import annotations
 
+from ztmon import clean_start  # noqa: F401 - before anything that loads OpenSSL or opens a socket
+
+# isort: split
 import argparse
 import contextlib
 import ctypes
@@ -32,17 +35,21 @@ from pathlib import Path
 from typing import Any, NamedTuple
 from xml.sax.saxutils import escape
 
-# Nothing of this program is imported here: ztmon.core makes the state folder as
-# soon as it is loaded, and here that has to be done locked down.
+# Of this program only what imports nothing more of it: ztmon.core makes the state
+# folder as soon as it is loaded, and here that has to be done locked down.
+from . import window
 
 NAME, OLD_NAME = "FirewallMate", "ZeroTierSentinel"
 KEY = "api.key"
-KEYS = (KEY, "helper.key")
+KEYS = (KEY, "helper.key", "lists.key")
 SYSTEM, ADMINS = "SY", "BA"
 TRUSTED_INSTALLER = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
 CODE_OWNERS = {SYSTEM, ADMINS, TRUSTED_INSTALLER}
 STATE_OWNERS = {SYSTEM, ADMINS}
 RULE_NAMES = ("FirewallMate Block ", "ZTSentinel Block ")
+STAYS = "FirewallMate stays with "      # a line that begins so is on the installer's last page
+MOVED = "An earlier state folder was set aside: "                   # and so is this one
+WORKPLACES = f"{NAME}-ai-" + "[0-9a-f]" * 16        # the folders advisor.py makes in ProgramData
 
 
 class SetupError(Exception):
@@ -56,6 +63,7 @@ class App(NamedTuple):
     delay: str | None           # how long after sign-in it starts; None: on demand
     elevated: bool
     about: str
+    limit: str = "PT0S"         # when Windows ends it: never
 
 
 APPS = (
@@ -66,11 +74,17 @@ APPS = (
 )
 ADVISOR = App("FirewallMate Advisor", "advisor.py", "", "PT2M", False,
               "Optional AI second opinion on FirewallMate findings (runs without admin rights)")
+LISTS = App("FirewallMate Lists", "fetch_lists.py", "--port 5055", None, False,
+            "Downloads the threat lists when FirewallMate asks for them (runs without admin rights)", "PT15M")
+WATCHED = (*APPS, LISTS)            # what every install has
+EVERY = (*WATCHED, ADVISOR)
 OLD_TASKS = ("ZeroTier Sentinel", "Active Sessions Monitor", "ZeroTier Sentinel Advisor")
 
 
 def say(text: str) -> None:
-    print(text, flush=True)
+    # an account's name can have letters that the installer's pipe has no code for
+    code = getattr(sys.stdout, "encoding", None) or "utf-8"
+    print(text.encode(code, "replace").decode(code), flush=True)
 
 
 # ------------------------------------------------------------- who may write
@@ -305,6 +319,38 @@ def desktop_account() -> tuple[str, str]:
         kernel.LocalFree(text)
 
 
+def look_up(who: str) -> tuple[str, str] | None:
+    """(name, SID) of an account that a permission list names, in full or with one of
+    Windows' two-letter names. None if it is a group, or an account that is gone."""
+    advapi, kernel = _dll("advapi32"), _dll("kernel32")
+    sid, text = ctypes.c_void_p(), ctypes.c_void_p()
+    if not advapi.ConvertStringSidToSidW(ctypes.c_wchar_p(who), ctypes.byref(sid)):
+        return None
+    try:
+        name, domain = ctypes.create_unicode_buffer(256), ctypes.create_unicode_buffer(256)
+        size, domain_size, kind = wintypes.DWORD(256), wintypes.DWORD(256), wintypes.DWORD()
+        if not advapi.LookupAccountSidW(None, sid, name, ctypes.byref(size), domain, ctypes.byref(domain_size),
+                                        ctypes.byref(kind)) or kind.value != 1 \
+                or not advapi.ConvertSidToStringSidW(sid, ctypes.byref(text)):
+            return None
+        return f"{domain.value}\\{name.value}", ctypes.wstring_at(text.value or 0)
+    finally:
+        kernel.LocalFree(sid)
+        kernel.LocalFree(text)
+
+
+def owner_of(state: Path) -> tuple[str, str] | None:
+    """(name, SID) of the account a state folder belongs to: the one that may read it.
+
+    Only if the folder is locked down, so that an administrator has said so. The
+    tasks name an account too, but any account can make a task with our name.
+    """
+    if not locked(state):
+        return None
+    found = {account for account in map(look_up, readers(sddl_of(state))) if account}
+    return found.pop() if len(found) == 1 else None
+
+
 _FOLDERS = {"ProgramData": 0x23, "System": 0x25, "ProgramFiles": 0x26}
 
 
@@ -419,6 +465,9 @@ def copy_history(old: Path, new: Path) -> bool:
 def task_xml(app: App, folder: Path, sid: str) -> str:
     trigger = "" if app.delay is None else (
         f"<LogonTrigger><Enabled>true</Enabled><UserId>{escape(sid)}</UserId><Delay>{app.delay}</Delay></LogonTrigger>")
+    # what does its work and ends says itself what went wrong: it is not to be started again
+    again = "" if app.limit != "PT0S" else (
+        "\n    <RestartOnFailure><Interval>PT1M</Interval><Count>3</Count></RestartOnFailure>")
     # -E -s: the PYTHON* variables and the per-user packages are not ours
     arguments = f'-E -s "{folder / app.script}" {app.arguments}'.strip()
     return f"""<?xml version="1.0" encoding="UTF-16"?>
@@ -432,8 +481,7 @@ def task_xml(app: App, folder: Path, sid: str) -> str:
     <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <StartWhenAvailable>true</StartWhenAvailable>
-    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
-    <RestartOnFailure><Interval>PT1M</Interval><Count>3</Count></RestartOnFailure>
+    <ExecutionTimeLimit>{app.limit}</ExecutionTimeLimit>{again}
   </Settings>
   <Actions Context="Author"><Exec>
     <Command>{escape(str(folder / "python" / "pythonw.exe"))}</Command>
@@ -454,6 +502,33 @@ def old_tasks() -> list[str]:
     """The old program's tasks that are really its own: "Active Sessions
     Monitor" is a name something else could have."""
     return [name for name in OLD_TASKS if re.search(r"(sentinel_app|sessions_app|advisor)\.py", task_runs(name))]
+
+
+def last_used(folder: Path, state: Path) -> float:
+    """When `folder` was made or a file in `state` last written, whichever is
+    later. A state folder that others could write says nothing."""
+    info = folder.stat()
+    last = float(getattr(info, "st_birthtime", info.st_ctime))
+    for file in state.iterdir() if locked(state) else ():
+        with contextlib.suppress(OSError):                # a dashboard that still runs may replace it just now
+            if file.is_file() and not is_link(file):
+                last = max(last, file.stat().st_mtime)
+    return last
+
+
+def old_in_use(old: Path, old_data: Path, data: Path) -> bool:
+    """The old program is the one that was used until now.
+
+    Its tasks do not say so: any account can make a task with that name. Asked
+    is only what administrators alone can make, its program folder and the locked
+    state folders. A program folder that was left behind is older than the
+    state of FirewallMate.
+    """
+    if not admin_only(old) or not (old / "sentinel_app.py").is_file():
+        return False
+    if not locked(data) or not (data / KEY).exists():
+        return True                                       # FirewallMate was never used here
+    return last_used(old, old_data) > last_used(data, data)
 
 
 def register(app: App, folder: Path, sid: str) -> None:
@@ -537,7 +612,22 @@ def family(programs: list[Program], folders: tuple[Path, ...]) -> list[Program]:
     return found
 
 
+def close_windows() -> None:
+    """The dashboards' windows: a restart signs them out for good, and nobody wants to find them there after
+    an update. They are asked to close and no more, and nothing about it may stop an update."""
+    try:
+        left = window.close_all()
+        problem = f"{left} did not close" if left else ""
+    except Exception as exc:
+        problem = str(exc)
+    if problem:                                           # for the installer's log, not for its last page
+        print(f"the windows of the dashboards: {problem!a}", file=sys.stderr, flush=True)
+
+
 def stop(folder: Path, old: Path) -> None:
+    """End what runs. An update does it twice: the version before, just before its files are replaced, and then
+    the new one, because older versions did not close their windows."""
+    close_windows()
     kernel = _dll("kernel32")
     kernel.OpenProcess.restype = wintypes.HANDLE
     held: dict[int, Any] = {}                             # a handle keeps the number from being used again
@@ -554,7 +644,7 @@ def stop(folder: Path, old: Path) -> None:
         return refused or any(kernel.WaitForSingleObject(handle, 0) for handle in held.values())
     try:
         running()                                         # who belongs together is known only while they all run
-        for name in [app.task for app in (*APPS, ADVISOR)] + old_tasks():
+        for name in [app.task for app in EVERY] + old_tasks():
             _tool("schtasks.exe", "/End", "/TN", "\\" + name)
         for attempt in range(20):
             if not running():
@@ -575,16 +665,19 @@ def stop(folder: Path, old: Path) -> None:
 
 # ------------------------------------------------------------------- install
 def prepare_state(data: Path, old_data: Path, sid: str, in_use: bool) -> None:
-    """`in_use`: the old program is what ran until now. A folder of it that was
-    left behind does not count, or each update would bring its old state back."""
+    """`in_use`: what old_in_use() says. A folder of the old program that was left
+    behind does not count, or each update would bring its old state back."""
     if in_use and locked(old_data) and locked(data) and (data / KEY).exists():
         # both have been used, and the old program was the one in use until now
-        say(f"the state of an earlier FirewallMate was moved to {move_aside(data)}")
+        kept = move_aside(data)
+        say(f"{MOVED}ZeroTier Sentinel was the one used last, so its history, trusted list and settings count now. "
+            f"Those of FirewallMate are kept in {kept.parent} as {kept.name}")
     aside = None
     if not locked(data):
         if data.exists() or is_link(data):
             aside = move_aside(data)
-            say(f"{data} was there but not locked down, so nothing in it can be trusted; it was moved to {aside}")
+            say(f"{MOVED}others could have written to {data}, so nothing in it can be trusted. "
+                f"It is now called {aside.name}")
         make_locked(data, sid)
         if not locked(data) or any(data.iterdir()):
             raise SetupError(f"{data} could not be created as a new, empty, locked-down folder")
@@ -651,21 +744,30 @@ def install(folder: Path, advisor: bool = False) -> None:
         if not admin_only(part):
             raise SetupError(f"ordinary programs can change {part}, so it must not run as administrator")
     account, sid = desktop_account()
+    in_use = old_in_use(old, data / OLD_NAME, data / NAME)
+    before = [app.task for app in EVERY if task_runs(app.task)]
+    old_alone = APPS[0].task not in before and bool(old_tasks())          # only for what is started after a failure
+    # An update stays with whom the program belongs to, whoever is at the desktop now
+    owner = owner_of(data / OLD_NAME) if in_use else None
+    if not owner and APPS[0].task in before:
+        owner = owner_of(data / NAME)
+    if owner and owner[1] != sid:
+        say(f"{STAYS}{owner[0]}: it watches while that account is signed in, and only that account can open it. "
+            f"To give it to {account}, uninstall it first and then install it again.")
+        account, sid = owner
     say(f"for account {account}")
-    in_use = bool(old_tasks())
-    before = [app.task for app in (*APPS, ADVISOR) if task_runs(app.task)]
     advisor = advisor or bool(task_runs(OLD_TASKS[2]) or task_runs(ADVISOR.task))
     try:
         stop(folder, old)
         prepare_state(data / NAME, data / OLD_NAME, sid, in_use)
-        for app in (*APPS, ADVISOR) if advisor else APPS:
+        for app in EVERY if advisor else WATCHED:
             register(app, folder, sid)
             say(f"task {app.task}: {'on demand' if app.delay is None else 'starts at sign-in'}")
     except BaseException:
         # What watched until now goes on watching, and only that: tasks of both
         # would start two copies at the next sign-in.
-        if in_use:
-            for app in (*APPS, ADVISOR):
+        if in_use or old_alone:
+            for app in EVERY:
                 if app.task not in before and task_runs(app.task):
                     delete_task(app.task)
             if start(OLD_TASKS[0]):
@@ -728,7 +830,7 @@ def uninstall(folder: Path, purge: bool) -> None:
     What it prints is shown to the owner."""
     old, data = _folder("ProgramFiles") / OLD_NAME, _folder("ProgramData")
     stop(folder, folder)                                  # an old copy is not ours to stop here
-    for app in (*APPS, ADVISOR):
+    for app in EVERY:
         if task_runs(app.task) and not delete_task(app.task):
             raise SetupError(f"could not remove the task {app.task}")
     for line in switched_off(data / NAME):
@@ -736,6 +838,14 @@ def uninstall(folder: Path, purge: bool) -> None:
     say("If you used the AI helper: its settings, and the Claude API key if you stored one, stay in "
         rf"%APPDATA%\{NAME} (before 2.0: %APPDATA%\{OLD_NAME}) of your Windows account. Delete that folder "
         "if you want them gone, and delete the key in the Claude Console as well.")
+    say(rf"The dashboards' own browser profile, if there is one, stays in %LOCALAPPDATA%\{NAME} (before 2.0: "
+        rf"%LOCALAPPDATA%\{OLD_NAME}) of your Windows account. Delete that folder if you want it gone.")
+    for work in sorted(data.glob(WORKPLACES)):            # the helper was ended while it was answering
+        # Any account can make such a folder there, so what is in one is not ours to delete.
+        try:
+            os.rmdir(work)                                # only if it is empty; of a link only the link
+        except OSError:
+            say(f"NOT removed: {work}, a folder that the AI helper worked in. Delete it yourself.")
     if not purge:
         blocks = block_rules(_firewall_rules())
         if blocks:
@@ -762,7 +872,7 @@ def uninstall(folder: Path, purge: bool) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Used by the FirewallMate installer. Not for running by hand.")
     what = parser.add_mutually_exclusive_group(required=True)
-    for name in ("install", "stop", "uninstall"):
+    for name in ("install", "stop", "close", "uninstall"):
         what.add_argument(f"--{name}", action="store_true")
     parser.add_argument("--purge", action="store_true", help="with --uninstall: also the history, settings and blocks")
     parser.add_argument("--advisor", action="store_true", help="with --install: also the AI helper")
@@ -775,6 +885,8 @@ def main() -> int:
             install(folder, args.advisor)
         elif args.stop:
             stop(folder, _folder("ProgramFiles") / OLD_NAME)
+        elif args.close:                                  # setup.ps1, which stops the rest by itself
+            close_windows()
         else:
             uninstall(folder, args.purge)
     except (SetupError, OSError, subprocess.SubprocessError) as exc:

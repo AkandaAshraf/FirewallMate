@@ -1,7 +1,9 @@
 """Ways past the watch that a review of 2.0.0 found: what is taken for this PC
 itself, who chooses the direction, floods, busy files, settings on a command line."""
+import copy
 import json
 import os
+import sys
 import time
 from types import SimpleNamespace
 
@@ -9,6 +11,7 @@ import pytest
 from test_fwcheck_windows import COLLECTOR, between, run
 
 import sentinel_app
+from conftest import LAN_IP
 from ztmon import core, etw, flows, novelty, prove, threat, vpn
 
 windows_only = pytest.mark.skipif(os.name != "nt", reason="needs Windows")
@@ -70,7 +73,7 @@ def test_guessing_passed_on_through_any_address_of_this_pc_is_a_warning(snap, an
     row = {"srcIp": own, "user": "admin", "logonType": "3", "time": when}
     snap["failedLogons"] = [dict(row, id=n) for n in range(20)]
     (event,) = [e for e in analyse(snap) if e["kind"] == "failed-logon"]
-    assert event["severity"] == "info" and "no remote party is involved" in event["detail"]
+    assert event["severity"] == "info" and "No remote party is involved" in event["detail"]
     snap["failedLogons"] = [dict(row, id=n) for n in range(21)]
     (event,) = [e for e in analyse(snap) if e["kind"] == "failed-logon"]
     assert event["severity"] == "warning" and "passing on attempts" in event["detail"]
@@ -96,6 +99,89 @@ def test_trust_does_not_cover_going_back_to_a_remote_desktop_session(snap, analy
     for own in ("127.0.0.1", "::1", snap["localIps"][0]):                   # unlocked at the keyboard
         snap["netLogons"][0]["srcIp"] = own
         assert not [e for e in analyse(snap) if e["kind"] == "remote-logon"]
+
+
+def _row(source, when="2030-01-01T12:00:00", **more):
+    return {"srcIp": source, "user": "alex", "logonType": "7", "time": when, "id": 1, **more}
+
+
+def _session(address, when="2030-01-01T12:00:02", kind="reconnect", user="TESTPC\\alex"):
+    return {"id": 7, "time": when, "kind": kind, "user": user, "address": address, "msg": ""}
+
+
+@pytest.mark.parametrize("source, port", [("-", "-"), ("127.0.0.1", "0"), ("::1", "0"), ("127.0.0.1", None),
+                                          ("127.0.0.1", "-"), ("127.0.0.1", "")])
+def test_an_unlock_at_the_keyboard_is_quiet_however_it_is_written(snap, analyse, source, port):
+    snap["netLogons"] = [_row(source, **({} if port is None else {"srcPort": port}))]
+    snap["rdpEvents"] = [_session("LOCAL"), _session("LOCAL", kind="logon"), _session("", kind="logon"),
+                         {"time": "2030-01-01T12:00:02", "kind": "reconnect", "msg": "an older row"}]
+    assert not [e for e in analyse(snap) if e["kind"] == "remote-logon"]
+
+
+@pytest.mark.parametrize("address", ["127.0.0.1", "::1", "::%16777216", "0.0.0.0", "192.168.50.20"])
+@pytest.mark.parametrize("port", ["0", "-", None])
+def test_a_session_taken_up_through_a_tunnel_is_told_though_it_looks_like_an_unlock(snap, analyse, address, port):
+    assert "192.168.50.20" in snap["localIps"]
+    snap["netLogons"] = [_row("127.0.0.1", **({} if port is None else {"srcPort": port}))]
+    snap["rdpEvents"] = [_session(address)]
+    (event,) = [e for e in analyse(snap) if e["kind"] == "remote-logon"]
+    assert event["severity"] == "critical" and event["title"] == "Remote Desktop sign-in through a local tunnel"
+    assert event["meta"]["tunnel"] is True and event["meta"]["user"] == "alex" and event["source"] is None
+    assert "went back to a session" in event["detail"] and "At 2030-01-01 12:00:02" in event["detail"]
+    assert ("this PC's own address" in event["detail"]) != ("stands for this PC itself" in event["detail"])
+
+
+def test_a_port_on_the_other_side_of_an_unlock_is_a_tunnel_without_the_other_log(snap, analyse):
+    for source in ("127.0.0.1", "::1", snap["localIps"][0]):
+        snap["netLogons"] = [_row(source, srcPort="51154")]
+        (event,) = [e for e in analyse(snap) if e["kind"] == "remote-logon"]
+        assert event["severity"] == "critical" and event["meta"]["tunnel"] is True
+
+
+def test_remote_desktop_by_the_cached_password_is_remote_desktop(snap, analyse):
+    core.save_allowlist({"ips": [FRIEND], "users": ["alex"]})
+    snap["logonEventsCapped"] = {"failed": False, "succeeded": True, "cap": 1}
+    for ltype, words in (("12", "CachedRemoteInteractive (RDP) logon"), ("13", "(recorded as an unlock) logon")):
+        snap["netLogons"] = [{**_row(FRIEND), "logonType": ltype}]
+        (event,) = [e for e in analyse(snap) if e["kind"] == "remote-logon"]
+        assert event["severity"] == "critical" and words in event["detail"]
+        assert "does not cover Remote Desktop" in event["detail"]
+        for port in ("0", "-", "51154"):
+            snap["netLogons"] = [{**_row("127.0.0.1", srcPort=port), "logonType": ltype}]
+            found = [e for e in analyse(snap) if e["kind"] == "remote-logon"]
+            assert [e["meta"]["tunnel"] for e in found] == ([] if ltype == "13" and port != "51154" else [True])
+    assert "13" in threat.KEYBOARD_LOGON_TYPES and "12" not in threat.KEYBOARD_LOGON_TYPES
+    snap["failedLogons"] = [{**_row("127.0.0.1", srcPort="0"), "logonType": "13"}] * 5      # at the lock screen
+    assert [e["meta"]["origin"] for e in analyse(snap) if e["kind"] == "failed-logon"] == ["local"]
+    snap["failedLogons"] = [{**_row("127.0.0.1", srcPort="0"), "logonType": "12"}]
+    assert [e["meta"]["origin"] for e in analyse(snap) if e["kind"] == "failed-logon"] == ["tunnel"]
+
+
+def test_one_sign_in_in_both_logs_is_one_finding_and_a_later_one_is_told_as_well(snap, analyse):
+    def said():
+        return sorted(e["key"] for e in analyse(snap) if e["kind"] == "remote-logon")
+    snap["netLogons"] = [{**_row("127.0.0.1"), "logonType": "10"}]
+    snap["rdpEvents"] = [_session("127.0.0.1", kind="logon")]
+    assert said() == ["logon:tunnel:alex:10"]
+    snap["rdpEvents"] += [_session("127.0.0.1", when="2030-01-01T13:00:00")]        # an hour later, by this log only
+    assert said() == ["logon:tunnel:alex:10", "logon:tunnel:alex:session"]
+    snap["rdpEvents"] = [_session("127.0.0.1", user="TESTPC\\sam")]                 # and somebody else is not the same
+    assert said() == ["logon:tunnel:alex:10", "logon:tunnel:sam:session"]
+
+
+def test_a_session_from_elsewhere_is_told_once_from_the_security_log(snap, analyse):
+    snap["netLogons"] = [_row(FRIEND)]
+    snap["rdpEvents"] = [_session(FRIEND)]
+    (event,) = [e for e in analyse(snap) if e["kind"] == "remote-logon"]
+    assert event["source"] == FRIEND and event["meta"]["tunnel"] is False
+
+
+def test_trust_does_not_cover_a_session_taken_up_through_a_tunnel(snap, analyse):
+    core.save_allowlist({"ips": ["127.0.0.1"], "users": ["alex"]})
+    snap["rdpEvents"] = [_session("127.0.0.1")]
+    for _ in range(2):
+        (event,) = [e for e in analyse(snap) if e["kind"] == "remote-logon"]
+        assert event["severity"] == "critical" and "does not cover Remote Desktop" in event["detail"]
 
 
 # ------------------------------------------------------ the list of connections
@@ -411,6 +497,18 @@ def test_a_neighbour_that_uses_many_ports_every_day_is_learned_in_the_end(day):
     assert said[-1] == set()
 
 
+@pytest.mark.parametrize("local, said", [("127.0.0.1", False), ("0.0.0.0", True)])
+def test_what_this_pc_asks_is_no_scan_because_a_program_listens_to_itself_at_the_same_port(snap, local, said):
+    """Five answers of a name server on 2.0.0 and 2.0.1: "8.8.8.8 is trying one port after another"."""
+    det, events = threat.Detector(notify=False), []
+    for port in range(63057, 63063):
+        snap["tcp"] = [{"state": "Listen", "local": local, "lport": port, "pid": 5, "proc": "a test"},
+                       {"state": "Established", "local": LAN_IP, "lport": port, "remote": "8.8.8.8", "rport": 443,
+                        "pid": 9, "proc": "chrome"}]
+        events = det.analyse(copy.deepcopy(snap))
+    assert any("one port after another" in e["title"] for e in events) is said
+
+
 # ------------------------------------------------- settings on OpenVPN's command line
 EXE = "C:\\Program Files\\OpenVPN\\bin\\openvpn.exe"
 FOLDER = "C:\\Users\\sam\\OpenVPN\\config"
@@ -439,11 +537,60 @@ def test_what_openvpns_own_window_adds_leaves_a_client_a_client():
 
 
 @pytest.mark.parametrize("more", ["--mode server --tls-server", "--server 10.9.0.0 255.255.255.0",
-                                  "--setenv opt server 10.9.0.0 255.255.255.0"])
+                                  "--setenv opt server 10.9.0.0 255.255.255.0",
+                                  '--mo"de" server', '--mode"" server', '"--mo"de server', '--mode se"rver"',
+                                  '--server"" 10.9.0.0 255.255.255.0', "--mode\tserver",
+                                  # not a setting to OpenVPN, which goes on without it
+                                  "--mode server --setenv opt mode p2p x"])
 @pytest.mark.parametrize("place", ["{} --config office.ovpn", "--config office.ovpn {}"])
 def test_a_client_turned_into_a_server_on_the_command_line_is_a_server(more, place):
     (row,) = _vpn(place.format(more))
     assert row["role"] == "server" and row["clientAuth"] == "certificate"
+
+
+@pytest.mark.parametrize("more", ['--log "a"" b" --mode server "', '--log "a"" --mode server "'])
+def test_a_command_that_windows_own_libraries_split_in_two_ways_is_no_proof_of_a_client(more):
+    assert all(row["role"] == "unknown" for row in _vpn(f"{more} --config office.ovpn") if row["running"])
+    (row,) = _vpn(f"--config office.ovpn {more}")
+    assert (row["running"], row["role"], row["reason"]) == (True, "unknown", "command line")
+
+
+@pytest.mark.parametrize("more", ["--setenv opt re\u00admote decoy.example", "--setenv opt re\x01mote decoy.example",
+                                  "--setenv opt remote decoy.example 1194 udp extra"])
+def test_what_openvpn_passes_over_on_its_command_line_does_not_make_it_a_client(more):
+    (row,) = _vpn(f"--config office.ovpn {more}", (["dev", "tun"],))
+    assert (row["running"], row["role"]) == (True, "server")
+
+
+def test_a_command_line_without_a_program_name_or_with_marks_in_it_is_not_taken_for_a_client():
+    for line in (' --mode server --config office.ovpn', 'a"b c" --mode server " --config office.ovpn'):
+        snap = core.normalise_snapshot({"ok": True, "openvpnProcesses": [{"pid": 5, "path": EXE, "commandLine": line}],
+                                        "openvpnConfigs": [{"folder": "user", "name": "office", "file": "office.ovpn",
+                                                            "lines": [["client"], ["remote", "a.example"]]}]})
+        assert [r["role"] for r in vpn.openvpn_configs(snap) if r["running"]] == ["unknown"], line
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="asks Windows")
+@pytest.mark.parametrize("line", [
+    f'"{EXE}" {GUI}', "openvpn", "openvpn ", '"C:\\a b\\" --x', '"" --x', 'a --mo"de" server', 'a "--mo"de server',
+    'a --server"" 1 2', 'a "" b', 'a "b c" d', 'a "C:\\x\\\\" d', 'a C:\\x\\y \\\\server\\share', 'a b\\"c d\\"',
+    'a "b\\"c d" e', 'a "b c', 'a\t--mode\t server', 'a b""c d', 'a "\\\\\\"b" c'])
+def test_a_command_line_is_split_as_windows_splits_it(line):
+    import ctypes
+    split = ctypes.windll.shell32.CommandLineToArgvW
+    split.argtypes, split.restype = [ctypes.c_wchar_p, ctypes.c_void_p], ctypes.POINTER(ctypes.c_wchar_p)
+    count = ctypes.c_int()
+    words = split(line, ctypes.byref(count))
+    assert vpn._words(line) == (words[:count.value], True)
+
+
+def test_a_file_name_with_a_character_that_is_not_shown_is_still_that_file():
+    file = "my\u00a0office.ovpn"
+    snap = core.normalise_snapshot({"ok": True, "openvpnProcesses": [
+        {"pid": 5, "path": EXE, "commandLine": f'openvpn --config "{file}"'}], "openvpnConfigs": [
+        {"folder": "user", "name": "my office", "file": file, "lines": [["remote", "a.example"]]}]})
+    (row,) = vpn.openvpn_configs(snap)
+    assert (row["role"], row["running"]) == ("client", True)
 
 
 def test_the_last_word_counts_as_in_openvpn():
@@ -457,7 +604,7 @@ def test_the_last_word_counts_as_in_openvpn():
 
 @pytest.mark.parametrize("line, lines, role, reason", [
     ("--config other.ovpn --config office.ovpn", (["client"],), "unknown", "includes"),
-    ("--config office.ovpn --dev tun", (["client"],), "client", None)])
+    ("--config office.ovpn --dev tun", (["client"], ["remote", "a.example"]), "client", None)])
 def test_a_second_file_is_not_followed_and_that_is_said(line, lines, role, reason):
     (row,) = _vpn(line, lines)
     assert (row["role"], row["reason"]) == (role, reason)
@@ -568,3 +715,154 @@ function Get-CimInstance {
     snap = collected("$openvpnProcesses = NewList", "# Each WireGuard tunnel",
                      "openvpnProcesses = AsArray $openvpnProcesses", fakes)
     assert [(len(r["commandLine"]), r["cut"]) for r in snap["openvpnProcesses"]] == [(10, False), (2000, True)]
+
+
+# Events as the two logs hold them: a number, a time, and fields that are known by their place only
+LOGS = r"""
+$LogonLookbackMinutes = 1440; $MaxEvents = 400; $elevated = $true
+function Happened($number, $id, $count, $fields) {
+  $values = @(0..($count - 1) | ForEach-Object { [pscustomobject]@{ Value = "field $_" } })
+  foreach ($n in $fields.Keys) { $values[$n].Value = $fields[$n] }
+  [pscustomobject]@{ RecordId = $number; Id = $id; Properties = $values; Message = "event $id"
+                     TimeCreated = (Get-Date '2030-01-01T12:00:00').AddSeconds($number) }
+}
+function Get-WinEvent($LogName, $FilterXPath, $FilterHashtable, $MaxEvents, $ErrorAction) {
+  if ($FilterHashtable) {
+    Happened 5 25 3 @{ 0 = 'TESTPC\alex'; 1 = 2; 2 = '::%16777216' }
+    Happened 4 23 2 @{ 0 = 'TESTPC\alex'; 1 = 2 }
+    Happened 3 21 3 @{ 0 = 'TESTPC\alex'; 1 = 1; 2 = 'LOCAL' }
+  } elseif ($FilterXPath -like '*4625*') {
+    Happened 2 4625 21 @{ 5 = 'sam'; 10 = 2; 19 = '127.0.0.1'; 20 = 0 }
+  } elseif ($FilterXPath -like "*'7'*") {
+    Happened 1 4624 27 @{ 5 = 'alex'; 8 = 7; 18 = '::1'; 19 = 0 }
+  }
+}
+"""
+
+
+@windows_only
+def test_the_logs_are_read_so_that_a_tunnel_is_told_from_the_keyboard(analyse):
+    snap = collected("$failedLogons = NewList", "# " + "-" * 68 + " SMB",
+                     "failedLogons = AsArray $failedLogons; netLogons = AsArray $netLogons; "
+                     "rdpEvents = AsArray $rdpEvents", LOGS)
+    assert not snap["errors"]
+    (failed,), (unlock,) = snap["failedLogons"], snap["netLogons"]
+    assert (failed["user"], failed["srcIp"], failed["srcPort"], failed["logonType"]) == ("sam", "127.0.0.1", "0", "2")
+    assert (unlock["user"], unlock["srcIp"], unlock["srcPort"], unlock["logonType"]) == ("alex", "::1", "0", "7")
+    assert [(r["id"], r["kind"], r["user"], r["address"]) for r in snap["rdpEvents"]] == [
+        (5, "reconnect", "TESTPC\\alex", "::%16777216"), (4, "logoff", "TESTPC\\alex", ""),
+        (3, "logon", "TESTPC\\alex", "LOCAL")]
+    (event,) = [e for e in analyse(snap) if e["kind"] == "remote-logon"]
+    assert event["severity"] == "critical" and event["key"] == "logon:tunnel:alex:session"
+    snap["rdpEvents"] = snap["rdpEvents"][1:]
+    assert not [e for e in analyse(snap) if e["kind"] == "remote-logon"]
+
+
+@windows_only
+def test_other_sign_ins_cannot_push_a_remote_desktop_one_out_of_the_reading():
+    rows = [f"'{n} 3 {FRIEND} 1'" for n in range(9, 1, -1)] + [f"'1 10 {SERVER} 1'"]
+    # and without an account: the last ones, from this PC itself, and with no address
+    rows += [f"'{n} 3 {FRIEND} 7'" for n in range(19, 11, -1)] + ["'11 3 ::1 7'", "'10 3 - 7'"]
+    fakes = "$LogonLookbackMinutes = 1440; $MaxEvents = 5; $elevated = $true\n$rows = " + ", ".join(rows) + r"""
+$log = New-Object Xml.XmlDocument
+$log.LoadXml('<Log>' + (-join @($rows | ForEach-Object {
+  $nr, $type, $from, $who = $_ -split ' '
+  if ($who -eq '7') { $who = 'S-1-5-7' } else { $who = 'S-1-5-21-1' }
+  "<Event><System><EventID>4624</EventID><Nr>$nr</Nr></System><EventData><Data Name='TargetUserSid'>$who</Data>" +
+  "<Data Name='LogonType'>$type</Data><Data Name='IpAddress'>$from</Data></EventData></Event>" })) + '</Log>')
+function Get-WinEvent($LogName, $FilterXPath, $MaxEvents, $ErrorAction) {
+  $asked = $FilterXPath -replace ' and TimeCreated\[[^\]]*\]'
+  $rows = @($log.DocumentElement.SelectNodes($asked) | Select-Object -First $MaxEvents)
+  if (-not $rows) { throw (New-Object Management.Automation.ErrorRecord((New-Object Exception 'none'),
+    'NoMatchingEventsFound', 'ObjectNotFound', $null)) }
+  foreach ($e in $rows) {
+    $values = @(0..20 | ForEach-Object { [pscustomobject]@{ Value = '-' } })
+    $values[4].Value, $values[8].Value, $values[18].Value = @($e.EventData.Data | ForEach-Object { $_.'#text' })
+    [pscustomobject]@{ RecordId = $e.System.Nr; TimeCreated = Get-Date; Properties = $values }
+  }
+}
+"""
+    snap = collected("$failedLogons = NewList", "# " + "-" * 65 + " RDP log",
+                     "netLogons = AsArray $netLogons; logonEventsCapped = $logonEventsCapped", fakes)
+    assert not snap["errors"]
+    assert {(r["id"], r["logonType"], r["srcIp"], r["nameless"]) for r in snap["netLogons"]} == {
+        (1, "10", SERVER, False), *((n, "3", FRIEND, False) for n in range(5, 10)),
+        *((n, "3", FRIEND, True) for n in range(15, 20))}
+    assert snap["logonEventsCapped"] == {"failed": False, "succeeded": True, "cap": 5}
+
+
+# ------------------------------------------------- sign-ins that no check has read
+def test_sign_ins_that_no_check_has_read_are_said_to_be_missing(snap):
+    core.save_allowlist({"ips": [FRIEND]})
+    when = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())
+
+    def check(detector, first, last, **errors):
+        """One check that finds the network sign-ins numbered first to last, and reads five at most."""
+        rows = [{"id": n, "srcIp": FRIEND, "user": "sam", "logonType": "3", "time": when}
+                for n in range(last, first - 1, -1)][:5]
+        snap.update(netLogons=rows, errors=errors,
+                    logonEventsCapped={"failed": False, "succeeded": len(rows) == 5, "cap": 5})
+        found = [e for e in detector.analyse(snap) if e["kind"] == "log-limit"]
+        assert "still alert" not in str(found)
+        return [bool(e.get("new")) for e in found if e["severity"] == "warning"]
+
+    detector = threat.Detector(notify=False)
+    assert check(detector, 1, 9) == []              # the first check: there is nothing it can have missed since
+    assert check(detector, 1, 12) == []             # all since then were read
+    assert check(detector, 1, 0, securityLog="busy") == []
+    assert check(detector, 1, 16) == []             # nor is a check that could not read them taken for an empty log
+    assert check(detector, 1, 22) == [True]         # 17 was never read
+    assert check(detector, 1, 23) == [False]        # said once, and still on the page
+    quiet = threat.Detector(notify=False)
+    assert check(quiet, 1, 0) == []
+    assert check(quiet, 1, 9) == [True]             # there were none before: 1 to 4 were never read
+
+
+def test_sessions_without_an_account_are_counted_by_themselves_when_some_were_not_read(snap):
+    core.save_allowlist({"ips": [FRIEND]})
+
+    def check(detector, named, nameless):
+        when = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())
+        rows = [{"id": n, "srcIp": FRIEND, "user": "x", "logonType": "3", "time": when, "nameless": kind}
+                for kind, numbers in ((False, named), (True, nameless)) for n in numbers]
+        snap.update(netLogons=rows, logonEventsCapped={"failed": False, "succeeded": False, "cap": 5})
+        return [e["meta"]["which"] for e in detector.analyse(snap) if e["kind"] == "log-limit"]
+
+    detector = threat.Detector(notify=False)
+    assert check(detector, range(1, 3), range(11, 16)) == []
+    assert check(detector, range(1, 3), range(14, 19)) == []            # 15 was read before
+    assert check(detector, range(20, 23), range(15, 20)) == []          # seven in all, but not five of a kind new
+    assert check(detector, range(20, 23), range(31, 36)) == ["missed"]
+
+
+# ------------------------------------------------- this PC under an address it had before
+def moved(snap, detector, *times, now_at="10.20.30.40"):
+    """What is found about sign-ins from the address this PC had, once it has another one."""
+    rows = [{"id": n, "srcIp": MINE, "user": "owner", "logonType": "3", "workstation": "TESTPC",
+             "time": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(at))} for n, at in enumerate(times)]
+    snap.update(localIps=[now_at, "127.0.0.1"], failedLogons=rows, netLogons=rows[:1])
+    return [e for e in detector.analyse(snap) if e["kind"] in ("failed-logon", "remote-logon", "unusual")]
+
+
+def test_what_this_pc_did_under_an_earlier_address_is_still_its_own(snap):
+    then = time.time() - 3 * 3600
+    at_home = moved(snap, threat.Detector(notify=False), *[then] * 6, now_at=MINE)
+    assert [(e["severity"], e["meta"]["origin"]) for e in at_home] == [("info", "self")]
+    away = threat.Detector(notify=False)                            # the PC was off on the way
+    (event,) = moved(snap, away, *[then] * 6)
+    assert (event["severity"], event["meta"]["origin"], event["source"]) == ("info", "self", None)
+    assert f"{MINE} was this PC's own address then" in event["detail"]
+    assert away.baseline.failures == {}
+    # whoever has the address now is somebody else
+    found = moved(snap, away, *[then] * 6, *[then + 3600] * 5)
+    assert sorted((e["severity"], e["meta"]["origin"], e["meta"]["count"]) for e in found) == [
+        ("critical", "remote", 5), ("info", "self", 6)]
+
+
+@pytest.mark.parametrize("kept", [3600.0, -3 * DAY, "yesterday", True])
+def test_an_earlier_address_is_believed_for_a_day_or_two_only(snap, kept):
+    """One with a time from the future, after the clock was put right, would hide a stranger for as long."""
+    until = time.time() + kept if type(kept) is float else kept
+    (core.DATA / "own_addresses.json").write_text(json.dumps({MINE: until}), encoding="utf-8")
+    found = moved(snap, threat.Detector(notify=False), *[time.time() - 3 * DAY] * 6)
+    assert {e["meta"].get("origin") for e in found if e["kind"] == "failed-logon"} == {"remote"}

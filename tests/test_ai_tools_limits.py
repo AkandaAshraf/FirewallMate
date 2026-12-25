@@ -2,6 +2,8 @@
 no keys out of the environment, and no tool that cannot be limited.
 """
 import json
+import re
+from pathlib import Path
 
 import pytest
 
@@ -70,16 +72,31 @@ def test_a_command_of_the_owners_own_is_not_rewritten(monkeypatch, tmp_path, own
 
 
 def test_gemini_cli_is_not_offered_and_an_earlier_choice_of_it_sends_nothing(started):
-    for offered in advisor.PRESETS, advisor.BACKUPS, sentinel_app.ADVISOR_PRESETS, sentinel_app.ADVISOR_BACKUPS:
+    for offered in (advisor.PRESETS, sentinel_app.ADVISOR_PRESETS, *advisor.BACKUPS.values(),
+                    *sentinel_app.ADVISOR_BACKUPS.values()):
         assert "gemini" not in offered
     cfg = {**advisor.DEFAULTS, "enabled": True, "provider": "command", "command": ["gemini", "-p", "{prompt}"]}
     assert "no longer offered" in advisor.ready_problem(cfg)
     with pytest.raises(advisor.AdvisorError, match="no longer offered"):
         advisor.ask(cfg, "x")
-    assert advisor._backup({**cfg, "provider": "claude-api", "backup": "gemini"}) is None
+    for provider in advisor.BACKUPS:
+        assert advisor._backup({**cfg, "provider": provider, "backup": "gemini"}) is None
     assert started == []
+
+
+PAGE = (Path(sentinel_app.__file__).parent / "static" / "sentinel.js").read_text(encoding="utf-8")
 
 
 def test_the_page_and_the_helper_offer_the_same():
     assert set(advisor.PRESETS) == set(sentinel_app.ADVISOR_PRESETS)
-    assert {"none", *advisor.BACKUPS} == set(sentinel_app.ADVISOR_BACKUPS)
+    assert advisor.BACKUPS == sentinel_app.ADVISOR_BACKUPS
+    lists = re.findall(r'"?([\w-]+)"?: \[(\[.*?\])\]', PAGE[PAGE.index("const AI_BACKUPS = {"):], re.DOTALL)
+    offered = {name: re.findall(r'\["([\w-]+)", "', rows) for name, rows in lists}
+    assert offered == {name: ["none", *others] for name, others in sentinel_app.ADVISOR_BACKUPS.items()}
+
+
+def test_who_would_get_the_data_is_said_for_every_stand_in_of_ollama():
+    """Beside the choice, and by the helper while that one answers."""
+    for name in advisor.BACKUPS["ollama"]:
+        label, maker = advisor._MAKERS[name]
+        assert f'["{name}", "{label} (sends to {maker})"]' in PAGE

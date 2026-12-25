@@ -158,7 +158,8 @@ if ($state -eq 'free') {
 
 if ($state -eq 'free') {
     Show-Message ("$($cfg.Title) did not start within 45 seconds.`n`n" +
-        "Check Task Scheduler for '$($cfg.Task)', or run restart.ps1.") `
+        "Check Task Scheduler for '$($cfg.Task)', or run restart.ps1. If this comes again, Windows may have " +
+        "set port $port aside for Hyper-V, WSL or Docker; restarting the PC often helps.") `
         'FirewallMate - start failed' 'Error'
     exit 1
 }
@@ -166,8 +167,8 @@ if ($state -eq 'free') {
 if ($state -ne 'ours' -and -not $key) {
     Show-Message ("The access key could not be read from`n$keyFile`n`n" +
         "Without it this shortcut cannot tell whether the program on port $port is the " +
-        "dashboard, so nothing was opened. If the dashboard was installed by a different " +
-        "Windows account, sign in as that account or run setup.ps1 again.") `
+        "dashboard, so nothing was opened. If FirewallMate belongs to a different Windows " +
+        "account, sign in as that one. To change whose it is, uninstall it and install it again.") `
         'FirewallMate - locked' 'Warning'
     exit 1
 }
@@ -192,6 +193,13 @@ if ($NoBrowser) { exit 0 }
 # there, and only those that start this script. (ztmon/open.py: tidy_desktop.)
 $isAdmin = (New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator)
+# Whether somebody gave them to this script alone ("Run as administrator"), so that the account's
+# other programs do not have them. Not so without Windows' prompts, nor for the built-in Administrator,
+# who gets prompts only if a second setting says so.
+$prompts = 'HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+$builtIn = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value -like '*-500'
+$lent = $isAdmin -and (0 -ne [Microsoft.Win32.Registry]::GetValue($prompts, 'EnableLUA', 1)) -and
+    (-not $builtIn -or (1 -eq [Microsoft.Win32.Registry]::GetValue($prompts, 'FilterAdministratorToken', 0)))
 $shared = [Environment]::GetFolderPath('CommonDesktopDirectory')
 if (-not $isAdmin -and [IO.File]::Exists((Join-Path $shared 'FirewallMate.lnk'))) {
     foreach ($name in 'ZeroTier Sentinel.lnk', 'Active Sessions.lnk', 'FirewallMate.lnk') {
@@ -206,22 +214,49 @@ if (-not $isAdmin -and [IO.File]::Exists((Join-Path $shared 'FirewallMate.lnk'))
     }
 }
 
+# ztmon/open.py does the rest where it can: it leaves one window for each
+# dashboard, and brings a signed-in one to the front. It asks for the proof and
+# makes the ticket by itself, so nothing is handed over. Without it a new
+# window is opened here, whatever is open already.
+$pythonw = Join-Path $root '.venv\Scripts\pythonw.exe'
+if (-not $lent -and [IO.File]::Exists($pythonw)) {
+    try {
+        Start-Process -FilePath $pythonw -ArgumentList "-E -s -m ztmon.open $App" -WorkingDirectory $root
+        exit 0
+    } catch { }
+}
+
 # 3. sign the browser in with a ticket. The key itself never leaves this script.
 $url = "http://127.0.0.1:$port/?t=" + (New-Ticket -Port $port -Key $key)
 
 # 4. open in a browser profile reserved for these dashboards
-$profileDir = Join-Path $env:LOCALAPPDATA 'FirewallMate\browser'
-$browsers = @(
-    "$env:ProgramFiles\BraveSoftware\Brave-Browser\Application\brave.exe",
-    "$env:LOCALAPPDATA\BraveSoftware\Brave-Browser\Application\brave.exe",
-    "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
-    "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe",
-    "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe",
-    "$env:ProgramFiles\Chromium\Application\chrome.exe",
-    "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
-    "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe"
-)
-$exe = $browsers | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+# Where to look is asked of Windows, not of variables that any program can set.
+# Somebody may start the shortcut as administrator: then a browser in the
+# account's own folder, which any program of theirs can replace, is not used.
+$own = [Environment]::GetFolderPath('LocalApplicationData')
+$profileDir = Join-Path $own 'FirewallMate\browser'
+$places = @([Environment]::GetFolderPath('ProgramFiles'), [Environment]::GetFolderPath('ProgramFilesX86'))
+if (-not $isAdmin) { $places += $own }
+$browsers = foreach ($program in 'BraveSoftware\Brave-Browser\Application\brave.exe', 'Google\Chrome\Application\chrome.exe',
+                                 'Chromium\Application\chrome.exe', 'Microsoft\Edge\Application\msedge.exe') {
+    foreach ($place in $places) { if ($place) { Join-Path $place $program } }
+}
+$exe = $browsers | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+
+if ($lent) {
+    # a browser takes its settings and extensions from places that any program of the account can write to
+    Show-Message ("FirewallMate is running, but this was started with administrator rights, and a browser " +
+        "must not have those. So nothing was opened. Open FirewallMate with a double-click on its shortcut.") `
+        'FirewallMate - not opened' 'Warning'
+    exit 1
+}
+if (-not $exe -and $isAdmin) {
+    # nor the usual browser: which one that is, any program of the account can set
+    Show-Message ("No browser was found that is safe to start with administrator rights, so " +
+        "nothing was opened. Use the shortcut without administrator rights.") `
+        'FirewallMate - not opened' 'Warning'
+    exit 1
+}
 
 if ($exe) {
     Start-Process -FilePath $exe -ArgumentList @(

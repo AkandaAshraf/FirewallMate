@@ -8,6 +8,7 @@ input like any other.
 """
 import json
 import os
+import shlex
 import sys
 from pathlib import Path
 
@@ -28,7 +29,7 @@ BIDI = chr(0x202E)
 def config(lines, name="office", folder="user", file=None, blocks=(), too_big=False, unreadable=False):
     """A row as the collector sends it: each kept line as its words."""
     return {"folder": folder, "name": name, "file": file or f"{name}.ovpn",
-            "lines": [vpn._words(line) if isinstance(line, str) else line for line in lines],
+            "lines": [shlex.split(line) if isinstance(line, str) else line for line in lines],
             "blocks": list(blocks), "tooBig": too_big, "unreadable": unreadable}
 
 
@@ -79,7 +80,7 @@ def test_a_client_config_connects_out_and_says_where():
 
 def test_point_to_point_with_nowhere_to_call_waits_for_the_other_end():
     # no client, no server, no remote: it listens for whoever has the key
-    cfg = one(configs(config(["dev tun", "ifconfig 10.4.0.1 10.4.0.2", "secret"])))
+    cfg = one(configs(config(["dev tun", "ifconfig 10.4.0.1 10.4.0.2", "secret ''"])))
     assert cfg["role"] == "server" and cfg["clientAuth"] == "shared key" and cfg["strangersAnswered"] is False
     # and without a key or TLS nothing checks the other end at all
     bare = one(configs(config(["dev tun"], name="bare")))
@@ -87,6 +88,62 @@ def test_point_to_point_with_nowhere_to_call_waits_for_the_other_end():
     # with no tunnel device OpenVPN will not start it at all, so it waits for nobody
     empty = one(configs(config([], name="empty")))
     assert empty["role"] == "client" and empty["readable"] is True and empty["remotes"] == []
+
+
+@pytest.mark.parametrize("lines, auth", [
+    (["client"], "certificate"), (["tls-client"], "certificate"), (["pull"], "none"),
+    # with a word too many OpenVPN does not know the setting and goes on without it
+    (["client x"], "none"), (["tls-client x"], "none"), (["remote decoy.example 1194 udp extra"], "none"),
+    (["remote"], "none"), (["secret a b c"], "none"), (["client", "secret '' ''"], "shared key")])
+def test_only_an_address_to_call_makes_a_config_connect_out(analyse, lines, auth):
+    cfg = one(configs(config(["dev tun", *lines])))
+    assert (cfg["role"], cfg["clientAuth"]) == ("server", auth)
+    assert len(of(analyse(server_snap(lines=("dev tun", *lines))), "vpn-config")) == (auth == "none")
+    # with `nobind` and nowhere to connect to OpenVPN does not start
+    assert one(configs(config(["dev tun", "nobind", *lines])))["role"] == "client"
+
+
+@pytest.mark.parametrize("lines, role, proto, auth", [
+    # a tcp-server never calls anybody: it waits, and the remote only says who may come
+    (["proto tcp-server", "remote a.example"], "server", "tcp", "none"),
+    (["proto tcp6-server", "tls-server", "remote a.example 443"], "server", "tcp", "certificate"),
+    (["remote a.example 443 tcp4-server", "secret ''"], "server", "tcp", "shared key"),
+    (["remote a.example 443 tcp-client", "remote b.example 443 tcp-server"], "server", "tcp", "none"),
+    (["proto tcp-client", "remote a.example 443"], "client", "tcp", None),
+    # the remote's own word counts before `proto`
+    (["proto tcp-server", "remote a.example 443 tcp-client"], "client", "tcp", None),
+    # with `float` packets are taken from any address
+    (["remote a.example", "float"], "server", "udp", "none"),
+    (["remote a.example", "float", "tls-server"], "server", "udp", "certificate"),
+    (["remote a.example", "float", "nobind"], "server", "udp", "none"),
+    (["remote a.example", "float", "nobind", "secret ''"], "client", "udp", None),
+    (["remote a.example"], "client", "udp", None),
+    # a TLS client begins every session itself; TCP that calls out takes nobody else in
+    (["client", "remote a.example", "float"], "client", "udp", None),
+    (["proto tcp-client", "remote a.example", "float"], "client", "tcp", None),
+])
+def test_a_config_that_waits_although_it_names_a_remote_is_a_server(analyse, lines, role, proto, auth):
+    cfg = one(configs(config(["dev tun", *lines])))
+    assert (cfg["role"], cfg["proto"], cfg["clientAuth"]) == (role, proto, auth)
+    events = analyse(server_snap(lines=("dev tun", *lines)))
+    assert len(of(events, "vpn-server")) == (role == "server")
+    assert len(of(events, "vpn-config")) == (auth == "none")
+
+
+def test_a_client_told_to_wait_on_its_command_line_or_in_a_connection_is_a_server():
+    rows = config(["dev tun", "tls-client", "remote a.example"])
+    assert one(configs(rows, procs=[process("office.ovpn")]))["role"] == "client"
+    told = one(configs(rows, procs=[process("office.ovpn", extra="--proto tcp-server")]))
+    assert (told["role"], told["proto"], told["running"]) == ("server", "tcp", True)
+    # what the collector saw where it keeps no settings
+    assert one(configs(dict(rows, waits=True)))["role"] == "server"
+
+
+def test_a_line_openvpn_does_not_know_does_not_replace_one_it_does():
+    lines = ["mode server", "tls-server", "verify-client-cert none"]
+    cfg = one(configs(config([*lines, "mode p2p x", "verify-client-cert require x", "tls-crypt a b c",
+                              "auth-user-pass-verify x"])))
+    assert (cfg["role"], cfg["clientAuth"], cfg["strangersAnswered"]) == ("server", "none", True)
 
 
 def test_the_last_setting_wins_and_port_and_lport_count_in_order():
@@ -97,7 +154,63 @@ def test_the_last_setting_wins_and_port_and_lport_count_in_order():
     # the collector sends each setting at its last place; repeated here, the result is the same
     assert one(configs(config(["mode server", "port 443", "lport 1195", "port 8443"])))["port"] == 8443
     assert one(configs(config(["mode server", "proto tcp", "proto udp6"])))["proto"] == "udp"
-    assert one(configs(config(["mode server", "port 70000"])))["port"] == 1194      # not a port
+    assert one(configs(config(["mode server", "port nosuchport"])))["port"] == 1194      # not a port
+
+
+@pytest.mark.parametrize("word, port", [
+    ("https", 443), ("000443", 443), ("0443", 443), ("nosuchport", 1194), ("0", 1194)])
+def test_a_port_is_read_as_windows_reads_it_for_openvpn(analyse, word, port):
+    for line in (f"port {word}", f"lport {word}", f"local * {word}"):
+        assert one(configs(config(["mode server", "proto tcp-server", line])))["port"] == port, line
+    event = one(of(analyse(server_snap(lines=("mode server", "proto tcp-server", f"port {word}"),
+                                       firewallAllowPorts=[rule(443)])), "vpn-server"))
+    assert f"on TCP port {port}." in event["detail"]
+    assert event["meta"]["firewall"] == ("open" if port == 443 else "blocked")
+
+
+@pytest.mark.parametrize("lines, port, proto, bind", [
+    (["local * 443 tcp-server"], 443, "tcp", "*"),
+    (["port 1194", "local * 443 tcp-server"], 443, "tcp", "*"),     # its own words count, also before `port`
+    (["local 192.0.2.7 https tcp4-server", "port 1194"], 443, "tcp", "192.0.2.7"),
+    (["proto tcp-server", "local * 443"], 443, "tcp", "*"),
+    (["proto tcp-server", "local * 443 udp"], 443, "udp", "*"),
+    (["port 1200", "local 192.0.2.7"], 1200, "udp", "192.0.2.7"),
+])
+def test_local_can_name_the_port_and_the_protocol(lines, port, proto, bind):
+    cfg = one(configs(config(["mode server", *lines])))
+    assert (cfg["port"], cfg["proto"], cfg["bind"]) == (port, proto, bind)
+
+
+def test_each_port_a_server_waits_on_is_told_with_what_the_firewall_says(analyse):
+    lines = ("mode server", "verify-client-cert none", "management 0.0.0.0 7505", "local * 443 tcp-server",
+             "local 192.0.2.7 1194 udp", "local 192.0.2.8 1194 udp")
+    snap = server_snap(lines=lines, firewallAllowPorts=[rule(443)])
+    first, second = vpn.openvpn_configs(snap)
+    assert (first["port"], first["proto"], first["bind"]) == (1194, "udp", None)     # on two addresses
+    assert (second["port"], second["proto"], second["bind"]) == (443, "tcp", "*")
+    # the first keeps the id it has with one `local`, so that a mark on it stays
+    assert first["id"] == vpn.instance_id("openvpn", "user/home-server.ovpn") != second["id"]
+    assert core.VPN_ID.fullmatch(second["id"])
+    events = analyse(snap)
+    said = {e["meta"]["port"]: e["meta"]["firewall"] for e in of(events, "vpn-server")}
+    assert said == {1194: "blocked", 443: "open"}
+    problems = sorted((e["meta"]["problem"], e["meta"]["port"]) for e in of(events, "vpn-config"))
+    assert problems == [("management-exposed", 7505), ("no-client-auth", 443), ("no-client-auth", 1194)]
+    # the limit holds for them too
+    many = [config(["mode server", *(f"local * {n} udp" for n in range(1, 9))], name=f"c{n}") for n in range(60)]
+    assert len(configs(*many)) == vpn.MAX_CONFIGS
+
+
+def test_a_running_server_is_told_with_the_port_it_really_waits_on():
+    def seen(*sockets, lines=("mode server", "management 127.0.0.1 7505")):
+        cfg = one(configs(config(list(lines)), procs=[process("office.ovpn")],
+                          udp=[{"local": "0.0.0.0", "lport": p, "pid": 4410} for p, proto in sockets if proto == "udp"],
+                          tcp=[{"local": "0.0.0.0", "lport": p, "pid": 4410, "state": "Listen"}
+                               for p, proto in sockets if proto == "tcp"]))
+        return cfg["port"], cfg["proto"]
+    assert seen((443, "tcp")) == (443, "tcp")
+    assert seen((443, "udp"), (1194, "udp")) == (1194, "udp")       # as the config says
+    assert seen((7505, "tcp")) == seen() == (1194, "udp")           # the control port is not the tunnel's
 
 
 def test_setting_names_and_values_are_matched_exactly_as_openvpn_does():
@@ -114,12 +227,12 @@ def test_setting_names_and_values_are_matched_exactly_as_openvpn_does():
     (["verify-client-cert none"], "none"),
     (["verify-client-cert optional"], "none"),
     (["client-cert-not-required"], "none"),
-    (["verify-client-cert none", "auth-user-pass-verify"], "password"),
+    (["verify-client-cert none", "auth-user-pass-verify '' ''"], "password"),
     # a plugin may check a password, or do something else entirely
-    (["verify-client-cert none", "plugin"], "plugin"),
+    (["verify-client-cert none", "plugin ''"], "plugin"),
     (["verify-client-cert none", "management-client-auth"], "control port"),
-    (["verify-client-cert none", "plugin", "management-client-auth", "auth-user-pass-verify"], "password"),
-    (["plugin", "management-client-auth"], "certificate"),
+    (["verify-client-cert none", "plugin ''", "management-client-auth", "auth-user-pass-verify '' ''"], "password"),
+    (["plugin ''", "management-client-auth"], "certificate"),
 ])
 def test_how_a_server_checks_its_clients(lines, auth):
     assert one(configs(config(["mode server", "tls-server", *lines])))["clientAuth"] == auth
@@ -129,7 +242,7 @@ def test_how_a_server_checks_its_clients(lines, auth):
 def test_a_shared_key_leaves_strangers_without_an_answer(gate):
     # inline as a block, or named as a file: either way strangers get nothing
     assert one(configs(config(["mode server"], blocks=["ca", gate])))["strangersAnswered"] is False
-    assert one(configs(config(["mode server", gate])))["strangersAnswered"] is False
+    assert one(configs(config(["mode server", f"{gate} ''"])))["strangersAnswered"] is False
 
 
 @pytest.mark.parametrize("args, network, password", [
@@ -149,8 +262,8 @@ def test_the_control_port_is_judged_by_where_it_listens(args, network, password)
 
 def test_a_running_config_is_matched_by_its_place_in_the_folder():
     rows = configs(config(["mode server"], name="srv", folder="auto"),
-                   config(["client"], name="srv", folder="user", file="sub\\srv.ovpn"),
-                   config(["client"], name="laptop"),
+                   config(["client", "remote a.example"], name="srv", folder="user", file="sub\\srv.ovpn"),
+                   config(["client", "remote a.example"], name="laptop"),
                    procs=[process("C:\\Program Files\\OpenVPN\\config-auto\\srv.ovpn"),
                           process("laptop.ovpn", pid=4420)],
                    udp=[{"local": "0.0.0.0", "lport": 1194, "pid": 4410},
@@ -166,6 +279,68 @@ def test_a_running_config_is_matched_by_its_place_in_the_folder():
     # OpenVPN GUI changes into the folder and passes the bare name
     assert by_file[("user", "laptop.ovpn")]["running"] is True
     assert by_file[("user", "laptop.ovpn")]["listening"] == ["127.0.0.1:25340/tcp"]
+
+
+CLIENT = ["client", "dev tun", "nobind", "remote a.example"]
+OPEN = ["dev tun", "mode server", "tls-server", "verify-client-cert none"]
+HOME = "C:\\Users\\someone\\OpenVPN\\config"
+
+
+@pytest.mark.parametrize("key, port, local, other", [
+    ("udp", 1194, "0.0.0.0", True), ("udp", 443, "::", True), ("tcp", 50001, "0.0.0.0", True),
+    ("udp", 50001, "0.0.0.0", False),       # a port that Windows picked, as every client has one
+    ("tcp", 25340, "127.0.0.1", False),     # OpenVPN GUI's control port
+    ("tcp", 7505, "0.0.0.0", False),        # its own control port, which has a finding of its own
+])
+def test_a_process_that_waits_like_a_server_is_not_the_client_of_the_same_name(analyse, key, port, local, other):
+    """OpenVPN GUI passes the bare name, and a file elsewhere can have the same."""
+    row = dict(config([*CLIENT, "management 0.0.0.0 7505"]), path=f"{HOME}\\office.ovpn")
+    sockets = {key: [{"local": local, "lport": port, "pid": 4410, "state": "Listen"}]}
+    by_folder = {r["folder"]: r for r in configs(row, procs=[process("office.ovpn")], **sockets)}
+    assert by_folder["user"]["role"] == "client" and by_folder["user"]["running"] is not other
+    assert ("process" in by_folder) is other
+    if other:
+        assert by_folder["process"]["role"] == "unknown"
+        assert by_folder["process"]["listening"] == [f"{local}:{port}/{key}"]
+    # the full path is certain, whatever it waits on
+    assert one(configs(row, procs=[process(f"{HOME}\\office.ovpn")], **sockets))["running"] is True
+
+
+def test_a_client_that_names_its_own_port_may_wait_on_it():
+    lines = ["client", "dev tun", "lport 1200", "remote a.example"]
+    for port, rows in ((1200, 1), (1201, 2)):
+        assert len(configs(config(lines), procs=[process("office.ovpn")],
+                           udp=[{"local": "0.0.0.0", "lport": port, "pid": 4410}])) == rows
+
+
+@pytest.mark.parametrize("command, running", [
+    (f"--config {HOME}\\office.ovpn", True),
+    (f"--config \\\\?\\{HOME}\\office.ovpn", True),
+    (f"--cd {HOME} --config office.ovpn", True),
+    (f"--cd {HOME} --config office.ovpn --cd C:\\other", True),
+    # these run another file of that name
+    ("--config \\\\?\\C:\\other\\office.ovpn", False),
+    ("--config \\\\server.example\\share\\office.ovpn", False),
+    (f"--cd C:\\other --config office.ovpn --cd {HOME}", False),
+])
+def test_a_config_named_by_its_path_is_that_file_and_no_other(command, running):
+    row = dict(config(CLIENT), path=f"{HOME}\\office.ovpn")
+    rows = {r["folder"]: r for r in configs(row, procs=[
+        {"pid": 4410, "path": OPENVPN_EXE, "commandLine": f"openvpn {command}"}])}
+    assert rows["user"]["running"] is running and ("process" in rows) is not running
+
+
+@pytest.mark.parametrize("twin", ["my  office.ovpn", "my\u200b office.ovpn"])
+@pytest.mark.parametrize("server_first", [True, False])
+def test_of_two_files_whose_names_look_the_same_the_one_that_lets_in_more_is_told(analyse, twin, server_first):
+    rows = [dict(config(lines, name="my office", file=file), path=f"{HOME}\\{file}")
+            for lines, file in ((CLIENT, "my office.ovpn"), (OPEN, twin))]
+    snap = fw_snap(ok=True, openvpnConfigs=rows[::-1] if server_first else rows,
+                   openvpnProcesses=[process(f"{HOME}\\{twin}")])
+    snap = core.normalise_snapshot(snap)
+    cfg = one(vpn.openvpn_configs(snap))
+    assert (cfg["role"], cfg["clientAuth"], cfg["running"]) == ("server", "none", True)
+    assert one(of(analyse(snap), "vpn-config"))["severity"] == "critical"
 
 
 def test_the_running_process_settings_override_the_file():
@@ -200,7 +375,7 @@ def test_a_config_that_cannot_be_checked_is_unknown_never_a_client(row, reason):
 def test_lines_that_are_not_lines_are_skipped():
     assert vpn._settings(7) is None and vpn._settings("client") is None
     seen, remotes = vpn._settings([[], [7, "x"], "client", ["remote"], ["port", 1194, "443"], None])
-    assert seen == {"client": [], "port": ["443"]} and remotes == [[]]
+    assert seen == {"client": [], "port": ["443"]} and remotes == []
 
 
 def test_hostile_config_files_are_cleaned_bounded_and_never_choose_the_id():
@@ -230,6 +405,31 @@ def test_the_number_of_configs_and_their_lines_is_bounded():
 def test_no_snapshot_no_configs():
     assert vpn.openvpn_configs(None) == [] and vpn.openvpn_configs({}) == []
     assert vpn.wireguard_tunnels([]) == [] and vpn.wireguard_tunnels({}) == []
+
+
+# ------------------------------------------- digits that are none to int()
+RAISED = "\u00b2"                                # a raised 2: str.isdigit() says yes, int() refuses it
+
+
+@pytest.mark.parametrize("field, line", [
+    ("latest-handshakes", ["home", KEY_A, RAISED]), ("persistent-keepalive", ["home", KEY_A, RAISED]),
+    ("listen-port", ["home", RAISED])])
+def test_a_raised_digit_from_wireguard_is_no_number(field, line):
+    (row,) = vpn.wireguard_tunnels(core.normalise_snapshot(wg(**{field: [line]})))
+    assert row["listenPort"] is None
+    assert all(p["lastHandshake"] is None and p["keepalive"] is None for p in row["peers"])
+
+
+@pytest.mark.parametrize("lines, extra", [
+    ([f"port {RAISED}"], ""), ([f"lport {RAISED}"], ""), ([f"remote a.example {RAISED}"], ""),
+    ([f"management 127.0.0.1 {RAISED}"], ""), ([], f"--management 127.0.0.1 {RAISED}")])
+def test_a_raised_digit_as_a_port_stops_nothing(lines, extra):
+    snap = core.normalise_snapshot({"ok": True, "openvpnConfigs": [config(["dev tun", *lines])],
+                                    "openvpnProcesses": [process("office.ovpn", extra=extra)] if extra else []})
+    (row,) = vpn.detect(snap)
+    assert row["product"] == "OpenVPN"
+    (cfg,) = vpn.openvpn_configs(snap)
+    assert cfg["port"] == 1194 and (cfg["management"] or {"port": None})["port"] is None
 
 
 # -------------------------------------------------------------- WireGuard
@@ -446,7 +646,7 @@ def test_a_server_that_checks_nobody_is_critical_while_it_runs(analyse):
     event = one(of(analyse(server_snap(lines=("mode server", "verify-client-cert none"))), "vpn-config"))
     assert event["severity"] == "critical" and event["title"] == "An OpenVPN server on this PC lets anyone connect"
     assert "without asking for a certificate, a password or a shared key" in event["detail"]
-    with_password = server_snap(lines=("mode server", "verify-client-cert none", "auth-user-pass-verify"))
+    with_password = server_snap(lines=("mode server", "verify-client-cert none", "auth-user-pass-verify '' ''"))
     assert not of(analyse(with_password), "vpn-config")
     assert "Clients need only a password" in one(of(analyse(with_password), "vpn-server"))["detail"]
 
@@ -503,6 +703,10 @@ def test_a_running_openvpn_from_elsewhere_says_where_it_waits_and_can_be_marked_
     assert 'Its config "hidden.ovpn" is not in any of OpenVPN\'s config folders' in event["detail"]
     assert "It is waiting for packets on 0.0.0.0:1194/udp." in event["detail"]
     assert event["key"] == f"vpn-unread:{event['meta']['vpn']}:running:elsewhere"
+    # a check in which the folders could not be read to the end says so, and is no news
+    detector, cut = threat.Detector(notify=False), {**snap, "errors": {"openvpnConfigs": "more than 64 config files"}}
+    first, second = (one(of(detector.analyse(s), "vpn-unread")) for s in (snap, cut))
+    assert first["new"] and "new" not in second and second["meta"]["reason"] == "missed"
     core.save_allowlist({"vpns": [event["meta"]["vpn"]]})
     assert not of(analyse(snap), "vpn-unread")
     # started with no config file at all, and listening on nothing
@@ -514,7 +718,7 @@ def test_a_running_openvpn_from_elsewhere_says_where_it_waits_and_can_be_marked_
 
 
 def test_a_server_whose_clients_a_plugin_or_the_control_port_checks_says_so(analyse):
-    plugin = server_snap(lines=("mode server", "verify-client-cert none", "plugin"))
+    plugin = server_snap(lines=("mode server", "verify-client-cert none", "plugin ''"))
     events = analyse(plugin)
     assert not of(events, "vpn-config")
     assert "A plugin decides who may connect" in one(of(events, "vpn-server"))["detail"]
@@ -671,7 +875,7 @@ def test_the_collector_keeps_only_named_directives_and_never_a_block():
     for word in ("auth-user-pass'", "'askpass", "'up'", "'down'", "'script-security"):
         assert word not in reader, word
     # key material is skipped; only a <connection> is read, and only for where it connects
-    assert "if ($block -cne 'connection') { continue }" in reader
+    assert "if ($block -cnotmatch '^connection\\z') { continue }" in reader
     assert "-ccontains $name -and -not $block" in reader
     folder = COLLECTOR.split("function Read-OvpnFolder", 1)[1].split("\n}\n", 1)[0]
     assert folder.count("ReparsePoint") == 2 and "$extensions -notcontains $entry.Extension" in folder
@@ -695,7 +899,7 @@ def test_the_collectors_reader_keeps_keys_and_links_out(tmp_path):
     assert office["lines"][:5] == [["client"], ["dev", "tun"], ["proto", "udp"], ["nobind"],
                                    ["redirect-gateway", "def1"]]
     # a plugin's settings, an included file's path and a password file are never kept
-    assert ["plugin"] in office["lines"] and ["config"] in office["lines"]
+    assert ["plugin", "", ""] in office["lines"] and ["config", ""] in office["lines"]
     assert ["port", "1195"] in office["lines"]                                # -- is dropped
     assert ["management", "127.0.0.1", "7505"] in office["lines"]             # not the comment after it
     remotes = [line for line in office["lines"] if line[0] == "remote"]
@@ -704,7 +908,7 @@ def test_the_collectors_reader_keeps_keys_and_links_out(tmp_path):
     server = rows["server.ovpn"]
     assert ["remote", "inside-connection.example", "443", "tcp"] in server["lines"]   # a <connection> is read
     assert ["port", "1194"] in server["lines"] and ["port", "9999"] not in server["lines"]   # for where only
-    assert ["auth-user-pass-verify"] in server["lines"] and server["blocks"] == ["connection", "dh"]
+    assert ["auth-user-pass-verify", "", ""] in server["lines"] and server["blocks"] == ["connection", "dh"]
     assert rows["unterminated.ovpn"]["lines"] == [["client"]]                 # nothing after an open block
     assert rows["big.ovpn"]["tooBig"] is True and rows["big.ovpn"]["lines"] == []
     # the corners where OpenVPN reads differently from a plain reading
@@ -737,7 +941,130 @@ def test_the_collectors_reader_keeps_keys_and_links_out(tmp_path):
     assert parsed["padded.ovpn"]["port"] == 1194 and parsed["held.ovpn"]["port"] == 443
     assert parsed["tags.ovpn"]["role"] == "client" and parsed["tags.ovpn"]["strangersAnswered"] is False
     assert parsed["locked.ovpn"]["role"] == "unknown" and parsed["locked.ovpn"]["reason"] == "unreadable"
-    assert parsed["big.ovpn"]["reason"] == "too big"
+    assert parsed["big.ovpn"]["reason"] == "too big" and parsed["unterminated.ovpn"]["reason"] == "unclear"
+
+
+LISTENS = b"dev tun\n"
+DECOY = b"remote decoy.example 1194\n"
+OPEN_SERVER = b"mode server\ntls-server\nverify-client-cert none\n"
+# what is in the file -> (role, how the other end is checked) as OpenVPN reads it, "unknown" where that is not certain
+READ_AS_OPENVPN = {
+    # C's white space: 0x85 and 0xA0 are none, so this line does not end the block
+    "nbsp-tag": (LISTENS + b"<ca>\n\xa0</ca>\nclient\n" + DECOY + b"</ca>\n" + OPEN_SERVER, ("server", "none")),
+    "nel-tag": (LISTENS + b"<ca>\n\x85</ca>\nclient\n" + DECOY + b"</ca>\n" + OPEN_SERVER, ("server", "none")),
+    "tab-tag": (LISTENS + b"<ca>\n \t\v\f</ca>\n" + DECOY, ("client", None)),
+    "nbsp-word": (LISTENS + b"setenv opt remote\xa0decoy.example 1194\n", ("server", "none")),
+    "nbsp-quoted": (LISTENS + b"setenv opt remote\xa0'decoy.example' 1194\n", ("server", "none")),
+    # a block that does not end, and an end without a start
+    "open-block": (LISTENS + DECOY + b"<ca>\nx\n" + OPEN_SERVER, ("unknown", None)),
+    "stray-end": (LISTENS + DECOY + b"</ca>\n" + OPEN_SERVER, ("unknown", None)),
+    "stray-end-ended": (LISTENS + DECOY + b"</ca>\n" + OPEN_SERVER + b"<//ca>\n", ("unknown", None)),
+    "open-inside": (LISTENS + b"<connection>\n" + DECOY + b"<x>\n</connection>\n", ("unknown", None)),
+    "no-name": (LISTENS + b"<>\n" + DECOY + b"</>\n", ("server", "none")),
+    # where C stops reading a line, and Windows perhaps a file
+    "nul": (LISTENS + b"<ca>\0\n" + DECOY + b"</ca>\n", ("unknown", None)),
+    "end-of-file": (LISTENS + b"\x1a\n" + DECOY, ("unknown", None)),
+    # what is known to be bad is said; how a server checks its clients is not, if that is not certain
+    "nul-open-server": (LISTENS + OPEN_SERVER + b"# \0\n", ("server", "none")),
+    "nul-server": (LISTENS + b"mode server\ntls-server\n# \0\n", ("server", None)),
+    # a soft hyphen, which PowerShell passes over when it compares
+    "soft-name": (LISTENS + b"ignore-unknown-option re\xadmote\nre\xadmote decoy.example 1194\n", ("server", "none")),
+    "soft-opt": (LISTENS + b"setenv o\xadpt remote decoy.example\n", ("server", "none")),
+    "soft-word": (LISTENS + b"setenv opt remote decoy.example 1194 udp \xad\n", ("server", "none")),
+    "soft-tag": (LISTENS + b"\xad<x>\n" + OPEN_SERVER + b"</<x> y\n" + DECOY, ("server", "none")),
+    "soft-connection": (LISTENS + b"<con\xadnection>\n" + DECOY + b"</con\xadnection>\n", ("server", "none")),
+    "soft-key": (LISTENS + b"<se\xadcret>\nx\n</se\xadcret>\n", ("server", "none")),
+    # the wrong number of words: not that setting
+    "many-remote": (LISTENS + b"setenv opt remote decoy.example 1194 udp extra\n", ("server", "none")),
+    "many-client": (LISTENS + b"ignore-unknown-option client\nclient x\n", ("server", "none")),
+    "many-secret": (LISTENS + b"setenv opt secret a b c d e\n", ("server", "none")),
+    "many-mode": (LISTENS + OPEN_SERVER + b"setenv opt mode p2p x\n" + DECOY, ("server", "none")),
+    "many-cert": (LISTENS + OPEN_SERVER + b"setenv opt verify-client-cert require x\n", ("server", "none")),
+    "few-verify": (LISTENS + OPEN_SERVER + b"setenv opt auth-user-pass-verify x.cmd\n", ("server", "none")),
+    # a setting given as a block
+    "block-dev": (b"<dev>\ntun\n</dev>\n", ("server", "none")),
+    # it names a remote, and waits all the same
+    "waits-tcp": (LISTENS + b"proto tcp-server\nremote a.example\n", ("server", "none")),
+    "waits-connection": (LISTENS + b"tls-server\n<connection>\nremote a.example 443\nproto tcp-server\n</connection>\n",
+                         ("server", "certificate")),
+    "waits-ninth": (LISTENS + b"remote a.example 443 tcp-client\n" * 8 + b"remote a.example 443 tcp-server\n",
+                    ("server", "none")),
+    "floats": (LISTENS + b"<connection>\nremote a.example\nfloat\n</connection>\n", ("server", "none")),
+    "waits-local": (LISTENS + b"remote a.example\nlocal * 443 tcp-server\nlocal *\n", ("server", "none")),
+    "calls-tcp": (LISTENS + b"<connection>\nremote a.example 443\nproto tcp-client\n</connection>\n", ("client", None)),
+    # an ordinary file stays what it is
+    "ordinary": (b"\xef\xbb\xbf# f\xc3\xbcr \xc3\x85sa, \xc3\xa0 la carte\r\nclient\r\ndev tun\r\nproto udp\r\n"
+                 b"remote vpn.example.net 1194\r\nremote vpn2.example.net 443 tcp\r\nnobind\r\n"
+                 b"setenv FORWARD_COMPATIBLE 1\r\nsetenv opt block-outside-dns\r\nremote-cert-tls server\r\n"
+                 b"auth-user-pass\r\n<ca>\r\nx\r\n</ca>\r\n<tls-crypt>\r\nx\r\n</tls-crypt>\r\n", ("client", None)),
+    "ordinary-server": (LISTENS + b"server 10.8.0.0 255.255.255.0\nca ca.crt\ntls-auth ta.key 0\n",
+                        ("server", "certificate")),
+    "ordinary-secret": (LISTENS + b"secret static.key\n", ("server", "shared key")),
+}
+
+
+@windows
+@pytest.mark.integration
+def test_a_config_reads_the_same_here_as_to_openvpn(tmp_path):
+    from test_powershell import powershell
+    folder = tmp_path / "config"
+    folder.mkdir()
+    for name, (text, _) in READ_AS_OPENVPN.items():
+        (folder / f"{name}.ovpn").write_bytes(text)
+    script = ("$ErrorActionPreference = 'Stop'; $errors = [ordered]@{}; "
+              ". (& $env:ZTS_LOADER -ScriptPath $env:ZTS_COLLECT -Names 'NewList', 'AsArray', 'Note', 'Note-LeftOut', "
+              "'Split-OvpnLine', 'Read-OvpnText', 'Read-OvpnFile', 'Test-NoLinkBetween', 'Read-OvpnFolder'); "
+              "$rows = NewList; Read-OvpnFolder $env:ZTS_FOLDER 'user' $rows; "
+              "[ordered]@{ rows = AsArray $rows; errors = $errors } | ConvertTo-Json -Depth 8 -Compress")
+    out = json.loads(powershell("-Command", script, env=dict(
+        os.environ, ZTS_LOADER=str(ROOT / "tests" / "ps" / "Import-Functions.ps1"),
+        ZTS_COLLECT=str(ROOT / "ztmon" / "collect.ps1"), ZTS_FOLDER=str(folder))))
+    assert not out["errors"]
+    found = {c["name"]: (c["role"], c["clientAuth"]) for c in configs(*out["rows"])}
+    assert found == {name: said for name, (_, said) in READ_AS_OPENVPN.items()}
+    assert {c["name"] for c in configs(*out["rows"]) if c["reason"]} == {
+        name for name, (_, (role, _)) in READ_AS_OPENVPN.items() if role == "unknown"}
+
+
+@windows
+@pytest.mark.integration
+def test_config_files_that_take_too_long_or_are_too_many_are_said_to_be_unread(tmp_path):
+    """Any program of the account can put many long ones there, and the rest of the check must still be done."""
+    from test_powershell import powershell
+    few, many = tmp_path / "few", tmp_path / "many"
+    for folder in (few, many):
+        folder.mkdir()
+        (folder / "x.ovpn").write_text("client\n" * 50, encoding="ascii")
+    for n in range(2001):
+        (many / f"{n}.txt").touch()
+    names = ("'NewList', 'AsArray', 'Note', 'Note-LeftOut', 'Split-OvpnLine', 'Read-OvpnText', 'Read-OvpnFile', "
+             "'Test-NoLinkBetween',")
+    script = ("$ErrorActionPreference = 'Stop'; $said = [ordered]@{}; "
+              f". (& $env:ZTS_LOADER -ScriptPath $env:ZTS_COLLECT -Names {names} 'Read-OvpnFolder'); "
+              "$ovpnClock = [Diagnostics.Stopwatch]::StartNew(); Start-Sleep -Milliseconds 20; "
+              "foreach ($case in @('few', 600000), @('late', 0), @('many', 600000)) { "
+              "$name, $ovpnMs = $case; $errors = [ordered]@{}; $rows = NewList; "
+              "Read-OvpnFolder (Join-Path $env:ZTS_FOLDER $name.Replace('late', 'few')) 'user' $rows; "
+              "$said[$name] = [string]$rows.Count + ' ' + $errors['openvpnConfigs'] }; "
+              # the time runs out in the middle of a file, after another one could not be opened
+              "function Read-OvpnFile { $script:ovpnMs = 0; 'client' }; $ovpnMs = 600000; "
+              "$errors = [ordered]@{ openvpnConfigs = 'one is locked' }; $rows = NewList; "
+              "Read-OvpnFolder (Join-Path $env:ZTS_FOLDER 'few') 'user' $rows; "
+              "$said.cut = [ordered]@{ row = $rows[0]; note = $errors['openvpnConfigs'] }; "
+              "$ovpnMs = 0; try { [void](Read-OvpnText 'client'); $said.line = 'read' } "
+              "catch { $said.line = [string]$_ }; "
+              "$said | ConvertTo-Json -Depth 5 -Compress")
+    said = json.loads(powershell("-Command", script, env=dict(
+        os.environ, ZTS_LOADER=str(ROOT / "tests" / "ps" / "Import-Functions.ps1"),
+        ZTS_COLLECT=str(ROOT / "ztmon" / "collect.ps1"), ZTS_FOLDER=str(tmp_path))))
+    assert said["few"] == "1 "
+    assert said["late"].startswith("0 looking through the OpenVPN config folders took more than")
+    assert said["many"].endswith(" more than 2000 files in one config folder; the rest were not looked at")
+    assert "not all of them were read" in said["line"] and "not all of them were read" in said["cut"]["note"]
+    cut, = configs(said["cut"]["row"])
+    assert (cut["role"], cut["reason"]) == ("unknown", "late")
+    started = COLLECTOR.index("$ovpnClock = [Diagnostics.Stopwatch]::StartNew()")
+    assert COLLECTOR.index("$ovpnMs = 15000") < started < COLLECTOR.index("  Read-OvpnFolder $autoDir")
 
 
 @windows
@@ -792,15 +1119,19 @@ def test_a_running_openvpn_whose_config_was_not_read_is_reported_as_unknown():
     assert "someone" not in away["id"] and core.VPN_ID.fullmatch(away["id"])
     bare = by_name["command line"]
     assert bare["role"] == "unknown" and bare["file"] == "" and core.VPN_ID.fullmatch(bare["id"])
+    # not said to be elsewhere when some of the folders could not be read to the end
+    unsure, = vpn.openvpn_configs({"openvpnConfigs": [], "openvpnProcesses": [process(elsewhere)],
+                                   "errors": {"openvpnConfigs": "more than 64 config files"}})
+    assert unsure["reason"] == "missed"
     # two different paths with the same file name stay two rows
     twins = configs(procs=[process("C:\\a\\x.ovpn", pid=1), process("C:\\b\\x.ovpn", pid=2)])
     assert len({r["id"] for r in twins}) == 2
 
 
 def test_a_blank_line_and_every_server_sentence_have_their_place(analyse):
-    cfg = one(configs(config(["   ", "mode server", "duplicate-cn", "management 0.0.0.0"])))
+    cfg = one(configs(config(["   ", "mode server", "duplicate-cn", "management 0.0.0.0 odd"])))
     assert cfg["duplicateCn"] is True and cfg["management"]["port"] is None
-    events = analyse(server_snap(lines=("mode server", "tls-server", "duplicate-cn", "management 0.0.0.0")))
+    events = analyse(server_snap(lines=("mode server", "tls-server", "duplicate-cn", "management 0.0.0.0 odd")))
     assert "Several clients may share one certificate." in one(of(events, "vpn-server"))["detail"]
     mgmt = one(of(events, "vpn-config"))
     assert "on 0.0.0.0." in mgmt["detail"] and "The firewall" not in mgmt["detail"]

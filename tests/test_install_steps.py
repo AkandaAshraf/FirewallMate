@@ -1,15 +1,18 @@
 """What the one-file installer does after copying the files (ztmon/install.py)."""
+import io
 import json
 import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from xml.etree import ElementTree
 
 import pytest
+from test_install_hardening import HELPERS, powershell
 
-from ztmon import install
+from ztmon import install, window
 
 ROOT = Path(__file__).resolve().parent.parent
 SID = "S-1-5-21-1-2-3-1001"
@@ -49,16 +52,20 @@ def test_a_state_folder_counts_as_locked_only_when_it_is():
             install.locked_sddl(bad)
 
 
-@pytest.mark.parametrize("app", [*install.APPS, install.ADVISOR])
+@pytest.mark.parametrize("app", install.EVERY)
 def test_tasks_start_the_installed_python_and_only_that(app):
     task = ElementTree.fromstring(install.task_xml(app, FOLDER, SID).split("\n", 1)[1])      # noqa: S314 - our own text
     at = "{http://schemas.microsoft.com/windows/2004/02/mit/task}"
     assert task.findtext(f".//{at}Command") == str(FOLDER / "python" / "pythonw.exe")
     assert task.findtext(f".//{at}Arguments").startswith(f'-E -s "{FOLDER / app.script}"')
-    assert task.findtext(f".//{at}RunLevel") == ("LeastPrivilege" if app is install.ADVISOR else "HighestAvailable")
+    assert task.findtext(f".//{at}RunLevel") == ("HighestAvailable" if app in install.APPS else "LeastPrivilege")
     assert task.findtext(f".//{at}LogonType") == "InteractiveToken"
     assert (task.find(f".//{at}LogonTrigger") is None) == (app.delay is None)
     assert {e.text for e in task.iter(f"{at}UserId")} == {SID}
+    # the download ends by itself, or is ended, and is not begun again; the others are kept running
+    ends = app is install.LISTS
+    assert task.findtext(f".//{at}ExecutionTimeLimit") == ("PT15M" if ends else "PT0S")
+    assert (task.find(f".//{at}RestartOnFailure") is None) == ends
 
 
 def test_the_zip_and_the_installer_register_the_same_tasks():
@@ -66,6 +73,10 @@ def test_the_zip_and_the_installer_register_the_same_tasks():
     for app in install.APPS:
         assert f"Task = '{app.task}'" in setup and app.script in setup and app.about in setup
     assert f"$advisorTask = '{install.ADVISOR.task}'" in setup
+    lists = setup[setup.index("Join-Path $dest 'fetch_lists.py'"):].split("# ---", 1)[0]
+    assert f"$listsTask  = '{install.LISTS.task}'" in setup and f"'{install.LISTS.about}'" in lists
+    assert "-RunLevel Limited" in lists and "Highest" not in lists and "New-ScheduledTaskTrigger" not in lists
+    assert "-ExecutionTimeLimit (New-TimeSpan -Minutes 15)" in lists and "RestartCount" not in lists
     assert "$oldTasks   = " + ", ".join(f"'{name}'" for name in install.OLD_TASKS) in setup
     assert f"0x{install.WRITE:08X}" in setup and f"0x{install.SWAP:08X}" in setup
 
@@ -177,7 +188,9 @@ def test_no_powershell_and_no_import_that_makes_the_state_folder():
     assert "powershell" not in code.lower().replace('"pythonw.exe", "powershell.exe")', "").replace(
         "python and powershell, except", "").replace("the powershell that reads", "")
     assert set(re.findall(r'_tool\("([^"]+)"', code)) == {"schtasks.exe", "logman.exe", "netsh.exe"}
-    assert not re.search(r"^\s*(from \.|from ztmon|import ztmon)", code, re.MULTILINE)
+    ours = r"^[ \t]*(?:from \.|from ztmon|import ztmon).*?(?=  #|$)"
+    assert re.findall(ours, code, re.MULTILINE) == ["from ztmon import clean_start", "from . import window"]
+    assert not re.findall(ours, (ROOT / "ztmon" / "window.py").read_text(encoding="utf-8"), re.MULTILINE)
 
 
 @windows
@@ -222,6 +235,7 @@ class PretendPC:
         self.state, self.old_state = self.data / install.NAME, self.data / install.OLD_NAME
         self.open_to_all, self.inherited, self.ran = set(), [], []
         self.others = set()                               # folders another account may read
+        self.reader = {}                                  # who may read a locked folder, besides administrators
         self.tasks, self.refuses = {}, set()
         (self.new / "python").mkdir(parents=True)
         (self.new / "python" / "pythonw.exe").write_text("x", encoding="ascii")
@@ -233,10 +247,13 @@ class PretendPC:
             "admin_only": lambda path: path not in self.open_to_all,
             "desktop_account": lambda: ("PC\\sam", SID),
             "read_by_others": lambda path, sid: path in self.others,
-            "make_locked": self.make, "set_locked": lambda path, sid: None, "inherit": self.inherited.append,
+            "sddl_of": lambda path: f"O:BAD:P{GOOD}(A;OICI;0x1200a9;;;{self.reader.get(path, SID)})",
+            "make_locked": self.make, "set_locked": self.reader.__setitem__, "inherit": self.inherited.append,
             "_firewall_rules": lambda: ["v2.31|Name=ZTSentinel Block 203.0.113.8|", "v2.31|Name=Other|"],
         }.items():
             monkeypatch.setattr(install, name, stand_in)
+        if os.name != "nt":                               # what Windows says of all these: no account it knows
+            monkeypatch.setattr(install, "look_up", lambda who: None)
 
     def make(self, path, sid):
         path.mkdir()
@@ -258,10 +275,14 @@ class PretendPC:
         (self.old / "ztmon").mkdir(parents=True)
         (self.old / "ztmon" / "core.py").write_text("x", encoding="ascii")
         os.chmod(self.old / "ztmon" / "core.py", 0o444)
+        (self.old / "sentinel_app.py").write_text("x", encoding="ascii")
         self.old_state.mkdir()
         (self.old_state / install.KEY).write_text("old key", encoding="ascii")
         (self.old_state / "allowlist.json").write_text("{}", encoding="ascii")
         self.tasks.update({"ZeroTier Sentinel": "sentinel_app.py", "Active Sessions Monitor": "sessions_app.py"})
+
+
+REAL_STOP = install.stop
 
 
 @pytest.fixture
@@ -272,7 +293,8 @@ def pc(tmp_path, monkeypatch):
 def test_a_first_install(pc, capsys):
     (pc.new / ".venv").mkdir()                                            # from an install from the zip
     install.install(pc.new)
-    assert set(pc.tasks) == {"FirewallMate", "FirewallMate Active Sessions"}
+    assert set(pc.tasks) == {"FirewallMate", "FirewallMate Active Sessions", "FirewallMate Lists"}
+    assert "/Run FirewallMate Lists" not in pc.ran                       # only the dashboard starts it
     assert pc.state.is_dir() and not list(pc.state.iterdir()) and not (pc.new / ".venv").exists()
     assert pc.ran[-1] == "/Run FirewallMate" and not (pc.new / "task.xml").exists()
     assert capsys.readouterr().out.endswith("installed\n")
@@ -284,11 +306,68 @@ def test_zerotier_sentinel_is_replaced_and_its_state_kept(pc, capsys):
     install.install(pc.new)
     assert (pc.state / install.KEY).read_text(encoding="ascii") == "old key"
     assert (pc.old_state / install.KEY).is_file()                         # the way back
-    assert set(pc.tasks) == {"FirewallMate", "FirewallMate Active Sessions", "FirewallMate Advisor"}
+    assert set(pc.tasks) == {"FirewallMate", "FirewallMate Active Sessions", "FirewallMate Lists",
+                             "FirewallMate Advisor"}
     assert not pc.old.exists()
     assert pc.ran.index("stop") < pc.ran.index("/Create FirewallMate") < pc.ran.index("/Delete ZeroTier Sentinel")
     assert "/Run FirewallMate Advisor" in pc.ran and pc.state / install.KEY in pc.inherited
     assert "carried over 2 file(s)" in capsys.readouterr().out
+
+
+def belongs_to(pc) -> set:
+    """The account in every task, and the one that may read the state folder."""
+    return {sid for name, task in pc.tasks.items() if name not in install.OLD_TASKS
+            for sid in re.findall(r"<UserId>([^<]+)<", task)} | {pc.reader[pc.state]}
+
+
+# Windows writes "LG" for the local guest, an account that every Windows has
+@windows
+@pytest.mark.parametrize("before", ["FirewallMate", "ZeroTier Sentinel", "both"])
+def test_an_update_from_another_accounts_desktop_changes_no_owner(pc, capsys, before):
+    if before != "ZeroTier Sentinel":
+        install.install(pc.new)
+        pc.reader[pc.state] = "LG"
+    if before != "FirewallMate":
+        pc.with_old_program()
+        pc.reader[pc.old_state] = "LG"
+        if before == "both":                              # that one's folder may be anybody's
+            pc.open_to_all.add(pc.old_state)
+    capsys.readouterr()
+    install.install(pc.new)
+    [owner] = belongs_to(pc)
+    assert re.fullmatch(r"S-1-5-21-[\d-]+-501", owner)
+    said = [line for line in capsys.readouterr().out.splitlines() if line.startswith(install.STAYS)]
+    assert len(said) == 1 and "PC\\sam" in said[0] and "uninstall" in said[0]
+
+
+@pytest.mark.parametrize("reader", [SID, "S-1-5-21-1-2-3-9999", "BU", "SY"])
+def test_an_update_goes_to_whoever_is_there_if_nobody_else_owns_it(pc, capsys, reader):
+    # it is theirs already; or that account is gone; or the reader is no person
+    install.install(pc.new)
+    pc.reader[pc.state] = reader
+    install.install(pc.new)
+    assert belongs_to(pc) == {SID} and "stays with" not in capsys.readouterr().out
+
+
+@windows
+def test_after_an_uninstall_another_account_can_have_it(pc, capsys):
+    install.install(pc.new)
+    install.uninstall(pc.new, purge=False)
+    pc.reader[pc.state] = "LG"
+    install.install(pc.new)
+    assert belongs_to(pc) == {SID}
+    # nor does a folder count that others could have made
+    pc.reader[pc.state] = "LG"
+    pc.open_to_all.add(pc.state)
+    install.install(pc.new)
+    assert belongs_to(pc) == {SID} and "stays with" not in capsys.readouterr().out
+
+
+def test_an_account_name_the_console_cannot_show_does_not_stop_the_install(monkeypatch):
+    out = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", newline="")
+    monkeypatch.setattr(sys, "stdout", out)
+    install.say("for account PC\\\u041e\u043b\u044f")
+    assert out.buffer.getvalue() == b"for account PC\\???\n"
 
 
 def test_an_old_program_that_others_can_change_is_left_for_the_owner(pc, capsys):
@@ -326,7 +405,7 @@ def test_a_failed_update_starts_firewallmate_again(pc, monkeypatch):
     pc.refuses.add("/Create")
     with pytest.raises(install.SetupError):
         install.install(pc.new)
-    assert pc.ran[-1] == "/Run FirewallMate" and len(pc.tasks) == 2
+    assert pc.ran[-1] == "/Run FirewallMate" and len(pc.tasks) == 3
 
 
 def test_an_old_folder_left_behind_never_brings_its_state_back(pc, monkeypatch, capsys):
@@ -342,6 +421,101 @@ def test_an_old_folder_left_behind_never_brings_its_state_back(pc, monkeypatch, 
     install.install(pc.new)                                               # the next update
     assert (pc.state / "allowlist.json").read_text(encoding="ascii") == "newer"
     assert not list(pc.data.glob("*.set-aside-*")) and not pc.old.exists()
+
+
+@pytest.mark.parametrize("left", ["nothing", "its folder", "a folder others can change", "a state others can write"])
+def test_a_task_with_the_old_name_does_not_say_which_program_was_used(pc, monkeypatch, capsys, left):
+    pc.with_old_program()
+    with monkeypatch.context() as busy:
+        if left != "nothing":
+            busy.setattr(install, "remove_tree", lambda path: None)
+        install.install(pc.new)
+    (pc.state / "allowlist.json").write_text("newer", encoding="ascii")
+    if left == "a folder others can change":
+        pc.open_to_all.add(pc.old)
+    if left == "a state others can write":
+        pc.open_to_all.add(pc.old_state)
+        os.utime(pc.old_state / install.KEY, (time.time() + 9999,) * 2)
+    capsys.readouterr()
+    for name in install.OLD_TASKS[:2]:                                    # any account can make these
+        pc.tasks[name] = "sentinel_app.py"
+    pc.refuses.add("/Create")
+    with pytest.raises(install.SetupError):
+        install.install(pc.new)
+    assert pc.ran[-1] == "/Run FirewallMate"                              # what is started again after a failure
+    pc.refuses.clear()
+    install.install(pc.new)
+    assert (pc.state / "allowlist.json").read_text(encoding="ascii") == "newer"
+    assert not list(pc.data.glob("*.set-aside-*")) and install.MOVED not in capsys.readouterr().out
+    assert not set(pc.tasks) & set(install.OLD_TASKS)
+
+
+@pytest.mark.parametrize("since", ["used", "only installed", "its tasks were removed"])
+def test_after_going_back_the_change_is_made_again_and_said(pc, capsys, since):
+    install.install(pc.new)
+    (pc.state / install.KEY).write_text("earlier", encoding="ascii")
+    install.uninstall(pc.new, purge=False)
+    time.sleep(0.05)                                                      # Windows' clock goes in steps of 16 ms
+    pc.with_old_program()
+    if since == "only installed":                                         # its state is from before the first change
+        for file in pc.old_state.iterdir():
+            os.utime(file, (1_700_000_000,) * 2)
+    if since == "its tasks were removed":
+        for name in install.OLD_TASKS[:2]:
+            del pc.tasks[name]
+    else:
+        pc.refuses.add("/Create")
+        with pytest.raises(install.SetupError):
+            install.install(pc.new)
+        assert pc.ran[-1] == "/Run ZeroTier Sentinel" and set(pc.tasks) == set(install.OLD_TASKS[:2])
+        pc.refuses.clear()
+    install.install(pc.new)
+    assert (pc.state / install.KEY).read_text(encoding="ascii") == "old key"
+    [aside] = pc.data.glob("FirewallMate.set-aside-*")
+    assert (aside / install.KEY).read_text(encoding="ascii") == "earlier"
+    [said] = [line for line in capsys.readouterr().out.splitlines() if line.startswith(install.MOVED)]
+    assert f"kept in {pc.data} as {aside.name}" in said and "ZeroTier Sentinel was the one used last" in said
+
+
+@windows
+def test_setup_decides_by_the_same_things_which_program_was_used(tmp_path):
+    script = tmp_path / "used.ps1"
+    script.write_text(f"""$ErrorActionPreference = 'Stop'
+. (& '{HELPERS / 'Import-Functions.ps1'}' -ScriptPath '{ROOT / 'setup.ps1'}' -Names 'Get-LastUse', 'Test-OldInUse')
+function Test-AdminOnlyPath($path) {{ $open -notcontains $path }}
+function Test-LockedDir($path) {{ [IO.Directory]::Exists($path) -and $open -notcontains $path }}
+$root = '{tmp_path}'; $open = @()
+$oldDest, $oldDataDir, $dataDir = 'pf', 'old', 'new' | ForEach-Object {{ Join-Path $root $_ }}
+function Set-Times($program, $oldState, $state) {{
+    [IO.Directory]::SetCreationTimeUtc($oldDest, [DateTime]"2026-01-$program")
+    [IO.Directory]::SetCreationTimeUtc($dataDir, [DateTime]'2026-01-02')
+    [IO.File]::SetLastWriteTimeUtc("$oldDataDir\\api.key", [DateTime]"2026-01-$oldState")
+    [IO.File]::SetLastWriteTimeUtc("$dataDir\\api.key", [DateTime]"2026-01-$state")
+}}
+"no program: $(Test-OldInUse)"
+foreach ($d in $oldDest, $oldDataDir) {{ [void][IO.Directory]::CreateDirectory($d) }}
+[IO.File]::WriteAllText("$oldDataDir\\api.key", 'k')
+"left empty: $(Test-OldInUse)"
+[IO.File]::WriteAllText("$oldDest\\sentinel_app.py", 'x')
+"first change: $(Test-OldInUse)"
+[void][IO.Directory]::CreateDirectory($dataDir)
+"cut short: $(Test-OldInUse)"
+[IO.File]::WriteAllText("$dataDir\\api.key", 'k')
+Set-Times '01' '01' '05'; "left behind: $(Test-OldInUse)"
+Set-Times '01' '01' '01'; "left behind, nothing new: $(Test-OldInUse)"
+Set-Times '06' '01' '05'; "back, only installed: $(Test-OldInUse)"
+Set-Times '01' '07' '05'; "back, used: $(Test-OldInUse)"
+$open = @($oldDataDir); "others wrote its state: $(Test-OldInUse)"
+$open = @($oldDest); "others can change it: $(Test-OldInUse)"
+$open = @($dataDir); "a planted new state: $(Test-OldInUse)"
+""", encoding="utf-8-sig")
+    said = dict(line.split(": ") for line in powershell("-File", str(script)).splitlines())
+    assert said == {"no program": "False", "left empty": "False", "first change": "True", "cut short": "True",
+                    "left behind": "False", "left behind, nothing new": "False", "back, only installed": "True",
+                    "back, used": "True", "others wrote its state": "False", "others can change it": "False",
+                    "a planted new state": "True"}
+    setup = (ROOT / "setup.ps1").read_text(encoding="ascii")
+    assert setup.count("$oldInUse = ") == 2 and "\n$oldInUse = Test-OldInUse\n" in setup
 
 
 def test_an_old_task_that_cannot_be_removed_is_named(pc, capsys):
@@ -401,7 +575,8 @@ def test_a_state_folder_that_was_waiting_there_is_not_trusted(pc, capsys):
     install.prepare_state(pc.state, pc.old_state, SID, False)
     assert [f.name for f in pc.state.iterdir()] == ["alerts.jsonl"]
     assert len(list(pc.data.glob("FirewallMate.set-aside-*"))) == 1
-    assert "nothing in it can be trusted" in capsys.readouterr().out
+    said = capsys.readouterr().out
+    assert said.startswith(install.MOVED) and "nothing in it can be trusted" in said
 
 
 def test_only_the_history_comes_from_an_old_state_folder_others_can_write(pc):
@@ -442,6 +617,20 @@ def test_links_in_the_state_folder_are_not_followed(pc, monkeypatch, capsys):
     monkeypatch.setattr(install, "is_link", lambda path: path.name == "elsewhere")
     install.prepare_state(pc.state, pc.old_state, SID, False)
     assert "is a link; it was left alone" in capsys.readouterr().out and not pc.inherited
+
+
+@pytest.mark.parametrize("purge", [True, False])
+def test_uninstall_takes_away_what_the_ai_helper_left_or_names_it(pc, capsys, purge):
+    import advisor
+    empty, used, other = (pc.data / f"{advisor.WORKPLACE}{end}" for end in ("0" * 16, "12345678deadbeef", "of-mine"))
+    for folder in (empty, used, other):
+        folder.mkdir()
+    (used / "notes.txt").write_text("x", encoding="ascii")
+    install.uninstall(pc.new, purge)
+    said = capsys.readouterr().out
+    assert not empty.exists() and (used / "notes.txt").is_file() and other.is_dir()
+    assert f"NOT removed: {used}, " in said and str(empty) not in said and str(other) not in said
+    assert r"browser profile, if there is one, stays in %LOCALAPPDATA%\FirewallMate " in said
 
 
 def test_uninstall_keeps_the_state_unless_asked(pc):
@@ -541,15 +730,104 @@ def test_a_running_copy_is_ended_and_one_that_stays_is_an_error(monkeypatch, tmp
         install.stop(tmp_path, tmp_path / "old")
 
 
+# ------------------------------------------------- the open windows of the dashboards
+@pytest.fixture
+def opened(pc, screen, monkeypatch):
+    """Two old windows and three that are none of ours. What happens to them is in `pc.ran` with the rest."""
+    chrome = r"C:\Users\sam\AppData\Local\Google\Chrome"
+    ours = screen.browser(r"C:\Users\sam\AppData\Local\FirewallMate\browser", chrome + r"\Application\chrome.exe")
+    everyday = screen.browser(chrome + r"\User Data", chrome + r"\Application\chrome.exe")
+    for title in ("Signed out - FirewallMate", "Active Sessions"):
+        screen.open(ours, title)
+    screen.others = [screen.open(ours, "New Tab - Google Chrome"), screen.open(everyday, "FirewallMate"),
+                      screen.open(screen.browser(None, r"C:\Temp\strange.exe"), "FirewallMate")]
+    close = screen.close
+
+    def closed(handle):
+        pc.ran.append(f"closed {screen.shown[handle][1]}")
+        close(handle)
+    monkeypatch.setattr(screen, "close", closed)
+    monkeypatch.setattr(install, "stop", REAL_STOP)
+    monkeypatch.setattr(install, "_programs", list)
+    return screen
+
+
+@windows
+def test_an_update_closes_the_windows_before_anything_is_stopped_or_replaced(pc, opened, monkeypatch, capsys):
+    pc.tasks["FirewallMate"] = "sentinel_app.py"
+    monkeypatch.setattr(install.ctypes.windll.shell32, "IsUserAnAdmin", lambda: 1)
+    monkeypatch.setattr(sys, "argv", ["install", "--stop"])         # what the installer runs before it copies files
+    assert install.main() == 0
+    assert sorted(pc.ran[:2]) == ["closed Active Sessions", "closed Signed out - FirewallMate"]
+    assert "/End FirewallMate" in pc.ran[2:] and list(opened.shown) == opened.others
+    script = (ROOT / "installer" / "FirewallMate.iss").read_text(encoding="ascii")
+    before_files = script[script.index("function PrepareToInstall("):script.index("procedure CurStepChanged(")]
+    assert "Steps('--stop')" in before_files
+    assert capsys.readouterr() == ("", "")
+
+
+@windows
+def test_the_windows_of_a_version_that_did_not_do_that_go_before_the_new_one_starts(pc, opened):
+    install.install(pc.new)
+    assert list(opened.shown) == opened.others
+    assert max(i for i, what in enumerate(pc.ran) if what.startswith("closed")) < pc.ran.index("/Run FirewallMate")
+
+
+@windows
+def test_removing_the_program_closes_them_too_and_says_nothing_of_it(pc, opened, capsys):
+    install.install(pc.new)
+    opened.open(next(iter(opened.programs)), "FirewallMate")
+    capsys.readouterr()
+    install.uninstall(pc.new, False)
+    assert list(opened.shown) == opened.others and "window" not in capsys.readouterr().out
+
+
+@windows
+@pytest.mark.parametrize("trouble", ["stays", "fails"])
+def test_a_window_that_cannot_be_closed_does_not_stop_an_update(pc, opened, monkeypatch, capsys, trouble):
+    monkeypatch.setattr(window, "CLOSE_SECONDS", 0.05)
+    if trouble == "stays":
+        opened.stubborn.update(opened.shown)
+    else:
+        monkeypatch.setattr(opened, "windows", lambda: 1 / 0)
+    install.install(pc.new)
+    said = capsys.readouterr()
+    assert said.out.endswith("installed\n") and "window" not in said.out          # its last page shows `out`
+    assert said.err.startswith("the windows of the dashboards: ") and pc.ran[-1] == "/Run FirewallMate"
+
+
+@windows
+@pytest.mark.parametrize("safe", [True, False])
+def test_setup_asks_the_same_of_the_installed_python_if_only_administrators_can_change_it(tmp_path, safe):
+    for name in ("ztmon/window.py", ".venv/Scripts/python.exe"):
+        (tmp_path / name).parent.mkdir(parents=True)
+        (tmp_path / name).write_text("x", encoding="ascii")
+    (tmp_path / ".venv" / "pyvenv.cfg").write_text("home = C:\\of the owner\n", encoding="ascii")
+    out = powershell("-Command", f". (& '{HELPERS / 'Import-Functions.ps1'}' -ScriptPath '{ROOT / 'setup.ps1'}' "
+                     "-Names 'Close-Windows', 'Get-VenvHome'); function Clear-PythonEnvironment { 'cleared' }; "
+                     f"$dest = '{tmp_path}'; $ErrorActionPreference = 'Stop'; $here = (Get-Location).Path; "
+                     f"function Test-AdminOnlyPath($path) {{ $path -eq $dest -or ${str(safe).lower()} }}; "
+                     # the file is no program, so to start it fails, and that must not stop setup
+                     "Close-Windows; if ((Get-Location).Path -eq $here) { 'went on' }")
+    assert out.split("\n") == (["cleared", "went on"] if safe else ["went on"])
+    setup = (ROOT / "setup.ps1").read_text(encoding="ascii")
+    assert "& $python -E -s -m ztmon.install --close" in setup
+    steps = [found.start() for found in re.finditer(r"^ *Close-Windows\b", setup, re.MULTILINE)]
+    assert len(steps) == 3 and steps[1] < setup.index("Copy-Item (Join-Path $src $dir)") < steps[2]
+    assert steps[2] < setup.index("Register-ScheduledTask @params")
+
+
 @windows
 @pytest.mark.parametrize("flags, called", [
-    (["--install", "--advisor"], "install True"), (["--stop"], "stop"), (["--uninstall", "--purge"], "uninstall True")])
-def test_the_installers_three_commands(monkeypatch, capsys, flags, called):
+    (["--install", "--advisor"], "install True"), (["--stop"], "stop"), (["--uninstall", "--purge"], "uninstall True"),
+    (["--close"], "close")])
+def test_the_installers_commands(monkeypatch, capsys, flags, called):
     done = []
     monkeypatch.setattr(install.ctypes.windll.shell32, "IsUserAnAdmin", lambda: 1)
     monkeypatch.setattr(install, "install", lambda folder, advisor: done.append(f"install {advisor}"))
     monkeypatch.setattr(install, "stop", lambda folder, old: done.append("stop"))
     monkeypatch.setattr(install, "uninstall", lambda folder, purge: done.append(f"uninstall {purge}"))
+    monkeypatch.setattr(install, "close_windows", lambda: done.append("close"))
     monkeypatch.setattr(sys, "argv", ["install", *flags])
     assert install.main() == 0 and done == [called]
     monkeypatch.setattr(install.ctypes.windll.shell32, "IsUserAnAdmin", lambda: 0)

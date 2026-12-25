@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parent.parent
 COLLECT = (ROOT / "ztmon" / "collect.ps1").read_text(encoding="ascii")
 SHELL = core.POWERSHELL if os.name == "nt" else shutil.which("pwsh")
 
-NAMES = ("'NewList', 'AsArray', 'Note', 'Split-OvpnLine', 'Read-OvpnText', 'Read-OvpnFile', "
+NAMES = ("'NewList', 'AsArray', 'Note', 'Note-LeftOut', 'Split-OvpnLine', 'Read-OvpnText', 'Read-OvpnFile', "
          "'Test-NoLinkBetween', 'Read-OvpnFolder'")
 
 

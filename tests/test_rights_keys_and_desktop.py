@@ -178,6 +178,39 @@ def test_setup_asks_the_same(tmp_path):
     assert [f.name for f in (tmp_path / "state").iterdir()] == ["kept.json"]
 
 
+@windows
+def test_setup_leaves_an_update_with_the_account_it_belongs_to(tmp_path):
+    state = tmp_path / "state"
+    state.mkdir()
+    setup = (ROOT / "setup.ps1").read_text(encoding="ascii")
+    start = setup.index("# Whose it is.")
+    block = setup[start:setup.index("Stop-Dashboards", start)]
+    guest = install.look_up("LG")[1]
+    script = tmp_path / "owner.ps1"
+    script.write_text(f"""{core.PS_MODULE_PATH}
+$ErrorActionPreference = 'Stop'; $isAdmin = $false
+. (& '{HELPERS / 'Import-Functions.ps1'}' -ScriptPath '{ROOT / 'setup.ps1'}' `
+    -Names 'Get-LockedAcl', 'Test-LockedDir', 'Get-StateOwner')
+function Say($text, $colour) {{ }}
+$me = [Security.Principal.WindowsIdentity]::GetCurrent()
+$stateOwners = 'S-1-5-18', 'S-1-5-32-544', $me.User.Value      # unelevated, the folder is the tester's own
+$other = (New-Object Security.Principal.SecurityIdentifier '{guest}').Translate([Security.Principal.NTAccount]).Value
+$dataDir = $oldDataDir = '{state}'
+function Try-It($reader, $updating, $oldInUse) {{
+    [IO.Directory]::SetAccessControl($dataDir, (Get-LockedAcl $reader))
+    $ForUser = $me.Name
+    {block}
+    if ($askedFor -ne $me.Name) {{ 'wrong' }}
+    if ($ForUser -eq $me.Name) {{ 'mine' }} elseif ($ForUser -eq $other) {{ 'theirs' }} else {{ $ForUser }}
+}}
+Try-It $other $true $false; Try-It $other $false $true; Try-It $other $false $false; Try-It $me.Name $true $true
+[void](& icacls $dataDir /grant "*$($me.User.Value):(OI)(CI)F")
+""", encoding="utf-8-sig")
+    out = powershell("-File", str(script))
+    # an update of either program; not after an uninstall; and nothing to say when it is theirs already
+    assert out.split() == ["theirs", "theirs", "mine", "mine"]
+
+
 def test_setup_makes_new_keys_before_it_lets_the_new_account_in():
     setup = (ROOT / "setup.ps1").read_text(encoding="ascii")
     main = setup[setup.index("# --- state folder ---"):]

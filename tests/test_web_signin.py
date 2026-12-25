@@ -7,10 +7,12 @@ value. These tests cover each, and that none can stand in for another.
 import hashlib
 import hmac
 import re
+import threading
 import time
+from pathlib import Path
 
 import pytest
-from flask import Flask, jsonify
+from flask import Flask, jsonify, render_template
 
 from ztmon import web
 
@@ -51,7 +53,7 @@ def session_cookie(resp, port=PORT):
 
 def page_value(resp):
     """The page's own value, after the # of the address, which is sent to nobody."""
-    return re.fullmatch(r"/#page=([\w-]{43})", resp.headers["Location"]).group(1)
+    return re.fullmatch(r"/[0-9a-f]{32}/#page=([\w-]{43})", resp.headers["Location"]).group(1)
 
 
 def mac(key, message):
@@ -181,9 +183,18 @@ def test_a_ticket_made_before_this_server_took_the_port_is_refused(client, monke
     """A ticket that went to whatever held the port earlier must be worthless
     to the dashboard that starts there afterwards."""
     earlier = web.make_ticket(KEY, PORT, now=time.time() - 5)
-    monkeypatch.setitem(web._bound_at, PORT, time.time() - 1)
+    monkeypatch.setitem(web._bound_at, PORT, time.monotonic() - 1)
     assert get(client, f"/?t={earlier}").status_code == 401
     assert get(client, f"/?t={web.make_ticket(KEY, PORT)}").status_code == 302
+
+
+def test_a_clock_set_back_after_the_start_locks_nobody_out(client, monkeypatch):
+    """The dashboard starts with Windows, when the clock may still be hours ahead."""
+    start = time.time()
+    monkeypatch.setitem(web._bound_at, PORT, time.monotonic() - 10)
+    monkeypatch.setattr(web.time, "time", lambda: start - 7200)
+    assert get(client, f"/?t={web.make_ticket(KEY, PORT)}").status_code == 302
+    assert get(client, f"/?t={web.make_ticket(KEY, PORT, now=start - 7215)}").status_code == 401      # before the start
 
 
 @pytest.mark.parametrize("mangle", [
@@ -297,3 +308,103 @@ def test_cookie_values_are_read_from_the_raw_header():
     assert values("a=1; zts_1=x; zts_1=y", "zts_1") == ["x", "y"]
     assert values('zts_1="quoted"', "zts_1") == ["quoted"]
     assert values(None, "zts_1") == [] and values("zts_1", "zts_1") == [] and values(";;", "zts_1") == []
+
+
+# ------------------------------------------------------- which start it is
+def test_every_answer_names_the_start_it_comes_from(client):
+    runs = {get(client, path).headers[web.RUN_HEADER] for path in (f"/hello?n={NONCE}", "/", "/api/state")}
+    assert len(runs) == 1 and re.fullmatch(r"[0-9a-f]{8}", next(iter(runs)))
+    assert get(make_app().test_client(), "/").headers[web.RUN_HEADER] not in runs       # the next start is another
+
+
+def test_only_a_signed_in_page_is_given_the_number_for_its_title(client):
+    """By that number the shortcut takes a window for ours (ztmon/window.py). Whatever listens on another port can
+    be sent the cookie, and reads the public number of the start; neither may be enough to get it or work it out."""
+    came = get(client, f"/?t={web.make_ticket(KEY, PORT)}")
+    cookie, page = {"Cookie": f"zts_{PORT}={session_cookie(came)}"}, {web.PAGE_HEADER: page_value(came)}
+    bare = client.application.test_client(use_cookies=False)
+    given = get(bare, "/api/state", **cookie, **page)
+    run, number = given.headers[web.RUN_HEADER], given.headers[web.WINDOW_HEADER]
+    assert number == mac(KEY, f"zts-window|{PORT}|{run}")[:8] == web.window_number(KEY, PORT, run) != run
+    assert web.WINDOW_HEADER not in came.headers
+    for path in (f"/hello?n={NONCE}", "/", "/api/state", "/static/app.css"):
+        for sent in ({}, cookie, page, {**cookie, web.PAGE_HEADER: "x" * 43}, {web.HEADER: "x" * 43}):
+            answer = get(bare, path, **sent)
+            assert web.WINDOW_HEADER not in answer.headers and number not in str(answer.headers), (path, sent)
+    assert web.WINDOW_HEADER not in get(bare, "/api/state", Host="attacker.example", **cookie, **page).headers
+    assert web.WINDOW_HEADER not in get(bare, "/api/state", **{"Sec-Fetch-Site": "same-site"}, **cookie, **page).headers
+    # another port or another start: another number
+    assert len({web.window_number(KEY, PORT, run), web.window_number(KEY, OTHER_PORT, run),
+                web.window_number(KEY, PORT, "0" * 8), web.window_number("t" * 43, PORT, run)}) == 4
+
+
+def test_which_start_it_is_is_believed_only_of_the_holder_of_the_key(monkeypatch):
+    sock = web.listen_socket(0)
+    sock.listen()                               # who asks before the server is up waits, and is not turned away
+    port = sock.getsockname()[1]
+    app = make_app(port)
+    threading.Thread(target=web.serve, args=(app, port, sock), daemon=True).start()
+    run = get(app.test_client(), "/", port=port).headers[web.RUN_HEADER]
+    assert web.running(port, KEY) == run and web.challenge(port, KEY) == web.OURS
+    assert web.running(port, "t" * 43) == "" == web.signed_in(port, "t" * 43)
+    assert web.signed_in(port, KEY) == web.window_number(KEY, port, run)
+    for answer in ("", "x" * 8, "0" * 9):                      # an older version says nothing
+        monkeypatch.setattr(web, "_greet", lambda *_, said=answer: (web.OURS, said))
+        assert web.running(port, KEY) == "" == web.signed_in(port, KEY)
+
+
+def test_the_locked_page_names_its_shortcut_and_runs_no_code_of_its_own():
+    app = Flask(__name__)
+    web.protect(app, PORT, key=KEY, name="Active Sessions")
+    resp = get(app.test_client(), "/")
+    text = " ".join(resp.get_data(as_text=True).split())
+    assert resp.status_code == 401 and "<title>Active Sessions - locked</title>" in text
+    assert "Open Active Sessions with its shortcut on the desktop; this window can be closed." in text
+    assert re.fullmatch(r'<script src="/[0-9a-f]{32}/static/signed-in\.js">',
+                        *re.findall(r"<script[^>]*>[^<]*", text)) and "onclick" not in text
+
+
+# ------------------------------------------------- what the browser has stored
+def real_page(template):
+    root = Path(web.__file__).parent.parent
+    app = Flask(__name__, template_folder=str(root / "templates"), static_folder=str(root / "static"))
+    app.add_url_rule("/", "page", lambda: render_template(template))
+    web.protect(app, PORT, key=KEY)
+    return app.test_client()
+
+
+@pytest.mark.parametrize("template, files", [("sentinel.html", 3), ("sessions.html", 3)])
+def test_the_page_and_its_files_have_another_address_at_every_start(template, files):
+    """A browser may keep an answer for a year, and need not ask again. What it has of an earlier start, or of a
+    program that had the port in between, must not be what it shows or runs after the next sign-in."""
+    seen = []
+    for client in (real_page(template), real_page(template)):
+        locked = re.findall(r'(?:src|href)="([^"]*/static/[^"]*)"', get(client, "/").get_data(as_text=True))
+        came = get(client, f"/?t={web.make_ticket(KEY, PORT)}")
+        address = came.headers["Location"].partition("#")[0]
+        shown = get(client, address)
+        assert shown.status_code == 200 and shown.headers["Cache-Control"] == "no-store"
+        named = re.findall(r'(?:src|href)="([^":]*)"', shown.get_data(as_text=True))
+        assert len(named) == files and len(locked) == 1
+        # also from the page without that address
+        assert named == re.findall(r'(?:src|href)="([^":]*)"', get(client, "/").get_data(as_text=True))
+        for file in named + locked:
+            sent = get(client, file)
+            assert sent.status_code == 200 and sent.mimetype in ("text/javascript", "text/css"), file
+        # different before any ?, which a stored answer may have said to leave out of account
+        seen.append({part.partition("?")[0] for part in [address, *named, *locked]})
+        old = seen[0]
+    assert len(seen[0]) == files + 1 and not seen[0] & seen[1]
+    for address in old:                                                     # and an old one is no address any more
+        assert get(client, address).status_code in (401, 404), address
+
+
+def test_that_address_opens_nothing(client):
+    start = get(client, "/").get_data(as_text=True).partition('src="')[2].partition("/static/")[0]
+    assert re.fullmatch("/[0-9a-f]{32}", start)
+    assert get(client, f"{start}/").status_code == 401 and get(client, f"{start}/api/state").status_code == 401
+    assert get(client, f"{start}/static/x.js", Host="attacker.example").status_code == 403
+    page = {web.PAGE_HEADER: page_value(get(client, f"/?t={web.make_ticket(KEY, PORT)}"))}
+    assert get(client, "/api/state", **page).status_code == 200
+    assert get(client, f"{start}/").status_code == 200
+    assert get(client, f"{start}/api/state", **page).status_code == 404     # the rest has one address

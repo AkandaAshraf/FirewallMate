@@ -4,8 +4,6 @@ The page is served by a small app that passes every request on to the
 dashboard's test client. `line.down` pulls the plug.
 """
 import json
-import shutil
-import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -28,14 +26,10 @@ def finding(ip, kind="failed-logon", severity="critical"):
             "title": f"9 failed sign-in attempts from {ip}", "meta": {"origin": "remote", "count": 9}}
 
 
-def browser_program(monkeypatch) -> str:
+def browser_program() -> str:
     program = e2e.find_browser()
     if not program:
-        program = next(filter(None, map(shutil.which, ("chromium", "google-chrome", "chrome"))), None)
-        if not program:
-            pytest.skip("no Chromium-family browser installed")
-        if sys.platform == "linux":
-            monkeypatch.setattr(e2e, "BROWSER_FLAGS", [*e2e.BROWSER_FLAGS, "--no-sandbox"])
+        pytest.skip("no browser for the tests")
     return program
 
 
@@ -55,7 +49,7 @@ def line(sentinel, snap, tmp_path, monkeypatch):
     monkeypatch.setattr(sentinel_app, "_latest_events", [finding(BAD), finding(WORSE)])
     app = Flask(__name__, template_folder=str(ROOT / "templates"), static_folder=str(ROOT / "static"))
     app.add_url_rule("/", "page", lambda: render_template("sentinel.html"))
-    line = SimpleNamespace(down=False, asked=0, posts=[],
+    line = SimpleNamespace(down=False, asked=0, posts=[], state=lambda state: state,       # what a test makes of it
                            post=lambda path, body: client.post(path, json=body, headers=headers))
 
     @app.route("/api/<path:path>", methods=["GET", "POST", "DELETE"])
@@ -71,10 +65,10 @@ def line(sentinel, snap, tmp_path, monkeypatch):
         got = client.open("/api/" + path, method=request.method, query_string=request.query_string.decode(),
                           data=request.get_data(), content_type=request.content_type, headers=headers)
         if path == "state" and got.status_code == 200:         # numbered, for drawn_anew()
-            return jsonify({**got.get_json(), "host": f"answer {number}"})
+            return jsonify({**line.state(got.get_json()), "host": f"answer {number}"})
         return Response(got.data, got.status_code, content_type=got.content_type)
 
-    line.page = Browser(browser_program(monkeypatch), tmp_path / "profile", f"http://127.0.0.1:{served(app)}/")
+    line.page = Browser(browser_program(), tmp_path / "profile", f"http://127.0.0.1:{served(app)}/")
     try:
         line.page.until("document.querySelectorAll('.alert').length === 2")
         yield line

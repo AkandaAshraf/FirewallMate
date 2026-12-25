@@ -1,11 +1,12 @@
 """Edges of the detection rules: notifications, odd network shapes, firewall
 verdicts, and everything that must be skipped rather than reported."""
 import ipaddress
+from pathlib import Path
 
 import pytest
 
 from conftest import LAN_IP, NWID, PEER, ZT_IP
-from ztmon import threat
+from ztmon import core, redact, threat
 from ztmon.threat import Detector
 
 
@@ -75,6 +76,36 @@ def test_a_full_disk_does_not_stop_the_alert(monkeypatch, snap):
     snap["firewall"][0]["enabled"] = False
     events = Detector(notify=False).analyse(snap)
     assert any(e["kind"] == "firewall" and e.get("new") for e in events)
+
+
+def test_a_history_that_cannot_be_examined_does_not_stop_the_notification(monkeypatch, snap):
+    """As on a damaged disk with Python before 3.14, where exists() raises too. The line is written if it can be."""
+    told, exists = [], Path.exists
+    monkeypatch.setattr(threat, "_toast_async", lambda title, body: told.append(title))
+
+    def damaged(path, **more):
+        if path == core.ALERTS_LOG:
+            raise PermissionError(13, "cannot be examined")
+        return exists(path, **more)
+    monkeypatch.setattr(Path, "exists", damaged)
+    snap["firewall"][0]["enabled"] = False
+    Detector(notify=True).analyse(snap)
+    assert any("Firewall OFF" in title for title in told)
+    assert [e["kind"] for e in core.read_events()] == ["firewall"]
+
+
+def test_a_fault_while_writing_the_history_stops_no_notification(monkeypatch, snap):
+    told = []
+    monkeypatch.setattr(threat, "_toast_async", lambda title, body: told.append(title))
+
+    def broken(event):
+        raise RuntimeError("not a kind that was thought of")
+    monkeypatch.setattr(threat, "append_event", broken)
+    snap["firewall"][0]["enabled"] = False
+    detector = Detector(notify=True)
+    detector.analyse(snap)
+    detector.health("blind", {"failedPasses": 3})
+    assert any("Firewall OFF" in title for title in told) and "cannot see" in told[-1]
 
 
 def test_a_failed_snapshot_produces_no_findings():
@@ -165,6 +196,12 @@ def test_reachability_verdicts(snap):
     assert verdict == "unknown" and "notconfigured" in why
     assert reach(3389, {"Public"}, fw(snap, effectiveInbound=None, inbound=None))[1].endswith("'unset'")
     assert reach(3389, {"Public"}, fw(snap)) == ("blocked", "blocks inbound on the Public profile")
+    # one that is surely open is open, whatever is not known of another
+    off = fw(snap, enabled=False)
+    assert reach(3389, {"Domain", "Public"}, off) == ("open", "Public: firewall off")
+    odd = dict(snap, firewall=[{"profile": "Domain", "enabled": True, "effectiveInbound": "Odd"}, *off["firewall"]])
+    assert reach(3389, {"Domain", "Public"}, odd) == ("open", "Public: firewall off")
+    assert reach(3389, {"Domain", "Public"}, fw(snap)) == ("unknown", "the Domain profile could not be read")
 
     snap = fw(snap)
     snap["firewallRulesScanned"] = False
@@ -284,6 +321,34 @@ def test_wide_firewall_rules_are_graded_by_what_confines_them(analyse, snap):
     assert hits["an unnamed rule"]["severity"] == "warning" and hits["an unnamed rule"]["meta"]["scoped"] is False
 
 
+def test_rules_for_one_app_each_share_one_note(analyse, snap):
+    def rule(n, **fields):
+        return dict({"rule": f"App {n:02d}", "name": f"{{id-{n}}}", "profiles": ["Public"], "protocol": "Any",
+                     "package": f"S-1-15-2-{n}"}, **fields)
+
+    snap["firewallWideAllows"] = [rule(n) for n in range(1, 11)] + [
+        {"rule": "for everybody", "name": "open", "profiles": ["Public"], "protocol": "Any"},
+        {"rule": "ping", "name": "ping", "profiles": ["Public"], "protocol": "ICMPv4"}]
+    told = kinds(analyse(snap), "inbound-rule")
+    assert sorted(e["severity"] for e in told) == ["info", "info", "warning"]
+    [apps] = [e for e in told if e["meta"].get("rules")]
+    assert apps["severity"] == "info" and apps["meta"]["scoped"] is True
+    assert apps["title"] == "10 firewall rules let one app each be reached without a request"
+    assert "App 01, App 02" in apps["detail"] and "and 2 more" in apps["detail"] and "App 09" not in apps["detail"]
+    assert apps["meta"]["names"] == [f"{{id-{n}}}" for n in range(1, 11)]
+    row = redact.finding(apps, redact.Redactor({}))
+    assert row["rules"] == 10 and "App 0" not in str(row) and "id-1" not in str(row)
+    snap["firewallWideAllows"][0]["rule"] = "Another app"               # not the same ones any more: a new note
+    assert apps["key"] != next(e["key"] for e in kinds(analyse(snap), "inbound-rule") if e["meta"].get("rules"))
+    assert "not being applied" not in apps["detail"]
+    snap["firewall"] = [dict(p, enabled=True, allowRules=False) for p in snap["firewall"]]
+    [apps] = [e for e in kinds(analyse(snap), "inbound-rule") if e["meta"].get("rules")]
+    assert "not being applied now, because the firewall is set to block all" in apps["detail"]
+    snap["firewallWideAllows"] = [rule(1)]
+    [alone] = kinds(analyse(snap), "inbound-rule")
+    assert alone["title"] == 'Inbound allowed without a request by "App 01"' and "rules" not in alone["meta"]
+
+
 def test_firewall_switched_off_is_a_warning(analyse, snap):
     snap["firewall"].append({"profile": "Private", "enabled": False})
     hits = kinds(analyse(snap), "firewall")
@@ -294,6 +359,27 @@ def test_clean_text_makes_outside_strings_safe():
     assert threat.clean_text(None) == "" and threat.clean_text(0) == "0"
     assert threat.clean_text("a\x00b\u202ec\u200bd\r\n  e") == "abcd e"
     assert threat.clean_text("x" * 100, 10) == "x" * 9 + "…"
-    assert threat.direction({"lport": 445}, {445}) == "inbound"
-    assert threat.direction({"lport": 50000}, {445}) == "outbound"
-    assert threat.listening_ports({"tcp": [{"lport": 1, "state": "Listen"}, {"lport": 2, "state": "Bound"}]}) == {1}
+
+
+def test_a_listener_counts_at_its_own_address_only():
+    def taken(where, local, state="Listen", port=50123):
+        snap = {"tcp": [{"state": state, "local": where, "lport": 50123, "pid": 7}]}
+        return threat.Listeners(snap).take({"local": local, "lport": port, "pid": 8}, 49152)
+
+    assert taken(LAN_IP, LAN_IP) and taken("::", LAN_IP) and taken("::", "2001:db8::5")
+    assert taken("0.0.0.0", LAN_IP) and taken("::ffff:0.0.0.0", LAN_IP) and taken(None, LAN_IP)
+    assert not taken("127.0.0.1", LAN_IP) and not taken("192.168.50.99", LAN_IP)
+    assert not taken("0.0.0.0", "2001:db8::5")
+    assert not taken("0.0.0.0", LAN_IP, state="Bound") and not taken("0.0.0.0", LAN_IP, port=50124)
+    assert not taken("0.0.0.0", LAN_IP, port=None)
+
+
+def test_who_listened_a_moment_ago_still_counts_for_a_temporary_port_only_with_the_same_program():
+    earlier = {("0.0.0.0", 50123): (0.0, 7), ("0.0.0.0", 8080): (0.0, 7), ("0.0.0.0", 50124): (0.0, None)}
+
+    def taken(port, pid):
+        return threat.Listeners({}, earlier).take({"local": LAN_IP, "lport": port, "pid": pid}, 49152)
+
+    assert taken(50123, 7) and not taken(50123, 8)          # 8 is a browser that was given the number next
+    assert taken(8080, 7) and taken(8080, 8)                # Windows gives this one to nobody
+    assert taken(50123, None) and taken(50124, 8)           # not known: rather one alert too many

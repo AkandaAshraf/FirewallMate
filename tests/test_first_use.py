@@ -441,7 +441,7 @@ def test_a_choice_that_cannot_be_saved_is_not_claimed(web, signed_in, monkeypatc
 @pytest.mark.parametrize("text", ["", "[]", '{"notify": "no", "hidden": 5}', '{"hidden": {"a": 1}}'])
 def test_a_damaged_settings_file_hides_nothing_and_notifies(text):
     core.SETTINGS.write_text(text, encoding="utf-8")
-    assert core.load_settings() == {"notify": True, "checkAfter": 20, "hidden": {}}
+    assert core.load_settings() == {"notify": True, "checkAfter": 20, "hidden": {}, "lists": None}
 
 
 @pytest.mark.skipif(threat.sys.platform != "win32", reason="Windows notifications")
@@ -537,6 +537,16 @@ def test_a_command_to_paste_is_right_for_the_installer_and_the_zip(monkeypatch, 
     folder = str(Path(python).parent)
     assert core.helper_command("--set-key") == " ".join([
         "&", f"'{Path(quoted) / folder / 'python.exe'}'", "-E", "-s", f"'{Path(quoted) / 'advisor.py'}'", "--set-key"])
+
+
+def test_a_command_to_paste_names_the_python_that_was_installed(monkeypatch, tmp_path):
+    # what Python takes for its own place can be set by a variable
+    own = tmp_path / "python" / "python.exe"
+    own.parent.mkdir()
+    own.write_bytes(b"")
+    monkeypatch.setattr(core, "ROOT", tmp_path)
+    monkeypatch.setattr(core.sys, "executable", str(tmp_path / "elsewhere" / "pythonw.exe"))
+    assert core.helper_command("--set-key").startswith(f"& '{own}' -E -s ")
 
 
 def test_no_message_names_a_command_that_only_one_kind_of_copy_has():

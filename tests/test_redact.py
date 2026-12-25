@@ -161,7 +161,7 @@ def test_agent_tools_run_read_only_in_an_empty_folder(monkeypatch):
 
     def fake_run(args, timeout, env, **kwargs):
         seen["args"], seen["cwd"] = args, kwargs.get("cwd")
-        seen["empty"] = os.path.isdir(kwargs["cwd"]) and os.listdir(kwargs["cwd"]) == []
+        seen["held"] = os.listdir(kwargs["cwd"])
         return Done()
 
     monkeypatch.setattr(advisor.shutil, "which", lambda name: f"C:\\tools\\{name}.exe")
@@ -170,12 +170,13 @@ def test_agent_tools_run_read_only_in_an_empty_folder(monkeypatch):
     advisor.ask(advisor.PRESETS["agy"], "x")
     assert seen["args"][1:5] == ["--sandbox", "--mode", "plan", "--print-timeout"]
     assert "--dangerously-skip-permissions" not in seen["args"]
-    assert seen["empty"] and not os.path.exists(seen["cwd"])   # throwaway, removed afterwards
+    assert seen["held"] == [".git"] and not os.path.exists(seen["cwd"])   # throwaway, removed afterwards
     assert os.path.realpath(seen["cwd"]) != os.path.realpath(os.getcwd())
 
     advisor.ask(advisor.PRESETS["claude"], "x")
     # no tools of its own, and none of the owner's servers, hooks and plugins
     assert seen["args"][1:] == ["-p", "--tools", "", "--strict-mcp-config", "--safe-mode"]
+    assert seen["held"] == []       # it is not told of a project: with --safe-mode it needs none
 
 
 def test_tool_is_found_where_its_installer_puts_it(monkeypatch, tmp_path):

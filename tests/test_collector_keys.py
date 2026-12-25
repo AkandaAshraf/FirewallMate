@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from ztmon import core, vpn
-from ztmon.threat import Detector, classify_connection, dynamic_port_start, listening_ports
+from ztmon.threat import Detector, Listeners, classify_connection, dynamic_port_start
 
 ROOT = Path(__file__).resolve().parent.parent
 COLLECTOR = (ROOT / "ztmon" / "collect.ps1").read_text(encoding="ascii")
@@ -24,16 +24,20 @@ windows = pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell only")
 def test_sign_in_queries_decide_inside_the_query_what_uses_the_budget():
     # SYSTEM signs in thousands of times a day. Filtered after the read, those
     # used up the budget and the sign-in that mattered was never fetched.
-    remote = COLLECTOR.split("function Get-RemoteLogonXPath", 1)[1].split("\n}", 1)[0]
-    assert "EventID=4624" in remote
-    assert "Data[@Name='TargetUserSid']!='S-1-5-18'" in remote
-    assert "Data[@Name='TargetUserSid']!='S-1-5-7'" in remote
-    for logon_type in ("3", "10", "7", "8"):
-        assert f"Data[@Name='LogonType']='{logon_type}'" in remote
-    assert "Data[@Name='SubjectUserSid']='S-1-0-0'" in remote
-    failed = COLLECTOR.split("function Get-FailedLogonXPath", 1)[1].split("\n}", 1)[0]
+    either, desktop, network, failed = (
+        COLLECTOR.split(f"function Get-{name}LogonXPath", 1)[1].split("\n}", 1)[0]
+        for name in ("", "Desktop", "Network", "Failed"))
+    assert "EventID=4624" in either
+    assert "Data[@Name='TargetUserSid']!='S-1-5-18'" in either
+    assert "Data[@Name='TargetUserSid']!='S-1-5-7'" in either
+    for query, types in ((desktop, {"7", "10", "12", "13"}), (network, {"3", "8"})):
+        assert set(re.findall(r"@Name='LogonType'\]='(\d+)'", query)) == types and "Get-LogonXPath $ms" in query
+    assert "Data[@Name='SubjectUserSid']='S-1-0-0'" in network
     assert "EventID=4625" in failed and "LogonType" not in failed     # every failure, whatever its type
-    assert COLLECTOR.count("Read-SecurityEvents (Get-") == 2          # each with its own budget
+    # sessions without an account need no password: read by themselves, or they could crowd out the others
+    nameless = COLLECTOR.split("function Get-NamelessLogonXPath", 1)[1].split("\n}", 1)[0]
+    assert "EventID=4624" in nameless and "Data[@Name='TargetUserSid']='S-1-5-7'" in nameless
+    assert set(re.findall(r"@Name='IpAddress'\]!='([^']+)'", nameless)) == {"-", "127.0.0.1", "::1"}
 
 
 def test_every_probe_the_newer_rules_need_is_guarded():
@@ -74,14 +78,13 @@ def whole(value):
 
 @windows
 @pytest.mark.integration
-def test_the_event_log_service_accepts_both_sign_in_queries():
+def test_the_event_log_service_accepts_the_sign_in_queries():
     from test_powershell import run_helper
     r = run_helper("logon_queries.ps1", "-Repo", str(ROOT))
     assert r["plain"] is True and r["broken"] is False and r["unknownFunction"] is False, \
         "the check cannot tell a good query from a bad one on this machine"
-    assert r["failed"]["accepted"] is True, r["failed"]["xpath"]
-    assert r["remote"]["accepted"] is True, r["remote"]["xpath"]
-    assert "3600000" in r["failed"]["xpath"] and "3600000" in r["remote"]["xpath"]
+    for query in (r["failed"], r["desktop"], r["network"], r["nameless"]):
+        assert query["accepted"] is True and "3600000" in query["xpath"], query["xpath"]
     assert r["leaf"] == ["svchost.exe", "", "", "sshd.exe"]
 
 
@@ -144,17 +147,27 @@ def test_sign_in_rows_carry_what_the_rules_grade_them_by(snapshot):
         assert snapshot["logonEventsCapped"] == {"failed": False, "succeeded": False, "cap": 50}
         return
     for row in snapshot["failedLogons"]:
-        assert {"id", "time", "user", "srcIp", "workstation", "logonType", "localCaller",
+        assert {"id", "time", "user", "srcIp", "srcPort", "workstation", "logonType", "localCaller",
                 "process", "callerOutsideWindows", "logonProcess"} <= set(row)
         assert whole(row["id"]) and isinstance(row["localCaller"], bool)
         assert isinstance(row["callerOutsideWindows"], bool)
     for row in snapshot["netLogons"]:
-        assert {"id", "time", "user", "srcIp", "workstation", "logonType", "remoteCaller",
-                "process", "logonProcess"} <= set(row)
-        assert whole(row["id"]) and isinstance(row["remoteCaller"], bool)
-        assert row["logonType"] in ("3", "7", "8", "10")
-        if row["logonType"] in ("7", "10"):
+        assert {"id", "time", "user", "srcIp", "srcPort", "workstation", "logonType", "remoteCaller",
+                "process", "logonProcess", "nameless"} <= set(row)
+        assert whole(row["id"]) and isinstance(row["remoteCaller"], bool) and isinstance(row["nameless"], bool)
+        assert row["logonType"] in ("3", "7", "8", "10", "12", "13")
+        assert re.fullmatch(r"-|\d{1,5}", row["srcPort"])
+        if row["logonType"] in ("7", "10", "12", "13"):
             assert row["srcIp"] not in ("", "-")
+
+
+@windows
+@pytest.mark.integration
+def test_the_rows_of_the_remote_desktop_log_say_who_and_from_where(snapshot):
+    for row in snapshot["rdpEvents"]:
+        assert set(row) == {"id", "time", "kind", "user", "address", "msg"} and whole(row["id"])
+        assert row["user"] and isinstance(row["address"], str)
+        assert row["address"] or row["kind"] == "logoff"            # a word for this PC's own screen, or an address
 
 
 @windows
@@ -213,7 +226,7 @@ def test_real_snapshots_run_through_the_rules_and_both_classifiers(snapshot, aud
         for adapter in snap["netAdapters"]:
             assert set(adapter["ips"]) <= set(classes)
         assert not any(ipaddress.ip_address(ip).is_loopback for ip in classes)
-        listening = listening_ports(snap)
+        listening = Listeners(snap)
         for row in snap["tcp"][:300]:
             if row["state"] == "Established":
                 how = classify_connection(row, listening, classes, dynamic_port_start(snap))

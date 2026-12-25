@@ -1,10 +1,13 @@
 """Remaining edges of the state files."""
 import json
 import os
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from ztmon import core
+from ztmon.threat import Detector
 
 
 def test_a_checkout_outside_program_files_keeps_state_beside_the_code(monkeypatch, tmp_path):
@@ -65,6 +68,65 @@ def test_a_critical_alert_is_still_kept_when_warnings_are_not(monkeypatch):
     assert _fill("warning") < 200
     core.append_event({"n": "critical", "severity": "critical"})
     assert core.read_events(limit=1)[0]["n"] == "critical"
+
+
+@pytest.fixture
+def held(monkeypatch):
+    """The file with the alerts, held by another program for as many tries as said; and the pauses that were made."""
+    left, pauses, opened = [0], [], Path.open
+
+    def busy(path, *args, **more):
+        if path == core.ALERTS_LOG and left[0] > 0:
+            left[0] -= 1
+            raise PermissionError(13, "held by another program")
+        return opened(path, *args, **more)
+    monkeypatch.setattr(Path, "open", busy)
+    monkeypatch.setattr(core, "time", SimpleNamespace(sleep=pauses.append))
+    return left, pauses
+
+
+def test_an_alert_waits_for_a_history_that_is_held_for_a_moment(held):
+    held[0][0] = 2
+    core.append_event({"n": 1, "severity": "critical"})
+    assert [e["n"] for e in core.read_events()] == [1] and len(held[1]) == 2 and core.storage_error() is None
+
+
+def test_alerts_that_could_not_be_written_are_written_later_and_in_order(held):
+    left, pauses = held
+    left[0] = 1000
+    for n in range(3):
+        with pytest.raises(OSError):
+            core.append_event({"n": n, "severity": "warning"})
+    assert 0 < len(pauses) < 5                                  # it is not waited for with every line
+    core.append_event({"n": "note", "severity": "info"})        # the other file is free
+    assert "cannot write the alert history" in core.storage_error()
+    left[0] = 0
+    core.append_event({"n": 3, "severity": "critical"})
+    core.append_event({"n": 4, "severity": "warning"})
+    assert [e["n"] for e in core.read_events(severities=["critical", "warning"])] == [4, 3, 2, 1, 0]
+    assert core.storage_error() is None
+
+
+def test_no_more_than_so_many_wait(held, monkeypatch):
+    monkeypatch.setattr(core, "MAX_WAITING", 5)
+    held[0][0] = 1000
+    for n in range(9):
+        with pytest.raises(OSError):
+            core.append_event({"n": n, "severity": "warning"})
+    held[0][0] = 0
+    core.write_waiting()
+    assert [e["n"] for e in core.read_events()] == [8, 7, 6, 5, 4]
+
+
+def test_the_next_check_writes_what_waits_also_when_nothing_is_new(held, snap):
+    detector = Detector(notify=False)
+    snap["firewall"][0]["enabled"] = False
+    held[0][0] = 1000
+    detector.analyse(snap)
+    held[0][0] = 0
+    assert core.read_events() == []
+    detector.analyse(snap)
+    assert [e["kind"] for e in core.read_events()] == ["firewall"]
 
 
 def test_reading_the_tail_of_a_large_history_skips_the_cut_first_line():

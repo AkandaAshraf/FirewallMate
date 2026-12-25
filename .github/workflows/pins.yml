@@ -1,0 +1,29 @@
+name: pinned parts
+
+# Once a week: does a pinned package have a known security hole, and is there a
+# newer patch release of the Python or the Inno Setup that the installer is
+# made with? If so, or if that could not be found out, this fails and GitHub
+# mails the owner. It changes nothing and opens nothing.
+#
+# GitHub switches a schedule off after 60 days without a commit. So run this by
+# hand before a release too: python tools/check_pins.py
+on:
+  schedule:
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check-pins:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: python tools/check_pins.py

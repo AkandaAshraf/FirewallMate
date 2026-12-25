@@ -59,7 +59,8 @@ def test_a_block_goes_from_the_finding_to_windows_the_history_and_back(start):
     assert [(r["did"], r["ip"]) for r in dash.did(*ACTS)] == [("block", KNOCKER)]
     state = dash.state()
     [row] = state["blocked"]
-    assert (row["ip"], row["conflict"], row["description"]) == (KNOCKER, "", found["title"])
+    assert (row["ip"], row["conflict"]) == (KNOCKER, "")
+    assert found["title"] not in row["description"]                 # every account on the PC can read a rule
     [case] = [c for c in state["response"]["cases"] if c["source"] == KNOCKER]
     assert (case["state"], case["note"]) == ("closed", "you blocked this address")       # the AI is not asked about it
     assert {f"{KNOCKER} blocked until you undo it", found["title"]} <= set(history(dash))
@@ -174,7 +175,9 @@ BODIES = {              # what each address would really do; a new address needs
     "/api/remote": {"action": "stop", "tool": "anydesk", "sure": True}, "/api/notify": {"on": False},
     "/api/advisor/choose": {"preset": "ollama"}, "/api/advisor/test": {"preset": "ollama"},
     "/api/ask": {"key": "summary"}, "/api/hide": {"key": "x", "hide": False}, "/api/advice": {},
-    "/api/test-toast": {}, "/api/acknowledge": {}, "/api/trial/mark": {"key": "x", "mark": "right"}}
+    "/api/test-toast": {}, "/api/acknowledge": {}, "/api/trial/mark": {"key": "x", "mark": "right"},
+    "/api/lists/choose": {"on": True, "at": "12:00"}, "/api/lists/now": {}, "/api/lists/job": {},
+    "/api/lists/part": {"run": "x", "list": "drop4", "entries": []}, "/api/lists/done": {"run": "x", "list": "drop4"}}
 
 
 def test_no_other_key_opens_an_address_that_changes_something(start, stage, tmp_path):
@@ -185,10 +188,13 @@ def test_no_other_key_opens_an_address_that_changes_something(start, stage, tmp_
     until(lambda: dash.state()["remote"]["running"], 20, "AnyDesk")
     assert {path for _, path in CHANGING} == set(BODIES)
     helper = (dash.data / "helper.key").read_text(encoding="ascii").strip()
+    fetcher = (dash.data / "lists.key").read_text(encoding="ascii").strip()
+    assert len({dash.key, helper, fetcher}) == 3
     _, headers, _ = dash.request(f"/?t={web.make_ticket(dash.key, dash.port)}")
     cookie, value = headers["Set-Cookie"].split(";")[0], headers["Location"].partition("=")[2]
     wrong = {"nothing": {}, "an empty key": {KEY_HEADER: ""}, "another key": {KEY_HEADER: "x" * 43},
              "the key and more": {KEY_HEADER: dash.key + "x"}, "the helper's": {KEY_HEADER: helper},
+             "the list downloader's": {KEY_HEADER: fetcher},
              "the cookie alone": {"Cookie": cookie}, "the page's value alone": {web.PAGE_HEADER: value},
              "the owner's page on another site": {"Cookie": cookie, web.PAGE_HEADER: value,
                                                   "Origin": "http://elsewhere.example"}}
@@ -196,25 +202,31 @@ def test_no_other_key_opens_an_address_that_changes_something(start, stage, tmp_
     lines, toasts = len(history(dash)), len(dash.did("toast"))
     for who, sent in wrong.items():
         for method, path in CHANGING:
+            if who == "the list downloader's" and (method, path) in web.LISTS_ROUTES:
+                continue                # its own work, which it can do; see below
             status = dash.request(path, method=method, headers=sent, body=BODIES[path])[0]
             assert status in (401, 403), (who, method, path, status)
     for method, path in set(ROUTES) - set(CHANGING):
         for who in ("nothing", "another key", "the cookie alone"):
             if path != "/":
                 assert dash.request(path, method=method, headers=wrong[who])[0] == 401, (who, path)
-    assert dash.did(*ACTS) == [] and len(dash.did("toast")) == toasts and len(history(dash)) == lines
+    assert dash.did(*ACTS, "fetch") == [] and len(dash.did("toast")) == toasts and len(history(dash)) == lines
     assert {p.name: p.read_bytes() for p in dash.data.iterdir() if p.suffix in (".json", ".key")} == kept
 
     # the same requests from the page do what they say, so it was the key that stopped them
     page = {"Cookie": cookie, web.PAGE_HEADER: value}
     said = {(m, p): dash.request(p, method=m, headers=page, body=BODIES[p])[0] for m, p in CHANGING}
-    not_now = {"/api/trial/mark", "/api/advisor/test", "/api/ask"}      # no trial, and no AI helper is running
+    # no trial, no AI helper is running, and the stage downloads nothing, so there is no download to add to
+    not_now = {"/api/trial/mark", "/api/advisor/test", "/api/ask",
+               "/api/lists/now", "/api/lists/part", "/api/lists/done"}
     assert {p for (_, p), status in said.items() if status != 200} == not_now, said
-    assert {r["did"] for r in dash.did(*ACTS)} == {"block", "switch", "services", "end"}
+    assert {r["did"] for r in dash.did(*ACTS, "fetch")} == {"block", "switch", "services", "end", "fetch"}
     assert any(r["title"].endswith("FirewallMate") for r in dash.did("toast")[toasts:])
     state = dash.state()
     assert (state["response"]["mode"], state["notify"], state["checkAfter"]["seconds"]) == ("advise", False, 5)
     assert state["allowlist"]["ips"] == [KNOCKER] and state["advisor"]["wanted"] == "ollama"
+    assert (state["lists"]["on"], state["lists"]["at"]) == (True, "12:00")
+    assert dash.request("/api/lists/job", method="POST", headers=wrong["the list downloader's"], body={})[0] == 200
 
 
 def test_the_helpers_key_cannot_do_harm_where_it_is_let_in(start, tmp_path):
@@ -399,13 +411,16 @@ def test_what_an_ai_is_sent_holds_no_name_address_or_key(start, stage, tmp_path,
         assert dash.say("/api/ask", key=key)[0] == 200
     state = until(lambda: (s := dash.state())["advice"] and len(s["questions"]) == 2
                   and {q["state"] for q in s["questions"]} == {"answered"} and s, 40, "the answers")
-    until(lambda: {c["state"] for c in dash.state()["response"]["cases"]} == {"closed"}, 40, "a word on every case")
+    # a word on every case, but for those the last questions of the hour are not for
+    until(lambda: {c["state"] if "kept for critical" not in c["note"] else "later"
+                   for c in dash.state()["response"]["cases"]} == {"closed", "later"}, 40, "a word on every case")
     # here the labels are names again; what left has only the labels
     said = state["advice"]["text"]
     assert re.search(r"look at 10\.147\.20\.\d+", said) and "zt-peer-1" not in said
     assert len(server.seen) >= 6
     for path, headers, raw in server.seen:
-        assert path == "/v1/messages" and "zt-peer-1" in raw
+        # the question about the kinds of connections names nobody, so it has no labels either
+        assert path == "/v1/messages" and ("zt-peer-1" in raw or "looking over the network connections" in raw)
         assert set(headers) == {"host", "connection", "accept-encoding", "content-length", "content-type",
                                 "user-agent", "x-api-key", "anthropic-version"}
         assert headers["user-agent"].startswith("Python-urllib/") and headers["x-api-key"] == AI_KEY
@@ -449,7 +464,8 @@ def attackers(count: int) -> dict:
 def test_no_bad_answer_blocks_anybody_and_a_good_one_only_that_address(start, stage, tmp_path, ai):
     often(tmp_path, 60)
     first = "Windows Firewall is on, and blocks by default."
-    leave(tmp_path, "respond.json", json.dumps({"mode": "auto", "proven": "2026-12-01", "provenWith": first}))
+    leave(tmp_path, "respond.json", json.dumps({"mode": "auto", "proven": "2026-12-01", "provenWith": first,
+                                                "asked": [], "auto": [], "spared": {}}))
     stage.write("snap.json", attackers(len(BAD_ANSWERS) + 1))
     answers, given = [*BAD_ANSWERS.values()], []
 
@@ -517,7 +533,7 @@ def test_the_page_shows_the_block_and_what_an_ai_wrote_as_text(start, stage, tmp
     assert dash.say("/api/check-after", seconds=5)[0] == 200
     dash.checks(2)
     assert dash.say("/api/advice", text=HOSTILE, provider="somebody")[0] == 200
-    dom, log = render(dash.sign_in_url(), tmp_path / "profile")
+    dom, log = render(dash.sign_in_url, tmp_path / "profile")
     assert text_of(dom, "headline") not in ("", "Locked") and "Uncaught" not in log
     assert "PWNED" not in re.search(r"<title>(.*?)</title>", dom, re.S).group(1)
     assert "<img src=" not in dom and dom.count("&lt;img src=x onerror=") >= 1

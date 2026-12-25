@@ -49,11 +49,12 @@ Nothing here needs administrator rights, and you do not need to run
 ## Checking a change
 
 ```powershell
-.venv\Scripts\python.exe -m pytest                          # everything, about two minutes
-.venv\Scripts\python.exe -m pytest -m "not integration"     # the fast ones, about 20 seconds
+.venv\Scripts\python.exe -m pytest                          # everything, about an hour
+.venv\Scripts\python.exe -m pytest -m "not integration"     # the fast ones, about 20 minutes
 .venv\Scripts\python.exe -m pytest --cov                    # with a coverage report
 .venv\Scripts\python.exe -m ruff check .                    # lint
 .venv\Scripts\python.exe -m mypy                            # type check
+.venv\Scripts\python.exe tools\check_private.py --history   # no key or private detail in any commit
 ```
 
 All of these run on every push. The coverage run fails below 97%, so a change
@@ -71,6 +72,52 @@ git config core.hooksPath .githooks
 It looks for more if you list words of your own, one to a line, in
 `%APPDATA%\FirewallMate\private-words.txt`. CI runs the same check over
 every commit.
+
+## The tests run by themselves after a commit
+
+With the same setting, each commit starts the tests in the background, with
+ruff, mypy and the coverage limit, as CI runs them but without administrator
+rights. So the answer is there when you push:
+
+```powershell
+.venv\Scripts\python.exe tools\local_ci.py status     # green, red, being tested or not tested, and what failed
+.venv\Scripts\python.exe tools\local_ci.py run        # test the last commit now, or wait for the run going on
+```
+
+`git push` and `tools\build_installer.py` refuse a commit that is not green (the
+builder has `--untested` for a build of your own). What is tested is a copy of
+the commit, so you can go on working meanwhile. The result belongs to the
+content: the same files under another commit message need no new run. A newer
+commit of the branch ends the run of the older one, so of several quick commits
+only the last is tested.
+
+It takes about 15 minutes, at low priority, with up to four parts at once and a
+new one only while 3 GB of memory are free. A run needs 4 GB of free disk, says so
+if they are not there, and deletes its copy of the commit and what the tests left. The results
+(the last 200) and what was fetched stay in the folder `local-ci` of the git folder. To commit without it, set the
+environment variable `FM_NO_LOCAL_CI`; the head of `tools/local_ci.py` lists the
+other settings. For each further Python of CI's list, make a `.venv-3.12` (and
+so on) beside `.venv` with the same packages, and it is used too. `status` says
+what only CI does, such as the tests that need administrator rights, install
+and update.
+
+The page tests start an installed Chromium browser without a window and with a
+profile of their own. To say which one, use
+`git config firewallmate.testbrowser <path of the program>`, or `none` for no
+browser at all. Without them a run is not green, because the pages were not tested.
+
+It also puts together what the installer would install and starts that with its
+own Python, on spare ports and with a state folder in the temporary folder; an
+installed copy is not touched. If Inno Setup is found, it makes the installer
+too, and never runs it. The first time this fetches Python and the packages,
+each by its SHA-256. It is not run as administrator, so commit from an ordinary
+terminal. You can add checks of your own, such as a scanner, in a file that is
+never committed: the head of `tools/local_ci.py` says how.
+
+The hooks and these tools are files of the repository like any other. So with
+this setting, a branch of somebody else can run its own code on your PC as soon
+as you switch to it, pull it or merge it. Read what it changes first, or switch
+the hooks off before you do: `git config --unset core.hooksPath`.
 
 ## Seeing the dashboards without real data
 
@@ -90,7 +137,9 @@ rights, for Python. The checkout then runs on port 5455 with a folder and
 settings of its own, on your PC's real connections, while the installed copy
 carries on. It shows no notifications, leaves Windows Firewall's rules alone,
 sends nothing to an AI until you choose one on its page, and stops by itself
-after a week or when you sign out.
+after a week or when you sign out. A temporary block can still be made there, if you
+approve one or switch Automatic on; it ends with the trial. The threat lists are not used
+in a trial.
 
 Each alert has two more buttons, **Right** and **False alarm**. `Trial.cmd
 --stop` ends the trial and prints the false alarms a day, the processor time

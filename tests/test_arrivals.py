@@ -2,7 +2,9 @@
 real here: Windows gives them to administrators only, so each test hands over
 what Windows would say."""
 import copy
+import struct
 import time
+from ipaddress import ip_address
 
 import pytest
 
@@ -28,7 +30,7 @@ def clock():
 
 @pytest.fixture
 def heard(clock):
-    return arrivals.Arrivals(lambda pid: ("sshd", "windows"), clock)
+    return arrivals.Arrivals(lambda pid: ({22: "sshd", 9: "svchost", 4: "System"}.get(pid, "demo"), "windows"), clock)
 
 
 def looked(heard, snap, detector=None):
@@ -172,12 +174,38 @@ def test_the_udp_half_of_a_visit_is_not_a_second_alert(running, heard):
     ([], ("udp", "in", 5, ZT_IP, 27015, PEER, 27015)),                                              # a game
     ([], ("udp", "in", 5, "224.0.0.251", 5353, PEER, 5353)), ([], ("udp", "in", 5, ZT_IP, 5353, PEER, 5353)),
     ([], ("udp", "in", 5, "10.10.10.255", 3389, PEER, 7000)), ([], ("udp", "in", 5, "239.1.1.1", 3389, PEER, 7000)),
-    ([], ("tcp", "out", 5, ZT_IP, 50000, PEER, 22)), ([], ("tcp", "in", 5, ZT_IP, 7680, PEER, 50000)),
+    ([], ("tcp", "out", 5, ZT_IP, 50000, PEER, 22)), ([], ("tcp", "in", 9, ZT_IP, 7680, PEER, 50000)),
+    ([], ("tcp", "in", 4, ZT_IP, 5357, PEER, 50000)),
     ([], ("tcp", "in", 5, LAN_IP, 8080, NEAR, 50000)), ([], ("tcp", "in", 5, ZT_IP, 22, ZT_IP, 50000))])
 def test_what_is_nobody_reaching_in_raises_nothing(heard, snap, before, flow):
     for each in (*before, flow):
         heard.add(*each)
     assert [e for e in looked(heard, snap) if e["key"].startswith(("conn", "doors"))] == []
+
+
+@pytest.mark.parametrize("port", [7680, 5357, 2869, 5040])
+def test_a_program_at_a_port_of_windows_is_heard_like_at_any_other(heard, snap, port):
+    snap["netAdapters"] = [{"name": "Ethernet", "description": "Ethernet", "status": "Up", "ips": [LAN_IP]}]
+    heard.learn(snap)
+    heard.add("tcp", "in", 5, ZT_IP, port, PEER, 50000)
+    heard.add("tcp", "in", 22, LAN_IP, port, NEAR, 50000)
+    found = {e["source"]: e["severity"] for e in looked(heard, snap)}
+    assert found == {PEER: "warning", NEAR: "warning"}
+    heard.add("tcp", "in", 9, LAN_IP, port, FAR, 50000)         # Windows' own, but not by a neighbour
+    assert f"reached:svchost|{port}" in {e["key"] for e in looked(heard, snap)}
+
+
+def test_a_program_that_only_has_the_name_of_windows_own_is_heard(heard, snap):
+    heard._program = lambda pid: ("svchost", "user-writable folder")
+    heard.add("tcp", "in", 9, ZT_IP, 7680, PEER, 50000)
+    assert [e["key"] for e in looked(heard, snap)] == [f"conn:{PEER}:7680"]
+    assert [r["folder"] for r in heard.visits()] == ["user-writable folder"]
+
+
+def test_remote_control_at_a_port_of_windows_is_heard(heard, snap):
+    heard.remote_control = lambda pid: {"name": "Example"}
+    heard.add("tcp", "in", 9, ZT_IP, 7680, PEER, 50000)
+    assert [r["control"] for r in heard.recent()[0]] == [True]
 
 
 def test_a_packet_long_after_the_question_is_a_visitor_again(heard, snap, clock):
@@ -201,7 +229,20 @@ def test_a_neighbour_at_remote_desktop_is_told_and_one_at_a_web_page_takes_no_pl
     heard.add("tcp", "in", 5, LAN_IP, 3389, NEAR, 50000)
     heard.add("tcp", "in", 5, LAN_IP, 3389, FAR, 50000)
     assert [(e["key"], e["severity"]) for e in looked(heard, snap)] == [
-        (f"conn:{FAR}:3389", "critical"), (f"conn:{NEAR}:3389", "warning")]
+        (f"conn:{FAR}:3389", "critical"), (f"conn:{NEAR}:3389", "warning"), ("reached:demo|8080", "warning")]
+    assert len(heard.recent()[0]) == 3                          # the last visitor speaks for all of them
+
+
+def test_a_service_that_was_moved_is_heard_like_one_at_its_usual_port(heard, snap):
+    heard.learn({**snap, "remoteDesktopPorts": [3390]})
+    heard.add("tcp", "in", 22, LAN_IP, 2222, FAR, 50000)
+    heard.add("tcp", "in", 9, LAN_IP, 3390, FAR, 50001)
+    heard.add("udp", "in", 9, LAN_IP, 3390, NEAR, 50002)
+    heard.add("tcp", "in", 9, LAN_IP, 3391, NEAR, 50003)        # another service of Windows
+    found = {e["key"]: (e["severity"], e["title"]) for e in looked(heard, {**snap, "remoteDesktopPorts": [3390]})}
+    assert found == {f"conn:{FAR}:2222": ("critical", "Internet host connected to SSH on port 2222"),
+                     f"conn:{FAR}:3390": ("critical", "Internet host connected to RDP on port 3390"),
+                     f"conn:{NEAR}:udp3390": ("warning", "LAN host sent something to RDP on port 3390 over UDP")}
 
 
 # ------------------------------------------------------------- a scan and a flood
@@ -265,6 +306,10 @@ def test_in_a_flood_of_ordinary_ports_remote_desktop_still_gets_a_place(heard, c
     assert PEER in {r["remote"] for r in rows} and FAR not in {r["remote"] for r in rows}
     clock.now += arrivals.KEEP_SECONDS
     assert heard.recent() == ([], 0)
+    for i in range(arrivals.MAX_ROWS):                          # and so does one that was moved, and is not pushed out
+        heard.add("tcp", "in", 22 if i == 0 else 5, ZT_IP, 2222, f"10.10.{i // 250 + 11}.{i % 250 + 1}", 1000)
+    heard.add("tcp", "in", 22, ZT_IP, 2222, PEER, 1000)
+    assert {PEER, "10.10.11.1"} <= {r["remote"] for r in heard.recent()[0]}
 
 
 def test_a_steady_flood_is_not_a_notification_a_second_and_nothing_is_kept_quiet(running, heard, snap, monkeypatch):
@@ -295,6 +340,169 @@ def test_with_notifications_off_nothing_piles_up_for_later(running, heard, snap,
     assert running == [] and app.detector._untold == []
 
 
+# ---------------------------------------------- a program the internet can reach
+OPENED = "C:\\Users\\someone\\Downloads\\update.exe"
+
+
+def test_a_short_visit_from_the_internet_tells_of_the_program_soon_and_once(running, heard, snap, clock, monkeypatch):
+    for module in ("threat", "novelty"):
+        monkeypatch.setattr(f"ztmon.{module}.time.time", clock)
+    heard.learn(snap)
+    heard.add("tcp", "in", 5, LAN_IP, 4444, FAR, 50111)
+    app._on_arrival()
+    assert running == ["⚠️ demo on this PC can be reached from the internet"]
+    (event,) = [e for e in app._latest_events if e["key"].startswith("reached")]
+    assert (event["severity"], event["kind"], event["source"]) == ("warning", "inbound", None)
+    assert event["detail"].startswith(f"{FAR} on the internet connected to port 4444 here, last at ")
+    for n in range(1, 5):                                       # others who come, an hour later and after a restart too
+        clock.now += 3600
+        monkeypatch.setattr(app.detector, "baseline", app.threat.Baseline())
+        heard.add("tcp", "in", 5, LAN_IP, 4444, f"198.51.100.{n}", 50111)
+        app._on_arrival()
+        app._on_snapshot(copy.deepcopy(snap))
+    assert len(running) == 1
+    assert [e["severity"] for e in app._latest_events if e["key"] == "reached:demo|4444"] == ["warning"]
+    heard.add("tcp", "in", 5, LAN_IP, 4445, FAR, 50111)         # another port is news
+    app._on_arrival()
+    assert len(running) == 2
+    clock.now += 86400
+    heard.add("tcp", "in", 5, LAN_IP, 4444, FAR, 50111)         # and from the next day on it is a note
+    app._on_arrival()
+    assert [e["severity"] for e in app._latest_events if e["key"] == "reached:demo|4444"] == ["info"]
+    assert len(running) == 2
+    clock.now += 91 * 86400                                     # forgotten in the end, so told again
+    app._on_snapshot(copy.deepcopy(snap))
+    heard.add("tcp", "in", 5, LAN_IP, 4444, FAR, 50111)
+    app._on_arrival()
+    assert len(running) == 3
+
+
+def test_only_the_last_visitor_at_each_port_is_kept(heard, snap, clock, monkeypatch):
+    monkeypatch.setattr(arrivals, "MAX_ROWS", 3)
+    heard.learn(snap)
+    for port in range(4000, 4010):
+        for n in range(3):
+            heard.add("tcp", "in", 5, LAN_IP, port, f"198.51.100.{n + 1}", 50111)
+    rows, left_out = heard.recent()
+    assert [(r["lport"], r["remote"]) for r in rows] == [(p, "198.51.100.3") for p in (4007, 4008, 4009)]
+    assert left_out == 0
+    heard.news.clear()
+    heard.add("tcp", "in", 5, LAN_IP, 4009, FAR, 50111)
+    assert not heard.news.is_set()                              # nobody needs to look again
+    heard.add("tcp", "in", 6, LAN_IP, 4009, FAR, 50111)
+    assert heard.news.is_set()                                  # but another program has the port now
+    heard.add("tcp", "in", 5, LAN_IP, 4009, NEAR, 50111)
+    heard.add("udp", "in", 5, LAN_IP, 4000, FAR, 50111)
+    assert {r["remote"] for r in heard.recent()[0]} == {"198.51.100.3", FAR}
+    clock.now += arrivals.KEEP_SECONDS + 1
+    assert heard.recent() == ([], 0)
+
+
+def test_an_ai_is_told_that_it_is_about_the_program(heard, snap):
+    heard.learn(snap)
+    heard.add("tcp", "in", 5, LAN_IP, 4444, FAR, 50111)
+    snap["tcp"] = [{"state": "Listen", "local": "0.0.0.0", "lport": 4444, "pid": 5, "proc": "demo", "path": OPENED}]
+    (row,) = [redact._finding(e, redact.Redactor({})) for e in looked(heard, snap) if e["kind"] == "inbound"]
+    assert row["internet_addresses_that_connected"] == 1 and row["program_in_a_folder_open_to_all"] is True
+    assert row["port"] == 4444 and row["process"] == "demo" and "source" not in row
+    assert FAR not in str(row) and "Downloads" not in str(row)
+
+
+# ------------------------------------------- one port after another, by short visits
+def scanned(heard, snap, detector, *flows):
+    """The next check after these visits: what it says of somebody who tries the ports."""
+    for flow in flows:
+        heard.add(*flow)
+    rows, left_out = heard.recent()
+    found = detector.analyse({**snap, "heard": rows, "heardLeftOut": left_out, "visits": heard.visits()})
+    return [e for e in found if e["meta"].get("problem") == "slow-scan"]
+
+
+@pytest.fixture
+def day(heard, snap, clock, monkeypatch):
+    monkeypatch.setattr("ztmon.novelty.time.time", clock)
+    snap["netAdapters"] = [{"name": "Ethernet", "description": "Ethernet", "status": "Up", "ips": [LAN_IP]}]
+    heard.learn(snap)
+    return Detector(notify=False)
+
+
+@pytest.mark.parametrize("source, local", [(NEAR, LAN_IP), (FAR, LAN_IP), (PEER, ZT_IP)])
+def test_five_ports_within_a_day_are_told_at_the_fifth_and_once(heard, snap, clock, day, source, local):
+    for port in (8080, 8443, 9000, 5000):
+        assert scanned(heard, snap, day, ("tcp", "in", 5, local, port, source, 50000)) == []
+        clock.now += 3600
+    (event,) = scanned(heard, snap, day, ("tcp", "in", 5, local, 32400, source, 50000))
+    assert event["severity"] == "warning" and event["source"] == source and event["new"]
+    assert event["title"] == f"{source} is trying one port after another" and event["meta"]["ports"] == 5
+    clock.now += 2 * 3600                                       # an hour later it is off the page
+    assert scanned(heard, snap, day, ("tcp", "in", 5, local, 8080, source, 50000)) == []    # nothing new
+    clock.now += 2 * 3600
+    assert scanned(heard, snap, day, ("tcp", "in", 5, local, 81, source, 50000))[0]["meta"]["ports"] == 6
+
+
+def test_what_is_no_port_scan(heard, snap, clock, day):
+    for n in range(12):
+        clock.now += 1200
+        assert scanned(
+            heard, snap, day,
+            ("tcp", "out", 5, LAN_IP, 51000 + n, "192.168.50.1", 80),           # this PC asks its router
+            ("udp", "in", 5, LAN_IP, 53000 + n, "192.168.50.1", 53),            # and its name server answers
+            ("tcp", "in", 5, LAN_IP, 52000 + n, "192.168.50.1", 5000),          # or calls a program back
+            ("tcp", "in", 5, LAN_IP, 8080, NEAR, 50000 + n),                    # somebody who reads one page
+            *(("tcp", "in", pid, LAN_IP, port, NEAR, 50000) for port in (7680, 5357, 2869, 5040) for pid in (4, 9)),
+            *(("udp", "in", 5, LAN_IP, 8000 + n, FAR, 50000 + k) for k in range(3))) == []      # forged, perhaps
+    for n in range(5):                                          # five ports, each a day and more after the last
+        clock.now += 86401
+        assert scanned(heard, snap, day, ("tcp", "in", 5, LAN_IP, 9000 + n, FAR, 50000)) == []
+    app.save_allowlist({"ips": ["203.0.113.10"]})
+    assert scanned(heard, snap, day, *(("tcp", "in", 5, LAN_IP, 9000 + n, "203.0.113.10", 1) for n in range(9))) == []
+
+
+def test_programs_at_high_ports_are_one_port_each(heard, snap, day):
+    heard._program = lambda pid: (f"program{pid}", "windows")
+    flows = [("tcp", "in", pid, LAN_IP, 50000 + 10 * pid + n, NEAR, 50000) for pid in range(1, 5) for n in range(3)]
+    assert scanned(heard, snap, day, *flows) == []
+    assert scanned(heard, snap, day, ("tcp", "in", 5, LAN_IP, 50050, NEAR, 50000))[0]["meta"]["ports"] == 5
+
+
+def test_a_neighbour_that_uses_many_ports_every_day_is_learned_from_short_visits_too(heard, snap, clock, day):
+    flows = [*(("tcp", "in", 5, LAN_IP, port, NEAR, 50000) for port in (8080, 8443, 9000, 5000, 32400))]
+    said = []
+    for n in range(6):
+        found = scanned(heard, snap, day, *flows, ("tcp", "in", 5, LAN_IP, 50000 + n, NEAR, 50000))
+        said.append(any(e.get("new") for e in found))
+        clock.now += 86400 + 60
+    assert said[0] and not any(said[-3:])
+    assert set(day.baseline.peers[NEAR]["ports"]) >= {8080, 8443, 9000, 5000, 32400}
+    assert scanned(heard, snap, day, *flows, ("tcp", "in", 5, LAN_IP, 81, NEAR, 50000))     # one it never used
+
+
+def test_visitors_of_a_web_server_are_neither_learned_nor_do_they_hide_a_scan(heard, snap, clock, day, monkeypatch):
+    monkeypatch.setattr(arrivals, "MAX_VISITS", 300)
+    found = []
+    for port in (8443, 9000, 5000, 32400, 81):
+        heard.add("tcp", "in", 5, LAN_IP, port, NEAR, 50000)
+        for i in range(2000):                                   # a crowd at one port, and forged packets everywhere
+            heard.add("tcp", "in", 5, LAN_IP, 8080, f"198.51.{i // 250}.{i % 250 + 1}", 50000)
+            heard.add("udp", "in", 5, LAN_IP, i + 1, f"198.18.{i // 250}.{i % 250 + 1}", 50000)
+        assert sum(map(len, heard._visits.values())) == heard._visits_held == 300
+        found = scanned(heard, snap, day)
+        assert heard._visits_held == 0
+        clock.now += 3600
+    assert [e["source"] for e in found] == [NEAR]
+    assert day.baseline.peers == {}
+
+
+def test_the_dashboard_counts_the_visits_at_each_check(running, heard, snap):
+    for port in (8080, 8443, 9000, 5000, 32400):
+        heard.add("tcp", "in", 500, ZT_IP, port, PEER, 50000)
+    app._on_arrival()
+    assert not [e for e in by(PEER) if e["kind"] == "unusual"]
+    app._on_snapshot(copy.deepcopy(snap))
+    assert [e["meta"]["problem"] for e in by(PEER) if e["kind"] == "unusual"] == ["slow-scan"]
+    assert heard.visits() == []
+
+
 # ------------------------------------------------------------------ when it fails
 def test_a_visitor_who_comes_back_to_a_restarted_program_is_listed_with_that_one(heard, monkeypatch):
     monkeypatch.setattr(arrivals, "MAX_ROWS", 1)
@@ -318,27 +526,101 @@ def test_without_the_events_the_page_is_told_so_and_why(sentinel, monkeypatch):
     assert state()["atOnce"] is True
 
 
+PARTS = {"threat lists (at once)": ("hits", "add"), "visitors (at once)": ("visitors", "add"),
+         "remote control (at once)": ("tools", "tool_of"), "connections card": ("connections", "add")}
+
+
+@pytest.mark.parametrize("broken", PARTS)
+def test_a_fault_in_one_part_takes_nothing_from_the_others_and_is_said(sentinel, monkeypatch, broken):
+    client, headers = sentinel
+    told = {}
+
+    def part(who, fails):
+        def tell(*_):
+            told[who] = told.get(who, 0) + 1
+            if fails:
+                raise ValueError("text from outside")
+        return tell
+    for who, (name, method) in PARTS.items():
+        monkeypatch.setattr(getattr(app, name), method, part(who, who == broken))
+    listener = etw.Listener(app._heard, lambda: {LAN_IP})
+    monkeypatch.setattr(app, "listener", listener)
+    for port in (443, 444):                 # two connections out, as Windows tells of them
+        listener.take(12, struct.pack("<II4s4s", 7, 0, ip_address(FAR).packed, ip_address(LAN_IP).packed)
+                      + struct.pack(">HH", port, 50000))
+    assert told == dict.fromkeys(PARTS, 2) and listener.skipped == listener.failed == 0
+    errors = client.get("/api/state", headers=headers).get_json()["errors"]
+    assert set(errors) & set(PARTS) == {broken}
+    assert "failed 2 times since the start, first with ValueError at sentinel_app.py:" in errors[broken]
+    assert "outside" not in errors[broken]
+
+
+@pytest.mark.parametrize("name, method, who", [
+    ("hits", "snapshot", "threat lists (open connections)"), ("visitors", "learn", "visitors (at once)")])
+def test_a_fault_before_the_rules_does_not_stop_the_check(sentinel, snap, monkeypatch, name, method, who):
+    client, headers = sentinel
+    monkeypatch.setattr(getattr(app, name), method, lambda *_: {}["text from outside"])
+    judged = []
+    monkeypatch.setattr(app.detector, "analyse", lambda seen: judged.append(seen) or [])
+    app._on_snapshot(snap)
+    assert len(judged) == 1
+    errors = client.get("/api/state", headers=headers).get_json()["errors"]
+    assert "failed 1 time since the start, first with KeyError at" in errors[who] and "outside" not in errors[who]
+
+
+def test_an_event_that_could_not_be_taken_in_is_said_and_not_called_a_flood(sentinel, monkeypatch):
+    client, headers = sentinel
+    monkeypatch.setattr(app, "listener", etw.Listener(app._heard, set))
+    app.listener._event(None)
+    errors = client.get("/api/state", headers=headers).get_json()["errors"]
+    assert "failed 1 time since the start, first with AttributeError at etw.py:" in errors["connection events"]
+    assert client.get("/api/connections", headers=headers).get_json()["skipped"] == 0
+
+
+def test_the_page_does_not_say_within_seconds_while_that_look_fails(sentinel, monkeypatch):
+    client, headers = sentinel
+    monkeypatch.setattr(app, "listener", etw.Listener(app._heard, set))
+    app.listener.problem = None
+
+    def state():
+        found = client.get("/api/state", headers=headers).get_json()
+        return found["checkAfter"]["atOnce"], found["checkAfter"]["atOnceProblem"], found["errors"]
+    assert state() == (True, "", {})
+    app.visitors.problem = app.hits.problem = "ValueError at threat.py:1"
+    at_once, why, errors = state()
+    assert at_once is False and why == "ValueError at threat.py:1"
+    assert errors == dict.fromkeys(("threat lists (at once)", "visitors (at once)"),
+                                   "the last look between two checks failed with ValueError at threat.py:1")
+
+
 def test_a_failing_look_does_not_end_the_watcher(heard, capsys):
-    looks = []
+    looks, works = [], []
 
     def look():
         looks.append(1)
-        raise ValueError("x")
+        if not works:
+            raise ValueError("x")
     watcher = arrivals.Watcher(heard, look)
     watcher.PAUSE = 0.01
+    problems = [heard.problem]
     watcher.start()
     try:
-        for port in (22, 23):
-            before = len(looks)
+        for port in (22, 23, 24):
+            before = heard.problem
+            if port == 24:
+                works.append(1)
+            count = len(looks)
             heard.add("tcp", "in", 5, ZT_IP, port, PEER, 50000)
             end = time.monotonic() + 15
-            while len(looks) == before and time.monotonic() < end:
+            while (len(looks) == count or (port != 23 and heard.problem == before)) and time.monotonic() < end:
                 time.sleep(0.01)
+            problems.append(heard.problem.split(":")[0])
     finally:
         watcher.stop()
         watcher.join(5)
-    assert len(looks) == 2 and not watcher.is_alive()
+    assert len(looks) == 3 and not watcher.is_alive()
     assert "ValueError" in capsys.readouterr().out
+    assert problems == ["", *["ValueError at arrivals.py"] * 2, ""]         # said, until a look works again
 
 
 def test_an_ai_is_told_what_kind_of_visit_it_was_and_no_more(heard, snap):

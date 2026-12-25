@@ -5,6 +5,7 @@ itself, nothing taken for safe, and a sentence that says so.
 """
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -22,6 +23,7 @@ from ztmon import block, claude_api, core, install, prove, respond, web
 from ztmon import open as opener
 
 windows = pytest.mark.skipif(sys.platform != "win32", reason="asks Windows")
+GIT = shutil.which("git") or ""
 
 
 def refuse(*args, **kwargs):
@@ -212,13 +214,73 @@ def test_without_a_safe_folder_the_ai_is_not_started(base, monkeypatch):
 def test_only_old_folders_of_our_own_are_cleared_away(base):
     old, new, other = (base / name for name in (f"{advisor.WORKPLACE}old", f"{advisor.WORKPLACE}new", "Somebody else"))
     for folder in (old, new, other):
-        folder.mkdir()
-    for folder in (old, other):
+        install.make_folder(folder, install.PRIVATE)
+    # has our name for them, but others can write in it: they could have made it, and change it while it is deleted
+    planted = base / f"{advisor.WORKPLACE}planted"
+    planted.mkdir()
+    (planted / "file").write_text("x", encoding="ascii")
+    for folder in (old, other, planted):
         os.utime(folder, (time.time() - 2 * 86400,) * 2)
     with advisor._workplace() as work:
-        assert os.path.isdir(work) and not os.listdir(work)
+        assert os.listdir(work) == [".git"]
         assert not old.exists() and new.exists() and other.exists()
+        assert (planted / "file").exists()
     assert not os.path.exists(work)
+
+
+# What such a tool does: from its folder up to the nearest project, and it reads the instructions on the way.
+LOOKS_UP = """
+import pathlib
+here = pathlib.Path.cwd()
+top = next((f for f in (here, *here.parents) if (f / ".git").exists()), here)
+way = [f for f in (here, *here.parents) if f == top or top in f.parents]
+print("project here:", top == here, "read:", [f.name for w in way for f in w.glob("*.md")])
+"""
+
+
+def test_an_ai_tool_does_not_take_what_lies_above_its_folder_for_its_project(base):
+    (base / ".git").mkdir()
+    (base / "AGENTS.md").write_text("an invented text of somebody else", encoding="ascii")
+    said = advisor._run_command({"command": [sys.executable, "-c", LOOKS_UP], "timeout_seconds": 60}, "question")
+    assert said == "project here: True read: []"
+    assert not list(base.glob(f"{advisor.WORKPLACE}*"))
+
+
+@pytest.mark.skipif(not GIT, reason="needs git")
+def test_git_too_sees_a_project_there_and_learns_no_name_from_it(base, monkeypatch):
+    subprocess.run([GIT, "init", "-q", str(base)], check=True, timeout=60)
+    own = base / "own-settings"
+    own.write_text("[user]\n\tname = Invented Name\n\temail = invented@example.org\n[safe]\n\tdirectory = *\n",
+                   encoding="ascii")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(own))
+
+    def git(*words):
+        return subprocess.run([GIT, *words], cwd=work, capture_output=True, text=True, timeout=60).stdout.strip()
+    with advisor._workplace() as work:
+        assert os.path.samefile(git("rev-parse", "--show-toplevel"), work)
+        assert git("config", "user.name") == git("config", "user.email") == ""
+        assert not git("status", "--porcelain")
+    assert not os.path.exists(work)
+
+
+def test_the_ai_is_not_asked_when_its_folder_cannot_be_made_a_project(base, monkeypatch):
+    def full(folder):
+        raise OSError(28, "no space left")
+    monkeypatch.setattr(advisor, "_own_project", full)
+    monkeypatch.setattr(core, "_run", lambda *a, **k: pytest.fail("the AI was started"))
+    with pytest.raises(advisor.AdvisorError, match="no space left"):
+        advisor._run_command({"command": [sys.executable], "timeout_seconds": 5}, "question")
+    assert not list(base.glob(f"{advisor.WORKPLACE}*"))
+
+
+@windows
+def test_folders_whose_permissions_cannot_be_read_are_left_alone(base, monkeypatch):
+    old = base / f"{advisor.WORKPLACE}old"
+    install.make_folder(old, install.PRIVATE)
+    os.utime(old, (time.time() - 2 * 86400,) * 2)
+    monkeypatch.setattr(install, "sddl_of", lambda path: "")
+    with advisor._workplace():
+        assert old.exists()
 
 
 @pytest.fixture

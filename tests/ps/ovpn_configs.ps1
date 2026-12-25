@@ -15,7 +15,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 . (& (Join-Path $PSScriptRoot 'Import-Functions.ps1') -ScriptPath (Join-Path $Repo 'ztmon\collect.ps1') `
-    -Names 'NewList', 'AsArray', 'Note', 'Split-OvpnLine', 'Read-OvpnText', 'Read-OvpnFile',
+    -Names 'NewList', 'AsArray', 'Note', 'Note-LeftOut', 'Split-OvpnLine', 'Read-OvpnText', 'Read-OvpnFile',
            'Test-NoLinkBetween', 'Read-OvpnFolder')
 $errors = [ordered]@{}
 

@@ -21,20 +21,21 @@ import ipaddress
 import re
 from collections import Counter, defaultdict
 
-from . import remote, vpn
+from . import makers, remote, vpn
 from .core import norm_ip
-from .flows import LIKE_ADDRESS, network_of
+from .flows import network_of, told_name
 from .threat import _LOOPBACK, _beyond_lan, _is_zt_subnet, _local_ips
 
 _KINDS = {"zt-inbound", "inbound", "failed-logon", "remote-logon", "smb-session",
           "exposure", "inbound-rule", "firewall", "other-vpn", "vpn-server", "vpn-config",
           "vpn-unread", "conn-flood", "log-limit", "audit-policy", "port-proxy", "sentinel-blind", "summary",
-          "unusual", "response", "remote-tool"}
+          "unusual", "response", "remote-tool", "listed"}
 # Every kind above is written out field by field in _finding. A kind that is
 # not listed is sent as "other" with its severity and nothing else, so a new
 # finding cannot leak a field by being forgotten here.
 _VIA = {"zt", "vpn", "lan"}
-_ORIGINS = {"self", "local", "program", "browser", "unrecorded", "remote", "aggregate"}
+_ORIGINS = {"self", "local", "program", "browser", "service", "tunnel", "unrecorded",
+            "remote", "aggregate"}
 _VPN_STATUS = {"connected", "idle"}
 _VPN_SOURCES = {"adapter", "service", "connection", "config"}
 _CLIENT_AUTH = {"certificate", "password", "shared key", "control port", "plugin", "none"}
@@ -52,7 +53,8 @@ _IDENTIFIER = re.compile(
     r"|(?<![0-9A-Za-z])[0-9a-fA-F]{16}(?![0-9A-Za-z])"
     r"|[^\s\"@]@[^\s\"@]+[.][A-Za-z]{2}"
     r"|S-1-[0-9]+-[0-9]"
-    r"|(?<![A-Za-z])[A-Za-z]:\\")
+    r"|(?<![A-Za-z])[A-Za-z]:\\"
+    r"|\\\\")                          # as JSON writes one: a folder, a share, or an account with its domain
 _QUOTES = re.compile("[\"\u201c\u201d\u201e\u201f\u00ab\u00bb\u2033]")
 # Labels of names that somebody else may have chosen, and how much of one is shown.
 _CHOSEN = {"account": 32, "host": 32, "firewall-rule": 60}
@@ -69,12 +71,8 @@ def _token(value, default: str = "unknown") -> str:
 
 
 def process_name(value) -> str | None:
-    """A program's name as it may be sent: of a plain shape, and not one that
-    is, or passes for, an address or an id. Such a name would be the one way
-    for those to get into the text, or to keep all of it from being sent."""
-    if not isinstance(value, str) or not _PROC.fullmatch(value):
-        return None
-    return "unnamed" if LIKE_ADDRESS.search(value) else value
+    """A program's name as it may be sent: of a plain shape, and see `told_name`."""
+    return told_name(value) if isinstance(value, str) and _PROC.fullmatch(value) else None
 
 
 def identifying(text: str) -> bool:
@@ -98,6 +96,7 @@ class Redactor:
         self._reverse: dict[str, str] = {}
         self._counts: Counter = Counter()
         self.ordinary: set[str] = set()     # callers' names that are also words of our own
+        self.speaking: set[str] = set()     # programs whose names are not passed on, see speaking()
         ctx = snap_like or {}
         self._mine = _local_ips(ctx)
         self._ifaces = ctx.get("ztInterfaces") or []
@@ -197,6 +196,23 @@ class Redactor:
                        and len(orig) >= 4 and orig.lower() in low
                        and not (family == "host" and orig in self.ordinary)})
 
+    def unname(self, part: dict | list) -> None:
+        """Take out every text that holds the name of a server out of a VPN config.
+
+        Whoever wrote the config chose that name. One like a program's here
+        would otherwise make `leaks` refuse, and nothing could be asked.
+        """
+        servers = [orig.lower() for family, orig in self._forward
+                   if family == "withheld" and len(orig) >= 4 and _DNS_NAME.fullmatch(orig)]
+
+        def clean(part: dict | list) -> None:
+            for at, value in list(part.items() if isinstance(part, dict) else enumerate(part)):
+                if isinstance(value, (dict, list)):
+                    clean(value)
+                elif isinstance(value, str) and any(name in value.lower() for name in servers):
+                    part[at] = "unnamed"
+        if servers:
+            clean(part)
 
     def names_leaking(self, text: str) -> set[str]:
         """Which of `leaks` are names a caller chose, not addresses."""
@@ -227,6 +243,9 @@ def _finding(event: dict, red: Redactor) -> dict:
             row["udp_packet_only"] = True
         if meta.get("portCount"):
             row["ports_reached_in_ten_minutes"] = _num(meta["portCount"])
+        if meta.get("visitors"):                # about the program, whoever came
+            row["internet_addresses_that_connected"] = _num(meta["visitors"])
+            row["program_in_a_folder_open_to_all"] = meta.get("loose") is True
     if kind == "exposure":
         row["reachable"] = _vocab(meta.get("reachable"), {"open", "blocked", "unknown"}, "unknown")
     if kind == "failed-logon":
@@ -234,6 +253,7 @@ def _finding(event: dict, red: Redactor) -> dict:
         row["origin"] = _vocab(meta.get("origin"), _ORIGINS)
         if row["origin"] == "aggregate":
             row["distinct_sources"] = _num(meta.get("sources"))
+            row["within"] = _vocab(meta.get("within"), {"hour", "day"}, "hour")
         if row["origin"] == "unrecorded":
             # the names themselves are chosen by the caller: only how many
             row["workstation_names_claimed"] = _num(meta.get("workstations"))
@@ -253,11 +273,19 @@ def _finding(event: dict, red: Redactor) -> dict:
             row["sign_ins"] = _num(meta.get("count"), 1)
             row["through_local_tunnel"] = meta.get("tunnel") is True
             row["account_is_trusted"] = meta.get("trustedAccount") is True
+            if meta.get("claimed"):
+                row["source_not_recorded"] = True
+                row["machine_name_given"] = _vocab(meta["claimed"], {"another", "this-pc", "none"})
+            if meta.get("nameless") is True:
+                row["without_an_account"] = True
         else:
             row["open_files"] = _num(meta.get("numOpens"))
     if kind == "inbound-rule":
-        row["rule"] = red.rule(meta.get("rule"))
-        row["protocol"] = _token(meta.get("protocol"))
+        if meta.get("rules"):                   # several, for one app each: their names stay here
+            row["rules"] = _num(meta.get("rules"))
+        else:
+            row["rule"] = red.rule(meta.get("rule"))
+            row["protocol"] = _token(meta.get("protocol"))
         row["scoped"] = bool(meta.get("scoped"))
         row["has_owner"] = bool(meta.get("owner"))
     if kind == "firewall":
@@ -295,7 +323,7 @@ def _finding(event: dict, red: Redactor) -> dict:
             row["remote_addresses"] = _num(meta.get("remotes"))
             row["most_from_one_address"] = _num(meta.get("topCount"))
     if kind == "log-limit":
-        row["which"] = _vocab(meta.get("which"), {"failed", "succeeded"})
+        row["which"] = _vocab(meta.get("which"), {"failed", "succeeded", "missed"})
         row["events_read"] = _num(meta.get("cap"))
     if kind == "audit-policy":
         row["failed_sign_ins_logged"] = _flag(meta.get("failure"))
@@ -318,11 +346,24 @@ def _finding(event: dict, red: Redactor) -> dict:
                 row[name] = _num(meta.get(field))
         if "via" in meta:
             row["arrived_over"] = _vocab(meta.get("via"), _VIA)
+        if meta.get("loose") is True:
+            row["program_in_a_folder_open_to_all"] = True
     if kind == "remote-tool":
         row["program"] = remote.NAMES.get(str(meta.get("tool")), "unknown")
         row["owner_says_it_is_theirs"] = meta.get("mine") is True
         row["installed_not_a_loose_download"] = meta.get("installed") is True
         row["has_connected_to_the_internet"] = meta.get("connectedOut") is True
+    if kind == "listed":
+        if meta.get("port") is not None:        # else it is a setting of this PC, not a connection
+            row["direction"] = _vocab(meta.get("direction"), {"in", "out"})
+            row["port"] = _num(meta.get("port"))
+        row["on_the_list_of"] = {"drop": "networks run by criminals", "hosts": "hacked or attacking machines"}.get(
+            str(meta.get("list")), "other")
+        row["addresses_on_a_list"] = _num(meta.get("addresses"), 1)
+        row["is_this_pcs_router_or_dns_server"] = meta.get("lifeline") is True
+        proc = process_name(meta.get("proc"))
+        if proc:
+            row["process"] = proc
     if kind == "sentinel-blind":
         row["state"] = _vocab(meta.get("state"), {"blind", "recovered"})
         row["failed_passes"] = _num(meta.get("failedPasses"))
@@ -467,23 +508,39 @@ def _history(events: list[dict], red: Redactor, top: int | None = 25) -> list[di
         ts = str(event.get("ts") or "")
         key = (_vocab(event.get("kind"), _KINDS),
                _vocab(event.get("severity"), _SEVERITIES, "info"),
-               red.address(event.get("source")) or "none")
+               red.address(event.get("source")) or "none", bool(event.get("mistaken")))
         group = groups[key]
         group["count"] += 1
         if re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}.*", ts):
             group["days"].add(ts[:10])
             group["hours"][int(ts[11:13])] += 1
     rows = []
-    for (kind, severity, source), group in groups.items():
+    for (kind, severity, source, mistaken), group in groups.items():
         days = sorted(group["days"])
         rows.append({
             "kind": kind, "severity": severity, "source": source,
             "alerts": group["count"], "distinct_days": len(days),
             "first_day": days[0] if days else None, "last_day": days[-1] if days else None,
             "busiest_hours": [h for h, _ in group["hours"].most_common(3)],
+            **({"most_likely_a_false_alarm_of_an_older_version": True} if mistaken else {}),
         })
     rows.sort(key=lambda r: -r["alerts"])
     return rows[:top]
+
+
+def speaking(*parts) -> set[str]:
+    """The names of programs in there that an AI does not get because they read like instructions to it."""
+    found: set[str] = set()
+    left: list = list(parts)
+    while left:
+        part = left.pop()
+        if isinstance(part, list):
+            left += part
+        elif isinstance(part, dict):
+            left += [value for value in part.values() if isinstance(value, (list, dict))]
+            if process_name(part.get("proc")) == makers.ORDERS:
+                found.add(part["proc"])
+    return found
 
 
 def build_digest(state: dict, history: list[dict],

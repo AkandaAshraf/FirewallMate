@@ -1,4 +1,4 @@
-/* FirewallMate Active Sessions — dashboard controller. */
+/* FirewallMate Active Sessions: dashboard controller. */
 (() => {
   "use strict";
 
@@ -15,28 +15,37 @@
   let latest = null;
   let filter = "";
 
+  // Every few seconds all tables are worked out again. One is put on the screen only
+  // when it differs, so that what somebody has selected to copy stays selected.
+  const drawn = new WeakMap();
+  function draw(host, html) {
+    if (drawn.get(host) === html) return;
+    host.innerHTML = html;
+    drawn.set(host, html);
+  }
+
   // A few thousand rows take the page seconds to draw, just when somebody floods
   // this PC. The rest is counted, and the filter looks at all of them.
   const MOST_ROWS = 300;
   function table(host, rows, columns, row, empty) {
-    host.innerHTML = rows.length
+    draw(host, rows.length
       ? rows.slice(0, MOST_ROWS).map(row).join("")
         + (rows.length > MOST_ROWS ? `<tr><td colspan="${columns}"><div class="empty">${rows.length - MOST_ROWS} more are not shown.${
           host.id === "conn-rows" ? " What came in is listed first. The filter above looks at all of them." : ""}</div></td></tr>` : "")
-      : `<tr><td colspan="${columns}"><div class="empty">${empty}</div></td></tr>`;
+      : `<tr><td colspan="${columns}"><div class="empty">${empty}</div></td></tr>`);
   }
 
   const scopeCell = (s) =>
     `<span class="dot s-${esc(s)}"></span><span class="dim">${esc(s)}</span>`;
 
   const fmtTime = (iso) => {
-    if (!iso) return "—";
+    if (!iso) return "-";
     const d = new Date(iso);
     return isNaN(d) ? String(iso).slice(0, 19).replace("T", " ") : d.toLocaleString();
   };
 
   const fmtIdle = (sec) => {
-    if (sec === null || sec === undefined) return "—";
+    if (sec === null || sec === undefined) return "-";
     if (sec < 60) return sec + "s";
     if (sec < 3600) return Math.floor(sec / 60) + "m";
     return Math.floor(sec / 3600) + "h";
@@ -55,7 +64,7 @@
   /* ---------- renderers ---------- */
   function renderLogons(d) {
     const rows = d.logonSessions || [];
-    $("logon-rows").innerHTML = rows.length
+    draw($("logon-rows"), rows.length
       ? rows.map((s) => {
           const remote = s.typeNum === 10 || s.typeNum === 3;
           return `<tr>
@@ -65,19 +74,19 @@
             <td class="faint">${esc(s.logonId)}</td>
           </tr>`;
         }).join("")
-      : `<tr><td colspan="4"><div class="empty">${none("No sign-in sessions readable. That needs administrator rights: open this page from its shortcut.")}</div></td></tr>`;
+      : `<tr><td colspan="4"><div class="empty">${none("No sign-in sessions readable. That needs administrator rights: open this page from its shortcut.")}</div></td></tr>`);
   }
 
   function renderProcs(d) {
     const rows = d.processes || [];
-    $("proc-rows").innerHTML = rows.length
+    draw($("proc-rows"), rows.length
       ? rows.map((p) => `<tr>
           <td><span class="ip">${esc(p.proc)}</span> <span class="faint">${esc(p.pid)}</span></td>
           <td>${Object.entries(p.scopes).map(([k, v]) =>
             `<span class="chip ${k === "zerotier" ? "c-zt" : "c-net"}">${esc(k)} ${esc(v)}</span>`).join(" ")}</td>
           <td class="num">${esc(p.count)}</td>
         </tr>`).join("")
-      : `<tr><td colspan="3"><div class="empty">${none("No outbound connections.")}</div></td></tr>`;
+      : `<tr><td colspan="3"><div class="empty">${none("No outbound connections.")}</div></td></tr>`);
   }
 
   // Which of this PC's interfaces a connection uses: the door it came through.
@@ -122,7 +131,7 @@
     table($("listen-rows"), rows, 5, (r) => `<tr>
           <td><span class="addr-dim">${esc(r.local)}</span></td>
           <td class="num"><span class="port">${esc(r.lport)}</span></td>
-          <td>${r.service ? `<span class="chip c-warn">usually ${esc(r.service)}</span>` : `<span class="faint">—</span>`}</td>
+          <td>${r.service ? `<span class="chip c-warn">usually ${esc(r.service)}</span>` : `<span class="faint">-</span>`}</td>
           <td class="dim">${esc(r.proc)}</td>
           <td>${r.exposed
             ? `<span class="chip c-warn" title="Not only for this PC. Whether the firewall lets anyone in is on the FirewallMate page.">listening</span>`
@@ -149,33 +158,33 @@
         </tr>`, none("No files are held open remotely."));
 
     const sh = d.smbShares || [];
-    $("share-rows").innerHTML = sh.length
+    draw($("share-rows"), sh.length
       ? sh.map((r) => `<tr>
           <td><span class="ip">${esc(r.name)}</span></td>
           <td class="dim" style="overflow-wrap:anywhere">${esc(r.path)}</td>
           <td class="faint">${esc(r.type)}</td>
         </tr>`).join("")
-      : `<tr><td colspan="3"><div class="empty">${none("This PC offers no shares (or needs admin to list them).")}</div></td></tr>`;
+      : `<tr><td colspan="3"><div class="empty">${none("This PC offers no shares (or needs admin to list them).")}</div></td></tr>`);
   }
 
   function renderRdp(d) {
     const rows = d.rdpEvents || [];
     $("c-remote").textContent = count(rows.length);
-    $("rdp-rows").innerHTML = rows.length
+    draw($("rdp-rows"), rows.length
       ? rows.map((r) => `<tr>
           <td class="dim">${esc(fmtTime(r.time))}</td>
           <td><span class="chip ${r.kind === "logon" || r.kind === "reconnect" ? "c-warn" : ""}">${esc(r.kind)}</span></td>
           <td class="dim" style="overflow-wrap:anywhere">${esc(String(r.msg || "").slice(0, 220))}</td>
         </tr>`).join("")
-      : `<tr><td colspan="3"><div class="empty">${none("No remote desktop activity in the last 4 hours.")}</div></td></tr>`;
+      : `<tr><td colspan="3"><div class="empty">${none("No remote desktop activity in the last 4 hours.")}</div></td></tr>`);
   }
 
   function renderBanners(d) {
     const out = [];
-    if (d.starting) { $("banners").innerHTML = ""; return; }     // nothing has been read yet
+    if (d.starting) { draw($("banners"), ""); return; }     // nothing has been read yet
     if (d.ok && !d.elevated) {
       out.push(`<div class="banner err"><span class="banner-k">Blind spot</span><span>
-        Without admin rights this view can only show network connections — sign-in sessions,
+        Without admin rights this view can only show network connections. Sign-in sessions,
         file shares and remote desktop history stay hidden.
         Launch from the <strong>Active Sessions</strong> desktop shortcut for the full list.
       </span></div>`);
@@ -196,12 +205,32 @@
       </span></div>`);
     }
     if (d.fatal) out.push(`<div class="banner err"><span class="banner-k">Cannot look</span><span>${esc(d.fatal)}</span></div>`);
-    $("banners").innerHTML = out.join("");
+    draw($("banners"), out.join(""));
+  }
+
+  // One table that cannot be drawn must not take the others with it. What stands
+  // there is then an old state, so it is named.
+  const undrawn = new Set();
+  function part(name, make) {
+    try {
+      make();
+      undrawn.delete(name);
+    } catch (e) {
+      console.error(`${name}:`, e);
+      undrawn.add(name);
+    }
+    draw($("undrawn"), undrawn.size ? `<div class="banner err"><span class="banner-k">Not shown</span><span>
+      Could not be drawn, and may be out of date or missing: <strong>${esc([...undrawn].join(", "))}</strong>.
+      </span></div>` : "");
   }
 
   /* ---------- main loop ---------- */
+  // No second request while one is under way: on a slow PC they would queue up,
+  // and an old answer could come after a newer one.
+  let waiting = false;
   async function refresh() {
-    let d;
+    waiting = true;
+    let d, fault = "";
     try {
       const resp = await signedIn.fetch("/api/sessions", { cache: "no-store", signal: AbortSignal.timeout(20000) });
       if (resp.status === 401 || resp.status === 403) {
@@ -211,14 +240,13 @@
         document.body.dataset.threat = "clear";
         document.body.dataset.locked = "1";
         $("headline").textContent = "Locked";
-        $("note").textContent = "Reopen this dashboard from the Active Sessions desktop shortcut.";
+        $("note").textContent = "This window is no longer signed in.";
         $("foot-live").textContent = "locked";
-        $("banners").innerHTML =
-          `<div class="banner err"><span class="banner-k">Signed out</span><span>The dashboard was
-           restarted, so this window is no longer signed in and what it shows is out of date.
-           Reopen it from the Active Sessions desktop shortcut.</span></div>`;
+        draw($("banners"), `<div class="banner err" role="alert"><span class="banner-k">Signed out</span><span>${
+          signedIn.out("Active Sessions")}</span></div>`);
         return;
       }
+      if (resp.status === 500) fault = (await resp.json()).error;
       if (!resp.ok) throw new Error("no answer");
       d = await resp.json();
     } catch {
@@ -226,15 +254,31 @@
       if (document.body.dataset.locked) return;
       document.body.dataset.threat = "clear";
       document.body.dataset.offline = "1";
-      $("headline").textContent = "Not connected";
-      $("note").textContent = "FirewallMate does not answer. This page is out of date.";
-      $("foot-live").textContent = "reconnecting…";
+      $("headline").textContent = fault ? "This page could not be made" : "Not connected";
+      $("note").textContent = fault ? `FirewallMate runs, but could not make this page: ${fault}. What it shows is out of date.`
+        : "FirewallMate does not answer. This page is out of date.";
+      $("foot-live").textContent = fault ? "out of date" : "reconnecting…";
+      signedIn.title(`${fault ? "Out of date" : "Not connected"} - Active Sessions`);
       return;
+    } finally {
+      waiting = false;
     }
     latest = d;
     looked = Boolean(d.ok);
+    part("the top of the page", () => renderHead(d));
+    part("what could not be read", () => renderBanners(d));
+    part("Logon sessions", () => renderLogons(d));
+    part("Talkative processes", () => renderProcs(d));
+    part("Connections", () => renderConns(d));
+    part("Listening", () => renderListen(d));
+    part("File shares", () => renderShares(d));
+    part("Remote desktop", () => renderRdp(d));
+  }
+
+  function renderHead(d) {
     delete document.body.dataset.offline;
     delete document.body.dataset.locked;
+    signedIn.title("Active Sessions");
 
     const zt = d.counts.byScope.zerotier || 0;
     const inet = d.counts.byScope.internet || 0;
@@ -274,14 +318,6 @@
       `${d.host || "?"} · ${d.elevated || !d.ok ? "" : "without administrator rights · "}one check takes ${Number.isFinite(d.pollDurationMs) ? (d.pollDurationMs / 1000).toFixed(1) : "?"} s, then ${d.checkAfter} s pause`;
     $("foot-user").textContent = d.currentUser ? `running as ${d.currentUser}` : "";
     $("foot-live").textContent = d.stale || !(d.ok || d.starting) ? "stale" : "live";
-
-    renderBanners(d);
-    renderLogons(d);
-    renderProcs(d);
-    renderConns(d);
-    renderListen(d);
-    renderShares(d);
-    renderRdp(d);
   }
 
   $("conn-filter").addEventListener("input", (e) => {
@@ -290,5 +326,5 @@
   });
 
   refresh();
-  setInterval(refresh, 4000);
+  setInterval(() => { if (signedIn.due() && !waiting) refresh(); }, 4000);
 })();

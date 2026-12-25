@@ -1,10 +1,13 @@
 """State files and collector-output handling."""
+import contextlib
 import json
 import os
 import subprocess
 import sys
 import time
+from ipaddress import ip_address
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -16,6 +19,22 @@ def test_norm_ip_unifies_the_forms_windows_logs():
     assert core.norm_ip(" fe80::1%12 ") == "fe80::1"
     assert core.norm_ip("010.010.010.005") == "010.010.010.005"   # not an address: unchanged
     assert core.norm_ip(None) == "" and core.norm_ip("-") == "-"
+
+
+def test_the_same_address_is_worked_out_once_and_what_is_kept_has_a_limit(monkeypatch):
+    asked = []
+
+    def counted(text):
+        asked.append(text)
+        return ip_address(text)
+    monkeypatch.setattr(core, "ipaddress", SimpleNamespace(ip_address=counted))
+    for _ in range(100):
+        assert core.norm_ip("::ffff:192.0.2.201") == "192.0.2.201" and core.norm_ip("FE80::C9%7") == "fe80::c9"
+    assert len(asked) == 2
+    for n in range(9000):                                   # a flood of addresses from outside
+        assert core.norm_ip(f"2001:DB8:0:0::{n:x}") == str(ip_address(f"2001:db8::{n:x}"))
+    assert core._canonical.cache_info().currsize <= 8192
+    assert core.norm_ip("::ffff:192.0.2.201") == "192.0.2.201"
 
 
 def test_event_log_round_trip_newest_first():
@@ -31,6 +50,16 @@ def test_event_log_survives_garbage_lines():
         fh.write("not json\n[1,2]\n\n")
     core.append_event({"n": 2})
     assert [e["n"] for e in core.read_events()] == [2, 1]
+
+
+def test_a_line_separator_in_a_file_name_does_not_hide_the_finding():
+    for n, ch in enumerate("\u2028\u2029\x85\x1c\r"):
+        core.append_event({"key": f"remote:Example Desk:c:\\users\\public\\a{ch}b\\desk.exe",
+                           "severity": "critical", "n": n})
+    events = core.read_events()
+    assert [e["n"] for e in events] == [4, 3, 2, 1, 0]
+    assert events[4]["key"].endswith("a\u2028b\\desk.exe")
+    assert [e["n"] for e in core.read_events(limit=2)] == [4, 3]
 
 
 def test_event_log_is_capped(monkeypatch):
@@ -68,16 +97,16 @@ def test_unusable_state_files_are_reported_not_hidden(tmp_path, monkeypatch):
     assert "cannot write the alert history" in problem and "cannot read the alert history" in problem
 
     # Once the file is usable again the warning clears by itself.
-    monkeypatch.setattr(core, "EVENTS_LOG", tmp_path / "ok.jsonl")
+    blocked.rmdir()
     assert core.read_events() == []            # no file yet is normal, not a fault
     core.append_event({"n": 2})
-    assert core.read_events()[0]["n"] == 2
+    assert [e["n"] for e in core.read_events()] == [2, 1]
     assert core.storage_error() is None
 
 
 def test_settings_that_cannot_be_read_are_the_usual_ones_and_that_is_said(tmp_path, monkeypatch):
     monkeypatch.setattr(core, "SETTINGS", tmp_path / "settings.json")
-    usual = {"notify": True, "checkAfter": 20, "hidden": {}}
+    usual = {"notify": True, "checkAfter": 20, "hidden": {}, "lists": None}
     assert core.load_settings() == usual and core.storage_error() is None       # nothing was chosen yet
     core.change_settings(lambda data: data.update(notify=False, checkAfter=60))
     read = Path.read_text
@@ -243,6 +272,34 @@ def test_collector_command_line_is_built_from_numbers_only(monkeypatch):
     assert seen["timeout"] == 7
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="asks Windows")
+def test_where_remote_desktop_waits_is_read_from_windows_and_nothing_is_changed(monkeypatch):
+    places = {"Console": None, "RDP-Tcp": 3390, "Second": 33890, "Odd": "3391", "Zero": 0}
+
+    def opened(_, path):
+        assert path in places or path.endswith("WinStations")
+        return contextlib.nullcontext(path)
+
+    def value(name, what):
+        assert what == "PortNumber"
+        if places[name] is None:
+            raise FileNotFoundError(2, "not there")
+        return places[name], 4
+    # only these may be used: none of them writes
+    monkeypatch.setitem(sys.modules, "winreg", SimpleNamespace(
+        HKEY_LOCAL_MACHINE=0, OpenKey=opened, QueryInfoKey=lambda key: (len(places), 0, 0),
+        EnumKey=lambda key, n: list(places)[n], QueryValueEx=value))
+    monkeypatch.setattr(core, "_run", lambda *_: _Proc('{"ok": true}'))
+    assert core.run_collector()["remoteDesktopPorts"] == [3390, 33890]
+    places.clear()
+    assert core.remote_desktop_ports() is None
+
+    def refused(*_):
+        raise PermissionError(5, "Access is denied")
+    monkeypatch.setattr(sys.modules["winreg"], "OpenKey", refused)
+    assert core.remote_desktop_ports() is None
+
+
 def test_every_way_the_collector_can_fail_is_reported(monkeypatch):
     def collector(result):
         def fake_run(cmd, timeout, env):
@@ -253,7 +310,7 @@ def test_every_way_the_collector_can_fail_is_reported(monkeypatch):
         return core.run_collector()
 
     cases = [
-        (subprocess.TimeoutExpired("powershell", 90), "timed out after 90s"),
+        (subprocess.TimeoutExpired("powershell", 90), "did not finish in 90 seconds"),
         (FileNotFoundError("no powershell here"), "could not start the collector"),
         (_Proc(stdout="   ", stderr="Access is denied"), "Access is denied"),
         (_Proc(stdout=""), "collector produced no output"),
@@ -263,6 +320,33 @@ def test_every_way_the_collector_can_fail_is_reported(monkeypatch):
     for result, expected in cases:
         snap = collector(result)
         assert snap["ok"] is False and expected in snap["fatal"] and snap["errors"] == {}
+
+
+def test_a_pc_without_memory_is_named_as_the_reason(monkeypatch):
+    def memory(free, commit_free):
+        def answer(pointer):
+            now = pointer._obj
+            assert now.size == 64
+            now.total, now.free, now.commit, now.commit_free = 16 * 2**30, free, 32 * 2**30, commit_free
+            return 1
+        kernel = type("kernel", (), {"GlobalMemoryStatusEx": staticmethod(answer)})
+        monkeypatch.setattr(core.ctypes, "windll", type("w", (), {"kernel32": kernel}), raising=False)
+        return core.short_of_memory()
+
+    assert memory(4 * 2**30, 8 * 2**30) == ""
+    assert "0.5 of 16 GB free" in memory(2**29, 8 * 2**30)
+    assert "short of memory" in memory(4 * 2**30, 2**30)             # nothing left to hand out, whatever is free
+    monkeypatch.setattr(core.ctypes, "windll", None, raising=False)
+    assert core.short_of_memory() == ""
+
+
+def test_a_check_that_ran_out_of_time_says_why(monkeypatch):
+    def fake_run(cmd, timeout, env):
+        raise subprocess.TimeoutExpired("powershell", timeout)
+    monkeypatch.setattr(core, "_run", fake_run)
+    monkeypatch.setattr(core, "short_of_memory", lambda: "this PC is short of memory")
+    assert core.run_collector() == {"ok": False, "slow": True, "errors": {}, "fatal":
+                                    "the check did not finish in 90 seconds: this PC is short of memory"}
 
 
 def test_snapshot_normalisation_drops_rows_that_are_not_objects():
@@ -293,3 +377,37 @@ def test_event_read_limit_is_clamped_and_a_cut_first_line_is_skipped(monkeypatch
     rows = core.read_events(limit=10)
     assert rows and rows[0]["n"] == 39 and all(isinstance(r["n"], int) for r in rows)
     assert len(core.read_events(limit=10 ** 9)) == 40        # huge limits are capped, not crashed
+
+
+# ------------------------------------------------- what an earlier version got wrong
+def old_line(**more):
+    return {"kind": "unusual", "severity": "warning", "source": "8.8.4.4", "key": "unusual:slow-scan:8.8.4.4",
+            "ts": "2026-12-24T07:54:26+00:00", "title": "x", "meta": {"problem": "slow-scan"}, **more}
+
+
+def test_only_the_known_false_alarm_of_an_earlier_version_is_called_one():
+    assert "false alarm" in core.mistaken(old_line())
+    for other in (old_line(version="2.1.0"), old_line(source="192.168.50.77"), old_line(source=None),
+                  old_line(meta=None), old_line(meta={"problem": "new-peer"}), old_line(kind="inbound"), {}):
+        assert core.mistaken(other) == "", other
+
+
+def test_a_line_of_the_history_says_which_version_wrote_it():
+    from ztmon import __version__
+    core.append_event(old_line())
+    row, = core.read_events()
+    assert row["version"] == __version__ and core.mistaken(row) == ""
+
+
+def test_an_ai_is_told_that_an_old_alarm_was_most_likely_false():
+    from ztmon import redact
+    red = redact.Redactor()
+    rows = redact._history([{**old_line(), "mistaken": "x"}, old_line(version="2.1.0")], red)
+    assert sorted("most_likely_a_false_alarm_of_an_older_version" in r for r in rows) == [False, True]
+    assert "8.8.4.4" not in str(rows)
+
+
+def test_a_program_that_never_stops_talking_does_not_fill_the_memory(monkeypatch):
+    monkeypatch.setattr(core, "MAX_OUTPUT", 200_000)
+    done = core._run([sys.executable, "-c", "import sys\nfor _ in range(100): sys.stdout.write('x' * 65536)"], 60, None)
+    assert done.returncode == 0 and 200_000 <= len(done.stdout) < 200_000 + 65536 + 1

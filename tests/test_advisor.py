@@ -1,14 +1,20 @@
 """The optional AI advisor: configuration, talking to the dashboard, talking
 to a model, and the background loop. No test here contacts a real model."""
+import contextlib
 import copy
 import json
+import os
+import re
+import socket
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from types import SimpleNamespace
 
 import pytest
 
 import advisor
-from ztmon import core, redact, web
+import sentinel_app
+from ztmon import core, flows, loopback, redact, respond, web
 
 
 # ------------------------------------------------------------------ helpers
@@ -149,7 +155,7 @@ def test_no_key_means_start_the_dashboard_first():
 # ------------------------------------------------------------------- prompt
 def fake_dashboard(monkeypatch, state, history=()):
     def api(port, path, payload=None, method=None):
-        if path == "/api/state":
+        if path.partition("?")[0] == "/api/state":
             return state
         if path.startswith("/api/events"):
             return {"events": list(history)}
@@ -198,6 +204,23 @@ def test_a_surviving_identifier_stops_the_send(monkeypatch):
     monkeypatch.setattr(redact, "build_digest", leaky)
     with pytest.raises(advisor.AdvisorError, match="refusing to send"):
         advisor.build_prompt(5055)
+
+
+@pytest.mark.parametrize("server, program", [("svc.updater", "svc.updater"),
+                                             ("COM.docker.Backend", "com.docker.backend")])
+def test_a_config_cannot_name_its_server_like_a_program_and_stop_every_question(monkeypatch, server, program):
+    """Somebody else writes such a config. Without the program's name the rest is still asked."""
+    found = {"key": "exposed:5900", "kind": "exposure", "severity": "warning", "source": "",
+             "meta": {"port": 5900, "proc": program, "reachable": "open"}}
+    attack = {"key": "fail:x", "kind": "failed-logon", "severity": "critical", "source": "203.0.113.9",
+              "meta": {"count": 500, "origin": "remote", "users": ["admin"], "logonType": "Network"}}
+    tunnel = {"productId": "openvpn", "status": "idle", "ips": [], "sources": ["config"],
+              "details": {"kind": "openvpn", "configs": [{"remotes": [server], "problems": []}]}}
+    fake_dashboard(monkeypatch, {**state_with(), "events": [found, attack], "vpns": [tunnel]})
+    for prompt in (advisor.build_prompt(5055)[0], advisor.build_question(5055, "fail:x", advisor.DECIDE)[0]):
+        assert "500" in prompt and server.lower() not in prompt.lower() and "unnamed" in prompt
+    fake_dashboard(monkeypatch, {**state_with(), "events": [found, attack], "vpns": []})
+    assert program in advisor.build_prompt(5055)[0]
 
 
 # ------------------------------------------------------- command providers
@@ -254,9 +277,9 @@ def test_a_real_child_process_gets_the_prompt_on_stdin_and_an_empty_folder():
     """End to end through a real process (this Python), not a mock."""
     import sys
     script = ("import os, sys; p = sys.stdin.read(); "
-              "print('got', len(p), 'chars;', 'files here:', len(os.listdir('.')))")
+              "print('got', len(p), 'chars;', 'files here:', *os.listdir('.'))")
     cfg = {"provider": "command", "command": [sys.executable, "-c", script]}
-    assert advisor.ask(cfg, "x" * 1234) == "got 1234 chars; files here: 0"
+    assert advisor.ask(cfg, "x" * 1234) == "got 1234 chars; files here: .git"
 
     script = "import sys; print('arg:', sys.argv[1])"
     cfg = {"provider": "command", "command": [sys.executable, "-c", script, "{prompt}"]}
@@ -283,6 +306,69 @@ def test_ollama_problems_are_explained(server):
         advisor.ask(cfg, "p")
     with pytest.raises(advisor.AdvisorError, match="did not answer"):
         advisor.ask({"provider": "ollama", "url": "http://127.0.0.1:1/api/generate"}, "p")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="asks Windows")
+def test_ollama_is_sent_nothing_while_another_account_has_its_port(server, monkeypatch, real_ollama):
+    real = loopback.rows
+    monkeypatch.setattr(loopback, "rows", lambda family: [      # as if Windows itself, process 4, were listening there
+        row._replace(pid=4) if server in (row.here[1], row.there[1]) else row for row in real(family)])
+    monkeypatch.setitem(advisor.PRESETS["ollama"], "url", f"http://127.0.0.1:{server}/api/generate")
+    Stub.reply = json.dumps({"response": "CHOICE: nothing", "models": [{"name": "llama3.2"}]}).encode()
+    with pytest.raises(advisor.AdvisorError, match="nothing was sent to it"):
+        advisor.ask({"provider": "ollama"}, "the prompt")
+    state, why = advisor.setup_state("ollama")              # and the page does not call it ready
+    assert state == "setup" and "nothing was sent to it" in why
+    assert Stub.seen == []
+
+
+@pytest.mark.skipif(os.name != "nt", reason="asks Windows")
+@pytest.mark.parametrize("family,address", [(socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")])
+def test_only_a_program_of_this_account_counts_as_ours(monkeypatch, family, address):
+    try:
+        door = socket.create_server((address, 0), family=family)
+    except OSError:
+        pytest.skip("this PC has no IPv6")
+    with door, socket.create_connection(door.getsockname()[:2], 30) as sock:
+        assert loopback.is_ours(sock)
+        listed = loopback.rows(family)
+        for seen in ([], [row._replace(pid=4) for row in listed],
+                     [row for row in listed if row.state != 2],     # nobody is said to have taken the port
+                     [row._replace(made=1) for row in listed]):     # taken by one that ended and left its number
+            monkeypatch.setattr(loopback, "rows", lambda family, seen=seen: seen)
+            assert not loopback.is_ours(sock)
+
+
+def test_an_endless_reply_of_ollama_is_not_read_to_its_end(server, monkeypatch):
+    monkeypatch.setattr(advisor, "MAX_OLLAMA_BYTES", 1000, raising=False)
+    Stub.reply = json.dumps({"response": "x" * 2000}).encode()
+    with pytest.raises(advisor.AdvisorError, match="did not answer"):
+        advisor.ask({"provider": "ollama", "url": f"http://127.0.0.1:{server}/api/generate"}, "p")
+
+
+@pytest.mark.parametrize("start,drop,end", [
+    (b"HTTP/1.1 200 OK\r\nX-Slow: ", b"a", b'\r\n\r\n{"response": "late"}'),
+    (b"HTTP/1.1 200 OK\r\n\r\n", b" ", b'{"response": "late"}')])
+def test_a_reply_of_ollama_that_drips_in_is_given_up_in_time(start, drop, end):
+    door, over = socket.create_server(("127.0.0.1", 0)), threading.Event()
+
+    def drip():
+        caller, _ = door.accept()
+        with caller, contextlib.suppress(OSError):          # it hangs up
+            caller.recv(65536)
+            caller.sendall(start)
+            for _ in range(200):                            # 20 seconds, and never a long silence
+                if over.wait(0.1):
+                    return
+                caller.sendall(drop)
+            caller.sendall(end)
+    thread = threading.Thread(target=drip, daemon=True)
+    thread.start()
+    with door, pytest.raises(advisor.AdvisorError, match="not complete after 1 seconds"):
+        advisor.ask({"provider": "ollama", "url": f"http://127.0.0.1:{door.getsockname()[1]}/api/generate",
+                     "timeout_seconds": 1}, "p")
+    over.set()
+    thread.join(60)
 
 
 # ------------------------------------------------------------------- review
@@ -379,7 +465,7 @@ class Dash:
             if payload["state"] in ("answered", "failed"):
                 self.questions = [q for q in self.questions if q["id"] != payload["id"]]
             return {"ok": True}
-        if path == "/api/state":
+        if path.partition("?")[0] == "/api/state":
             return self.state
         if path.startswith("/api/events"):
             return {"events": []}
@@ -406,7 +492,8 @@ def test_a_round_reports_status_and_looks_at_the_picture_once_per_interval(monke
     loop = advisor.Loop(enabled())
     assert loop.tick(1000.0) == advisor.POLL_SECONDS
     assert dash.polls[0] == {"enabled": True, "preset": "claude", "provider": "claude", "error": None,
-                             "ready": True, "backup": "none", "standin": None, "choices": loop.choices()}
+                             "ready": True, "backup": "none", "backupFor": None, "standin": None,
+                             "choices": loop.choices()}
     assert len(asked) == 1 and dash.advice[0]["text"] == "FIRST: quiet"
     loop.tick(1005.0)
     assert len(asked) == 1                                      # not again until the interval is up
@@ -545,7 +632,7 @@ def test_an_unexpected_failure_still_closes_the_question(monkeypatch):
     loop = advisor.Loop(enabled())
     assert loop.tick(1.0) == advisor.POLL_SECONDS                # the loop goes on
     assert [a["state"] for a in dash.answers] == ["working", "failed"]
-    assert "unexpected error" in dash.answers[-1]["error"]
+    assert re.fullmatch(r"unexpected error: ValueError at advisor\.py:\d+", dash.answers[-1]["error"])
 
 
 def test_while_the_ai_thinks_the_advisor_keeps_checking_in(monkeypatch):
@@ -583,3 +670,399 @@ def test_a_hand_made_setup_is_kept_beside_a_chosen_one(monkeypatch, tmp_path):
     assert advisor.load_config()["command"] == advisor.PRESETS["claude"]["command"]
     backup = json.loads((tmp_path / "advisor.json.bak").read_text(encoding="utf-8"))
     assert backup["model"] == "my-own-model"
+
+
+# ------------------------------------------------------- the AI that stands in for Ollama
+MAY_STAND_IN = {"claude-api": {"agy", "codex", "ollama"}, "ollama": {"claude", "agy", "codex"}}     # and nothing else
+GOOD_CHOICE = "CHOICE: notify\nWHY: odd hour\nUNSURE: no"
+
+
+class Two:
+    """Ollama and the AI that may stand in for it. `ollama` and `other` are what each says or raises."""
+
+    def __init__(self, monkeypatch):
+        self.ollama, self.other, self.asked = "from ollama", "from the other", []
+        monkeypatch.setattr(advisor, "ask", self.ask)
+        monkeypatch.setattr(advisor, "_find_tool", lambda name: "C:/tools/" + name)
+
+    def ask(self, cfg, prompt):
+        name = "ollama" if cfg["provider"] == "ollama" else cfg["command"][0]
+        self.asked.append((name, cfg, prompt))
+        said = self.ollama if name == "ollama" else self.other
+        if isinstance(said, Exception):
+            raise said
+        return said
+
+    def names(self):
+        """Who was asked since the last look, in order."""
+        found = [name for name, _, _ in self.asked]
+        self.asked.clear()
+        return found
+
+
+@pytest.fixture
+def two(monkeypatch):
+    return Two(monkeypatch)
+
+
+@pytest.fixture
+def clock():
+    return SimpleNamespace(now=1000.0)
+
+
+def late():
+    return advisor.TimedOut("ollama did not answer: timed out")
+
+
+@pytest.mark.parametrize("status, reply", [
+    (404, b'{"error": "model \'llama3.2\' not found"}'), (500, b'{"error": "requires more system memory"}'),
+    (200, b'{"response": " \\n "}'), (200, b"not json"), (200, b"[]"), (200, b'{"response": 5}'), (200, b"{}")])
+def test_whatever_goes_wrong_with_ollama_the_ai_chosen_for_that_answers(server, monkeypatch, status, reply):
+    commands = []
+    monkeypatch.setattr(advisor, "_run_command",
+                        lambda cfg, prompt: commands.append((cfg["command"], prompt)) or "fine")
+    cfg = enabled("ollama", backup="claude", url=f"http://127.0.0.1:{server}/api/generate")
+    Stub.status, Stub.reply = status, reply
+    assert advisor.answer(cfg, "the prompt") == ("fine", "claude, for Ollama")
+    assert commands == [(advisor.PRESETS["claude"]["command"], "the prompt")] and len(Stub.seen) == 1
+    Stub.status, Stub.reply = 200, b'{"response": "better now"}'
+    assert advisor.answer(cfg, "the next one") == ("better now", "ollama (llama3.2)")       # Ollama goes first again
+    assert len(commands) == 1
+
+
+def test_an_ollama_that_is_not_there_or_cut_off_counts_as_no_answer(monkeypatch):
+    """Nothing listens, or it ends in the middle of its answer: both quickly, so neither is a time-out."""
+    def cut_off():
+        conn, _ = listener.accept()
+        with conn:
+            got = b""
+            while not got.endswith(b"}"):       # the whole question, or Windows would report a reset instead
+                got += conn.recv(65536)
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n{\"response\": \"half")
+    monkeypatch.setattr(advisor, "_run_command", lambda cfg, prompt: "fine")
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        threading.Thread(target=cut_off, daemon=True).start()
+        for port in (listener.getsockname()[1], 1):
+            cfg = enabled("ollama", backup="codex", url=f"http://127.0.0.1:{port}/api/generate")
+            trouble = advisor.Trouble()
+            assert advisor.answer(cfg, "p", trouble=trouble) == ("fine", "codex, for Ollama")
+            assert trouble.why.startswith("ollama did not answer") and not trouble.pausing()
+
+
+def test_an_ollama_that_says_nothing_is_not_asked_again_at_once(monkeypatch):
+    """A real wait of a second, for a program that takes the question and stays silent."""
+    monkeypatch.setattr(advisor, "_run_command", lambda cfg, prompt: "fine")
+    with socket.create_server(("127.0.0.1", 0)) as silent:
+        cfg = enabled("ollama", backup="agy", timeout_seconds=1, url=f"http://127.0.0.1:{silent.getsockname()[1]}/")
+        trouble = advisor.Trouble()
+        assert advisor.answer(cfg, "p", trouble=trouble) == ("fine", "agy, for Ollama")
+        assert trouble.pausing()
+        with pytest.raises(advisor.AdvisorError, match=r"did not answer: (timed out|its answer)"):  # alone: as it was
+            advisor.answer(dict(cfg, backup=None), "p")
+
+
+def test_after_a_time_out_the_stand_in_is_asked_at_once_until_the_pause_is_over(two, clock):
+    cfg, trouble = enabled("ollama", backup="claude"), advisor.Trouble(lambda: clock.now)
+    two.ollama = late()
+    advisor.answer(cfg, "p", trouble=trouble)
+    assert two.names() == ["ollama", "claude"]
+    clock.now += advisor.OLLAMA_PAUSE - 1
+    assert advisor.answer(cfg, "p", trouble=trouble) == ("from the other", "claude, for Ollama")
+    assert two.names() == ["claude"]
+    clock.now += 1                              # the pause runs from the time-out, not from the last question
+    advisor.answer(cfg, "p", trouble=trouble)
+    assert two.names() == ["ollama", "claude"] and trouble.pausing()        # silent again, so a new pause
+    clock.now += advisor.OLLAMA_PAUSE
+    two.ollama = "back"
+    assert advisor.answer(cfg, "p", trouble=trouble)[0] == "back"
+    assert two.names() == ["ollama"] and trouble.why == ""
+
+
+def test_any_other_failure_starts_no_pause(two, clock):
+    cfg, trouble = enabled("ollama", backup="claude"), advisor.Trouble(lambda: clock.now)
+    two.ollama = advisor.AdvisorError("ollama returned an empty reply")
+    for _ in range(3):
+        advisor.answer(cfg, "p", trouble=trouble)
+        assert two.names() == ["ollama", "claude"]
+
+
+def test_a_stand_in_that_fails_ends_the_pause_and_both_reasons_are_given(two, clock):
+    cfg, trouble = enabled("ollama", backup="claude"), advisor.Trouble(lambda: clock.now)
+    two.ollama = late()
+    advisor.answer(cfg, "p", trouble=trouble)
+    two.names()
+    two.other = advisor.AdvisorError("claude failed (exit 1): usage limit reached")
+    with pytest.raises(advisor.AdvisorError, match=r"^ollama did not answer: timed out; and claude failed .*limit"):
+        advisor.answer(cfg, "p", trouble=trouble)
+    assert two.names() == ["claude"]
+    two.ollama = "back"                         # nobody else is left, so Ollama gets the next one
+    assert advisor.answer(cfg, "p", trouble=trouble) == ("back", "ollama (llama3.2)")
+    assert two.names() == ["ollama"]
+
+
+def test_an_answer_of_ollama_that_can_be_used_goes_nowhere_else(two):
+    cfg = enabled("ollama", backup="claude")
+    assert advisor.answer(cfg, "p", hard=True) == ("from ollama", "ollama (llama3.2)")
+    # to be unsure is an answer: only the Claude API asks a second model then
+    two.ollama = "CHOICE: notify\nWHY: odd\nUNSURE: yes"
+    assert advisor.answer(cfg, "p", hard=True, check=advisor.unclear, read=advisor.parse_choice)[0] == two.ollama
+    assert two.names() == ["ollama", "ollama"]
+
+
+def test_both_together_are_done_before_the_dashboard_gives_up(two):
+    two.ollama = late()
+
+    def limits(seconds):
+        two.asked.clear()
+        advisor.answer(enabled("ollama", backup="claude", timeout_seconds=seconds), "p")
+        return [cfg["timeout_seconds"] for _, cfg, _ in two.asked]
+    gives_up = min(sentinel_app.STUCK_SECONDS, respond.ANSWER_WITHIN, flows.ANSWER_WITHIN)
+    for high in (181, 400, 9999):
+        assert sum(limits(high)) <= gives_up - 60               # a minute for all that is not the AI
+    assert limits(180) == [180, 180] and limits(0) == [180, 180] and limits(20) == [20, 20]
+    alone = enabled("ollama", timeout_seconds=9999)
+    with pytest.raises(advisor.AdvisorError):
+        advisor.answer(alone, "p")
+    assert two.asked[-1][1]["timeout_seconds"] == 9999          # alone it gets what the owner wrote, as before
+
+
+@pytest.mark.parametrize("chosen", sorted(advisor.PRESETS))
+def test_only_what_is_on_the_list_stands_in_also_in_a_file_edited_by_hand(two, monkeypatch, tmp_path, chosen):
+    monkeypatch.setattr(advisor, "CONFIG_PATH", tmp_path / "advisor.json")
+    monkeypatch.setattr(advisor, "_ask_claude", at_the_limit)
+    two.ollama = two.other = advisor.AdvisorError("no")
+    for backup in (*advisor.PRESETS, "none", "calc", "CLAUDE", "", None, 5, True, ["claude"], {"claude": 1}):
+        allowed = isinstance(backup, str) and backup in MAY_STAND_IN.get(chosen, set())
+        advisor.CONFIG_PATH.write_text(json.dumps(enabled(chosen, backup=backup)), encoding="utf-8")
+        cfg = advisor.load_config()
+        status = advisor.Loop(cfg)._status()
+        assert (status["backup"], status["backupFor"]) == ((backup, chosen) if allowed else ("none", None))
+        with pytest.raises(advisor.AdvisorError):
+            advisor.answer(cfg, "p")
+        first = [] if chosen == "claude-api" else [chosen]
+        assert two.names() == first + ([backup] if allowed else []), (chosen, backup)
+        # and the same for what comes from the page
+        assert advisor.write_config(chosen, backup=backup)["backup"] == (backup if allowed else None)
+
+
+def at_the_limit(*args):
+    raise advisor.claude_api.ApiError("the spending limit is reached")
+
+
+@pytest.mark.parametrize("provider", [["ollama"], {"ollama": 1}, None, 5, "OLLAMA"])
+def test_a_provider_that_is_none_of_ours_has_no_stand_in(two, provider):
+    cfg = enabled("ollama", backup="claude", provider=provider)
+    assert advisor._backup(cfg) is None and advisor.Loop(cfg)._status()["backup"] == "none"
+
+
+def test_a_stand_in_has_no_stand_in_of_its_own(two, monkeypatch):
+    monkeypatch.setattr(advisor, "_ask_claude", at_the_limit)
+    two.ollama = late()
+    cfg = enabled("claude-api", backup="ollama")
+    assert advisor._backup(advisor._backup(cfg)) is None
+    with pytest.raises(advisor.AdvisorError, match="limit is reached; and ollama did not answer"):
+        advisor.answer(cfg, "p")
+    assert two.names() == ["ollama"]
+
+
+# As 2.0.1 writes it when Ollama is chosen, and as it was before there were stand-ins
+@pytest.mark.parametrize("stored", [{"backup": None}, {}])
+def test_without_a_choice_everything_is_as_it_was(two, monkeypatch, tmp_path, stored):
+    monkeypatch.setattr(advisor, "CONFIG_PATH", tmp_path / "advisor.json")
+    advisor.CONFIG_PATH.write_text(json.dumps({
+        "enabled": True, "provider": "ollama", "command": None, "model": "llama3.2",
+        "url": "http://127.0.0.1:11434/api/generate", "interval_minutes": 30, "timeout_seconds": 180, "port": 5055,
+        **stored}), encoding="utf-8")
+    dash = Dash(monkeypatch, questions=[{"id": "q1", "key": "summary"}, {"id": "q2", "key": "ask:wrong"}])
+    loop = advisor.Loop(advisor.load_config())
+    two.ollama = late()
+    loop.tick(1.0)
+    loop.tick(2.0)
+    loop.tick(3.0)
+    assert two.names() == ["ollama"] * 3                        # each time, and nobody else
+    assert [a["error"] for a in dash.answers if a["state"] == "failed"] == ["ollama did not answer: timed out"] * 2
+    # not running, as the fixtures have it: the status does not hold threats back for that
+    status = loop._status()
+    assert (status["ready"], status["standin"], status["backup"]) == (True, None, "none")
+    assert status["error"] == "ollama did not answer: timed out" and status["preset"] == "ollama"
+
+
+class Desk(Dash):
+    """A dashboard that also hands out a threat and connections, and keeps what is said about them."""
+
+    def __init__(self, monkeypatch, **kwargs):
+        super().__init__(monkeypatch, **kwargs)
+        self.said = []
+
+    def __call__(self, port, path, payload=None, method=None):
+        if path in ("/api/advisor/decision", "/api/advisor/connections", "/api/advisor/tested"):
+            self.said.append(payload)
+            return {"ok": True}
+        return super().__call__(port, path, payload, method)
+
+
+@pytest.mark.parametrize("why, asked", [
+    (advisor.AdvisorError("ollama returned an empty reply"), ["ollama", "claude"] * 6),
+    (late(), ["ollama"] + ["claude"] * 6)])                     # the first one waits, and no other of any kind
+def test_every_kind_of_answer_names_who_gave_it(two, monkeypatch, why, asked):
+    state = keyed(state_with())
+    dash = Desk(monkeypatch, state=state)
+    loop = advisor.Loop(enabled("ollama", backup="claude"))
+    two.ollama, who = why, "claude, for Ollama"
+    loop.tick(1.0)                                              # the regular review
+    assert [a["provider"] for a in dash.advice] == [who]
+    for n, key in enumerate(("summary", "ask:wrong", state["events"][0]["key"])):
+        dash.questions = [{"id": str(n), "key": key}]
+        loop.tick(2.0)
+        assert (dash.answers[-1]["state"], dash.answers[-1]["provider"]) == ("answered", who)
+    two.other = GOOD_CHOICE
+    loop._decide({"id": "c", "key": state["events"][0]["key"]})
+    assert (dash.said[-1]["choice"], dash.said[-1]["provider"]) == ("notify", who)
+    two.other = "1 | safe | ordinary"
+    loop._judge({"id": "b", "groups": [{"n": 1}]})
+    assert (dash.said[-1]["verdicts"][0]["verdict"], dash.said[-1]["provider"]) == ("safe", who)
+    assert two.names() == asked
+
+
+def test_an_answer_in_the_wrong_form_is_no_answer_for_a_threat_and_for_connections(two, monkeypatch):
+    state = keyed(state_with())
+    dash = Desk(monkeypatch, state=state)
+    loop = advisor.Loop(enabled("ollama", backup="codex"))
+    two.ollama, two.other = "I would block it, I think.", GOOD_CHOICE
+    loop._decide({"id": "c", "key": state["events"][0]["key"]})
+    assert (dash.said[-1]["state"], dash.said[-1]["provider"]) == ("decided", "codex, for Ollama")
+    two.ollama, two.other = "They all look safe.", "1 | unusual | odd folder"
+    loop._judge({"id": "b", "groups": [{"n": 1}, {"n": 2}]})
+    assert (dash.said[-1]["state"], dash.said[-1]["provider"]) == ("answered", "codex, for Ollama")
+    two.ollama = "2 | safe | ordinary"                          # not all of them, but in the form asked for
+    loop._judge({"id": "b", "groups": [{"n": 1}, {"n": 2}]})
+    assert dash.said[-1]["provider"] == "ollama (llama3.2)"
+    assert two.names() == ["ollama", "codex"] * 2 + ["ollama"]
+    two.ollama = "CHOICE: block_day\nWHY: guessing\nUNSURE: yes"     # that is an answer, so nothing leaves the PC
+    loop._decide({"id": "c", "key": state["events"][0]["key"]})
+    assert (dash.said[-1]["choice"], dash.said[-1]["provider"]) == ("notify", "ollama (llama3.2)")
+    assert two.names() == ["ollama"]
+
+
+def ollama_is(loop, monkeypatch, models):
+    monkeypatch.setattr(advisor, "_ollama_models", lambda: models)
+    loop._choices_at = float("-inf")
+
+
+@pytest.mark.parametrize("backup, name, maker", [
+    ("claude", "Claude Code", "Anthropic"), ("agy", "Antigravity", "Google"), ("codex", "Codex", "OpenAI")])
+def test_while_the_stand_in_answers_the_page_is_told_why_and_who_gets_it(two, monkeypatch, clock, backup, name, maker):
+    loop = advisor.Loop(enabled("ollama", backup=backup))
+    loop.trouble.clock = lambda: clock.now
+
+    def said():
+        status = loop._status()
+        assert status["ready"] is True and status["error"] is None and len(status["standin"] or "") <= 300
+        return status["standin"]
+    now = f"{name} answers for now, and what is asked goes to {maker}."
+    ollama_is(loop, monkeypatch, None)
+    assert said() == f"Ollama is installed but not running. {now}"
+    ollama_is(loop, monkeypatch, ["another:latest"])
+    assert said() == f"Ollama runs, but does not have the model llama3.2 yet. {now}"
+    ollama_is(loop, monkeypatch, ["llama3.2:latest"])
+    assert said() is None                                       # nothing leaves the PC, and nothing else is claimed
+    two.ollama = late()
+    advisor.answer(loop.cfg, "p", trouble=loop.trouble)
+    assert said() == f"Ollama did not answer in time, so it is left alone for 10 minutes. {now}"
+    on, loop.cfg = loop.cfg, dict(loop.cfg, enabled=False)
+    assert said() is None                                       # switched off in the middle of that: nobody answers
+    loop.cfg = on
+    clock.now += advisor.OLLAMA_PAUSE
+    two.ollama = advisor.AdvisorError("ollama did not answer: " + "x" * 900)
+    advisor.answer(loop.cfg, "p", trouble=loop.trouble)
+    assert said().endswith(f"{name} was asked instead, and what was asked went to {maker}. "
+                           "The next question goes to Ollama first.")
+    two.ollama = "back"
+    advisor.answer(loop.cfg, "p", trouble=loop.trouble)
+    assert said() is None
+
+
+def test_the_page_is_told_while_the_stand_in_is_still_thinking(two, monkeypatch):
+    loop = advisor.Loop(enabled("ollama", backup="claude"))
+    ollama_is(loop, monkeypatch, ["llama3.2"])
+    two.ollama, seen = late(), []
+    asked = two.ask
+
+    def slow(cfg, prompt):
+        if cfg["provider"] == "command":
+            seen.append(loop._status()["standin"])
+        return asked(cfg, prompt)
+    monkeypatch.setattr(advisor, "ask", slow)
+    advisor.answer(loop.cfg, "p", trouble=loop.trouble)
+    assert "what is asked goes to Anthropic" in seen[0]
+
+
+def test_without_either_the_page_says_both_and_threats_wait(monkeypatch):
+    loop = advisor.Loop(enabled("ollama", backup="claude"))     # neither is on this PC, as the fixtures have it
+    status = loop._status()
+    assert status["error"] == "Ollama is not installed on this PC; and 'claude' is not installed or not on PATH"
+    assert status["ready"] is False and status["standin"] is None
+    ollama_is(loop, monkeypatch, ["llama3.2"])
+    status = loop._status()
+    assert (status["ready"], status["error"], status["standin"]) == (True, None, None)      # Ollama alone will do
+    off = advisor.Loop(dict(loop.cfg, enabled=False))._status()
+    assert (off["enabled"], off["error"], off["standin"]) == (False, None, None)
+    assert (off["backup"], off["backupFor"]) == ("claude", "ollama")            # the choice is kept for later
+
+
+def test_an_ollama_set_up_by_hand_is_not_judged_by_the_model_of_ours(two, monkeypatch):
+    loop = advisor.Loop(enabled("ollama", backup="claude", model="my-own-model"))
+    ollama_is(loop, monkeypatch, ["my-own-model:latest"])
+    status = loop._status()
+    assert (status["preset"], status["standin"], status["backupFor"]) == ("custom", None, "ollama")
+    two.ollama = late()
+    assert advisor.answer(loop.cfg, "p", trouble=loop.trouble)[1] == "claude, for Ollama"
+    assert "goes to Anthropic" in loop._status()["standin"]
+
+
+def test_a_test_of_ollama_asks_ollama_alone_and_a_good_one_ends_the_pause(two, monkeypatch, tmp_path):
+    monkeypatch.setattr(advisor, "CONFIG_PATH", tmp_path / "advisor.json")
+    dash = Desk(monkeypatch)
+    loop = advisor.Loop(enabled("ollama", backup="claude"))
+    two.ollama, two.other = late(), "it works"
+    advisor.answer(loop.cfg, "p", trouble=loop.trouble)
+    two.names()
+    loop._try({"id": "t", "preset": "ollama"})
+    assert dash.said[-1]["ok"] is False and "timed out" in dash.said[-1]["error"]
+    assert two.names() == ["ollama"] and loop.trouble.pausing()
+    loop._try({"id": "t", "preset": "claude"})                  # that Claude works says nothing about Ollama
+    assert dash.said[-1]["ok"] is True and loop.trouble.pausing()
+    two.names()
+    two.ollama = "it works"
+    loop._try({"id": "t", "preset": "ollama"})
+    assert dash.said[-1]["ok"] is True and two.names() == ["ollama"] and not loop.trouble.pausing()
+
+
+def test_a_new_choice_on_the_page_starts_with_ollama_again(two, monkeypatch, tmp_path):
+    monkeypatch.setattr(advisor, "CONFIG_PATH", tmp_path / "advisor.json")
+    dash = Desk(monkeypatch, wanted="ollama")
+    real = Desk.__call__
+    monkeypatch.setattr(Desk, "__call__", lambda self, port, path, *a, **k: {
+        **real(self, port, path, *a, **k), **({"backup": self.backup} if path == "/api/advisor/poll" else {})})
+    dash.backup = "agy"
+    loop = advisor.Loop(enabled("ollama", backup="claude"))
+    two.ollama = late()
+    advisor.answer(loop.cfg, "p", trouble=loop.trouble)
+    assert loop.trouble.pausing()
+    assert loop.tick(1.0) == 0.0
+    assert advisor.load_config()["backup"] == "agy" and loop.cfg["backup"] == "agy" and not loop.trouble.pausing()
+    dash.backup = "claude-api"                                  # not on the list: taken as none
+    loop.tick(2.0)
+    assert advisor.load_config()["backup"] is None
+
+
+def test_one_review_from_the_command_line_says_who_gave_it(cli, two, monkeypatch):
+    fake_dashboard(monkeypatch, state_with())
+    advisor.write_config("ollama", backup="claude")
+    code, out, err = cli("--once")
+    assert code == 0 and out.strip() == "from ollama" and "answered by ollama (llama3.2)" in err
+    two.ollama = late()
+    code, out, err = cli("--once")
+    assert code == 0 and out.strip() == "from the other" and "answered by claude, for Ollama" in err
+    advisor.write_config("claude")
+    assert cli("--once") == (0, "from the other\n", "")         # without a stand-in, as before

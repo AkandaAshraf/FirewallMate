@@ -143,6 +143,10 @@ foreach ($name in $tasks) {
         Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
     }
 }
+$lists = Get-ScheduledTask -TaskName 'FirewallMate Lists' -ErrorAction SilentlyContinue
+Check 'the part that downloads lists runs without administrator rights, and only when asked to' ($lists -and
+    $lists.Principal.RunLevel -eq 'Limited' -and -not @($lists.Triggers | Where-Object { $_ }).Count -and
+    $lists.Actions[0].Execute -like "$dest\*" -and $lists.Actions[0].Arguments -match '^-E -s ')
 Start-Sleep -Seconds 3
 Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' or Name='python.exe'" |
     Where-Object { $_.CommandLine -like "*$dest*" } |
@@ -212,7 +216,7 @@ Check 'uninstall exits 0' ($code -eq 0)
 Check 'install folder removed' (-not (Test-Path $dest))
 Check 'the name for its notifications is gone' (-not (Test-Path $toast))
 Check 'state folder removed' (-not (Test-Path $dataDir))
-foreach ($name in $tasks) {
+foreach ($name in $tasks + 'FirewallMate Lists') {
     Check "task '$name' removed" ($null -eq (Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue))
 }
 

@@ -139,6 +139,14 @@ def test_a_shorter_pause_counts_during_the_one_that_is_running(monkeypatch, cloc
     assert rests == [6, 5]                                  # not the full minute
 
 
+def test_a_pause_that_cannot_be_read_does_not_end_the_watch(monkeypatch, clock):
+    def short_of_memory():
+        raise MemoryError
+    said = Line(monkeypatch, clock, 1, short_of_memory).run(3)
+    assert [what for what, _ in said] == ["begin", "end"] * 3
+    assert [said[i + 1][1] - said[i][1] for i in (1, 3)] == [core.CHECK_AFTER_USUAL] * 2
+
+
 def test_what_is_shown_is_what_this_pc_reaches(monkeypatch, clock):
     chosen = [5]
     line = Line(monkeypatch, clock, 17, lambda: chosen[0])
@@ -217,10 +225,10 @@ def test_a_port_is_remembered_for_five_minutes_not_for_a_number_of_checks(clock,
     for _ in range(59):
         clock.t += 5
         det.analyse({**copy.deepcopy(snap), "tcp": []})
-    assert 8080 in det._listened
+    assert ("0.0.0.0", 8080) in det._listened
     clock.t += 10
     det.analyse({**copy.deepcopy(snap), "tcp": []})
-    assert 8080 not in det._listened
+    assert not det._listened
 
 
 # ------------------------------------------------------------------ the second page

@@ -8,6 +8,9 @@ Run:  .venv\\Scripts\\python.exe sessions_app.py
 """
 from __future__ import annotations
 
+from ztmon import clean_start  # noqa: F401 - before anything that loads OpenSSL or opens a socket
+
+# isort: split
 import argparse
 import ipaddress
 import sys
@@ -16,13 +19,15 @@ from collections import defaultdict
 
 from flask import Flask, jsonify, render_template
 
-from ztmon import core, vpn, web
+from ztmon import core, faults, vpn, web
 from ztmon.core import Poller, norm_ip
 from ztmon.threat import (
     SENSITIVE_PORTS,
+    Listeners,
     classify_connection,
+    desktop_ports,
     dynamic_port_start,
-    listening_ports,
+    service_at,
     zt_networks,
 )
 
@@ -89,11 +94,11 @@ def api_sessions():
     established, listening = [], []
     by_scope: dict[str, int] = defaultdict(int)
     by_proc: dict[str, dict] = {}
-    listen_ports = listening_ports(snap)
+    listeners = Listeners(snap)
     # which of this PC's doors each connection used: ZeroTier, another VPN,
     # the local network, or a virtual machine switch
     classes = vpn.interface_classes(snap)
-    dynamic_start = dynamic_port_start(snap)
+    dynamic_start, desktop = dynamic_port_start(snap), desktop_ports(snap)
 
     for c in snap.get("tcp") or []:
         state = c.get("state")
@@ -104,7 +109,7 @@ def api_sessions():
             "state": state, "pid": c.get("pid"),
             "proc": c.get("proc") or "?",
             "onZt": bool(c.get("onZt")),
-            "service": SENSITIVE_PORTS.get(c.get("lport")) or SENSITIVE_PORTS.get(c.get("rport")),
+            "service": service_at(c.get("lport"), c.get("proc"), desktop)[0] or SENSITIVE_PORTS.get(c.get("rport")),
         }
         if state == "Listen":
             row["scope"] = _scope(local or "", zt_nets, lan_nets)
@@ -114,7 +119,7 @@ def api_sessions():
         elif state == "Established":
             scope = _scope(remote or "", zt_nets, lan_nets)
             row["scope"] = scope
-            how = classify_connection(c, listen_ports, classes, dynamic_start)
+            how = classify_connection(c, listeners, classes, dynamic_start)
             row["direction"] = how["direction"]
             row["via"] = "loopback" if scope == "loopback" else how["via"]
             row["unlistened"] = how["unlistened"]
@@ -194,12 +199,12 @@ def main() -> int:
         poller.interval = max(args.interval, 5.0)
     # Only a listener that proves it holds the access key is another copy.
     try:
-        ours = web.already_serving(args.port) == web.OURS
+        there = web.already_serving(args.port)
     except OSError as exc:
         print(f"FirewallMate Active Sessions: the access key ({web.key_path()}) cannot be read: "
               f"{exc.strerror or exc.__class__.__name__}. Try again.", file=sys.stderr, flush=True)
         return 1
-    if ours:
+    if there == web.OURS:
         print(f"FirewallMate Active Sessions is already running on 127.0.0.1:{args.port} "
               "- not starting a second collector.")
         return 0
@@ -208,12 +213,15 @@ def main() -> int:
     except OSError:
         # This dashboard is only a page; without its port there is nothing for
         # it to do. The launcher makes the same check and tells the user.
-        print(f"FirewallMate Active Sessions: another program is using 127.0.0.1:{args.port} and is "
+        print(f"FirewallMate Active Sessions: port {args.port} was refused, and no program answers there. Windows "
+              "may have set it aside for Hyper-V, WSL or Docker. Nothing was started. Restarting the PC often helps."
+              if there == web.FREE else
+              f"FirewallMate Active Sessions: another program is using 127.0.0.1:{args.port} and is "
               "not this app. Nothing was started. Close that program and try again.",
               file=sys.stderr, flush=True)
         return 1
 
-    key = web.protect(app, args.port)
+    key = web.protect(app, args.port, name="Active Sessions")
     # For running by hand. The link signs one browser in, once, within a minute.
     print(f"FirewallMate Active Sessions: {web.ticket_url(key, args.port)}", flush=True)
     poller.start()
@@ -223,4 +231,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    faults.begin("sessions", lambda: core.DATA / "faults.log")
     sys.exit(main())

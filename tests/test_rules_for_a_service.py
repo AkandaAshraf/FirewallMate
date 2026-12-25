@@ -147,6 +147,7 @@ def collected(rules, broken=False):
                 "firewallRulesScanned = $firewallRulesScanned; firewallWideAllows = AsArray $firewallWideAllows; "
                 "firewallAllowPorts = AsArray $firewallAllowPorts; "
                 "firewallAllowPrograms = AsArray $firewallAllowPrograms; "
+                "firewallAllowOther = AsArray $firewallAllowOther; "
                 "firewallUdpAllowPorts = AsArray $firewallUdpAllowPorts })")
     return core.normalise_snapshot(run(script, values(rules, broken)))
 
@@ -162,6 +163,25 @@ def test_the_collector_says_which_service_a_rule_is_for(broken):
     said = {r["rule"]: r["service"] for key in ("firewallWideAllows", "firewallAllowPorts", "firewallAllowPrograms")
             for r in snap[key]}
     assert said == (dict.fromkeys(service) if broken else service)
+
+
+@windows
+def test_a_port_in_other_digits_does_not_end_the_reading_of_the_rules():
+    odd = "\u0664\u0664\u0665"                             # digits to a pattern, but not to [int]
+    snap = collected([made_up("odd", port=odd), made_up("range", port=f"{odd}-9"), *RULES])
+    assert snap["firewallRulesScanned"] is True and not snap["errors"]
+    read = {r["rule"] for r in snap["firewallAllowPorts"]}
+    assert "port" in read and not {"odd", "range"} & read
+
+
+@windows
+def test_the_port_mapper_is_port_135_in_either_spelling():
+    """The cmdlets write the keyword without a dash, netsh and the registry with one."""
+    snap = collected([made_up("cmdlets", "RPCSS", SVCHOST, "RPCEPMap"), made_up("netsh", "RPCSS", SVCHOST, "RPC-EPMap"),
+                      made_up("chosenLater", "ExampleService", SVCHOST, "RPC")])
+    assert {(r["rule"], r["lo"], r["hi"]) for r in snap["firewallAllowPorts"]} == {
+        ("cmdlets", 135, 135), ("netsh", 135, 135)}
+    assert [r["rule"] for r in snap["firewallAllowOther"]] == ["chosenLater"]
 
 
 @windows

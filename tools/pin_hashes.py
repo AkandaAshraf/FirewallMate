@@ -68,12 +68,16 @@ def rewrite(text: str, lookup=wheel_hashes) -> str:
     return "\n".join(out) + "\n"
 
 
-def main() -> None:
-    try:    # use the Windows certificate store when pip's copy of truststore is there
+def use_windows_certificates() -> None:
+    try:    # when pip's copy of truststore is there
         from pip._vendor import truststore
         truststore.inject_into_ssl()
     except Exception as exc:
         print(f"note: using Python's own certificates ({exc})", file=sys.stderr)
+
+
+def main() -> None:
+    use_windows_certificates()
     for name, everywhere in (("requirements.txt", True), ("requirements-dev.txt", False)):
         target = ROOT / name
         text = rewrite(target.read_text(encoding="utf-8"), lambda n, v, e=everywhere: wheel_hashes(n, v, e))

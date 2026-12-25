@@ -1,4 +1,5 @@
 """The pinned dependencies can be installed on every Python setup accepts."""
+import configparser
 import importlib.util
 import io
 import re
@@ -6,6 +7,7 @@ import subprocess
 import sys
 from importlib import metadata
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -96,6 +98,39 @@ def test_the_published_files_are_compared_with_what_the_building_job_reported():
     assert release.index("sha256sum --check --strict -") < release.index("attest-build-provenance")
 
 
+def test_a_newer_push_stops_the_older_run_but_never_one_of_a_release_or_of_main():
+    text = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
+    [rule] = re.findall(r"^  group: tests-\$\{\{ (.+) \}\}\n  cancel-in-progress: true$", text, re.MULTILINE)
+    rule = rule.replace("&&", "and").replace("||", "or")
+
+    def group(kind, ref, run):
+        github = SimpleNamespace(ref_type=kind, ref=ref, run_id=run)
+        return eval(rule, {"__builtins__": {}}, {"github": github})     # noqa: S307 - our own workflow
+    for ref in ("refs/heads/work", "refs/pull/7/merge"):
+        assert group("branch", ref, "1") == group("branch", ref, "2") != group("branch", "refs/heads/other", "2")
+    for kind, ref in (("tag", "refs/tags/v9.9.9"), ("branch", "refs/heads/main")):
+        assert group(kind, ref, "1") != group(kind, ref, "2")
+
+
+def test_a_tag_is_tested_by_the_release_only():
+    flows = ROOT / ".github" / "workflows"
+    tests, release = ((flows / n).read_text(encoding="utf-8") for n in ("tests.yml", "release.yml"))
+    [push] = re.findall(r"^  push:.*\n((?:    .*\n)*)", tests, re.MULTILINE)
+    # branches only: without a filter, tags would be tested here too
+    assert push.startswith('    branches: ["**"]') and "    tags:" not in push
+    assert '    tags: ["v*.*.*"]' in release and "uses: ./.github/workflows/tests.yml" in release
+    assert "concurrency" not in release
+
+
+def test_every_job_has_a_time_limit():
+    for path in (ROOT / ".github" / "workflows").glob("*.yml"):
+        jobs = path.read_text(encoding="utf-8").split("\njobs:\n")[1]
+        for job in re.split(r"^(?=  [\w-]+:$)", jobs, flags=re.MULTILINE):
+            if "    runs-on: " in job:          # one that only calls another workflow cannot have a limit
+                [limit] = re.findall(r"^    timeout-minutes: (\d+)$", job, re.MULTILINE)
+                assert 20 <= int(limit) <= 90, job[:60]
+
+
 def test_the_script_keeps_the_condition_of_a_line(pins):
     text = 'tomli==2.5.0 ; python_version < "3.11" \\\n    --hash=sha256:old\nruff==1.0\n'
     assert pins.rewrite(text, lambda name, version: ["a", "b"]) == (
@@ -114,6 +149,41 @@ def test_the_oldest_python_is_the_same_everywhere_and_is_tested(pins):
     for name in ("README.md", "CONTRIBUTING.md", "docs/release-notes.md", "setup.ps1"):
         said = re.findall(r"Python 3\.(\d+) or newer", text(name))
         assert said and set(said) == {oldest}, name
+
+
+def test_what_is_said_to_be_tested_is_what_the_workflow_tests():
+    workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
+    windows = workflow[workflow.index("\n  windows:\n"):]
+    newest = re.search(r'python-version: \[.*"3\.(\d+)"\]', windows)[1]
+    setup = (ROOT / "setup.ps1").read_text(encoding="ascii")
+    assert re.findall(r"Tested = \[int\]\(\$version\.FileMinorPart -le (\d+)\)", setup) == [newest]
+    for text, times in ((setup, 2), ((ROOT / "README.md").read_text(encoding="utf-8"), 2)):
+        assert re.findall(r"3\.11 to 3\.(\d+)", text) == [newest] * times
+
+
+def test_no_program_file_is_left_out_of_the_type_check_or_the_coverage():
+    """A new file of the program has to be named in three places, and nothing else would tell."""
+    here = {path.name for path in ROOT.glob("*.py")}
+    assert {"sentinel_app.py", "fetch_lists.py"} <= here
+    settings = configparser.ConfigParser()
+    settings.read([ROOT / "mypy.ini", ROOT / ".coveragerc"], encoding="utf-8")
+    assert set(settings["mypy"]["files"].split(", ")) == {"ztmon", "tools", *here}
+    program = {"ztmon", *(name.removesuffix(".py") for name in here - {"make_icons.py"})}   # that is run by hand
+    assert set(settings["run"]["source"].split()) == program
+    ruff = re.search(r"known-first-party = \[(.+)\]", (ROOT / "ruff.toml").read_text(encoding="utf-8"))[1]
+    assert set(re.findall(r'"(\w+)"', ruff)) == {*program, "conftest"}
+
+
+def test_the_documents_name_every_check_of_the_workflow():
+    workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
+    lint = workflow[workflow.index("\n  lint:\n"):workflow.index("\n  windows:\n")]
+    checks = re.findall(r"- run: python (.+)", lint)
+    assert len(checks) == 3
+    for name in ("README.md", "CONTRIBUTING.md", "tests/README.md", "requirements-dev.txt"):
+        text = (ROOT / name).read_text(encoding="utf-8").replace("\\", "/")
+        for check in [*checks, "-m pytest --cov"]:
+            assert re.search(rf"python(\.exe)? {re.escape(check)}\s", text), f"{name}: {check}"
+        assert "about an hour" in text and "two minutes" not in text, name
 
 
 @pytest.mark.parametrize("program", ["sentinel_app.py", "sessions_app.py", "advisor.py"])

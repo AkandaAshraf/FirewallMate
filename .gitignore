@@ -41,6 +41,7 @@ desktop.ini
 claude-key.*
 claude-spend.json*
 flows.json*
+lists.json*
 remote-tools.json*
 trial.json*
 private-words.txt

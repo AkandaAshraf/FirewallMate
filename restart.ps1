@@ -189,7 +189,7 @@ while ((Get-Date) -lt $deadline) {
     }
     $stranger = $false
     $strangerAnswers = 0
-    $r = Invoke-RestMethod 'http://127.0.0.1:5055/api/state' -Headers @{ 'X-ZTS-Key' = $key } -TimeoutSec 20
+    $r = Invoke-RestMethod 'http://127.0.0.1:5055/api/state' -Headers @{ 'X-ZTS-Key' = $key } -MaximumRedirection 0 -TimeoutSec 20
     if ($r.ok) {
       Write-Host ("healthy: poll {0}ms, threat level {1}, elevated {2}" -f
         $r.pollDurationMs, $r.threatLevel, $r.elevated) -ForegroundColor Green

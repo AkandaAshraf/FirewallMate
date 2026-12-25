@@ -67,7 +67,7 @@ trap {
     # What watched until now goes on watching, and only that: tasks of both the
     # old and the new program would start two copies at the next sign-in.
     try {
-        if ($script:oldInUse) {
+        if ($script:oldInUse -or $script:oldAlone) {
             foreach ($t in $script:registered) { Unregister-ScheduledTask -TaskName $t -TaskPath '\' -Confirm:$false }
             Start-ScheduledTask -TaskName 'ZeroTier Sentinel' -ErrorAction Stop
             Write-Host '  ZeroTier Sentinel was started again.'
@@ -154,12 +154,14 @@ $apps = @(
        Desc = 'Shows every sign-in, share and network session on this PC' }
 )
 $advisorTask = 'FirewallMate Advisor'
+$listsTask  = 'FirewallMate Lists'     # downloads the threat lists when the dashboard asks for them
 
 # What the program was called up to version 1.6.0, and what it left on a PC.
 $oldDest    = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'ZeroTierSentinel'
 $oldDataDir = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'ZeroTierSentinel'
 $oldTasks   = 'ZeroTier Sentinel', 'Active Sessions Monitor', 'ZeroTier Sentinel Advisor'
-$oldInUse   = $false      # its tasks are there; a folder it left behind does not count
+$oldInUse   = $false      # Test-OldInUse; a folder it left behind does not count
+$oldAlone   = $false      # its tasks are there and FirewallMate's is not: only for what is started after a failure
 $updating   = $false
 $registered = @()         # tasks that this run added
 
@@ -174,6 +176,30 @@ function Get-OldTasks {
         $runs = (@($task.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments)" }) -join ' ')
         if ($runs -match '(sentinel_app|sessions_app|advisor)\.py') { $t }
     }
+}
+
+function Get-LastUse($folder, $state) {
+    # When $folder was made or a file in $state last written, whichever is
+    # later. A state folder that others could write says nothing.
+    $last = [IO.Directory]::GetCreationTimeUtc($folder)
+    if (Test-LockedDir $state) {
+        foreach ($file in (New-Object IO.DirectoryInfo $state).GetFiles()) {
+            if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+            if ($file.LastWriteTimeUtc -gt $last) { $last = $file.LastWriteTimeUtc }
+        }
+    }
+    return $last
+}
+
+function Test-OldInUse {
+    # True if the old program is the one that was used until now. Its tasks do
+    # not say so: any account can make a task with that name. Asked is only what
+    # administrators alone can make, its program folder and the locked state
+    # folders. A program folder that was left behind is older than the state of
+    # FirewallMate.
+    if (-not [IO.File]::Exists((Join-Path $oldDest 'sentinel_app.py')) -or -not (Test-AdminOnlyPath $oldDest)) { return $false }
+    if (-not (Test-LockedDir $dataDir) -or -not [IO.File]::Exists((Join-Path $dataDir 'api.key'))) { return $true }
+    return (Get-LastUse $oldDest $oldDataDir) -gt (Get-LastUse $dataDir $dataDir)
 }
 
 function Get-OurChildren {
@@ -197,9 +223,23 @@ function Get-OurChildren {
     return $found.ToArray()
 }
 
+function Close-Windows {
+    # The windows of the dashboards: a restart signs them out for good, and nobody
+    # wants to find them there after an update. ztmon\window.py knows which those
+    # are; an older version does not have it. Nothing about this stops setup, and
+    # no Python is started for it that an ordinary program could have changed.
+    $python = Join-Path $dest '.venv\Scripts\python.exe'
+    if (-not [IO.File]::Exists((Join-Path $dest 'ztmon\window.py')) -or -not [IO.File]::Exists($python) -or
+        -not (Test-AdminOnlyPath $dest) -or
+        -not (Test-AdminOnlyPath (Get-VenvHome (Join-Path $dest '.venv')))) { return }
+    Clear-PythonEnvironment
+    Push-Location -LiteralPath $dest
+    try { & $python -E -s -m ztmon.install --close | Out-Null } catch { } finally { Pop-Location }
+}
+
 function Stop-Dashboards {
     $family = @(Get-OurChildren)       # known only while they all run
-    foreach ($t in @($apps | ForEach-Object { $_.Task }) + $advisorTask + @(Get-OldTasks)) {
+    foreach ($t in @($apps | ForEach-Object { $_.Task }) + $listsTask + $advisorTask + @(Get-OldTasks)) {
         if (Get-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue) {
             Stop-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue
         }
@@ -209,7 +249,7 @@ function Stop-Dashboards {
     # running out of the install folder before files are replaced. An earlier
     # version ran straight from the download folder; stop that copy too, or it
     # would keep the port and the new one would never take over.
-    $scripts = @($apps | ForEach-Object { $_.Script }) + 'advisor.py'
+    $scripts = @($apps | ForEach-Object { $_.Script }) + 'fetch_lists.py' + 'advisor.py'
     foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='python.exe'" -ErrorAction SilentlyContinue)) {
         $cmd = [string]$p.CommandLine
         if (-not $cmd) { continue }
@@ -483,9 +523,27 @@ function Test-ReadByOthers($path, $user) {
     } catch { return $true }
 }
 
+function Get-StateOwner($path) {
+    # The SID of the account that a state folder belongs to: the one that may
+    # read it. Only if the folder is locked down, so that an administrator has
+    # said so; any account can make a task with our name. Nothing if the reader
+    # is one of Windows' own groups, or an account that is gone.
+    if (-not (Test-LockedDir $path)) { return '' }
+    $found = @()
+    $acl = (New-Object IO.DirectoryInfo $path).GetAccessControl('Access')
+    foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        $who = $rule.IdentityReference
+        if ($rule.AccessControlType -ne 'Allow' -or $who.Value -notmatch '^S-1-(5-21|12-1)-') { continue }
+        try { [void]$who.Translate([Security.Principal.NTAccount]); $found += $who.Value } catch { }
+    }
+    $found = @($found | Sort-Object -Unique)
+    if ($found.Count -eq 1) { return $found[0] }
+    return ''
+}
+
 function Remove-Keys($path) {
     # Another account may have kept a copy: these must open nothing any more.
-    foreach ($name in 'api.key', 'helper.key') { [IO.File]::Delete((Join-Path $path $name)) }
+    foreach ($name in 'api.key', 'helper.key', 'lists.key') { [IO.File]::Delete((Join-Path $path $name)) }
     Say 'another Windows account could read the access key until now, so a new one is made at the next start' 'Yellow'
 }
 
@@ -687,13 +745,21 @@ function Get-RoamingFolder($account) {
 function Show-WhatStays {
     # Named, not deleted: these are where ordinary programs can write, and a
     # link planted there could turn a delete made with administrator rights
-    # onto something else.
+    # onto something else. Only a folder that the AI helper worked in, left when
+    # it was ended while it was answering, goes if it is empty: of a link that
+    # delete takes the link and nothing else.
+    $left = @()
+    foreach ($work in @([IO.Directory]::GetDirectories((Split-Path -Parent $dataDir), 'FirewallMate-ai-*'))) {
+        if ($work -notmatch '-ai-[0-9a-f]{16}$') { continue }
+        try { [IO.Directory]::Delete($work) } catch { $left += $work }
+    }
     Say 'Not removed, because other programs can change these folders. Delete them yourself:' 'Yellow'
     foreach ($state in $dataDir, $oldDataDir) {
         foreach ($old in @([IO.Directory]::GetDirectories((Split-Path -Parent $state), "$(Split-Path -Leaf $state).set-aside-*"))) {
             Say "  $old  (an earlier state folder; can hold old alerts and an old access key)" 'Yellow'
         }
     }
+    foreach ($work in $left) { Say "  $work  (a folder that the AI helper worked in)" 'Yellow' }
     Say "  %APPDATA%\FirewallMate  of $ForUser, if there (AI settings)" 'Yellow'
     Say "  %LOCALAPPDATA%\FirewallMate  of $ForUser, if there (the dashboards' browser profile)" 'Yellow'
     Say '  The same two with ZeroTierSentinel instead of FirewallMate, from version 1.6.0 and older.' 'Yellow'
@@ -716,8 +782,9 @@ if ($Uninstall) {
         if (-not $NoPause) { Read-Host '  Press Enter to close' | Out-Null }
         exit 0
     }
+    Close-Windows
     Stop-Dashboards
-    foreach ($t in @($apps | ForEach-Object { $_.Task }) + $advisorTask) {
+    foreach ($t in @($apps | ForEach-Object { $_.Task }) + $listsTask + $advisorTask) {
         if (Get-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue) {
             Unregister-ScheduledTask -TaskName $t -Confirm:$false
             Say "removed task      $t" 'DarkGray'
@@ -832,6 +899,10 @@ if (-not $basePython) {
     throw 'Python 3.11 or newer (64-bit), installed for all users, was not found. Install it from https://www.python.org/downloads/ and choose "Install for all users", then run setup again.'
 }
 Say "python      : $basePython"
+if (Get-PythonCandidates -IncludeUser:$AllowUserPython | Where-Object { $_.Exe -eq $basePython -and -not $_.Tested }) {
+    Say 'That Python is newer than those this program is tested on (3.11 to 3.14). If' 'Yellow'
+    Say 'something does not work, install one of those for all users and run setup again.' 'Yellow'
+}
 if ($userPython) {
     Write-Host ''
     Say 'WARNING: that Python is installed where ordinary programs can modify it.' 'Yellow'
@@ -846,8 +917,19 @@ if ($userPython) {
 # --- copy the program -----------------------------------------------------
 $oldInstalled = [IO.Directory]::Exists($oldDest) -or @(Get-OldTasks).Count -gt 0
 if ($oldInstalled) { Say 'ZeroTier Sentinel (the old name) is installed; it is being replaced.' 'Cyan' }
-$oldInUse = @(Get-OldTasks).Count -gt 0
+$oldInUse = Test-OldInUse
 $updating = $null -ne (Get-ScheduledTask -TaskName 'FirewallMate' -TaskPath '\' -ErrorAction SilentlyContinue)
+$oldAlone = -not $updating -and @(Get-OldTasks).Count -gt 0
+Close-Windows
+# Whose it is. An update stays with whom the program belongs to, whoever runs it now.
+$askedFor = $ForUser
+$owner = ''
+if ($oldInUse) { $owner = Get-StateOwner $oldDataDir }
+if (-not $owner -and $updating) { $owner = Get-StateOwner $dataDir }
+if ($owner -and $owner -ne (New-Object Security.Principal.NTAccount $ForUser).Translate([Security.Principal.SecurityIdentifier]).Value) {
+    $ForUser = (New-Object Security.Principal.SecurityIdentifier $owner).Translate([Security.Principal.NTAccount]).Value
+    Say "stays with  : $ForUser" 'Yellow'
+}
 Stop-Dashboards
 New-Item -ItemType Directory -Force $dest | Out-Null
 # Administrators own the install folder, whichever of them ran this. (Windows
@@ -868,7 +950,7 @@ if ((Resolve-Path $src).Path -ne (Resolve-Path $dest).Path) {
     }
     Get-ChildItem $dest -Recurse -Directory -Filter '__pycache__' -ErrorAction SilentlyContinue |
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-    foreach ($file in 'sentinel_app.py', 'sessions_app.py', 'advisor.py', 'launch.ps1',
+    foreach ($file in 'sentinel_app.py', 'sessions_app.py', 'fetch_lists.py', 'advisor.py', 'launch.ps1',
                       'restart.ps1', 'harden.ps1', 'setup.ps1', 'requirements.txt',
                       'README.md', 'SECURITY.md', 'LICENSE') {
         $from = Join-Path $src $file
@@ -934,12 +1016,14 @@ try {
     try { Remove-Tree $safeTemp } catch { }
 }
 Say 'python environment ready' 'Green'
+Close-Windows           # once more: the version before may not have known how
 
 # --- state folder ---------------------------------------------------------
 if ($oldInUse -and (Test-LockedDir $oldDataDir) -and (Test-LockedDir $dataDir) -and
     [IO.File]::Exists((Join-Path $dataDir 'api.key'))) {
     # Both have been used, and the old program was the one in use until now.
-    Say "the state of an earlier FirewallMate was moved to $(Move-Aside $dataDir)" 'Yellow'
+    Say 'ZeroTier Sentinel was the one used last, so its history, trusted list and' 'Yellow'
+    Say "settings count now. Those of FirewallMate were moved to $(Move-Aside $dataDir)" 'Yellow'
 }
 $aside = Initialize-StateDir $dataDir $ForUser
 # asked before the keys go: a folder in use takes nothing old over
@@ -1013,6 +1097,19 @@ foreach ($a in $apps) {
     Say "shortcut  $($a.Link)" 'Green'
 }
 
+# --- the part that downloads the threat lists: unelevated, on demand -------
+# It does nothing until the dashboard starts it, and that only after the owner
+# answered the question on its page with yes.
+$action = New-ScheduledTaskAction -Execute $pythonw `
+    -Argument "$pythonFlags `"$(Join-Path $dest 'fetch_lists.py')`" --port $($apps[0].Port)" -WorkingDirectory $dest
+$principal = New-ScheduledTaskPrincipal -UserId $ForUser -LogonType Interactive -RunLevel Limited
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+    -ExecutionTimeLimit (New-TimeSpan -Minutes 15) -MultipleInstances IgnoreNew
+if (-not (Get-ScheduledTask -TaskName $listsTask -TaskPath '\' -ErrorAction SilentlyContinue)) { $registered += $listsTask }
+Register-ScheduledTask -TaskName $listsTask -Action $action -Principal $principal -Settings $settings -Force `
+    -Description 'Downloads the threat lists when FirewallMate asks for them (runs without admin rights)' | Out-Null
+Say "task      $($listsTask.PadRight(26)) (unelevated, on demand)" 'Green'
+
 # --- optional AI advisor: an ordinary, unelevated task ---------------------
 if ($Advisor) {
     $action = New-ScheduledTaskAction -Execute $pythonw `
@@ -1040,7 +1137,14 @@ Set-ItemProperty -LiteralPath $toastKey -Name IconUri -Value (Join-Path $dest 's
 
 if ($oldInstalled) {
     Remove-OldProgram
-    $oldInUse = $false
+    $oldInUse = $oldAlone = $false
+}
+
+if ($ForUser -ne $askedFor) {
+    Write-Host ''
+    Say "NOTE: FirewallMate stays with $ForUser. It watches while that account is" 'Yellow'
+    Say "signed in, and only that account can open it. To give it to $askedFor," 'Yellow'
+    Say 'uninstall it first and then install it again.' 'Yellow'
 }
 
 $isAdminAccount = $false

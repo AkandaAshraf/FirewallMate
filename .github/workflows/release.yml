@@ -3,6 +3,7 @@ name: release
 # Pushing a tag like v1.2.3 builds the install package from that exact commit
 # and publishes it as a GitHub release, with its SHA-256 and a signed
 # statement (build provenance) that it was built here from this source.
+# Look for security fixes of the pinned parts first: python tools/check_pins.py
 on:
   push:
     tags: ["v*.*.*"]
@@ -20,6 +21,7 @@ jobs:
   package:
     needs: tests
     runs-on: windows-2025
+    timeout-minutes: 20
     permissions:
       contents: write        # create the release
       id-token: write        # sign the provenance statement

@@ -8,8 +8,10 @@ nothing is closed unless the owner presses the button.
 
 A program is known by what its file says about itself: the publisher in its
 signature, the product and the original name in its details, and its name. A
-copy that was renamed still carries the first three. These are read, not
-proven, so whoever forges them can have their own program closed by the button.
+copy that was renamed still carries the first three, so what the file says
+counts before what it is called: also for the part of such a program that only
+looks at other computers, which is no danger here. These are read, not proven, so
+whoever forges them can have their own program closed by the button.
 The name alone is enough for the warning and not for closing: anything can
 happen to be called anydesk-something.exe, and it would be ended again and
 again. Publishers are from published detection rules (Elastic, LOLRMM) and from
@@ -30,7 +32,7 @@ from ctypes import wintypes
 from dataclasses import dataclass
 from typing import Any
 
-from . import core
+from . import core, faults
 from .core import clean_text
 
 
@@ -77,7 +79,7 @@ TOOLS = (
     Tool("islonline", "ISL Online", r"isllight.*|islalwayson.*", r"isl (light|alwayson)", ("isl online ltd.",)),
     Tool("action1", "Action1", r"action1_.*", r"action1", ("action1 corporation",)),
     Tool("hoptodesk", "HopToDesk", r"hoptodesk.*", r"hoptodesk"),
-    Tool("vnc", "VNC", r"(tvn|win|uvnc_|vnc|x0)(vnc|server|service).*",
+    Tool("vnc", "VNC", r"tvnserver.*|winvnc.*|uvnc_service.*|vncserv(er|ice).*|x0vncserver.*",
          r"(tight|ultra|tiger|real)vnc.*server|vnc server"),
 )
 NAMES = {t.id: t.name for t in TOOLS}
@@ -90,6 +92,7 @@ class Facts:
     description: str = ""
     original: str = ""
     signer: str = ""
+    company: str = ""
 
 
 def _stem(name: str) -> str:
@@ -105,11 +108,31 @@ def certain(tool: Tool, facts: Facts) -> bool:
                                          for t in (facts.product, facts.description))))
 
 
+# How the two parts of such a program are told apart in the product and description of a file:
+# "NoMachine Player" and "Remote Utilities - Viewer" look at other computers, "NoMachine NX
+# Server", "Splashtop Streamer" and "Remote Utilities - Host" let others in.
+_LOOKS_OUT = re.compile(r"\b(viewer|player|client|business|personal)\b")
+_LETS_IN = re.compile(r"\b(server|streamer|host)\b")
+
+
+def _only_looks(tool: Tool, path: str, facts: Facts) -> bool:
+    """Is it the part that only looks at other computers? Its name alone does not make it one: that
+    counts only if the file says the same of itself."""
+    if not tool.viewers:
+        return False
+    details, original = f"{facts.product}\n{facts.description}".casefold(), _stem(facts.original)
+    if _LETS_IN.search(details) or re.fullmatch(tool.files, original):
+        return False
+    if re.fullmatch(tool.viewers, original):
+        return True
+    return bool(re.fullmatch(tool.viewers, _stem(path)) and _LOOKS_OUT.search(details))
+
+
 def recognise(path: str, facts: Facts) -> Tool | None:
     """Which remote-control program is this, if any?"""
     names = [n for n in (_stem(path), _stem(facts.original)) if n]
     for tool in TOOLS:
-        if tool.viewers and any(re.fullmatch(tool.viewers, n) for n in names):
+        if _only_looks(tool, path, facts):
             continue
         if certain(tool, facts) or any(re.fullmatch(tool.files, n) for n in names):
             return tool
@@ -133,6 +156,24 @@ class _Service(ctypes.Structure):
     _fields_ = [("name", wintypes.LPWSTR), ("shown", wintypes.LPWSTR), ("status", _Status)]
 
 
+class _TrustFile(ctypes.Structure):
+    _fields_ = [("size", wintypes.DWORD), ("path", wintypes.LPCWSTR), ("file", wintypes.HANDLE),
+                ("subject", ctypes.c_void_p)]
+
+
+class _Trust(ctypes.Structure):
+    _fields_ = [("size", wintypes.DWORD), ("policy", ctypes.c_void_p), ("sip", ctypes.c_void_p),
+                ("window", wintypes.DWORD), ("revoked", wintypes.DWORD), ("what", wintypes.DWORD),
+                ("file", ctypes.POINTER(_TrustFile)), ("action", wintypes.DWORD), ("state", wintypes.HANDLE),
+                ("url", wintypes.LPCWSTR), ("flags", wintypes.DWORD), ("context", wintypes.DWORD),
+                ("settings", ctypes.c_void_p)]
+
+
+# WINTRUST_ACTION_GENERIC_VERIFY_V2, as it lies in memory
+_VERIFY = bytes.fromhex("6bc5aa0044cdd0118cc200c04fc295ee")
+_NO_SIGNATURE = {0x800B0100, 0x800B0001, 0x800B0003}      # none, and two for files of a kind that cannot have one
+
+
 class Windows:
     """The few questions asked of Windows. Tests put a pretend one in its place."""
 
@@ -140,6 +181,7 @@ class Windows:
         def load(name: str) -> Any:
             return ctypes.WinDLL(name, use_last_error=True)
         self._k, self._a, self._v, self._c = map(load, ("kernel32", "advapi32", "version", "crypt32"))
+        self._t: Any = None
         handle, dword, pointer = wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p
         for dll, name, back, takes in (
                 (self._k, "CreateToolhelp32Snapshot", handle, (dword, dword)),
@@ -217,25 +259,43 @@ class Windows:
         finally:
             self._k.CloseHandle(handle)
 
+    def _running_services(self, manager) -> list[tuple[int, str, str]]:
+        """(process number, name, the name Windows shows) of every service that runs."""
+        need, count, resume = wintypes.DWORD(), wintypes.DWORD(), wintypes.DWORD()
+        self._a.EnumServicesStatusExW(manager, 0, 0x30, 1, None, 0, ctypes.byref(need), ctypes.byref(count),
+                                      ctypes.byref(resume), None)
+        room = ctypes.create_string_buffer(need.value + 65536)
+        resume.value = 0
+        if not self._a.EnumServicesStatusExW(manager, 0, 0x30, 1, room, len(room), ctypes.byref(need),
+                                             ctypes.byref(count), ctypes.byref(resume), None):
+            return []
+        return [(s.status.pid, s.name or "", s.shown or "")
+                for s in ctypes.cast(room, ctypes.POINTER(_Service))[:count.value]]
+
+    def services(self) -> dict[int, list[str]]:
+        """Which Windows services run in which process, by the name Windows shows."""
+        manager = self._a.OpenSCManagerW(None, None, 0x4)
+        if not manager:
+            return {}
+        found: dict[int, list[str]] = {}
+        try:
+            for pid, name, shown in self._running_services(manager):
+                found.setdefault(pid, []).append(shown or name)
+        finally:
+            self._a.CloseServiceHandle(manager)
+        return found
+
     def stop_services(self, pids: set[int]) -> None:
         """Ask the Windows services behind these programs to stop, or Windows would start them again."""
         manager = self._a.OpenSCManagerW(None, None, 0x4)
         if not manager:
             return
         try:
-            need, count, resume = wintypes.DWORD(), wintypes.DWORD(), wintypes.DWORD()
-            self._a.EnumServicesStatusExW(manager, 0, 0x30, 1, None, 0, ctypes.byref(need), ctypes.byref(count),
-                                          ctypes.byref(resume), None)
-            room = ctypes.create_string_buffer(need.value + 65536)
-            resume.value = 0
-            if not self._a.EnumServicesStatusExW(manager, 0, 0x30, 1, room, len(room), ctypes.byref(need),
-                                                 ctypes.byref(count), ctypes.byref(resume), None):
-                return
             asked = False
-            for service in ctypes.cast(room, ctypes.POINTER(_Service))[:count.value]:
-                if service.status.pid not in pids:
+            for pid, name, _shown in self._running_services(manager):
+                if pid not in pids:
                     continue
-                handle = self._a.OpenServiceW(manager, service.name, 0x20)
+                handle = self._a.OpenServiceW(manager, name, 0x20)
                 if handle:
                     asked = bool(self._a.ControlService(handle, 1, ctypes.byref(_Status()))) or asked
                     self._a.CloseServiceHandle(handle)
@@ -247,16 +307,36 @@ class Windows:
     def facts(self, path: str) -> Facts:
         if not re.match(r"[A-Za-z]:\\", path):      # nothing is fetched over the network for this
             return Facts()
-        return Facts(*self._details(path), self._signer(path))
+        product, description, original, company = self._details(path)
+        return Facts(product, description, original, self._signer(path), company)
 
-    def _details(self, path: str) -> tuple[str, str, str]:
+    def signature(self, path: str) -> str:
+        """Does Windows find the signature inside the file good? "valid", "not valid" or "none in the file".
+
+        Asked without a window and without the internet, so whether the maker's certificate was withdrawn
+        is not known. Windows' own programs mostly have their signature elsewhere: for those it is "none".
+        """
+        if self._t is None:                         # only here, and only from the Windows folder
+            self._t = ctypes.WinDLL("wintrust", winmode=0x800).WinVerifyTrust
+            self._t.restype, self._t.argtypes = ctypes.c_uint32, (wintypes.HWND, ctypes.c_char_p, ctypes.c_void_p)
+        file = _TrustFile(size=ctypes.sizeof(_TrustFile), path=path)
+        ask = _Trust(size=ctypes.sizeof(_Trust), window=2, revoked=0, what=1, file=ctypes.pointer(file), action=1,
+                     flags=0x1000 | 0x10)           # what Windows has already, and no question about withdrawal
+        try:
+            answer = self._t(None, _VERIFY, ctypes.byref(ask))
+        finally:
+            ask.action = 2                          # let go of what the first call held
+            self._t(None, _VERIFY, ctypes.byref(ask))
+        return "valid" if answer == 0 else "none in the file" if answer in _NO_SIGNATURE else "not valid"
+
+    def _details(self, path: str) -> tuple[str, str, str, str]:
         size = self._v.GetFileVersionInfoSizeW(path, None)
         if not 0 < size < 1 << 20:
-            return "", "", ""
+            return "", "", "", ""
         data = ctypes.create_string_buffer(size)
         at, length = ctypes.c_void_p(), wintypes.UINT()
         if not self._v.GetFileVersionInfoW(path, 0, size, data):
-            return "", "", ""
+            return "", "", "", ""
         languages = [(0x409, 0x4B0), (0x409, 0x4E4), (0, 0x4B0)]
         if self._v.VerQueryValueW(data, "\\VarFileInfo\\Translation", ctypes.byref(at), ctypes.byref(length)) \
                 and length.value >= 4:
@@ -269,7 +349,7 @@ class Windows:
                                           ctypes.byref(at), ctypes.byref(length)) and at.value and length.value:
                     return ctypes.wstring_at(at.value, length.value).split("\0")[0].strip()[:200]
             return ""
-        return text("ProductName"), text("FileDescription"), text("OriginalFilename")
+        return text("ProductName"), text("FileDescription"), text("OriginalFilename"), text("CompanyName")
 
     def _signer(self, path: str) -> str:
         """The publisher named in the signature inside the file ('' if there is none)."""
@@ -318,6 +398,7 @@ class RemoteTools:
         self._mine: set[tuple[str, str]] = set()
         self._stopped: dict[str, dict] = {}
         self.problem = ""
+        self._fault = ""                # one program could not be looked at
         self.unsaved = False
         self.path = core.DATA / "remote-tools.json"
         self.readable = False
@@ -373,7 +454,9 @@ class RemoteTools:
             stat = os.stat(path) if re.match(r"[A-Za-z]:\\", path) else None
         except OSError:
             stat = None
-        key = (path, stat.st_mtime_ns, stat.st_size) if stat else (path,)
+        # a program can give a file any size and time, so none is taken for the same for longer than half a day
+        half_day = int(self._clock() // (12 * 3600))
+        key = (path, half_day, stat.st_mtime_ns, stat.st_size, stat.st_ino) if stat else (path, half_day)
         found = self._facts.get(key)
         if found is None:
             found = self._windows.facts(path)
@@ -383,51 +466,60 @@ class RemoteTools:
                 self._facts[key] = found
         return found
 
+    def _leave(self, pid: int) -> bool:
+        """Take this program out of its entry. True if the entry went with it."""
+        key = self._by_pid.pop(pid, None)
+        row = self._rows.get(key) if key else None
+        if not key or not row:
+            return False
+        row["pids"].pop(pid, None)
+        if not row["pids"]:
+            del self._rows[key]
+        return not row["pids"]
+
     def scan(self) -> bool:
         """Look at what runs now. True if there is something new to tell."""
         if self._windows is None:
             self._windows = Windows()
         news = not self.readable and self._load()
         running = self._windows.running()
-        now = self._clock()
+        now, fault = self._clock(), ""
         with self._lock:
-            self._unread = {p: n for p, n in self._unread.items() if p in running}
             for pid in [p for p, name in self._seen.items() if running.get(p) != name]:
                 del self._seen[pid]
-                key = self._by_pid.pop(pid, None)
-                row = self._rows.get(key) if key else None
-                if key and row:
-                    row["pids"].pop(pid, None)
-                    if not row["pids"]:
-                        del self._rows[key]
-                        news = True
-            for pid, name in running.items():
-                if pid in self._seen or pid <= 4 or pid == os.getpid():
-                    continue
-                path, started = self._windows.where(pid) or ("", 0)
-                facts = self._about(path) if path else Facts()
-                tries = self._unread.get(pid, 0)
-                if path and facts == Facts() and tries < 3:
-                    self._unread[pid] = tries + 1       # perhaps still being checked by an antivirus: look again
-                else:
-                    self._seen[pid] = name
-                    self._unread.pop(pid, None)
-                tool = recognise(path or name, facts)
-                if tool is None:
-                    continue
-                self._seen[pid] = name
                 self._unread.pop(pid, None)
+                news = self._leave(pid) or news
+            for pid, name in running.items():
+                if (pid in self._seen and pid not in self._unread) or pid <= 4 or pid == os.getpid():
+                    continue
+                path, started, facts, failed = "", 0, Facts(), False
+                try:
+                    path, started = self._windows.where(pid) or ("", 0)
+                    facts = self._about(path) if path else facts
+                except Exception as exc:        # known by its name until it can be read, and the others are looked at
+                    failed, fault = True, f"{faults.note(exc)}: {exc}"
+                self._seen[pid] = name
+                tries = self._unread.pop(pid, 0)
+                if failed or (path and facts == Facts() and tries < 3):
+                    self._unread[pid] = tries + (not failed)    # perhaps still being checked by an antivirus: again
+                tool = recognise(path or name, facts)
                 place, installed = self._place(path or name)
-                key = (tool.id, place)
+                key = (tool.id, place) if tool else None
+                if self._by_pid.get(pid, key) != key:   # read at last, the file says that it is something else
+                    news = self._leave(pid) or news
+                if tool is None or key is None:
+                    continue
                 row = self._rows.get(key)
                 if row is None:
                     row = self._rows[key] = {"tool": tool.id, "place": place, "path": path or name, "pids": {},
                                              "installed": installed, "since": now, "fresh": not self._first,
                                              "out": None}
                     news = True
-                row["pids"][pid] = (path, started, certain(tool, facts))
+                sure = certain(tool, facts)
+                news = news or (pid in row["pids"] and row["pids"][pid][2] != sure)     # now it can be closed
+                row["pids"][pid] = (path, started, sure)
                 self._by_pid[pid] = key
-            self._first = False
+            self._first, self._fault = False, clean_text(fault, 200)
             again = {ident for ident in self._stopped if self._closable(ident)}
         for ident in again:                             # the owner said: keep it closed
             closed, left = self._end(ident)
@@ -465,12 +557,8 @@ class RemoteTools:
                 ended.append(pid)
         with self._lock:
             for pid in ended:
-                key = self._by_pid.pop(pid, None)
                 self._seen.pop(pid, None)
-                if key and key in self._rows:
-                    self._rows[key]["pids"].pop(pid, None)
-                    if not self._rows[key]["pids"]:
-                        del self._rows[key]
+                self._leave(pid)
         return len(ended), len(pids) - len(ended)
 
     def connected(self, pid: int) -> None:
@@ -554,7 +642,7 @@ class RemoteTools:
             stopped = [{"tool": k, "name": NAMES[k], "at": r["at"], "read": r["read"], "times": r.get("times", 0),
                         "last": r.get("last"), "left": r.get("left", 0)} for k, r in self._stopped.items()]
             return {"running": sorted(rows, key=lambda r: (r["mine"], -r["since"])), "stopped": stopped,
-                    "problem": self.problem, "unsaved": self.unsaved}
+                    "problem": self.problem or self._fault, "unsaved": self.unsaved}
 
 
 class Watcher(threading.Thread):
@@ -569,15 +657,16 @@ class Watcher(threading.Thread):
 
     def run(self) -> None:
         while not self._over.is_set():
-            began = time.monotonic()
+            began, took = time.monotonic(), 0.0
             try:
                 news = self._tools.scan()
+                took = time.monotonic() - began     # the telling can wait for a check: that is no reason to look later
                 self._tools.problem = ""
                 if news:
                     self._tell()
             except Exception as exc:            # the next look still comes, and the page says this one failed
-                self._tools.problem = clean_text(f"{type(exc).__name__}: {exc}", 200)
-            self._over.wait(max(self.PAUSE, 10 * (time.monotonic() - began)))
+                self._tools.problem = clean_text(f"{faults.note(exc)}: {exc}", 200)
+            self._over.wait(max(self.PAUSE, 10 * took))
 
     def stop(self) -> None:
         self._over.set()

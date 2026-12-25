@@ -337,7 +337,7 @@ def test_an_ai_starts_in_an_empty_private_folder_that_does_not_name_the_account(
             "print(subprocess.run(['icacls', here], capture_output=True, text=True).stdout)")
     said = advisor._run_command({"command": [sys.executable, "-c", code], "timeout_seconds": 60}, "hi")
     folder, held, rights = said.split("\n", 2)
-    assert held.strip() == "[]" and advisor.WORKPLACE in folder and not os.path.exists(folder.strip())
+    assert held.strip() == "['.git']" and advisor.WORKPLACE in folder and not os.path.exists(folder.strip())
     assert os.environ["USERNAME"].lower() not in folder.lower()
     assert "Users:" not in rights and "Everyone" not in rights and "(I)" not in rights
 

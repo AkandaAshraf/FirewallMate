@@ -4,6 +4,10 @@
     python tools/build_installer.py --fetch-inno                 # fetches that too (CI)
     python tools/build_installer.py --stage-only DIR             # only the files it would hold
 
+It builds only from a commit that passed the tests on this PC (local_ci.py), with
+nothing changed since. --untested builds all the same and says so. On GitHub the
+workflow itself runs the tests.
+
 What goes in besides the program is fixed here and checked before use: Python
 itself, and the packages in requirements.txt, each by its SHA-256. Setup then
 downloads nothing on the PC it runs on. Nothing here needs administrator rights.
@@ -12,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 import shutil
 import subprocess
 import sys
@@ -22,6 +27,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build_release
+import local_ci
 
 ROOT = build_release.ROOT
 # https://www.python.org/downloads/windows/ - "Windows embeddable package (64-bit)"
@@ -32,12 +38,13 @@ PYTHON_SHA256 = "52b9775fe08eb7344068fb2ea161482cd78fdccbbe921603271cd60aaaec596
 INNO_URL = "https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe"
 INNO_SHA256 = "8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0"
 PYTHON_SHORT = ".".join(PYTHON.split(".")[:2])
+PYPI = "https://pypi.org/simple"
 
 # Where this Python looks for modules, and nowhere else: a file of this name
 # beside it switches off the environment variables, the registry and the
-# current folder. ".." is the program; "import site" makes it read the .pth
-# file below. Every one of these folders is under Program Files.
-PATHS = f"python{PYTHON_SHORT.replace('.', '')}.zip\n.\nLib\\site-packages\n..\nimport site\n"
+# current folder. ".." is the program. Every one of these folders is under
+# Program Files, and there is no other line in the file.
+PATHS = f"python{PYTHON_SHORT.replace('.', '')}.zip\n.\nLib\\site-packages\n..\n"
 # Only what "the program" means in setup.ps1, without what is for the zip.
 LEFT_OUT = {"setup.ps1", "launch.ps1", "Install.cmd", "requirements.txt"}
 LICENCE_NAMES = ("license", "licence", "copying", "notice", "authors")
@@ -66,12 +73,17 @@ def get_inno(work: Path) -> Path:
     return folder / "ISCC.exe"
 
 
-def add_packages(site: Path) -> None:
-    subprocess.run([sys.executable, "-I", "-m", "pip", "install", "--isolated", "--require-hashes",
-                    "--only-binary", ":all:", "--no-compile", "--disable-pip-version-check", "--no-input", "--quiet",
-                    "--index-url", "https://pypi.org/simple", "--python-version", PYTHON_SHORT,
-                    "--platform", "win_amd64", "--implementation", "cp", "--target", str(site),
-                    "-r", str(ROOT / "requirements.txt")], check=True)
+def pip(what: str, *more: str) -> None:
+    """The packages in requirements.txt, for the bundled Python and by their SHA-256 wherever they come from."""
+    subprocess.run([sys.executable, "-I", "-m", "pip", what, "--isolated", "--require-hashes",
+                    "--only-binary", ":all:", "--disable-pip-version-check", "--no-input", "--quiet",
+                    "--python-version", PYTHON_SHORT, "--platform", "win_amd64", "--implementation", "cp",
+                    "-r", str(ROOT / "requirements.txt"), *more], check=True)
+
+
+def add_packages(site: Path, wheels: Path | None = None) -> None:
+    pip("install", "--no-compile", "--target", str(site),
+        *(["--no-index", "--find-links", str(wheels)] if wheels else ["--index-url", PYPI]))
     shutil.rmtree(site / "bin", ignore_errors=True)          # command-line starters, not used
 
 
@@ -99,8 +111,8 @@ def add_licences(stage: Path, inno: Path | None) -> None:
     (folder / "README.txt").write_text("\n".join(index) + "\n", encoding="utf-8", newline="\r\n")
 
 
-def stage(target: Path, downloads: Path, inno_licence: Path | None = None) -> Path:
-    """Lay out in `target` exactly what ends up in Program Files."""
+def stage(target: Path, downloads: Path, inno_licence: Path | None = None, wheels: Path | None = None) -> Path:
+    """Lay out in `target` exactly what ends up in Program Files. `wheels` holds the packages, if not PyPI."""
     if target.exists() and any(target.iterdir()):
         raise SystemExit(f"{target} is not empty")
     for relative in build_release.package_files():
@@ -114,18 +126,17 @@ def stage(target: Path, downloads: Path, inno_licence: Path | None = None) -> Pa
     if not paths.is_file():
         raise SystemExit("the Python package has no ._pth file: it would listen to the environment")
     paths.write_text(PATHS, encoding="ascii", newline="\n")
-    site = python / "Lib" / "site-packages"
-    add_packages(site)
-    # The same two files setup.ps1 puts in its environment: see ztmon/clean_start.py
-    shutil.copyfile(ROOT / "ztmon" / "clean_start.py", site / "zts_clean_start.py")
-    (site / "zts_clean_start.pth").write_text("import zts_clean_start\n", encoding="ascii", newline="\n")
+    add_packages(python / "Lib" / "site-packages", wheels)
     add_licences(target, inno_licence)
     return target
 
 
 def build(iscc: Path, out: Path, work: Path) -> Path:
+    return compile_setup(iscc, stage(work / "stage", work / "downloads", iscc.parent / "license.txt"), out)
+
+
+def compile_setup(iscc: Path, folder: Path, out: Path) -> Path:
     version = build_release.version()
-    folder = stage(work / "stage", work / "downloads", iscc.parent / "license.txt")
     out.mkdir(parents=True, exist_ok=True)
     subprocess.run([str(iscc), "/Qp", f"/DVersion={version}", f"/DStage={folder}", f"/DOut={out.resolve()}",
                     str(ROOT / "installer" / "FirewallMate.iss")], check=True)
@@ -136,6 +147,22 @@ def build(iscc: Path, out: Path, work: Path) -> Path:
     return target
 
 
+def ask_the_tests(untested: bool) -> None:
+    """Refuse what was not tested. What gets into an installer runs with administrator rights elsewhere."""
+    if os.environ.get("GITHUB_ACTIONS"):
+        return
+    why = local_ci.refusal(committed=True)
+    if not why:         # git says nothing about ignored files, and whole folders go in
+        known = set(local_ci.git("ls-files", "-z", where=ROOT).split("\0"))
+        others = [f.as_posix() for f in build_release.package_files() if f.as_posix() not in known]
+        if others:
+            why = f"these files would go in and are in no commit: {', '.join(others[:10])}"
+    if why and not untested:
+        raise SystemExit(f"Nothing was built: {why}\nTo build it all the same, for yourself:  --untested")
+    if why:
+        print(f"UNTESTED, not for anybody else: {why}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build the FirewallMate installer")
     parser.add_argument("--iscc", type=Path, help="Inno Setup's command-line compiler")
@@ -143,7 +170,9 @@ def main() -> None:
     parser.add_argument("--stage-only", type=Path, metavar="DIR")
     parser.add_argument("--out", type=Path, default=ROOT / "dist")
     parser.add_argument("--work", type=Path, default=ROOT / "build")
+    parser.add_argument("--untested", action="store_true", help="build although the tests did not pass here")
     args = parser.parse_args()
+    ask_the_tests(args.untested)
     if args.stage_only:
         stage(args.stage_only, args.work / "downloads")
     elif args.iscc or args.fetch_inno:

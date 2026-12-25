@@ -63,7 +63,7 @@ def serve(folder: Path, port: int, longest: float = LONGEST) -> None:
 
     def sample() -> None:
         ear = sentinel_app.listener
-        trial.sample(ear.problem is None, ear.skipped + ear.lost)
+        trial.sample(ear.problem is None, ear.skipped + ear.failed + ear.lost)
 
     def watch() -> None:
         sampled = time.monotonic()

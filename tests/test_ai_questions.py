@@ -4,9 +4,12 @@ The dashboard runs elevated and never runs an AI tool: it only keeps the
 questions, takes the advisor's answers as plain text, and passes the advisor
 the name of one of its own built-in setups.
 """
+import json
 import time
 
 import pytest
+
+import advisor
 
 FINDING = {"key": "fail:remote:203.0.113.45", "severity": "critical", "kind": "failed-logon",
            "title": "8 failed sign-in attempts from 203.0.113.45", "detail": "x", "source": None,
@@ -179,26 +182,98 @@ def test_a_question_left_working_can_be_asked_again_later(asking, monkeypatch):
     assert again["id"] != first["id"] and again["state"] == "waiting"
 
 
-# ------------------------------------------------------- the Claude API and its stand-in
+# ------------------------------------------------------- the Claude API, Ollama and their stand-ins
 SPEND = {"day": 1, "dayLimit": 5, "month": 1, "monthLimit": 150}
 
 
-def test_a_stand_in_is_chosen_with_the_claude_api_and_only_then(page):
+def test_a_stand_in_is_chosen_together_with_its_ai(page):
     post, state = page
     assert post("/api/advisor/choose", {"preset": "claude-api", "backup": "agy"}).status_code == 200
     poll = {"enabled": True, "preset": "claude-api", "provider": "Claude API", "backup": "none"}
     res = post("/api/advisor/poll", poll).get_json()
     assert (res["wanted"], res["backup"]) == ("claude-api", "agy")          # not switched yet: only half is right
     assert post("/api/advisor/poll", {**poll, "backup": "agy"}).get_json()["wanted"] is None
-    assert state()["advisor"]["backup"] == "agy"
-    post("/api/advisor/choose", {"preset": "ollama", "backup": "agy"})
+    assert state()["advisor"]["backup"] == "agy" and state()["advisor"]["backupFor"] == "claude-api"
+    post("/api/advisor/choose", {"preset": "ollama"})                       # one that is not named is none
     assert post("/api/advisor/poll", poll).get_json()["backup"] == "none"
 
 
-def test_the_claude_plan_cannot_be_chosen_as_a_stand_in(page):
+# Not the Claude plan for the Claude API: it must not be used up behind the owner's back.
+# The Claude API for nobody: it costs money.
+MAY_STAND_IN = {"claude-api": ["agy", "codex", "ollama"], "ollama": ["agy", "claude", "codex"]}
+
+
+@pytest.mark.parametrize("preset", ["agy", "claude", "claude-api", "codex", "ollama", "none"])
+def test_only_what_is_on_the_list_can_be_chosen_as_a_stand_in(page, preset):
     post, _ = page
-    for backup in ("claude", "claude-api", "calc", None, 5, ["agy"]):
-        assert post("/api/advisor/choose", {"preset": "claude-api", "backup": backup}).status_code == 400
+    others = ("agy", "claude", "claude-api", "codex", "ollama", "calc", "", None, 5, ["agy"], {"agy": 1})
+    taken = [b for b in others if post("/api/advisor/choose", {"preset": preset, "backup": b}).status_code == 200]
+    assert taken == MAY_STAND_IN.get(preset, [])
+    assert post("/api/advisor/choose", {"preset": preset, "backup": "none"}).status_code == 200
+
+
+def test_a_refused_stand_in_changes_nothing_and_the_answer_says_what_is_possible(page):
+    post, state = page
+    said = post("/api/advisor/choose", {"preset": "ollama", "backup": "claude-api"}).get_json()["error"]
+    assert said == "the stand-in for ollama is one of none, claude, agy, codex"
+    assert post("/api/advisor/choose", {"preset": "codex", "backup": "claude"}).get_json()["error"] == (
+        "nothing can stand in for codex")
+    assert state()["advisor"]["wanted"] is None
+
+
+@pytest.mark.parametrize("says, shown", [
+    ({"preset": "ollama", "backup": "claude"}, ("claude", "ollama")),
+    ({"preset": "custom", "backup": "claude", "backupFor": "ollama"}, ("claude", "ollama")),       # another model
+    ({"preset": None, "backup": "agy", "backupFor": "claude-api"}, ("agy", "claude-api")),         # switched off
+    ({"preset": "claude-api", "backup": "claude"}, ("none", None)),
+    ({"preset": "ollama", "backup": "claude-api"}, ("none", None)),
+    ({"preset": "agy", "backup": "codex"}, ("none", None)),
+    ({"preset": "custom", "backup": "claude"}, ("none", None)), ({"preset": None, "backup": "agy"}, ("none", None)),
+    ({"preset": "ollama", "backup": "claude", "backupFor": ["ollama"]}, ("none", None)),
+    ({"preset": "ollama", "backup": ["claude"]}, ("none", None)), ({"preset": "ollama"}, ("none", None))])
+def test_what_the_helper_says_about_a_stand_in_is_checked_as_well(page, says, shown):
+    post, state = page
+    post("/api/advisor/poll", {"enabled": True, **says})
+    seen = state()["advisor"]
+    assert (seen["backup"], seen["backupFor"]) == shown
+
+
+def test_from_the_choice_on_the_page_to_an_answer_that_names_the_stand_in(page, monkeypatch, tmp_path):
+    """The real helper against the real dashboard: Ollama is chosen with Claude Code behind it, and stops answering."""
+    post, state = page
+    monkeypatch.setattr(advisor, "CONFIG_PATH", tmp_path / "advisor.json")
+    monkeypatch.setattr(advisor, "_api", lambda port, path, payload=None, method=None: (
+        state() if path == "/api/state" else {"events": []} if payload is None else post(path, payload).get_json()))
+    monkeypatch.setattr(advisor, "_find_tool", lambda name: "C:/tools/" + name)
+    monkeypatch.setattr(advisor, "_ollama_models", lambda: ["llama3.2:latest"])
+    asked = []
+
+    def silent(cfg, prompt):
+        asked.append("ollama")
+        raise advisor.TimedOut("ollama did not answer: timed out")
+    monkeypatch.setattr(advisor, "_run_ollama", silent)
+    monkeypatch.setattr(advisor, "_run_command", lambda cfg, prompt: asked.append(cfg["command"][0]) or "Probably not.")
+    loop = advisor.Loop(advisor.load_config())
+    loop.next_look = float("inf")                       # no review of its own in between
+    loop.tick(1.0)
+    assert post("/api/advisor/choose", {"preset": "ollama", "backup": "claude"}).status_code == 200
+    loop.tick(2.0)
+    stored = json.loads((tmp_path / "advisor.json").read_text(encoding="utf-8"))
+    assert (stored["enabled"], stored["provider"], stored["backup"]) == (True, "ollama", "claude")
+    loop.next_look = float("inf")
+    loop.tick(3.0)
+    seen = state()["advisor"]
+    assert (seen["wanted"], seen["preset"], seen["backup"], seen["standin"]) == (None, "ollama", "claude", None)
+    for n, key in enumerate(("ask:wrong", FINDING["key"], "summary")):
+        assert post("/api/ask", {"key": key}).status_code == 200
+        loop.tick(4.0 + n)
+    loop.tick(9.0)
+    assert {(q["state"], q["provider"], q["text"]) for q in state()["questions"]} == {
+        ("answered", "claude, for Ollama", "Probably not.")}
+    assert state()["advice"]["provider"] == "claude, for Ollama"
+    assert asked == ["ollama", "claude", "claude", "claude"]    # not three times the whole time limit
+    seen = state()["advisor"]
+    assert "Claude Code answers for now, and what is asked goes to Anthropic." in seen["standin"] and not seen["error"]
 
 
 def test_what_was_spent_is_shown_and_nonsense_is_not(page):

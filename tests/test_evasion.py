@@ -7,11 +7,12 @@ The other half of each fix is in the same place: what must stay quiet so the
 fix does not become a false alarm.
 """
 from datetime import datetime, timedelta
+from itertools import pairwise
 
 import pytest
 
 from conftest import LAN_IP, NWID, PEER, ZT_IP
-from ztmon import core, threat
+from ztmon import core, redact, threat
 from ztmon.threat import Detector
 
 WHEN = "2030-01-01T12:00:00"
@@ -84,6 +85,60 @@ def test_more_criticals_than_notifications_are_counted_not_dropped(snap, sent):
     assert len(titles) == 4 and all(t.startswith("\U0001f6a8") for t in titles)
     assert "7 more critical findings" in titles[3]
     assert sent[3][1].count("ZeroTier peer connected to RDP") == 5 and "…" in sent[3][1]
+
+
+def test_a_sign_in_that_succeeded_is_told_before_those_that_failed(snap, sent):
+    # as at the start, when the last 24 hours are read and all of it is new
+    snap["failedLogons"] = [failure(f"203.0.113.{n}", id=10 * n + k, time=ago(300 + n)) for n in range(1, 11)
+                            for k in range(5)]
+    snap["netLogons"] = [logon("198.51.100.7", ltype="10", id=900, time=ago(200))]
+    snap["smbSessions"] = [{"clientIp": PEER, "clientUser": "bob", "numOpens": 1}]
+    events = Detector(notify=True).analyse(snap)
+    assert len(has(events, "critical", "5 failed sign-in attempts")) == 10
+    titles = [title for title, _ in sent]
+    assert len(titles) == Detector.MAX_TOASTS_PER_PASS and all(t.startswith("\U0001f6a8") for t in titles)
+    assert "Remote sign-in SUCCEEDED as alice" in titles[0] and f"File-share session open from {PEER}" in titles[1]
+    assert "more critical findings" in titles[3]            # the others are counted, as before
+    assert len(titles[:3]) + int(titles[3].split()[1]) == len([e for e in events if e["severity"] == "critical"])
+
+
+def test_what_somebody_does_who_got_in_is_among_the_rows_the_page_shows(snap):
+    from sentinel_app import ROWS_SHOWN
+    snap["tcp"] = [listen(3389)] + [conn(ZT_IP, 3389, f"10.10.{10 + n // 250}.{n % 250 + 1}", onZt=True)
+                                    for n in range(ROWS_SHOWN + 1)]
+    snap["netLogons"] = [logon(PEER)]
+    det = Detector(notify=False)
+    events = det.analyse(snap)
+    assert len(events) > ROWS_SHOWN + 1
+    looks = [events, det.arrived(snap, events[::-1]), det.tools(snap, events[::-1]), det.listed(snap, events[::-1])]
+    for found in looks:                                     # the regular check, and each look between two of them
+        assert [e["kind"] for e in found].index("remote-logon") == 0
+        assert {e["key"] for e in found} == {e["key"] for e in events}          # nothing is lost
+
+
+def test_what_a_stranger_can_cause_in_any_number_comes_last_of_its_severity(snap, sent):
+    snap["tcp"] = [listen(8080 + n) for n in range(5)] + [
+        conn(ZT_IP, 8080 + n, f"10.10.10.{60 + n}", onZt=True) for n in range(5)]
+    snap["firewall"][0]["enabled"] = False                  # a warning about this PC itself
+    events = Detector(notify=True).analyse(snap)
+    assert len(has(events, "warning", "connected to port")) == 5
+    assert "Firewall OFF" in sent[0][0]
+    order = [{"critical": 0, "warning": 1, "info": 2}[e["severity"]] for e in events]
+    assert order == sorted(order)                           # a worse one still comes before all others
+
+
+def test_who_comes_in_is_told_by_name_beside_many_warnings_about_this_pc_itself(snap, sent):
+    # after a start how this PC is set up is all new, at the same time as the first connections
+    ports = (21, 22, 23, 139, 445, 3306, 5432, 5900, 5985)
+    snap["firewall"][0]["enabled"] = False
+    snap["tcp"] = [listen(port) for port in (*ports, 3389)] + [
+        conn(LAN_IP, 3389, f"192.168.50.{n}") for n in (77, 78)]
+    snap["tcp"].append(listen(3389, LAN_IP))
+    events = Detector(notify=True).analyse(snap)
+    assert len(kinds(events, "exposure")) >= 9 and len(kinds(events, "inbound")) == 2
+    titles = [title for title, _ in sent]
+    assert len(titles) == Detector.MAX_TOASTS_PER_PASS
+    assert sum("LAN host connected to" in title for title in titles) == 1
 
 
 def test_notifications_that_cannot_be_shown_are_reported(monkeypatch):
@@ -239,6 +294,35 @@ def test_failures_that_need_a_keyboard_or_come_from_a_program_stay_local(snap, a
     assert one["severity"] == "info" and "program on this PC failed" in one["detail"]
 
 
+def test_passwords_tried_at_a_server_on_this_pc_are_not_called_a_saved_password(snap, analyse):
+    # sshd asks Windows itself, so the caller is a program here and there is no address
+    ssh = {"ltype": "8", "process": "sshd.exe", "localCaller": True}
+    snap["failedLogons"] = [failure(**ssh)] * 4
+    [event] = kinds(analyse(snap), "failed-logon")
+    assert event["severity"] == "warning" and event["meta"]["origin"] == "service" and event["source"] is None
+    assert event["title"] == "4 failed sign-in attempts through sshd.exe, source not recorded by Windows"
+    assert "saved password" not in event["detail"] and "alice" in event["detail"]
+    snap["failedLogons"] = [failure(**ssh)] * 5
+    assert kinds(analyse(snap), "failed-logon")[0]["severity"] == "critical"
+    # known by the name of its file whatever type it asks for, and by the type whatever its name
+    snap["failedLogons"] = [failure(**{**ssh, "ltype": ltype}) for ltype in ("2", "3", "8")]
+    snap["failedLogons"] += [failure(ltype="8", process=name, localCaller=True) for name in ("w3wp.exe", "x.exe", None)]
+    found = {e["key"]: e for e in kinds(analyse(snap), "failed-logon")}
+    assert set(found) == {"fail:service:SSH", "fail:service:"} and {e["meta"]["count"] for e in found.values()} == {3}
+    assert "through w3wp.exe, x.exe, source" in found["fail:service:"]["title"]
+    assert redact.finding(found["fail:service:SSH"], redact.Redactor({}))["origin"] == "service"
+    # one with an address is still told by that
+    snap["failedLogons"] = [failure(PEER, **ssh)]
+    assert kinds(analyse(snap), "failed-logon")[0]["source"] == PEER
+
+
+def test_passwords_tried_at_a_server_count_towards_guessing_from_many_sources(snap, analyse):
+    snap["failedLogons"] = [failure("192.168.50.77"), failure("192.168.50.78"),
+                            failure(ltype="8", process="sshd.exe", localCaller=True)]
+    [many] = [e for e in kinds(analyse(snap), "failed-logon") if e["meta"]["origin"] == "aggregate"]
+    assert many["severity"] == "critical" and many["meta"]["sources"] == 3
+
+
 def browser_check(**extra):
     # what Edge or Chrome leaves behind when a new browser profile starts
     fields = {"user": "-", "ltype": "2", "localCaller": True, "process": "msedge.exe",
@@ -253,13 +337,14 @@ def test_a_browser_checking_for_a_blank_password_is_a_note_not_a_person(snap, an
     assert len(events) == 1
     event = events[0]
     assert event["meta"]["origin"] == "browser" and event["severity"] == "info"
-    assert event["title"] == "24 blank-password checks by a web browser (chrome.exe, msedge.exe)"
+    assert event["title"] == "A web browser checked for a blank password (chrome.exe, msedge.exe)"
     assert "keyboard" not in (event["title"] + event["detail"]).lower()
-    assert "not an attempt to guess a password" in event["detail"]
+    assert "not an attempt to guess a password" in event["detail"] and "24 such entries" in event["detail"]
     assert event["meta"]["process"] == ["chrome.exe", "msedge.exe"]
     snap["failedLogons"] = [browser_check()]
-    assert kinds(analyse(snap), "failed-logon")[0]["title"] == \
-        "1 blank-password check by a web browser (msedge.exe)"
+    [event] = kinds(analyse(snap), "failed-logon")
+    assert event["title"] == "A web browser checked for a blank password (msedge.exe)"
+    assert "entries" not in event["detail"]
 
 
 def test_a_program_outside_windows_is_named_not_called_a_person(snap, analyse):
@@ -286,6 +371,51 @@ def test_the_sign_in_screen_is_still_the_keyboard(snap, analyse):
     assert [e["meta"]["origin"] for e in events] == ["local"]
     assert events[0]["title"] == "6 failed sign-in attempts at the keyboard"
     assert events[0]["severity"] == "warning"
+
+
+@pytest.mark.parametrize("source", ["-", "", "127.0.0.1", "::1", "::ffff:127.0.0.1"])
+def test_wrong_passwords_at_the_sign_in_screen_are_that_whatever_address_windows_writes(snap, analyse, source):
+    row = {"src": source, "srcPort": "0", "process": "svchost.exe", "callerOutsideWindows": False,
+           "logonProcess": "User32", "localCaller": True}
+    snap["failedLogons"] = [failure(**row, ltype=ltype) for ltype in ("2", "7", "11", "2")]
+    [event] = kinds(analyse(snap), "failed-logon")
+    assert event["severity"] == "info" and event["title"] == "4 failed sign-in attempts at the keyboard"
+    snap["failedLogons"] = [failure(**row, ltype="2")] * 25
+    [event] = kinds(analyse(snap), "failed-logon")
+    assert event["severity"] == "warning" and event["title"] == "25 failed sign-in attempts at the keyboard"
+    assert "Someone at the keyboard" in event["detail"] and "tunnel" not in event["detail"]
+    # a program and a browser that ask in the same way are named here as well
+    snap["failedLogons"] = [failure(source, ltype="2", process="guess.exe", callerOutsideWindows=True)] * 5
+    assert kinds(analyse(snap), "failed-logon")[0]["meta"]["origin"] == "program"
+    snap["failedLogons"] = [browser_check(src=source)]
+    assert kinds(analyse(snap), "failed-logon")[0]["meta"]["origin"] == "browser"
+
+
+def test_more_than_twenty_failures_from_this_pc_within_an_hour_are_never_only_notes(snap, analyse):
+    # however they are divided: those at the keyboard have a finding of their own
+    keyboard = [failure("127.0.0.1", ltype="2")] * 4
+    snap["failedLogons"] = [failure("127.0.0.1")] * 16 + keyboard
+    assert {e["severity"] for e in kinds(analyse(snap), "failed-logon")} == {"info"}
+    snap["failedLogons"] = [failure("127.0.0.1")] * 17 + keyboard
+    [event] = has(analyse(snap), "warning", "self-originated")
+    assert "21 sign-ins" in event["detail"] and "tunnel or port forwarder" in event["detail"]
+    snap["failedLogons"] = [browser_check(src="127.0.0.1")] * 17 + keyboard
+    [event] = has(analyse(snap), "warning", "web browser")
+    assert "more than a browser needs" in event["detail"]
+
+
+def test_wrong_passwords_over_remote_desktop_from_this_pc_itself_come_through_a_tunnel(snap, analyse):
+    for own in ("127.0.0.1", "::1", LAN_IP):
+        for row in (failure(own, ltype="10"), failure(own, ltype="7", srcPort="51154"),
+                    failure(own, ltype="2", srcPort=51154)):
+            snap["failedLogons"] = [row]
+            [event] = kinds(analyse(snap), "failed-logon")
+            assert event["severity"] == "warning" and event["source"] is None and own in event["detail"]
+            assert event["title"] == "1 failed Remote Desktop sign-in through a local tunnel"
+            assert "No remote party" not in event["detail"]
+            snap["failedLogons"] = [row] * 5
+            assert kinds(analyse(snap), "failed-logon")[0]["severity"] == "critical"
+    assert redact.finding(event, redact.Redactor({}))["origin"] == "tunnel"
 
 
 def test_one_guess_from_each_of_many_addresses_is_guessing(snap, analyse):
@@ -323,6 +453,81 @@ def test_what_is_not_guessing_from_many_sources(snap, analyse):
     snap["failedLogons"] = ([failure(LAN_IP)] * 6 + [failure("127.0.0.1")] * 6
                             + [failure(ltype="2")] * 6 + [failure("192.168.50.77")])
     assert not aggregate()
+
+
+@pytest.mark.parametrize("sources,flagged", [
+    (["203.0.113.9", "198.51.100.7", "2001:db8:77::9"], True),                      # from outside, three are enough
+    (["203.0.113.9", "198.51.100.7", *(f"192.168.50.{n}" for n in range(70, 75))], False),
+    (["203.0.113.9", "198.51.100.7", *(f"192.168.50.{n}" for n in range(70, 76))], True),      # eight in all
+    ([f"192.168.50.{n}" for n in range(70, 77)], False),                            # a family that mistypes
+    ([*(f"192.168.50.{n}" for n in range(70, 77)), "-"], True),                     # one that Windows did not name
+    ([LAN_IP, "127.0.0.1", "203.0.113.9", "198.51.100.7"], False)])                 # this PC itself does not count
+def test_guesses_from_a_new_address_every_few_hours_are_counted_over_a_day(snap, analyse, sources, flagged):
+    # Each address alone is a note, and an hour never held more than one of them.
+    snap["failedLogons"] = [failure(src, time=ago(170 * n + 1), workstation="TESTPC") for n, src in enumerate(sources)]
+    many = [e for e in kinds(analyse(snap), "failed-logon") if e["meta"]["origin"] == "aggregate"]
+    assert len(many) == flagged
+    if many:
+        [event] = many
+        assert event["severity"] == "critical" and event["meta"]["sources"] == len(sources)
+        assert event["title"].endswith(f"{len(sources)} failures from {len(sources)} sources in the last day")
+        row = redact.finding(event, redact.Redactor({}))
+        assert row["within"] == "day" and row["distinct_sources"] == len(sources)
+        core.save_allowlist({"ips": sources, "users": []})          # the typos trust is for
+        assert {e["meta"]["origin"] for e in kinds(analyse(snap), "failed-logon")} <= {"unrecorded"}
+
+
+@pytest.fixture
+def guessed(snap, monkeypatch):
+    """At a minute, so many more addresses try a password once; and when guessing from many was told, as what."""
+    start = datetime.now().timestamp()
+    clock = {"at": start}
+    monkeypatch.setattr(threat.time, "time", lambda: clock["at"])
+    detector, rows, told = Detector(notify=False), [], []
+
+    def look(minute, count=1):
+        clock["at"] = start + minute * 60
+        when = datetime.fromtimestamp(clock["at"]).astimezone().isoformat()
+        rows.extend(failure(f"2001:db8:77::{len(rows) + n:x}", id=len(rows) + n, time=when) for n in range(count))
+        snap["failedLogons"] = [r for r in rows if clock["at"] - threat.event_epoch(r["time"]) < 86400]
+        told.extend((minute, e["meta"]["within"]) for e in kinds(detector.analyse(snap), "failed-logon")
+                    if e.get("new") and e["meta"]["origin"] == "aggregate")
+    return look, told
+
+
+def test_slow_guessing_that_becomes_a_burst_is_told_at_once_and_then_every_ten_minutes_at_most(guessed):
+    look, told = guessed
+    for minute in (0, 40, 80, 81, 82):
+        look(minute, minute in (0, 40, 80))
+    assert told == [(80, "day")]
+    look(83)                                        # the third within an hour
+    assert told[1:] == [(83, "hour")]
+    for minute in range(84, 184):                   # and it goes on, one a minute
+        look(minute)
+    assert told[1:] == [(minute, "hour") for minute in range(83, 184, 10)]
+
+
+def test_a_burst_that_comes_and_goes_is_not_told_each_time(guessed):
+    look, told = guessed
+    # Three within ten minutes, and a new one each time that one of them is an hour old: there are two, three, two...
+    tries = {0, 40, 80, 83, *(first + n for first in range(142, 1000, 62) for n in (0, 4, 8))}
+    within = []
+    for minute in range(1000):
+        look(minute, minute in tries)
+        within.append(sum(minute - 60 < at <= minute for at in tries) >= 3)
+    turns = [m for m in range(1, 1000) if within[m] and not within[m - 1]]
+    assert min(b - a for a, b in pairwise(turns)) < 10          # it did come and go faster than it is told
+    assert told[:2] == [(80, "day"), (83, "hour")] and {how for _, how in told[1:]} == {"hour"}
+    assert min(b - a for (a, _), (b, _) in pairwise(told[1:])) >= 10
+
+
+def test_slow_guessing_is_told_once_a_day_and_again_when_it_becomes_a_burst(guessed):
+    look, told = guessed
+    for minute in range(0, 2880, 40):
+        look(minute)
+    assert told == [(80, "day"), (1520, "day")]
+    look(2880, 5)
+    assert told[2:] == [(2880, "hour")]
 
 
 def test_a_peer_behind_a_zerotier_managed_route_is_a_zerotier_peer(snap, analyse):
@@ -380,7 +585,7 @@ def test_a_stream_of_failures_from_loopback_points_at_a_relay(snap, analyse):
     # and this PC's own LAN address is the self-probe the rule was written for
     snap["failedLogons"] = [failure(LAN_IP, time=ago(n), workstation="testpc") for n in range(1, 40)]
     event = kinds(analyse(snap), "failed-logon")[0]
-    assert event["severity"] == "info" and "no remote party is involved" in event["detail"]
+    assert event["severity"] == "info" and "No remote party is involved" in event["detail"]
 
 
 # ========================================== E. sign-ins that were dropped
@@ -432,11 +637,122 @@ def test_network_sign_ins_without_an_address(snap, analyse):
     event = kinds(analyse(snap), "remote-logon")[0]
     assert event["severity"] == "warning" and "ELSEWHERE" in event["detail"]
     assert event["title"] == "Network sign-in SUCCEEDED as bob, source not recorded by Windows"
-    snap["netLogons"] = [logon("-", user="bob", remoteCaller=True, workstation="TESTPC"),
+    assert "program on this PC" not in event["detail"]
+    # The caller chooses this name, so it makes the finding no smaller.
+    snap["netLogons"] = [logon("-", user="bob", remoteCaller=True, workstation="testpc"),
                          logon("-", user="bob", remoteCaller=True, workstation="-")]
-    assert kinds(analyse(snap), "remote-logon")[0]["severity"] == "info"
+    [event] = kinds(analyse(snap), "remote-logon")
+    assert event["severity"] == "warning" and "A program on this PC" in event["detail"]
+    assert redact.finding(event, redact.Redactor({}))["machine_name_given"] == "this-pc"
     snap["netLogons"] = [logon("-", user="bob", remoteCaller=True)]
-    assert "workstation name" not in kinds(analyse(snap), "remote-logon")[0]["detail"]
+    [event] = kinds(analyse(snap), "remote-logon")
+    assert "workstation name" not in event["detail"] and event["severity"] == "warning"
+    assert redact.finding(event, redact.Redactor({}))["machine_name_given"] == "none"
+    # an account the owner trusted while it signed in like this stays quiet
+    core.save_allowlist({"ips": [], "users": ["bob"]})
+    assert has(analyse(snap), "warning", "Trusted account bob signed in from a new address")
+    core.DATA.joinpath("trusted_sources.json").unlink()
+    threat.remember_sources("bob", snap)
+    assert not kinds(analyse(snap), "remote-logon")
+
+
+def test_a_sign_in_without_an_address_or_a_strange_name_is_told_once_a_day_for_each_account(snap, monkeypatch):
+    start = datetime.now().timestamp()
+    clock = {"at": start}
+    monkeypatch.setattr(threat.time, "time", lambda: clock["at"])
+    detector, rows, told = Detector(notify=False), [], []
+    for hour in range(48):
+        clock["at"] = start + hour * 3600
+        when = datetime.fromtimestamp(clock["at"]).astimezone().isoformat()
+        rows += [logon("-", user=user, remoteCaller=True, workstation=name, id=10 * hour + n, time=when)
+                 for n, (user, name) in enumerate((("bob", "TESTPC"), ("bob", "-"), ("eve", "TESTPC")))]
+        if hour == 5:               # one with another name in between is not lost among them
+            rows += [logon("-", user="bob", remoteCaller=True, workstation="ELSEWHERE", id=59, time=when)]
+        snap["netLogons"] = rows[-60:]
+        told += [(hour, e["meta"]["user"], e["meta"]["claimed"])
+                 for e in kinds(detector.analyse(snap), "remote-logon") if e.get("new")]
+    assert told == [(0, "bob", "this-pc"), (0, "eve", "this-pc"), (5, "bob", "another"),
+                    (24, "bob", "this-pc"), (24, "eve", "this-pc")]
+
+
+def without_account(src, **extra):
+    return logon(src, user="ANONYMOUS LOGON", remoteCaller=True, **extra)
+
+
+VPN = {"name": "wg-home", "description": "WireGuard Tunnel", "status": "Up", "ifIndex": 31, "defaultRoute": False}
+
+
+@pytest.mark.parametrize("src,door", [
+    (PEER, f"over ZeroTier ({NWID})"), ("fe80::aaaa:bbbb", f"over ZeroTier ({NWID})"),
+    ("203.0.113.9", "from the internet"), ("2001:db8:77::9", "from the internet"),
+    ("10.66.0.9", "from another network"), ("192.168.50.130", "from another network"),       # both by the VPN
+    ("172.30.1.1", "from another network")])                                                 # by who knows what
+def test_a_session_without_an_account_from_outside_is_a_warning(snap, analyse, src, door):
+    # A session without an account (Windows' ANONYMOUS LOGON) counts when it comes from outside.
+    snap.update(localIps=[LAN_IP, "2001:db8:50::20", ZT_IP, "10.66.0.2", "192.168.50.129", "127.0.0.1"],
+                localNets=[f"{LAN_IP}/24", "2001:db8:50::20/128", f"{ZT_IP}/24", "10.66.0.2/32", "192.168.50.129/29",
+                           None, "x"],
+                netAdapters=[dict(VPN, ips=["10.66.0.2", "192.168.50.129"])],
+                ztNeighbors=[{"ip": "fe80::aaaa:bbbb", "nwid": NWID}])
+    snap["netLogons"] = [without_account(src)] * 3
+    [event] = kinds(analyse(snap), "remote-logon")
+    assert event["severity"] == "warning" and event["source"] == src and door in event["detail"]
+    assert event["title"] == f"{src} opened a session without a name or password"
+    assert "Nobody signed in with an account" in event["detail"] and "3 times" in event["detail"]
+    # with an account it is one finding, about that
+    snap["netLogons"] += [logon(src, user="bob")]
+    assert [e["meta"]["user"] for e in kinds(analyse(snap), "remote-logon")] == ["bob"]
+    core.save_allowlist({"ips": [src], "users": []})
+    assert not kinds(analyse(snap), "remote-logon")
+
+
+def test_a_session_without_an_account_on_the_own_network_is_routine(snap, analyse):
+    def said(src, **more):
+        snap["netLogons"] = [without_account(src, **more)]
+        return kinds(analyse(snap), "remote-logon")
+
+    snap["localIps"] += ["2001:db8:50::20", "172.20.0.1", "10.0.5.5"]
+    snap["localNets"] = [f"{LAN_IP}/24", "2001:db8:50::20/128", "172.20.0.1/20", "10.0.5.5/16"]
+    snap["netAdapters"] = [{"name": "vEthernet (WSL)", "description": "Hyper-V Virtual Ethernet Adapter",
+                            "status": "Up", "ips": ["172.20.0.1"], "defaultRoute": False}]
+    for src in ("192.168.50.77", "2001:db8:50::77", "fe80::dddd", "172.20.9.9", "10.0.77.7", LAN_IP, "::1", "-", ""):
+        assert not said(src), src
+    assert said("192.168.51.77") and said("10.1.0.1")
+    # after a move, a neighbour from before is none of the strangers
+    snap["localIps"], snap["localNets"] = ["10.20.30.40"], ["10.20.30.40/24"]
+    threat.core._atomic_write(core.DATA / "own_addresses.json", f'{{"{LAN_IP}": {datetime.now().timestamp() - 3600}}}')
+    snap["netLogons"] = [without_account("192.168.50.77")]
+    assert not kinds(Detector(notify=False).analyse(snap), "remote-logon")
+
+
+def test_the_collector_says_which_session_had_no_account_whatever_it_is_called(snap, analyse):
+    snap["netLogons"] = [logon(PEER, user="ANONYMOUS-ANMELDUNG", nameless=True)]
+    [event] = kinds(analyse(snap), "remote-logon")
+    assert event["severity"] == "warning" and event["meta"]["nameless"] is True
+    asked = redact.finding(event, redact.Redactor({}))
+    assert asked["without_an_account"] is True and "account" not in asked       # an AI must not take it for a theft
+    snap["netLogons"] = [logon(PEER, user="ANONYMOUS LOGON", nameless=False)]       # an account that has this name
+    [event] = kinds(analyse(snap), "remote-logon")
+    assert event["severity"] == "critical" and event["title"] == "Remote sign-in SUCCEEDED as ANONYMOUS LOGON"
+
+
+def test_sessions_without_an_account_are_told_once_a_day_and_cannot_flood_the_history(snap, monkeypatch):
+    start = datetime.now().timestamp()
+    clock = {"at": start}
+    monkeypatch.setattr(threat.time, "time", lambda: clock["at"])
+    detector, told = Detector(notify=False), 0
+    for hour in range(0, 49, 2):
+        clock["at"] = start + hour * 3600
+        snap["netLogons"] = [without_account(PEER, id=hour + 1, time=datetime.fromtimestamp(
+            clock["at"]).astimezone().isoformat())]
+        told += sum(bool(e.get("new")) for e in kinds(detector.analyse(snap), "remote-logon"))
+    assert told == 3                                    # at the start, after one day and after two
+    core.ALERTS_LOG.unlink(missing_ok=True)
+    snap["netLogons"] = [without_account(f"2001:db8:9::{n:x}") for n in range(1, 101)]
+    assert len(kinds(Detector(notify=False).analyse(snap), "remote-logon")) == 100
+    kept = core.read_events(500, {"warning"})
+    assert len([e for e in kept if e["kind"] == "remote-logon"]) == Detector.FLOOD_LIMIT
+    assert [e["meta"]["count"] for e in kept if e["kind"] == "summary"] == [100 - Detector.FLOOD_LIMIT]
 
 
 def test_an_unlock_from_another_address_is_reported(snap, analyse):
@@ -726,6 +1042,178 @@ def test_remote_desktop_reached_over_the_local_network_is_reported(snap, analyse
     assert event["source"] == "192.168.50.77" and event["meta"]["via"] == "lan"
 
 
+@pytest.mark.parametrize("port, proc, service", [
+    (2222, "sshd", "SSH"), (2222, "SSHD.exe", "SSH"), (2222, "sshd-session", "SSH"), (2323, "tlntsvr", "Telnet"),
+    (15900, "winvnc", "VNC"), (15900, "tvnserver", "VNC"), (15900, "vncserver", "VNC"), (3307, "mysqld", "MySQL"),
+    (50022, "sshd", "SSH"), (3390, "svchost", "RDP"), (8888, "sshd", "SSH")])
+def test_a_service_that_was_moved_to_another_port_is_the_same_service(snap, analyse, port, proc, service):
+    """A remote-control service counts at any port, by its program."""
+    snap["remoteDesktopPorts"] = [3390]
+    snap["netAdapters"] = [ETHERNET, ZT_ADAPTER, TAILSCALE]
+    snap["localIps"].append("100.101.102.103")
+    snap["tcp"] = [listen(port, local="0.0.0.0", proc=proc), conn(LAN_IP, port, "203.0.113.9", proc=proc),
+                   conn(LAN_IP, port, "192.168.50.77", proc=proc), conn(ZT_IP, port, PEER, onZt=True, proc=proc),
+                   conn("100.101.102.103", port, "100.90.1.2", proc=proc)]
+    events = [*kinds(analyse(snap), "inbound"), *kinds(analyse(snap), "zt-inbound")]
+    assert {e["source"]: e["severity"] for e in events} == {
+        "203.0.113.9": "critical", "192.168.50.77": "warning", PEER: "critical", "100.90.1.2": "critical"}
+    assert {e["title"].split(" connected to ")[1] for e in events} == {f"{service} on port {port}"}
+    assert {e["meta"]["service"] for e in events} == {service}
+
+
+@pytest.mark.parametrize("ports, port, proc, severity", [
+    (None, 3390, "svchost", "critical"),        # the setting could not be read: it may be Remote Desktop
+    ([], 3390, "svchost", "critical"),
+    ([3389], 3390, "svchost", None),            # it could, and this is another service
+    (None, 53, "svchost", None), (None, 5040, "svchost", None), (None, 7680, "svchost", None),
+    (None, 49670, "svchost", None),             # services that Windows itself moves about
+    (None, 8080, "node", None), ([3389], 8080, "notsshd", None), ([3390], 3389, "svchost", "critical")])
+def test_a_windows_service_counts_as_remote_desktop_only_while_nobody_can_tell(snap, analyse, ports, port, proc,
+                                                                               severity):
+    snap["remoteDesktopPorts"] = ports
+    snap["tcp"] = [listen(port, local="0.0.0.0", proc=proc), conn(LAN_IP, port, "203.0.113.9", proc=proc)]
+    found = [e for e in kinds(analyse(snap), "inbound") if e["key"].startswith("conn:")]
+    assert [e["severity"] for e in found] == ([severity] if severity else [])
+    if severity and not ports:
+        assert "connected to your Windows service (perhaps RDP) on port 3390 on address" in found[0]["detail"]
+
+
+DOWNLOADED, INSTALLED = "C:\\Users\\sam\\Downloads\\update.exe", "C:\\Program Files\\Demo\\update.exe"
+OF_WINDOWS, ELSEWHERE = "C:\\Windows\\System32\\update.exe", "C:\\x\\update.exe"
+
+
+@pytest.mark.parametrize("port, path, told", [
+    (4444, DOWNLOADED, "warning"), (443, DOWNLOADED, "warning"), (4444, INSTALLED, "warning"), (4444, None, "warning"),
+    (11434, INSTALLED, "warning"), (4444, "C:\\Windows\\Temp\\update.exe", "warning"),
+    (443, INSTALLED, None), (80, INSTALLED, None), (443, OF_WINDOWS, None),         # there to be reached
+    (443, ELSEWHERE, "warning"), (80, ELSEWHERE, "warning"), (443, "D:\\web\\update.exe", "warning"),
+    (443, None, "warning"), (80, "C:\\Program Files Demo\\update.exe", "warning"),
+    *((port, INSTALLED, "warning") for port in (7680, 5357, 2869, 5040))])
+def test_a_program_that_the_internet_reaches_is_told_whatever_its_port(snap, analyse, port, path, told):
+    """What the internet reaches is told of, whatever the port."""
+    snap["tcp"] = [listen(port, local="0.0.0.0", proc="update", path=path),
+                   *(conn(LAN_IP, port, f"203.0.113.{n}", proc="update") for n in (9, 10, 11)),
+                   conn(LAN_IP, port, "192.168.50.77", proc="update"),              # a neighbour
+                   conn(LAN_IP, 52000, "203.0.113.9", rport=port, proc="update")]   # opened by this PC
+    events = kinds(analyse(snap), "inbound")
+    assert [e["severity"] for e in events] == ([told] if told else [])
+    if told:
+        (event,) = events
+        assert event["title"] == "update on this PC can be reached from the internet" and event["source"] is None
+        assert "and 2 other addresses on the internet" in event["detail"] and event["meta"]["visitors"] == 3
+        folder = path == DOWNLOADED or "Temp" in str(path)
+        assert ("any program can put files" in event["detail"]) is folder is event["meta"]["loose"]
+
+
+@pytest.mark.parametrize("path, told", [
+    ("System", False),                              # what the collector has for Windows' own web server
+    ("C:\\x\\System.exe", True), ("C:\\Users\\sam\\Downloads\\System.exe", True), (None, True)])
+def test_only_windows_itself_is_the_web_server_called_system(snap, analyse, path, told):
+    snap["tcp"] = [listen(80, local="::", proc="System", path=path), conn(LAN_IP, 80, "203.0.113.9", proc="System")]
+    assert bool(kinds(analyse(snap), "inbound")) is told
+    # and as the connection events tell it, when nothing waits there any more
+    snap["tcp"], folder = [], threat.etw.describe(path)[1] if told else threat.etw.Programs()(4)[1]
+    snap["heard"] = [conn(LAN_IP, 80, "203.0.113.9", proc="System", folder=folder, heard=True, protocol="tcp",
+                          at=datetime.now().timestamp())]
+    assert bool(kinds(analyse(snap), "inbound")) is told
+
+
+@pytest.mark.parametrize("folder", [["x"], {"x": 1}, 7])
+def test_a_damaged_row_about_a_folder_does_not_keep_a_program_from_being_told(snap, analyse, folder):
+    snap["tcp"] = [listen(4444, local="0.0.0.0", proc="update", path=ELSEWHERE),
+                   {**conn(LAN_IP, 4444, "203.0.113.9", proc="update"), "folder": folder}]
+    assert [e["severity"] for e in kinds(analyse(snap), "inbound")] == ["warning"]
+
+
+@pytest.mark.parametrize("order", [1, -1])
+def test_a_web_server_is_judged_by_its_own_folder_and_not_by_another_at_that_port(snap, analyse, order):
+    waiting = [listen(443, local="0.0.0.0", proc="server", path="C:\\Program Files\\Demo\\server.exe"),
+               listen(443, local=LAN_IP, proc="update", path=ELSEWHERE)][::order]
+    for proc, told in (("server", False), ("update", True), ("helper", True)):      # nobody knows whose helper it is
+        snap["tcp"] = [*waiting, conn(LAN_IP, 443, "203.0.113.9", proc=proc)]
+        assert [e["meta"]["proc"] for e in kinds(analyse(snap), "inbound")] == ([proc] if told else [])
+
+
+def test_a_program_whose_name_was_not_read_is_told_too(snap, analyse):
+    snap["tcp"] = [listen(4444, local="0.0.0.0", proc=None), conn(LAN_IP, 4444, "203.0.113.9", proc=None)]
+    (event,) = kinds(analyse(snap), "inbound")
+    assert event["severity"] == "warning" and event["title"] == "A program on this PC can be reached from the internet"
+    assert "and a program took it" in event["detail"]
+
+
+def test_a_program_with_another_high_port_each_time_is_told_once(snap):
+    detector = Detector(notify=False)
+    new = []
+    for port in range(50000, 50005):
+        snap["tcp"] = [listen(port, local="0.0.0.0", proc="files"), conn(LAN_IP, port, "203.0.113.9", proc="files")]
+        new += [e["key"] for e in detector.analyse(snap) if e.get("new") and e["kind"] == "inbound"]
+    assert new == ["reached:files|high"]
+
+
+@pytest.fixture
+def day(monkeypatch):
+    """Moves the clock to so many days after now."""
+    start, clock = datetime.now().timestamp(), {"at": 0.0}
+    for module in (threat, threat.novelty):
+        monkeypatch.setattr(module.time, "time", lambda: start + clock["at"] * 86400)
+    return lambda at: clock.update(at=at)
+
+
+def test_programs_without_a_name_are_told_at_each_temporary_port(snap, day):
+    detector, told = Detector(notify=False), []
+    for at, port in ((0, 50001), (0.1, 50001), (1.1, 60001), (1.2, 50001)):
+        day(at)
+        snap["tcp"] = [listen(port, local="0.0.0.0", proc=None), conn(LAN_IP, port, "203.0.113.9", proc=None)]
+        told += [(at, e["key"], e["severity"]) for e in kinds(detector.analyse(snap), "inbound")
+                 if e.get("new") and e["severity"] != "info"]
+    assert told[0] == (0, "reached:?|50001", "warning") and (1.1, "reached:?|60001", "warning") in told
+    assert len({key for _, key, _ in told}) == 2
+
+
+def test_a_program_that_the_internet_reaches_all_the_time_is_told_again_after_90_days(snap, day, monkeypatch):
+    monkeypatch.setattr(Detector, "REARM_AFTER", 1000 * 86400.0)        # it never leaves the page
+    snap["tcp"] = [listen(4444, local="0.0.0.0", proc="update", path=INSTALLED),
+                   conn(LAN_IP, 4444, "203.0.113.9", proc="update")]
+    detector, seen = Detector(notify=False), {}
+    for at in (0, 0.5, *range(2, 90, 4), 89.9, 90.1, 90.5, 92, 180, 180.3):
+        day(at)
+        (event,) = kinds(detector.analyse(snap), "inbound")
+        seen[at] = (event["severity"], bool(event.get("new")))
+    assert [at for at, (_, new) in seen.items() if new] == [0, 90.1, 180.3]
+    assert [at for at, (severity, _) in seen.items() if severity == "warning"] == [0, 0.5, 90.1, 90.5, 180.3]
+
+
+def test_a_program_of_the_same_name_in_downloads_is_news_again(snap):
+    detector = Detector(notify=False)
+    keys = []
+    for path in (INSTALLED, DOWNLOADED):
+        snap["tcp"] = [listen(4444, local="0.0.0.0", proc="update", path=path),
+                       conn(LAN_IP, 4444, "203.0.113.9", proc="update")]
+        keys += [e["key"] for e in detector.analyse(snap) if e.get("new") and e["kind"] == "inbound"]
+    assert keys == ["reached:update|4444", "reached:update|4444|loose"]
+
+
+def test_a_connection_that_was_handed_to_another_program_is_still_to_that_service(snap, analyse):
+    snap["tcp"] = [listen(2222, local="0.0.0.0", proc="sshd"), listen(2223, local="127.0.0.1", proc="sshd"),
+                   listen(2223, local="0.0.0.0", proc="node"),
+                   conn(LAN_IP, 2222, "192.168.50.77", proc="helper"), conn(LAN_IP, 2223, "192.168.50.78", proc="node")]
+    assert [(e["source"], e["title"]) for e in kinds(analyse(snap), "inbound")] == [
+        ("192.168.50.77", "LAN host connected to SSH on port 2222")]
+
+
+def test_a_moved_service_is_treated_as_one_everywhere_else_too(snap, analyse):
+    fw_snap(snap, firewallAllowPorts=[{"port": 2222, "profiles": ["Public"], "rule": "Helper"}])
+    snap["tcp"] = [listen(2222, local="0.0.0.0", proc="sshd")]
+    (event,) = kinds(analyse(snap), "exposure")
+    assert event["severity"] == "warning" and event["title"] == "SSH on port 2222 is reachable over ZeroTier"
+    assert event["detail"].startswith("SSH (port 2222) is listening on")
+    snap["portProxies"] = [{"listen": "0.0.0.0", "lport": 8080, "connect": LAN_IP, "cport": 3390}]
+    snap["remoteDesktopPorts"] = [3390]
+    detail = kinds(analyse(snap), "port-proxy")[0]["detail"]
+    assert "this PC's RDP" in detail
+    assert "removes every one, also those you made yourself: netsh interface portproxy reset" in detail
+
+
 def test_a_sensitive_port_reached_from_the_internet_is_critical(snap, analyse):
     snap["tcp"] = [listen(22, local="0.0.0.0"), conn(LAN_IP, 22, "203.0.113.9")]
     event = kinds(analyse(snap), "inbound")[0]
@@ -757,8 +1245,56 @@ def test_ordinary_ports_from_the_local_network_stay_out_of_the_findings(snap, an
 
 
 def test_windows_own_chatter_is_not_a_peer_reaching_in_over_zerotier(snap, analyse):
-    snap["tcp"] = [listen(7680), conn(ZT_IP, 7680, PEER, onZt=True)]
+    windows = {"proc": "svchost", "pid": 7, "path": "C:\\Windows\\System32\\svchost.exe"}
+    itself = {"proc": "System", "pid": 4, "path": "System"}
+    for port, row in ((7680, windows), (5040, windows), (5357, itself), (2869, itself)):
+        snap["tcp"] = [listen(port, **row), conn(ZT_IP, port, PEER, onZt=True, proc=row["proc"], pid=row["pid"])]
+        assert not analyse(snap)
+        for other in ({"proc": "svc"}, {"path": "C:\\Users\\sam\\Downloads\\svchost.exe"}, {"path": None}):
+            changed = {**row, **other}          # another program, or one that has only the name
+            snap["tcp"] = [listen(port, **changed),
+                           conn(ZT_IP, port, PEER, onZt=True, proc=changed["proc"], pid=changed["pid"])]
+            assert [e["severity"] for e in kinds(analyse(snap), "zt-inbound")] == ["warning"], other
+        snap["tcp"][1]["pid"] = 99              # and one that nobody knows the file of
+        assert kinds(analyse(snap), "zt-inbound")
+
+
+def test_without_administrator_rights_the_files_of_services_are_not_known_and_that_is_no_alert(snap, analyse):
+    snap["elevated"] = False
+    snap["tcp"] = [listen(7680, proc="svchost", pid=7, path=None),
+                   conn(ZT_IP, 7680, PEER, onZt=True, proc="svchost", pid=7)]
     assert not kinds(analyse(snap), "zt-inbound")
+    snap["tcp"] = [listen(7680, proc="update", pid=7, path=None),
+                   conn(ZT_IP, 7680, PEER, onZt=True, proc="update", pid=7)]
+    assert kinds(analyse(snap), "zt-inbound")
+
+
+def test_the_ports_of_windows_are_for_neighbours_only(snap, analyse):
+    row = {"proc": "svchost", "pid": 7}
+    there = listen(7680, "0.0.0.0", path="C:\\Windows\\System32\\svchost.exe", **row)
+    snap["tcp"] = [there, conn(LAN_IP, 7680, "192.168.50.77", **row)]
+    assert not analyse(snap)
+    snap["tcp"] = [there, conn(LAN_IP, 7680, "203.0.113.9", **row)]
+    [event] = analyse(snap)
+    assert event["severity"] == "warning" and "can be reached from the internet" in event["title"]
+    # a VPN can use addresses that are elsewhere on the internet: there they are neighbours
+    snap["localIps"].append("198.51.100.20")
+    snap["localNets"] = ["198.51.100.20/24"]
+    snap["netAdapters"] = [{"name": "wg-home", "description": "WireGuard Tunnel", "status": "Up", "ifIndex": 31,
+                            "ips": ["198.51.100.20"], "defaultRoute": False}]
+    snap["tcp"] = [there, conn("198.51.100.20", 7680, "198.51.100.77", **row)]
+    assert not kinds(analyse(snap), "inbound")
+    snap["tcp"] = [there, conn("198.51.100.20", 7680, "203.0.113.9", **row)]
+    assert [e["severity"] for e in kinds(analyse(snap), "inbound")] == ["warning"]
+
+
+@pytest.mark.parametrize("port", [7680, 5357, 2869, 5040])
+def test_remote_desktop_at_a_port_of_windows_is_still_remote_desktop(snap, analyse, port):
+    snap["remoteDesktopPorts"] = [port]
+    row = {"proc": "svchost", "pid": 7}
+    snap["tcp"] = [listen(port, "0.0.0.0", path="C:\\Windows\\System32\\svchost.exe", **row),
+                   conn(ZT_IP, port, PEER, onZt=True, **row)]
+    assert [e["severity"] for e in kinds(analyse(snap), "zt-inbound")] == ["critical"]
 
 
 def test_named_dev_ports_are_not_graded_like_remote_desktop(snap, analyse):
@@ -863,10 +1399,11 @@ def test_connections_are_classed_by_the_address_they_arrived_on(snap):
     assert "127.0.0.5" not in classes and "0.0.0.0" not in classes and "127.0.0.1" not in classes
     assert vpn.interface_classes("not a snapshot") == {}
 
-    how = threat.classify_connection
-    assert how(conn("198.51.100.1", 80, PEER), {80}, classes)["via"] == "other"
-    assert how(conn("198.51.100.1", 80, PEER, onZt=True), {80}, classes)["via"] == "zt"
-    assert how(conn(LAN_IP, 80, PEER), set(), classes) == {
+    how, web = threat.classify_connection, threat.Listeners({"tcp": [listen(80, local="0.0.0.0")]})
+    assert how(conn("198.51.100.1", 80, PEER), web, classes)["via"] == "other"
+    assert how(conn("198.51.100.1", 80, PEER, onZt=True), web, classes)["via"] == "zt"
+    assert how(conn(LAN_IP, 80, PEER), web, classes)["direction"] == "inbound"
+    assert how(conn(LAN_IP, 80, PEER), threat.Listeners({}), classes) == {
         "via": "lan", "product": None, "direction": "outbound", "unlistened": False, "unsure": False}
 
 
@@ -906,6 +1443,32 @@ def test_a_flood_of_notes_is_one_line_in_the_history(snap, analyse):
     assert summary["meta"] == {"count": 40, "kinds": {"failed-logon": 40}}
     assert [e["title"] for e in history if e["severity"] == "critical"] == [
         "Remote sign-in SUCCEEDED as alice"]
+
+
+def test_the_same_notes_are_not_written_down_again_after_every_start(snap):
+    snap["localIps"] += [f"192.168.70.{n}" for n in range(1, 11)]
+    snap["failedLogons"] = [failure(f"192.168.70.{n}") for n in range(1, 11)]
+
+    def lines():
+        return [e["title"] for e in core.read_events() if e["kind"] == "summary"]
+
+    Detector(notify=False).analyse(snap)
+    Detector(notify=False).analyse(snap)
+    assert lines() == ["10 new notes in one pass"]
+    snap["failedLogons"].pop()
+    Detector(notify=False).analyse(snap)
+    snap["failedLogons"].append(failure("192.168.70.10"))
+    Detector(notify=False).analyse(snap)
+    assert lines() == ["10 new notes in one pass", "9 new notes in one pass", "10 new notes in one pass"]
+
+
+def test_as_many_other_notes_are_written_down(snap):
+    detector = Detector(notify=False)
+    snap["localIps"] += [f"192.168.70.{n}" for n in range(1, 21)]
+    for first in (1, 11):
+        snap["failedLogons"] = [failure(f"192.168.70.{n}") for n in range(first, first + 10)]
+        detector.analyse(snap)
+    assert [e["title"] for e in core.read_events() if e["kind"] == "summary"] == ["10 new notes in one pass"] * 2
 
 
 def test_a_few_notes_are_still_kept_one_by_one(snap, analyse):

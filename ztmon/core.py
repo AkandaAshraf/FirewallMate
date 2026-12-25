@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import errno
+import functools
 import ipaddress
 import itertools
 import json
@@ -19,6 +20,8 @@ from collections.abc import Callable
 from heapq import merge
 from pathlib import Path
 
+from . import __version__, faults
+
 ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -26,11 +29,16 @@ def helper_command(*args: str) -> str:
     """What to paste into PowerShell to run the AI helper of this very copy.
 
     With full paths, because the installer brings its own Python and the zip
-    makes a .venv: no one short command is right for both.
+    makes a .venv: no one short command is right for both. The installer's is
+    looked for in the program's folder.
     """
+    python = ROOT / "python" / "python.exe"
+    if not python.is_file():
+        python = Path(sys.executable).with_name("python.exe")
+
     def quoted(path: Path) -> str:
         return "'" + str(path).replace("'", "''") + "'"
-    return " ".join(["&", quoted(Path(sys.executable).with_name("python.exe")), "-E", "-s",
+    return " ".join(["&", quoted(python), "-E", "-s",
                      quoted(ROOT / "advisor.py"), *args])
 
 
@@ -228,9 +236,12 @@ def _run(cmd: list[str], timeout: float, env: dict[str, str] | None, cwd: str | 
     said: tuple[list[bytes], list[bytes]] = ([], [])
 
     def read(stream, into: list[bytes]) -> None:
+        kept = 0
         with stream:
-            while part := stream.read1(65536):
-                into.append(part)
+            while part := stream.read1(65536):      # to the end, or the program would wait for ever
+                if kept < MAX_OUTPUT:
+                    into.append(part)
+                kept += len(part)
     readers = [threading.Thread(target=read, args=pair, daemon=True)
                for pair in zip((proc.stdout, proc.stderr), said, strict=True)]
     if feed is not None:
@@ -257,6 +268,8 @@ def _run(cmd: list[str], timeout: float, env: dict[str, str] | None, cwd: str | 
     return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 
 
+# More than any program started from here has to say. What comes after that is read and dropped.
+MAX_OUTPUT = 64 * 2**20
 # After a program has ended, what it said is there; this is for a child of it that keeps the output open.
 OUTPUT_CLOSES_WITHIN = 5.0
 
@@ -310,8 +323,12 @@ def norm_ip(value) -> str:
     past the allowlist, the block guard and the "is this our own address" test.
     """
     raw = str(value or "").strip()
-    if not raw:
-        return ""
+    return _canonical(raw) if raw else ""
+
+
+# A check asks about the same few addresses thousands of times. Limited, because some come from outside.
+@functools.lru_cache(maxsize=8192)
+def _canonical(raw: str) -> str:
     try:
         # the file-sharing tools write an IPv6 client as [address]
         addr = ipaddress.ip_address(raw.strip("[]").split("%")[0])
@@ -319,6 +336,25 @@ def norm_ip(value) -> str:
         return raw
     mapped = getattr(addr, "ipv4_mapped", None)
     return str(mapped or addr)
+
+
+class _Memory(ctypes.Structure):
+    """MEMORYSTATUSEX"""
+    _fields_ = [("size", ctypes.c_uint32), ("load", ctypes.c_uint32),
+                *((name, ctypes.c_uint64) for name in ("total", "free", "commit", "commit_free", "virtual",
+                                                       "virtual_free", "extended"))]
+
+
+def short_of_memory() -> str:
+    """Words for it when this PC has hardly any memory left, else "": then everything here takes minutes."""
+    windll = getattr(ctypes, "windll", None)
+    now = _Memory(size=ctypes.sizeof(_Memory))
+    if windll is None or not windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(now)):
+        return ""
+    if now.free > max(now.total * 0.06, 0.6 * 2**30) and now.commit_free > now.commit * 0.05:
+        return ""
+    return (f"this PC is short of memory ({now.free / 2**30:.1f} of {now.total / 2**30:.0f} GB free), "
+            "so close programs you do not need")
 
 
 def run_collector(lookback_minutes: int = 1440, max_events: int = 400,
@@ -342,7 +378,9 @@ def run_collector(lookback_minutes: int = 1440, max_events: int = 400,
     try:
         proc = _run(cmd, timeout, powershell_env())
     except subprocess.TimeoutExpired:
-        return {"ok": False, "fatal": f"collector timed out after {timeout}s", "errors": {}}
+        short = short_of_memory()
+        return {"ok": False, "slow": True, "errors": {},
+                "fatal": f"the check did not finish in {timeout} seconds" + (f": {short}" if short else "")}
     except OSError as exc:
         return {"ok": False, "fatal": f"could not start the collector: {exc}", "errors": {}}
 
@@ -357,7 +395,30 @@ def run_collector(lookback_minutes: int = 1440, max_events: int = 400,
     if not isinstance(data, dict):
         return {"ok": False, "fatal": "collector returned something other than an object",
                 "errors": {}}
-    return normalise_snapshot(data)
+    return {**normalise_snapshot(data), "remoteDesktopPorts": remote_desktop_ports()}
+
+
+def remote_desktop_ports() -> list[int] | None:
+    """The ports Windows' own Remote Desktop is set to wait on. None if that could not be read.
+
+    It runs inside svchost, as many services do, so once it was moved away from
+    port 3389 nothing in the list of connections says what it is.
+    """
+    if sys.platform != "win32":
+        return None
+    import winreg
+    found = set()
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                            r"SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations") as stations:
+            for n in range(winreg.QueryInfoKey(stations)[0]):       # usually one, but there can be more
+                with contextlib.suppress(OSError), winreg.OpenKey(stations, winreg.EnumKey(stations, n)) as one:
+                    port = winreg.QueryValueEx(one, "PortNumber")[0]
+                    if isinstance(port, int) and 0 < port <= 65535:
+                        found.add(port)
+    except OSError:
+        return None
+    return sorted(found) or None
 
 
 def to_itself(local: str, remote: str, mine: set[str]) -> bool:
@@ -392,6 +453,14 @@ LEAF_LIMIT = 512
 COMMAND_LIMIT = 2000    # what the collector keeps of a command line
 
 
+def _clean_command(value: str) -> str:
+    """A command line, still with every word it had. What clean_text() leaves out
+    is marked here: without a tab two words are one, and a wrong name can become a right one."""
+    marked = (ch if ch.isprintable() and unicodedata.category(ch) not in ("Cf", "Cs")
+              else " " if ch == "\t" else "\ufffd" for ch in value)
+    return clean_text("".join(marked), COMMAND_LIMIT)
+
+
 def clean_leaves(value, limit: int = LEAF_LIMIT):
     """Every string inside a snapshot, cleaned in place of the original.
 
@@ -404,8 +473,8 @@ def clean_leaves(value, limit: int = LEAF_LIMIT):
     if isinstance(value, list):
         return [clean_leaves(item, limit) for item in value]
     if isinstance(value, dict):
-        return {key: clean_leaves(item, COMMAND_LIMIT if key == "commandLine" else limit)
-                for key, item in value.items()}
+        return {key: _clean_command(item) if key == "commandLine" and isinstance(item, str)
+                else clean_leaves(item, limit) for key, item in value.items()}
     return value
 
 
@@ -505,6 +574,10 @@ class Poller:
     # A rule scan asked for is tried this many times before it waits for the
     # regular one: often enough for one bad pass, never on every pass.
     RESCAN_TRIES = 3
+    # After a pass that ran out of time the next ones get twice as long, until one is quick
+    # again. On a PC short of memory the usual time ends every pass just before its result.
+    PATIENT_SECONDS = 180
+    QUICK_MS = 45_000
     # What an audit pass collects and the plain passes in between reuse. The
     # first group is only valid once the rules were really read. What it could
     # not read stays unread until the next one, so that is kept as well.
@@ -548,6 +621,7 @@ class Poller:
         self._snapshot: dict = {"ok": False, "fatal": "starting up…", "errors": {}}
         self._poll_count = 0
         self._failed_passes = 0
+        self._patient = False
         self._failing_since = 0.0
         self._blind = False
         self._last_good: float | None = None
@@ -559,10 +633,13 @@ class Poller:
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
             return
-        self._thread = threading.Thread(target=self._loop, name="ztmon-poller", daemon=True)
-        self._thread.start()
+        self._begin()
         self._watcher = threading.Thread(target=self._watch, name="ztmon-poller-watch", daemon=True)
         self._watcher.start()
+
+    def _begin(self) -> None:
+        self._thread = threading.Thread(target=self._loop, name="ztmon-poller", daemon=True)
+        self._thread.start()
 
     def stop(self) -> None:
         self._stop.set()
@@ -574,7 +651,11 @@ class Poller:
 
     def every(self) -> float:
         """The pause after a pass, in seconds, as it is chosen now."""
-        return max(float(self.interval() if callable(self.interval) else self.interval), 1.0)
+        try:
+            return max(float(self.interval() if callable(self.interval) else self.interval), 1.0)
+        except Exception as exc:        # short of memory, say: asked in every pause, it must not end the watch
+            faults.note(exc)
+            return float(CHECK_AFTER_USUAL)
 
     def reached(self) -> dict:
         """What this PC really does: how long a pass takes and how often one begins.
@@ -612,7 +693,7 @@ class Poller:
             try:
                 self._pass()
             except Exception as exc:  # nothing may kill the watch loop
-                reason = f"internal error: {exc!r}"
+                reason = f"internal error: {faults.note(exc)}: {exc}"
                 with self._lock:
                     broken = dict(self._snapshot)
                     broken["stale"] = True
@@ -627,23 +708,40 @@ class Poller:
             self._pause()
 
     def _watch(self) -> None:
-        """Say so when a pass does not come back.
+        """Say so when a pass does not come back, or when the thread of the passes has ended.
 
         Time is counted in wake-ups, not read from a clock: a PC that slept in
         the middle of a pass has not been stuck all night.
         """
         pass_seen, waited = 0, 0.0
         while not self._stop.wait(self.WATCH_EVERY):
-            running = self._running
-            if running % 2 == 0 or running != pass_seen:
-                pass_seen, waited = running, 0.0
-                continue
-            waited += self.WATCH_EVERY
-            if waited >= self.STUCK_AFTER:
-                self._stuck(running, int(waited))
+            try:
+                if self._thread and not self._thread.is_alive() and not self._stop.is_set():
+                    self._ended()
+                running = self._running
+                if running % 2 == 0 or running != pass_seen:
+                    pass_seen, waited = running, 0.0
+                    continue
+                waited += self.WATCH_EVERY
+                if waited >= self.STUCK_AFTER:
+                    self._stuck(running, int(waited))
+            except Exception as exc:    # nobody watches this one: it looks again the next time
+                with contextlib.suppress(Exception):
+                    faults.note(exc)
+
+    def _ended(self) -> None:
+        """Nothing should end that thread. If something did, say so and begin again."""
+        try:
+            self._cannot_see(self._running, "the regular check had ended by itself and is begun again")
+            with self._lock:
+                self._failed_passes += 1
+        finally:
+            self._begin()
 
     def _stuck(self, running: int, seconds: int) -> None:
-        reason = f"a pass has been running for {seconds // 60} minutes and has not come back"
+        self._cannot_see(running, f"a pass has been running for {seconds // 60} minutes and has not come back")
+
+    def _cannot_see(self, running: int, reason: str) -> None:
         with self._lock:
             if self._running != running:
                 return                      # it came back a moment ago
@@ -689,8 +787,9 @@ class Poller:
         try:
             self.on_health(change, info)
         except Exception as exc:  # telling the owner must not stop the watch
+            said = f"{faults.note(exc)}: {exc}"
             with self._lock:
-                self._snapshot.setdefault("errors", {})["health"] = repr(exc)
+                self._snapshot.setdefault("errors", {})["health"] = said
 
     def _pass(self) -> None:
         started = time.time()
@@ -708,8 +807,9 @@ class Poller:
             self._fw_asked = False
             if scan_fw:
                 self._fw_last_try = now
+        more = {"timeout": self.PATIENT_SECONDS} if self._patient and not scan_fw else {}
         snap = run_collector(lookback_minutes=self.lookback_minutes,
-                             include_firewall_rules=scan_fw)
+                             include_firewall_rules=scan_fw, **more)
         if asked and scan_fw and not snap.get("firewallRulesScanned"):
             self._fw_tries += 1
             if self._fw_tries < self.RESCAN_TRIES:
@@ -737,6 +837,10 @@ class Poller:
         if self._old_rules:
             snap["errors"] = {**self._old_rules, **(snap.get("errors") or {})}
         snap["pollDurationMs"] = int((time.time() - started) * 1000)
+        if snap.get("slow"):
+            self._patient = True
+        elif snap.get("ok") and snap["pollDurationMs"] < self.QUICK_MS:
+            self._patient = False
         if not scan_fw and snap.get("ok"):
             with self._lock:                    # an audit takes longer and is rare
                 self._took = [*self._took, snap["pollDurationMs"]][-5:]
@@ -744,7 +848,7 @@ class Poller:
             try:
                 self.on_snapshot(snap)
             except Exception as exc:  # a detector bug must not kill the poller
-                snap.setdefault("errors", {})["detector"] = repr(exc)
+                snap.setdefault("errors", {})["detector"] = f"{faults.note(exc)}: {exc}"
         with self._lock:
             if not snap.get("ok") and self._snapshot.get("ok"):
                 # Keep serving the last good reading rather than blanking the
@@ -872,23 +976,35 @@ def _atomic_write(path: Path, text: str) -> None:
 
 
 def load_allowlist() -> dict:
-    """The allowlist, with anything malformed dropped.
+    """The allowlist, with anything malformed dropped; nobody if it cannot be read.
 
     A corrupt or hand-edited file must not silence alerts by accident or crash
     the detector, so only plain strings survive.
     """
-    data: dict = {}
-    try:
-        loaded = json.loads(ALLOWLIST.read_text(encoding="utf-8"))
-        if isinstance(loaded, dict):
-            data = loaded
-        _storage("cannot read the trusted list", None)
-    except FileNotFoundError:
-        _storage("cannot read the trusted list", None)   # nothing trusted yet
-    except OSError as exc:
-        _storage("cannot read the trusted list", exc)
-    except ValueError:
-        pass
+    return read_allowlist() or _allowed({})
+
+
+def read_allowlist() -> dict | None:
+    """The same, or None if it cannot be read: held by another program for longer
+    than a moment, or damaged. That is not the same as an empty one."""
+    for wait in (0.05, 0.2, 0.0):
+        try:
+            text = ALLOWLIST.read_text(encoding="utf-8")
+            _storage("cannot read the trusted list", None)
+            loaded = json.loads(text)
+            return _allowed(loaded) if isinstance(loaded, dict) else None
+        except FileNotFoundError:
+            _storage("cannot read the trusted list", None)   # nothing trusted yet
+            return _allowed({})
+        except OSError as exc:
+            _storage("cannot read the trusted list", exc)
+            time.sleep(wait)
+        except (ValueError, RecursionError):
+            return None
+    return None
+
+
+def _allowed(data: dict) -> dict:
     out = dict(_ALLOW_DEFAULT)
     for key in _ALLOW_BUCKETS:
         items = data.get(key)
@@ -909,8 +1025,8 @@ def save_allowlist(data: dict) -> None:
 
 
 # ------------------------------------------------------- choices made on the page
-# {"notify": bool, "hidden": {finding key: {"mark", "rank", "at"}}}. A file that
-# cannot be read means: notify, and hide nothing.
+# {"notify": bool, "hidden": {finding key: {"mark", "rank", "at"}}, "lists": {"on", "at"}}.
+# A file that cannot be read means: notify, hide nothing, and download nothing.
 SETTINGS = DATA / "settings.json"
 _settings_lock = threading.Lock()
 
@@ -923,6 +1039,19 @@ CHECK_AFTER_USUAL = 20
 def check_after() -> int:
     """The pause between two checks that the owner chose. Read each time, so both pages follow it."""
     return load_settings()["checkAfter"]
+
+
+TIME_OF_DAY = re.compile(r"([01][0-9]|2[0-3]):[0-5][0-9]")
+
+
+def lists_choice(value) -> dict | None:
+    """What the owner chose about the threat lists; None as long as they were not asked, or did not answer."""
+    if not isinstance(value, dict) or not isinstance(value.get("on"), bool):
+        return None
+    at = value.get("at")
+    if not (isinstance(at, str) and TIME_OF_DAY.fullmatch(at)):
+        return None
+    return {"on": value["on"], "at": at}
 
 
 def load_settings() -> dict:
@@ -943,6 +1072,7 @@ def load_settings() -> dict:
     hidden, pause = data.get("hidden"), data.get("checkAfter")
     return {"notify": data.get("notify") is not False,
             "checkAfter": pause if type(pause) is int and pause in CHECK_AFTER else CHECK_AFTER_USUAL,
+            "lists": lists_choice(data.get("lists")),
             "hidden": {k: v for k, v in hidden.items() if isinstance(v, dict)} if isinstance(hidden, dict) else {}}
 
 
@@ -975,16 +1105,56 @@ def _last_byte(path: Path) -> bytes:
         return fh.read(1)
 
 
+# Lines that could not be written, for each file, oldest first. They go out before
+# the next one, or at the next check. The newest of them, if there are too many.
+_waiting: dict[Path, list[bytes]] = {}
+MAX_WAITING = 200
+
+
+def _write_lines(path: Path, tries: tuple = (None,)) -> None:
+    """Write what waits for this file. `tries`: how long to pause after each one that fails, None for the last."""
+    lines = _waiting.get(path) or []
+    for pause in tries if lines else ():
+        try:
+            with path.open("ab") as fh:
+                # Half a line, left by a full disk or a power cut, must not
+                # take the next alert with it.
+                if fh.tell() and _last_byte(path) != b"\n":
+                    fh.write(b"\n")
+                while lines:
+                    fh.write(lines[0])
+                    fh.flush()
+                    del lines[0]
+            break
+        except OSError as exc:
+            if pause is None or not isinstance(exc, PermissionError):
+                _storage("cannot write the alert history", exc)
+                raise
+            time.sleep(pause)
+    if not any(_waiting.values()):
+        _storage("cannot write the alert history", None)
+
+
+def write_waiting() -> None:
+    """Write what could not be written before, if it can be now."""
+    with _events_lock:
+        for path, lines in _waiting.items():
+            if lines:
+                with contextlib.suppress(OSError):
+                    _write_lines(path)
+
+
 def append_event(event: dict) -> None:
     """Append one line to the history: alerts to their own file, notes to the other.
 
-    Raises OSError if the file cannot be written, or is far too big and cannot be
-    moved aside; nothing else. A name with a
+    Raises OSError if the file cannot be written now, and the line then waits in
+    memory; or if it is far too big and cannot be moved aside. A name with a
     character that cannot be encoded is written with that character replaced,
     never refused.
     """
     path = _log_for(event)
-    line = json.dumps(event, ensure_ascii=False, default=str) + "\n"
+    line = json.dumps({**event, "version": __version__}, ensure_ascii=False, default=str) + "\n"
+    size = 0
     with _events_lock:
         try:
             size = path.stat().st_size if path.exists() else 0
@@ -998,17 +1168,11 @@ def append_event(event: dict) -> None:
             _storage(f"cannot begin a new {path.name}", exc)
             if size > EVENTS_MAX_BYTES * (4 if event.get("severity") == "critical" else 2):
                 raise OSError(exc.errno, "the history is full and cannot be moved aside") from exc
-        try:
-            with path.open("ab") as fh:
-                # Half a line, left by a full disk or a power cut, must not
-                # take the next alert with it.
-                if fh.tell() and _last_byte(path) != b"\n":
-                    fh.write(b"\n")
-                fh.write(line.encode("utf-8", "replace"))
-        except OSError as exc:
-            _storage("cannot write the alert history", exc)
-            raise
-        _storage("cannot write the alert history", None)
+        lines = _waiting.setdefault(path, [])
+        lines.append(line.encode("utf-8", "replace"))
+        del lines[:-MAX_WAITING]
+        # A scanner or a backup holds a file for a moment. If others wait already, it is held for longer.
+        _write_lines(path, (0.05, 0.15, 0.3, None) if len(lines) == 1 else (None,))
 
 
 def _tail(path: Path, limit: int) -> list[dict]:
@@ -1021,7 +1185,8 @@ def _tail(path: Path, limit: int) -> list[dict]:
         want = min(size, max(limit * 4096, 256 * 1024))
         fh.seek(size - want)
         chunk = fh.read().decode("utf-8", errors="replace")
-    lines = chunk.splitlines()
+    # Only where a line was ended: splitlines() also cuts at U+2028 and the like, which a file's name can hold.
+    lines = chunk.rstrip("\n").split("\n")
     if want < size and lines:
         lines = lines[1:]  # the first line of a partial read is cut short
     out = []
@@ -1037,6 +1202,23 @@ def _tail(path: Path, limit: int) -> list[dict]:
             out.append(row)
     out.reverse()  # newest first
     return out
+
+
+def mistaken(event: dict) -> str:
+    """Why a line of the history is most likely a false alarm, or "". Only for what is known of earlier versions.
+
+    2.0.1 and older, which wrote no version into the line, could take a
+    connection this PC had opened itself for one that came in. Somebody on the
+    home network who tried several ports is not meant: that was found rightly.
+    """
+    meta = event.get("meta")
+    if (event.get("kind") == "unusual" and "version" not in event
+            and isinstance(meta, dict) and meta.get("problem") == "slow-scan"):
+        with contextlib.suppress(ValueError):
+            if ipaddress.ip_address(norm_ip(event.get("source"))).is_global:
+                return ("Most likely a false alarm: the version of then could take connections this PC opened itself "
+                        "for visits from outside.")
+    return ""
 
 
 def read_events(limit: int = 500, severities=None) -> list[dict]:

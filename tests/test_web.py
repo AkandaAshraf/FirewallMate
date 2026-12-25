@@ -5,6 +5,10 @@ than the person at the keyboard could reach a loopback port: another local
 account (no key), another web page (cross-site request), and a rebound DNS
 name (wrong Host).
 """
+import mimetypes
+import re
+from pathlib import Path
+
 import pytest
 from flask import Flask, jsonify
 
@@ -67,7 +71,7 @@ def test_the_key_in_the_address_no_longer_opens_anything(client):
 
 def test_a_ticket_becomes_a_session_cookie_and_leaves_the_address(client):
     resp = get(client, f"/?t={web.make_ticket(KEY, PORT)}")
-    assert resp.status_code == 302 and resp.headers["Location"].startswith("/#page=")
+    assert resp.status_code == 302 and re.match(r"/[0-9a-f]{32}/#page=", resp.headers["Location"])
     page = {web.PAGE_HEADER: resp.headers["Location"].partition("=")[2]}
     cookie = resp.headers["Set-Cookie"]
     assert "HttpOnly" in cookie and "SameSite=Strict" in cookie
@@ -110,6 +114,24 @@ def test_static_files_need_no_key_but_still_need_the_right_host(client):
     assert get(client, "/static/missing.css", Host="attacker.example").status_code == 403
 
 
+def test_the_registry_does_not_decide_what_a_script_is():
+    """Windows' list of file types can be changed by any program, and with nosniff a wrong one leaves the page dead."""
+    kinds = {"sentinel.js": "text/javascript", "app.css": "text/css"}
+    before = {name: mimetypes.guess_type(name)[0] for name in kinds}
+    try:
+        for name in kinds:
+            mimetypes.add_type("text/plain", Path(name).suffix)     # what a wrong entry does as Python starts
+        app = Flask(__name__, static_folder=str(Path(web.__file__).parent.parent / "static"))
+        web.protect(app, PORT, key=KEY)
+        for name, kind in kinds.items():
+            resp = get(app.test_client(), f"/static/{name}")
+            assert resp.status_code == 200 and resp.mimetype == kind
+            assert resp.headers["X-Content-Type-Options"] == "nosniff"
+    finally:
+        for name, kind in before.items():
+            mimetypes.add_type(kind, Path(name).suffix)
+
+
 def test_security_headers_are_set(client):
     resp = get(client, "/api/state", **{web.HEADER: KEY})
     assert "script-src 'self'" in resp.headers["Content-Security-Policy"]
@@ -123,6 +145,60 @@ def test_oversized_body_is_refused(client):
                        headers={"Host": HOST, web.HEADER: KEY,
                                 "Content-Type": "application/json"})
     assert resp.status_code == 413
+
+
+def test_a_fault_is_answered_as_a_fault_and_nothing_else_changes():
+    app = Flask(__name__)
+
+    @app.route("/")
+    @app.route("/api/state")
+    @app.route("/api/write", methods=["POST"])
+    def broken():
+        raise KeyError("dana 198.51.100.7")
+    web.protect(app, PORT, key=KEY)
+    client, signed_in = app.test_client(), {web.HEADER: KEY}
+    read = get(client, "/api/state", **signed_in)
+    assert read.status_code == 500 and read.get_json() == {"ok": False, "error": "a fault in FirewallMate, KeyError"}
+    wrote = post(client, "/api/write", **signed_in)
+    assert wrote.status_code == 500 and wrote.get_json()["error"].endswith("so it is not known whether this was done")
+    page = get(client, "/", **signed_in)
+    assert page.status_code == 500 and page.mimetype == "text/html" and "dana" not in page.get_data(as_text=True)
+    assert "script-src 'self'" in page.headers["Content-Security-Policy"]
+    assert get(client, "/api/nothing", **signed_in).status_code == 404
+    assert get(client, "/api/write", **signed_in).status_code == 405
+    assert get(client, "/api/state").status_code == 401
+
+
+def test_a_fault_of_the_page_names_its_line_and_not_what_it_held(sentinel, monkeypatch):
+    import sentinel_app
+    client, headers = sentinel
+    monkeypatch.setattr(sentinel_app, "_questions_view", lambda: {}["dana 198.51.100.7"])
+    got = client.get("/api/state", headers=headers)
+    said = got.get_json()["error"]
+    assert got.status_code == 500 and re.fullmatch(r"a fault in FirewallMate, KeyError at sentinel_app\.py:\d+", said)
+
+
+def test_one_odd_row_does_not_take_the_page_away_and_is_no_all_clear(sentinel, snap, monkeypatch):
+    import sentinel_app
+    client, headers = sentinel
+    monkeypatch.setattr(sentinel_app.poller, "_snapshot", snap)
+    monkeypatch.setattr(sentinel_app, "_latest_events", [
+        {"key": "k", "severity": "info", "kind": "x", "title": "t", "detail": "d", "source": ""}])
+
+    def state():
+        got = client.get("/api/state", headers=headers)
+        assert got.status_code == 200 and [e["title"] for e in got.get_json()["events"]] == ["t"]
+        return got.get_json()
+    assert state()["unchecked"] == [] and state()["errors"] == {}
+    shape = set(state()["zt"])
+    snap["zt"] = {"ok": True, "networks": [{"nwid": 5}]}
+    odd = state()
+    assert odd["unchecked"] == ["ZeroTier networks"] and odd["threatLevel"] == "warning"
+    assert re.search(r"TypeError at sentinel_app\.py:\d+", odd["errors"]["zerotier"])
+    assert set(odd["zt"]) == shape                      # so the page finds all it looks for
+    snap["zt"], snap["tcp"] = {}, ["odd"]
+    odd = state()
+    assert "open connections" in odd["unchecked"] and odd["threatLevel"] == "warning" and odd["ztConnections"] == []
 
 
 def test_key_is_created_once_and_reused():

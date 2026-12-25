@@ -20,6 +20,7 @@ import demo
 import pytest
 from staged_app import Stage
 from staging import ANYDESK, FOR_THE_AI, KEY, OFF_IN_2_0_0, OLD, Staged, leave, leave_2_0_0, until
+from stand_in import Stranger, http, nonce_of
 from test_integration import KEY_HEADER, Dashboard
 
 from ztmon import web
@@ -28,6 +29,12 @@ pytestmark = [pytest.mark.integration,
               pytest.mark.skipif(os.name != "nt", reason="the dashboards only run on Windows")]
 
 CHANGES = ("block", "unblock", "switch", "services", "end")
+
+
+def history_of(dash) -> list[dict]:
+    """Its history as it is in the files. What the page adds to a line, whether it was a false alarm, is left out."""
+    rows = dash.json("/api/events?limit=500")[1]["events"]
+    return [{k: v for k, v in row.items() if k != "mistaken"} for row in rows]
 
 
 # ------------------------------------------------------------- after the update
@@ -47,7 +54,7 @@ def test_an_update_from_2_0_0_loses_nothing_and_switches_nothing_on(start, tmp_p
     assert state["hidden"] == [] and state["remote"]["running"] == [] and state["remote"]["stopped"] == []
     # what it had learned and written down
     assert state["response"]["baseline"] == {"learning": False, "secondsLeft": 0, "peers": 2}
-    history = dash.json("/api/events?limit=500")[1]["events"]
+    history = history_of(dash)
     assert len(old["history"]) > 9 and all(row in history for row in old["history"])
     groups = dash.json("/api/connections")[1]["groups"]
     judged = {(g["direction"], g["program"], g["port"]) for g in groups if (g["verdict"] or {}).get("by") == "Codex"}
@@ -85,7 +92,7 @@ def test_the_program_as_it_is_starts_on_a_state_folder_of_2_0_0(tmp_path):
     dash = Dashboard("sentinel_app.py", "/api/state", tmp_path / "state")
     try:
         state = dash.wait_until_ready()
-        history = dash.json("/api/events?limit=500")[1]["events"]
+        history = history_of(dash)
     finally:
         dash.stop()
     assert dash.key == KEY and "storage" not in state["errors"]
@@ -202,7 +209,7 @@ def test_state_that_cannot_be_read_at_the_start_is_said_and_opens_nothing(start,
     for name in ("allowlist.json", "firewall-off.json", "settings.json", "helper.key"):
         assert files[name].read_bytes() == then[name], name
     old = [json.loads(line) for line in then["alerts.jsonl"].splitlines()]
-    history = dash.json("/api/events?limit=500")[1]["events"]
+    history = history_of(dash)
     assert all(row in history for row in old)
 
 
@@ -287,7 +294,22 @@ def test_ended_in_the_middle_of_a_check_it_starts_again_at_once_and_only_once(st
     stage.write("look-takes.json", 0)
     again = start(port=dash.port)
     assert again.ready(20)["errors"] == {}
-    looks = len(again.did("look"))
+    lookers = {row["pid"] for row in again.did("look")}
     second = start(port=dash.port)
     assert second.proc.wait(20) == 0 and "already running" in second.said()
-    assert len(again.did("look")) == looks and again.state()["ok"]      # the second one never looked at anything
+    # the second one never looked at anything
+    assert {row["pid"] for row in again.did("look")} == lookers and again.state()["ok"]
+
+
+def test_a_program_with_the_key_that_is_at_the_port_first_does_not_end_the_watch(start, tmp_path):
+    leave(tmp_path, "api.key", KEY)
+    first = Stranger(lambda req: http("200 OK", web.hello_answer(KEY, first.port, nonce_of(req))))
+    try:
+        assert web.challenge(first.port, KEY) == web.OURS
+        dash = start(port=first.port)
+        until(lambda: dash.did("looked"), 60, "a check")
+        [told] = until(lambda: [r for r in dash.did("toast") if "answers as FirewallMate" in r["title"]], 60, "a word")
+        assert "do not trust" in told["text"] and dash.proc.poll() is None and "already running" not in dash.said()
+        assert "answers as FirewallMate" in (dash.data / "alerts.jsonl").read_text(encoding="utf-8")
+    finally:
+        first.close()

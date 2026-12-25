@@ -1,229 +1,177 @@
-## FirewallMate 2.0.1: a page that says what it knows
+## FirewallMate 2.1.0: lists of known bad addresses, and a repair everybody needs
 
 **Not a finished product: use it at your own risk, and review the code first.**
 
-Download `FirewallMate-Setup-2.0.1.exe` below and double-click it, also to update.
-It is **not signed**, so Windows warns about an unknown publisher. Do not switch
-off that warning or your antivirus; check the file instead:
+**Please update.** Versions 2.0.0 and 2.0.1 from the one-file installer have a serious
+security fault, see *Fixed*.
+
+Download `FirewallMate-Setup-2.1.0.exe` below and double-click it, also to update.
+It is **not signed**, so Windows warns about an unknown publisher, and an antivirus may
+hold it back for a closer look, because few people have downloaded it yet. Do not switch
+off either of them; check the file instead:
 
 ```powershell
-Get-FileHash FirewallMate-Setup-2.0.1.exe -Algorithm SHA256      # compare with the .sha256 file
-gh attestation verify FirewallMate-Setup-2.0.1.exe --repo AkandaAshraf/FirewallMate `
+Get-FileHash FirewallMate-Setup-2.1.0.exe -Algorithm SHA256      # compare with the .sha256 file
+gh attestation verify FirewallMate-Setup-2.1.0.exe --repo AkandaAshraf/FirewallMate `
   --signer-workflow AkandaAshraf/FirewallMate/.github/workflows/release.yml `
-  --source-ref refs/tags/v2.0.1
+  --source-ref refs/tags/v2.1.0
 ```
 
-`FirewallMate-2.0.1.zip` holds the source, for those who bring their own
-Python 3.11 or newer, installed for all users. `FirewallMate-2.0.1-clamav.txt`
+`FirewallMate-2.1.0.zip` holds the source, for those who bring their own
+Python 3.11 or newer, installed for all users. `FirewallMate-2.1.0-clamav.txt`
 says what a ClamAV scan of these files gave; one scan cannot prove that a file is safe.
 
 ## Fixed
 
-- **A security fault, in every earlier version.** To learn which Windows it runs on,
-  Python can start `cmd.exe`, and that first runs a command that any program on your
-  account can plant. FirewallMate and its setup are administrators, so the command was
-  one too. With Python 3.10 or 3.11, which only an install from the zip can have, it
-  happened at every start; otherwise only when Windows gave no answer. Python is no
-  longer let start it. If you installed from the zip, please update.
-- **The zip no longer accepts Python 3.10.** With it, a program on your account could get
-  its own code loaded as administrator, and FirewallMate cannot prevent that. Its support
-  ended in October 2026. **If you installed from the zip on 3.10, you stay exposed until
-  you update:** install Python 3.11 or newer for all users and run setup again, or use the
-  one-file installer, which brings its own. Without one of these, setup changes nothing.
-- When the program stopped, an open page kept its last all-clear. It now says
-  *Not connected* and turns grey. Every button reports when it did not work.
-- A Remote Desktop sign-in from a **trusted address** raised no alert, although
-  the README said it would. It does now.
-- A block that Windows Firewall is not applying, because another product is in
-  charge, was shown as a working one. The page now says so for as long as it is true.
-- The Block box refuses this PC's router, DNS and DHCP server.
-- A click on a button that had just moved under the mouse could hit something else, such
-  as the next threat. Nothing is done then, whatever made the page move, and it says so.
-- **This was me, hide it** hides what you saw. If it happened again in that moment,
-  nothing is hidden.
-- What was found stands above what an AI says about it.
-- The sessions page stays quick when somebody opens thousands of connections: it draws
-  the first 300 rows of a list, what came in first, and says how many more there are.
-- The page keeps the keyboard's place and selected text when it refreshes, and
-  fits a narrow window.
-- The commands for the AI helper were wrong for everybody who used the installer.
-- Uninstall says that blocks you keep stay active, and where a Claude API key stays.
-- **No more all-clear after a check that failed.** If anything could not be read, or
-  the last look failed, the top of the page is not green and says what is missing.
-- **Stop holds**, also when the disk is full: a restart no longer goes back to
-  Automatic. Temporary blocks also end on time after the PC slept, and one that
-  Windows refuses to lift stays listed.
-- Block refuses every address while this PC's router and DNS servers are unknown,
-  or were read before a look that failed. Unblock always works.
-- A temporary block ends when you trust its address, or when that address is this PC's
-  router, DNS or DHCP server in another network. A blocked machine that announces itself
-  as a router beside the one you have stays blocked, and you are warned. A lasting block
-  on such an address is pointed out.
-- Temporary blocks lost in a restart of Windows' filtering service are made again.
-  Until then the page says that they are not in force. Before, they stayed listed.
-- A rule switched off on the page is switched on again only if nothing about it
-  changed meanwhile. If any part of it cannot be read, no rule is switched.
-- The page says when a policy makes Windows ignore the rules made on this PC.
-- When the very first look fails, both pages say so. Before, they showed zeros and
-  "no administrator rights", which nobody had checked.
-- A failed test of an AI no longer turns back into *Works* after a restart.
-- A damaged list of switched-off rules is kept and reported, not overwritten. Uninstall
-  says so too, instead of keeping quiet about rules that may still be off.
-- A history file that another program holds open no longer grows without end, and the
-  page says that it is held.
-- Choosing an AI with a full disk no longer empties its settings.
-- A file that a virus scanner or a backup holds for a moment is written a moment later.
-  Before, a question to the Claude API could fail for that reason alone.
+- **A security fault in the one-file installer of 2.0.0 and 2.0.1.** A program running on
+  your account, without administrator rights, could get its own code run as administrator
+  through FirewallMate, without a prompt. It had to be on your PC already; nobody could use
+  it from the network. An install from the zip did not have this fault. The update closes it.
+- Each check now stands alone: if one fails, the others go on, and the page names it.
+- **Several ways to stop the watch, to hide something from the checks, or to get around their
+  limits, are closed.**
+- **Automatic does not block, and does not go on after a restart, when its limits could not be saved.**
+  The last questions of an hour and a day are kept for critical alerts.
+- A temporary block is shown as *added* until the test on the page has shown that blocks hold on your PC.
+- One card that cannot be drawn no longer takes the rest of the page with it. The page names it.
+- The page shows only the newest answer, says so when connections or rules do not come, and a
+  button that failed can be pressed again. A selected text stays selected.
+- A screen reader hears what changed, not every check.
+- **False alarms from this PC's own connections.** A connection this PC opened itself could be
+  taken for one that came in, because some program listened on the same port number of another
+  address. One result was "is trying one port after another" about a well-known DNS server.
+- After this PC gets a new address, its own earlier sign-in attempts are no longer reported as
+  another machine's.
+- One moment in which a file is held by another program, or the clock is wrong, no longer
+  throws away what was learned as normal or which addresses a trusted account uses.
+- Programs whose names only resemble a VNC server no longer count as one.
+- In the list of connections, a program that has just ended is named more reliably.
+- The Firewall card shows and checks every rule that Windows lists. The full check calls a port
+  blocked only if it knows the rules as they are now.
+- A block in Windows Firewall holds the address and a fixed note, no longer the title of the
+  finding: every account on the PC can read such a rule. Blocks made before keep theirs until
+  you undo them.
+- The finding about port forwarders says that its command removes all of them, also those you made.
+- Signing in works at once after Windows sets the clock back.
+- A finding you hid with **This was me** is still judged by the AI firewall, as the README says.
+- Ollama is asked only if the program that answers belongs to your account. **If you run Ollama
+  as a Windows service or under another account, it is refused now**, and the page says so.
+- A shortcut started as administrator no longer opens a browser with those rights. It says so
+  instead. (Where every program of your account has them anyway, it does open one.)
+- Reading OpenVPN configs has a time limit. What was not read is said on the page.
+- If you went back to ZeroTier Sentinel and now update again, the history and settings of the
+  program you used last count. The others are kept, and the installer's last page says where.
+- Uninstall removes the helper's empty working folders, and an update no longer gives
+  FirewallMate to another account. **To move it to another account, uninstall it first.**
 
-## You choose how often it checks
+## It misses less
 
-- **Check again after** 5, 10, 20 or 60 seconds, at the bottom of the page. It counts at
-  once, and two checks never overlap. The page says how long a check takes on your PC and
-  how often there really is one. The README used to say every 20 seconds, but the time of
-  the check itself came on top. Checking more often uses more of the processor.
-- The Active Sessions page follows it while it is open.
-- The firewall rules are read again every 30 minutes, whatever you choose.
+When in doubt, it now tells you. That brings a false alarm now and then; every one of
+them says why it is there, and can be put to an AI if you use one.
 
-## A remote-control program is told about as it starts
+- SSH, VNC, Telnet, Docker and most databases are known on another port too, by their program,
+  and Remote Desktop by the port that is set in Windows.
+- A port scan is noticed also when each visit is over before the next check, and also from the
+  home network and the internet.
+- Guessing of passwords that is spread over many addresses and a whole day is counted together.
+- A sign-in for which Windows kept no address is a warning, whatever name the caller gave.
+- A session without an account from ZeroTier, another VPN or the internet is a warning.
+- Remote Desktop that comes through a tunnel on this PC is told in more cases: also when somebody
+  goes back to a session that was still open, and when the password was wrong.
+- Wrong passwords that an SSH or web server on this PC was given are told as that, and they count
+  towards guessing from many addresses.
+- An OpenVPN config that waits for others counts as a server also if it names an address, and each
+  port it waits on is told. A running SoftEther VPN server has a row of its own.
+- Another program at a port that Windows uses with its neighbours is no longer taken for Windows.
+- A remote-control program is known by what its file says of itself, also under another name.
+  After a long check, FirewallMate looks for new ones again within seconds.
+- A program that the internet can reach is told of again after 90 days, also one that calls itself
+  a web server, unless it belongs to Windows or was installed for all users.
+- If there are more warnings of a kind than the page lists, it says how many.
+- A fault in one part of the watch no longer stops the parts behind it, and the page says so. If the
+  regular check itself stops, it begins again. Everything that watches also runs while the access key
+  cannot be read.
+- An alert is shown first and written to the history after that, so a disk that does not answer
+  cannot hold it back. Among those equally bad, who got in comes first.
+- A set of made-up attacks now runs with every change, with the number of false alarms beside it.
 
-- False call centres have people install AnyDesk, TeamViewer and the like. When one of
-  about 26 such programs starts, a notification and a box at the top of the page say
-  so, and what to do if somebody phoned you about it.
-- **Stop it now** closes it and keeps it closed until you undo it. **I use this myself**
-  ends the warning. Nothing is closed without your click.
-- When somebody is or may be connected through it, it asks once more, because that may be
-  you. A program that only has the name of one of these is warned about and not closed.
-- Whether it is a fraud, and whether somebody is in, cannot be seen from here. The page
-  does not claim it. It was tried with stand-ins, not with each of these programs.
+## A connection you do not know
 
-## Who comes in is told within seconds
+- **Ask AI** stands beside every connection that looks unusual or suspicious, if you set up an AI.
+  The answer can be wrong, and the page says so.
+- The page and the AI now get facts about the program's file: where it is, who signed it,
+  whether the signature is valid, and what the file calls itself. A valid signature says who
+  made a program, not that it is safe. No row is hidden because of one.
+- Many files of one maker cost one question a day, not one each, and four questions of the day
+  are kept for what nobody has judged yet.
+- What FirewallMate sends to an AI leaves out the name of your PC and of your Windows account,
+  unless that is an everyday word or a well-known maker, such as admin, home or Dell. Claude
+  Code, Antigravity and Codex run under your account and can find it out by themselves. A program name that reads like an
+  instruction to it is not passed on, and one with invisible or mixed letters is never called safe.
+- Codex and Antigravity start in a folder that is marked as a project of its own, so that they do not
+  look for instructions in the folders above it.
+- What an AI said before it had these facts is shown as an old answer until it is asked again.
+- Another file in the place of a judged one is noticed within minutes. A program that keeps starting
+  from new files is asked about all the same, and no VPN config can keep the questions from being sent.
+- A warning is told also if the AI says that nothing has to be done.
+- Old alarms about ports that came from the fault with this PC's own connections are marked as
+  mistaken in the history.
 
-- A connection raises its alert as it is accepted, also when it is over before the next
-  check. It stays on the page for ten minutes. Before, only what was open during a check
-  was seen.
-- A UDP packet at the port of a known service, such as Remote Desktop, raises a warning.
-  Its sender can be forged, so the warning says that, and it never leads to a block.
-- One device that tries many ports is one alert, and a flood is counted, not listed.
-- It works from Windows' own connection events, as the All connections card does. If
-  Windows does not give them, the bottom of the page says so.
+## One window
 
-## It sees more, and says when it does not
+- Each dashboard has one window. The shortcut brings it to the front, and an update closes the old ones.
+- A window that is signed out, as after a restart, says so and says how to get back.
 
-- Connections were not reported on a PC whose network card is shared with virtual
-  machines (a Hyper-V external switch), nor once the other side had closed its half,
-  nor to a port nothing listens on any more if the other side chose a low port.
-- An account trusted by typing its name was quiet from any address the first time.
-  Now only the addresses it signed in from in the last 24 hours are known. An account
-  you trusted long ago may be reported once more after the update.
-- Losing sight of the sign-ins, connections, file shares or the firewall alone is now
-  an alert, and earlier sign-in findings stay on the page meanwhile.
-- If Windows has notifications switched off, the page and the test button say so.
-- A finding that gets worse is reported again, also when it was known as a note.
-- A flood of connection alerts no longer pushes older alerts out of the history.
-- A key file that another program holds open no longer keeps FirewallMate from watching.
-- What it learned as normal, and the list of connections, are no longer begun again
-  because the file was busy at the start. A damaged one is kept aside, and the page
-  says so. The same now holds for the response mode: until its file can be read it
-  only advises, and what you chose is not overwritten.
-- Going back to a disconnected Remote Desktop session counts as a Remote Desktop
-  sign-in, also for a trusted account or address.
-- Many failed sign-ins from one of this PC's own network addresses are a warning if they
-  do not look like Windows trying its own shares: something here may be passing them on
-  for somebody else. Before, that was said only for 127.0.0.1.
-- A machine that has the same link-local address (`fe80::`) as another network card of
-  this PC is no longer taken for the PC itself.
-- An address that tries one port after another is not learned as normal for a day.
-- An OpenVPN client that its command line turns into a server is shown as a server, and
-  a config of the same name in another folder is no longer taken for the one that runs.
-- The All connections card: a sender can no longer choose to be listed as outgoing, one
-  program can no longer fill the list, an address that ends in .255 is not taken for
-  everybody on the network, and what Windows itself dropped is counted.
-- The block test refuses a virtual machine on this PC, which proves nothing about
-  another device.
+## Threat lists, if you want them
 
-- A rule for one Windows service that names no program and no port was counted as open
-  to everybody. It is a note now, and the page says which service it is for.
-- A rule that names its program by a short path (`C:\PROGRA~1\...`) is matched to it.
-- `harden.ps1` leaves rules for one Store app, one user or one Windows service alone, and
-  any rule it could not read in full. Its list for `-Undo` is written before a rule goes off.
-- The history also shows what is in the older of its two files, and when you blocked an
-  address, undid that, or switched a firewall rule on the page.
-- The page shows which mode of the AI firewall is in use, and says when a list of
-  past alerts is cut short.
-- Setup and restart stop with a clear message in 32-bit PowerShell.
+- The page asks once whether FirewallMate may download public lists of known bad addresses
+  every day and compare them with what this PC talks to. **Off until you say yes.**
+- A connection with a listed address is a warning or a note. **Nothing is blocked because of a
+  list.** Lists have mistakes, so a hit is a reason to look, not proof.
+- The comparison happens on your PC. The owners of the lists see its internet address, the time,
+  and that FirewallMate is asking.
+- If you use an AI, it is told that a program met a listed address, with the program's name, the
+  port and the kind of list, never which address. A question whose answer can block somebody
+  says nothing of the lists.
+- With the same yes it asks GitHub, usually once a day, whether there is a newer FirewallMate, and
+  tells you. GitHub sees the same as the owners of the lists. It never updates itself.
+- If your PC's DNS server or router is on a list, you get a warning of its own, because somebody
+  may have changed that setting.
 
-## Safer
+## Another AI for when Ollama cannot answer
 
-The first rule for this program is that it must not become a way into your PC.
+- If your own PC is too small or too busy for Ollama, you can choose Claude Code, Antigravity or
+  Codex to answer instead. **None is chosen unless you do it**, because your data then goes to
+  that company. The page says who answered.
 
-- **The AI helper has a key of its own.** With it, blocking, approving, trusting and
-  switching rules or modes are refused. SECURITY.md says what that cannot stop.
-- AI programs start in an empty folder without your account's name in it. The page
-  says what they may still add by themselves.
-- PowerShell gets a small environment built from what Windows says.
-- **An open dashboard cannot be taken over through its cookie.** Browsers send a cookie
-  to every port of this PC, so another program here could receive it. It no longer
-  opens anything alone. Open the dashboard from its shortcut once after the update.
-- Setup no longer deletes or writes shortcuts on a desktop that ordinary programs can
-  change, and makes new keys when another account could have read the old ones.
-- **Gemini CLI is no longer offered**: it has no switch that reliably forbids its
-  tools. If you had chosen it, no question is sent until you choose another AI.
-- Claude Code and Codex start without your connected servers, plugins and settings.
-  The built-in choices do not get variables that are a key or password by their name;
-  a command you wrote yourself gets everything.
-- An answer from the AI blocks only if it says that it is sure; else you are told instead.
-  Part of the allowance of questions is kept for alerts. When it is used up, the page
-  says so and when the AI is asked again.
-- The AI is told when a list it gets was cut short, and that this PC's other addresses
-  are this PC. Before, it took them for other machines.
-- Account names and the like stand in quotation marks in an answer: a stranger can use
-  a whole sentence as a name, and it must not read as the AI's own words.
-- One more look before anything is sent to an AI: nothing with the form of an address,
-  an id, an e-mail address or a path leaves.
-- Holding a key down no longer counts as the second click.
-- The tools used to build and test a release are locked by hash, and the files are
-  compared with what the building job reported before they are published.
+## Quieter
 
-## Licence
-
-- Version 1.2: public or non-profit universities, schools and research groups may
-  test FirewallMate for security holes and teach with it without asking. Companies
-  and all other organisations still ask first.
-
-## New
-
-- **Set up the AI**: a row for each choice with its cost, where the data goes, the
-  steps, and a **Test** button. *Works* is shown only after a real test. **No AI**
-  is the first choice, and a full one.
-- Fixed questions for the AI, also when nothing is wrong. There is no text box.
-- **This was me, hide it** for a sign-in you recognise; it comes back if it
-  happens again. **What happened** shows the last seven days.
-- Notifications carry the name FirewallMate, and can be switched off on the page.
-- Plainer words everywhere, and no empty ZeroTier parts on a PC without ZeroTier.
+- Rules that several apps made for themselves share one note.
+- A browser asking Windows whether an account has a password is described calmly, without a count.
+- A ZeroTier that is switched off is no longer shown as a fault.
+- After a restart, the line that counts many notes is not written again if nothing changed.
+- If the program itself has a fault, a small file on your PC keeps its kind and place, nothing else
+  (`faults.log`). It is sent nowhere.
+- A slow PC gets more time for a check. If it is short of memory, the page says that this is why.
 
 ## Known limits
 
-The installer was tried on Windows Server 2022 and 2025, over 1.5.0, 1.6.0 and 2.0.0.
+No independent expert has tested this version. It was checked by its own tests, by scanners
+and by AI reviewers. The last repairs had one such reading instead of two.
+
+The installer is tried on Windows Server 2022 and 2025, also as an update of 1.5.0, 1.6.0, 2.0.0
+and 2.0.1.
 It has not been tried on Windows 10 or on a PC with an ARM processor.
+
+**A list helps only a little.** Most bad addresses are on no list, and what goes through a proxy, or
+a VPN that is only in the browser, shows only the address of that. A file-sharing program meets listed addresses all the
+time. It can bring about five notifications on the first day after a start, and up to two a
+day after that, for each direction.
 
 **A block covers one address.** A device with both IPv4 and IPv6 can come in by the
 other one, and an IPv6 address from the internet changes easily.
 
-The firewall check reads settings. It cannot try a port from outside: only
-another device can prove that one is closed. It does not see the rules of
-another firewall product, UDP ports, or Block rules.
-
-Switching a rule was tried on a test rule on the build machines and in the
-demo; the card reads this PC's own rules with administrator rights only, so
-it is empty when a dashboard runs without them. Of the AI choices,
-Codex, Ollama and the Claude API have not been tried for real. Claude Code with
-the two limits added in this version was: it answered the Test button. The alerts
-between two checks were tried with invented events, not yet with a real visitor. UDP at ports of no known service raises
-no alert; the All connections card lists it. There, what arrives in the first two minutes and
-looks like an answer is shown as probably outgoing. Blocks have not been tried from a phone or another PC by us yet:
-the test on the dashboard does that for your own setup. FirewallMate used about
-2% of a 16-thread PC in a trial of five and a half hours. Python 3.15 has not
-been tried on Windows.
-That a remote-control program runs is noticed, not whether somebody is in. The PC is watched only while you are signed in. See "Known
-limits" in the README, and SECURITY.md for what the reviews could and could
-not verify.
+The other AIs, as a second choice for Ollama, were tried with stand-ins, not with every version of
+their programs. That a remote-control program runs is noticed, not whether somebody is in. The PC
+is watched only while you are signed in. See "Known limits" in the README, and SECURITY.md for
+what the reviews could and could not verify.

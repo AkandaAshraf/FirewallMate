@@ -179,6 +179,7 @@ def test_the_ai_is_told_no_address(rig):
     text = json.dumps(rig.next_batch())
     for secret in (SERVER, PEER, MINE, "ignore"):
         assert secret not in text
+    assert '"made_by": "not known"' in text
     assert "unnamed" in text and '"usual_service": "RDP"' in text
 
 
@@ -210,6 +211,43 @@ def test_asking_is_limited(rig):
             rig.answered(batch["id"], [], "x")
         rig.clock.now += 200
     assert asked == flows.BATCHES_PER_DAY
+
+
+def test_a_port_that_another_program_has_on_this_pc_alone_does_not_turn_it_round(rig):
+    rows = [{"state": "Listen", "local": "127.0.0.1", "lport": 50123, "remote": "0.0.0.0", "rport": 0, "pid": 2},
+            {"state": "Established", "local": MINE, "lport": 50123, "remote": SERVER, "rport": 443, "pid": 1}]
+    rig.snapshot({"localIps": [MINE], "tcp": rows})
+    assert [g["direction"] for g in rig.view()["groups"]] == ["out"]
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_setting_the_clock_back_does_not_begin_the_daily_limit_again(rig, restart):
+    for n in range(flows.BATCHES_PER_DAY):
+        out(rig, port=n + 1)
+        rig.answered(rig.next_batch()["id"], [], "x")
+        rig.clock.now += flows.BATCH_EVERY + 1
+    rig.clock.now -= 3 * 86400
+    if restart:
+        rig.save(always=True)
+        rig, rig.clock = flows.Flows(lambda pid: PROGRAMS[pid], rig.clock), rig.clock
+    for n in range(3):
+        out(rig, port=5000 + n)
+        assert rig.next_batch() is None and rig.view()["asksLeft"] == 0
+        rig.clock.now += flows.BATCH_EVERY + 1
+    rig.clock.now += 86400
+    out(rig, port=6000)
+    assert rig.next_batch() and rig.view()["asksLeft"] == flows.BATCHES_PER_DAY - 1
+
+
+def test_a_question_from_before_the_clock_was_set_back_is_not_waited_for_all_day(rig):
+    out(rig)
+    old = rig.next_batch()
+    rig.clock.now -= 86400
+    rig.clock.now += flows.BATCH_EVERY + 1
+    out(rig, port=81)
+    rig.next_batch()
+    with pytest.raises(ValueError):
+        rig.answered(old["id"], [], "x")
 
 
 def test_known_traffic_is_not_asked_about_again_until_the_verdict_is_old(rig):

@@ -43,7 +43,8 @@ def test_every_task_starts_python_ignoring_the_environment():
     assert python_flags() == ["-E", "-s"]
     # -I would also drop the script's own folder, and "from ztmon import ..." would fail
     actions = re.findall(r"New-ScheduledTaskAction -Execute \$pythonw `\s+-Argument \"([^\n]*)", SETUP)
-    assert len(actions) == SETUP.count("New-ScheduledTaskAction") == 2      # the dashboards (a loop), the advisor
+    # the dashboards (a loop), the lists, the advisor
+    assert len(actions) == SETUP.count("New-ScheduledTaskAction") == 3
     for argument in actions:
         assert argument.startswith('$pythonFlags `"$(Join-Path $dest '), argument
 
@@ -334,6 +335,18 @@ def test_python_candidates_are_real_files_found_without_running_anything(tmp_pat
     # the variables that redirect Python and pip are gone from the installer's own process
     assert r["left"] in ("ZTS_KEPT", ["ZTS_KEPT"])
     assert r["venvHome"] == "C:\\Somewhere\\Python312" and r["noVenv"] == ""
+
+
+@windows
+def test_setup_says_when_the_python_it_takes_is_newer_than_the_tested_ones():
+    said = SETUP[SETUP.index('Say "python      : $basePython"'):SETUP.index("if ($userPython) {")]
+    script = ("function Say($text) { $text }; $AllowUserPython = $false; "
+              "function Get-PythonCandidates([switch]$IncludeUser) { "
+              "[PSCustomObject]@{ Exe = 'C:\\P314\\python.exe'; Tested = 1 }; "
+              "[PSCustomObject]@{ Exe = 'C:\\P399\\python.exe'; Tested = 0 } }; ")
+    for exe, newer in (("C:\\P314\\python.exe", False), ("C:\\P399\\python.exe", True)):
+        out = powershell("-Command", f"{script} $basePython = '{exe}'\n{said}")
+        assert exe in out and ("newer than those this program is tested on" in out) is newer
 
 
 # ----------------------------------------------------- harden.ps1 and its undo

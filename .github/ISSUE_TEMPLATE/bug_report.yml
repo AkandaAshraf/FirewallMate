@@ -68,7 +68,8 @@ body:
     id: output
     attributes:
       label: Messages shown
-      description: Any banner on the dashboard or text printed in the console. Remove addresses, account names and network ids first.
+      description: |
+        Any banner on the dashboard, and the last lines of `C:\ProgramData\FirewallMate\faults.log`, or for the AI helper of `%APPDATA%\FirewallMate\faults.log` (`%APPDATA%\ZeroTierSentinel\faults.log` if your AI settings are from ZeroTier Sentinel), if they are there. Those files hold no addresses or names. Remove addresses, account names and network ids from everything else.
       render: text
   - type: checkboxes
     id: checks
