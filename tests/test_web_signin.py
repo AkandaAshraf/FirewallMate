@@ -10,6 +10,7 @@ import re
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from flask import Flask, jsonify, render_template
@@ -183,7 +184,7 @@ def test_a_ticket_made_before_this_server_took_the_port_is_refused(client, monke
     """A ticket that went to whatever held the port earlier must be worthless
     to the dashboard that starts there afterwards."""
     earlier = web.make_ticket(KEY, PORT, now=time.time() - 5)
-    monkeypatch.setitem(web._bound_at, PORT, time.monotonic() - 1)
+    monkeypatch.setitem(web._bound_at, PORT, (time.time() - 1, time.monotonic() - 1))
     assert get(client, f"/?t={earlier}").status_code == 401
     assert get(client, f"/?t={web.make_ticket(KEY, PORT)}").status_code == 302
 
@@ -191,10 +192,21 @@ def test_a_ticket_made_before_this_server_took_the_port_is_refused(client, monke
 def test_a_clock_set_back_after_the_start_locks_nobody_out(client, monkeypatch):
     """The dashboard starts with Windows, when the clock may still be hours ahead."""
     start = time.time()
-    monkeypatch.setitem(web._bound_at, PORT, time.monotonic() - 10)
+    monkeypatch.setitem(web._bound_at, PORT, (start - 10, time.monotonic() - 10))
     monkeypatch.setattr(web.time, "time", lambda: start - 7200)
     assert get(client, f"/?t={web.make_ticket(KEY, PORT)}").status_code == 302
     assert get(client, f"/?t={web.make_ticket(KEY, PORT, now=start - 7215)}").status_code == 401      # before the start
+
+
+@pytest.mark.parametrize("ahead", [0.001, 0.016, 30.0])
+def test_a_ticket_made_right_at_the_start_counts_when_one_clock_runs_ahead_of_the_other(client, monkeypatch, ahead):
+    """Up to Python 3.12 both clocks go in steps of 16 ms, each rounded in its own way. Or the clock was set right."""
+    start, ticks = time.time(), time.monotonic()
+    monkeypatch.setitem(web._bound_at, PORT, (start, ticks))
+    first, before = web.make_ticket(KEY, PORT, now=start), web.make_ticket(KEY, PORT, now=start - 0.005)
+    monkeypatch.setattr(web, "time", SimpleNamespace(time=lambda: start + 2 + ahead, monotonic=lambda: ticks + 2))
+    assert get(client, f"/?t={before}").status_code == 401
+    assert get(client, f"/?t={first}").status_code == 302
 
 
 @pytest.mark.parametrize("mangle", [

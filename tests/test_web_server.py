@@ -181,7 +181,7 @@ def test_a_ticket_signs_in_over_real_http_once(live):
 
 
 def test_a_ticket_made_before_the_server_took_the_port_is_refused_over_real_http(live):
-    since = time.monotonic() - web._bound_at[live.port]
+    since = time.monotonic() - web._bound_at[live.port][1]
     assert since >= 0
     stale = web.make_ticket(KEY, live.port, now=time.time() - since - 0.5)
     assert live.request(f"/?t={stale}")[0] == 401

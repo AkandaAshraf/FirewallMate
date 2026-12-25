@@ -114,9 +114,9 @@ _NONCE = re.compile(r"[0-9a-f]{32,64}")
 _TICKET = re.compile(r"([0-9]{1,15})\.([0-9a-f]{32,64})\.([0-9a-f]{64})")
 _RUN = re.compile(r"[0-9a-f]{8}")
 
-# When this process took each port. A ticket made before that was made for
-# whatever held the port earlier, and is refused.
-_bound_at: dict[int, float] = {}
+# When this process took each port, by time.time() and by time.monotonic(). A ticket
+# made before that was made for whatever held the port earlier, and is refused.
+_bound_at: dict[int, tuple[float, float]] = {}
 
 _CSP = ("default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
         "img-src 'self' data:; connect-src 'self'; base-uri 'none'; "
@@ -342,7 +342,7 @@ def listen_socket(port: int) -> socket.socket:
     except OSError:
         sock.close()
         raise
-    _bound_at[sock.getsockname()[1]] = time.monotonic()
+    _bound_at[sock.getsockname()[1]] = time.time(), time.monotonic()
     return sock
 
 
@@ -453,9 +453,12 @@ def protect(app: Flask, port: int, key: str | None = None, helper_key: str | Non
         # a little slack backwards for a clock that was just corrected
         if not (now - TICKET_SECONDS * 1000 <= made <= now + 5000):
             return False
-        # The moment of the bind on today's clock: Windows may have set the clock back since.
-        if port in _bound_at and made < int((time.time() - (time.monotonic() - _bound_at[port])) * 1000):
-            return False                # made for whatever held this port before us
+        if port in _bound_at:
+            # Windows may have set the clock back since: then it is that moment on today's clock. It never is a
+            # later one than was read then: the two clocks go in steps of their own, up to 16 ms in Python 3.12.
+            taken, since = _bound_at[port]
+            if made < int(min(taken, time.time() - (time.monotonic() - since)) * 1000):
+                return False            # made for whatever held this port before us
         with spent_lock:
             for old in [n for n, until in spent.items() if until < now]:
                 del spent[old]
