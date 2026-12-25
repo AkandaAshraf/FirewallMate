@@ -969,6 +969,26 @@ def test_a_newer_rule_for_the_same_program_by_another_path(healthy, path, progra
     assert result["listeners"][0]["status"] == status
 
 
+@pytest.mark.parametrize("image, status", [("C:\\Demo\\real.exe", "unknown"), ("C:\\Demo\\demo.exe", "blocked")])
+def test_a_newer_rule_for_the_file_that_windows_names(healthy, image, status):
+    healthy["tcp"] = [{**listener(5900), "image": image}]
+    result = fwcheck.check(healthy, [rule(localPorts=["5900"], program="C:\\Demo\\real.exe")])
+    assert result["listeners"][0]["status"] == status
+
+
+def test_the_firewall_card_gets_the_file_that_windows_names(monkeypatch):
+    import sentinel_app
+    seen = []
+    monkeypatch.setattr(sentinel_app.programs, "path", lambda pid: "C:\\Demo\\real.exe")
+    monkeypatch.setattr(sentinel_app.firewall, "snapshot", lambda force=False: {
+        "rules": [], "error": None, "readAt": 1, "recordError": None, "busy": False, "checking": False, "off": []})
+    monkeypatch.setattr(sentinel_app.fwcheck, "check", lambda snap, *rest: seen.append(snap["tcp"]) or {})
+    for tcp in ([{**listener(5900), "pid": 4712}], None):           # None: the list could not be read
+        monkeypatch.setattr(sentinel_app.poller, "_snapshot", {"ok": True, "tcp": tcp})
+        sentinel_app._firewall_view()
+    assert seen[0][0]["image"] == "C:\\Demo\\real.exe" and seen[1] is None
+
+
 def test_a_newer_rule_does_not_matter_where_everything_is_blocked(healthy):
     healthy["tcp"] = [listener(3389)]
     healthy["firewall"][2]["allowRules"] = False

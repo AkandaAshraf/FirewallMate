@@ -129,6 +129,12 @@ def test_a_test_counts_only_for_the_command_that_was_tried(config, monkeypatch):
 
 @pytest.mark.parametrize("name,secret", [
     ("AWS_ACCESS_KEY_ID", True), ("GITHUB_PAT", True), ("API_KEY_WORK", True), ("MY_TOKEN_2", True),
+    ("MYSQL_PWD", True), ("DBPWD", True), ("BORG_PASSPHRASE", True), ("REDISCLI_AUTH", True), ("BW_SESSION", True),
+    ("DOCKER_AUTH_CONFIG", True), ("NPM_CONFIG__AUTH", True), ("SITE_COOKIE", True), ("COOKIES", True),
+    ("SENTRY_DSN", True), ("AZURE_STORAGE_CONNECTION_STRING", True), ("ConnectionStrings__Default", True),
+    ("SQLCONNSTR_main", True), ("SESSIONNAME", False), ("GIT_AUTHOR_NAME", False), ("AUTHORITY", False),
+    ("HTTPS_PROXY", False), ("NO_PROXY", False), ("CLAUDE_CONFIG_DIR", False), ("CODEX_HOME", False),
+    ("APPDATA", False), ("TEMP", False), ("SystemRoot", False), ("ComSpec", False),
     ("PATH", False), ("PATHEXT", False), ("USERPROFILE", False), ("KEYBOARD", False), ("COMPUTERNAME", False)])
 def test_what_is_a_key_by_its_name(name, secret):
     assert bool(advisor._SECRET.search(name)) is secret

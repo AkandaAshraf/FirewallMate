@@ -156,7 +156,8 @@ def _may_admit(rule: dict, port: int, listener: dict, where: set[str]) -> bool:
     if str(rule.get("protocol") or "").lower() not in ("tcp", "6", "any", ""):
         return False
     cut = wanted.endswith("…")          # a very long path, shortened for the card: the rest is not known
-    if wanted and mine and not cut and threat._same_program(wanted, mine) is False:
+    if wanted and not cut and all(mine and threat._same_program(wanted, mine) is False
+                                  for mine in threat.own_files(listener)):
         return False
     ports = rule.get("ports") or []
     return (_any_port(rule) or bool(_covers(ports, frozenset({port})))

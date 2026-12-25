@@ -197,9 +197,19 @@ def _with_news(snap: dict) -> dict:
         if threat.is_live(c) and tools.tool_of(c.get("pid")) and _is_far(c.get("remote")):
             tools.connected(c["pid"])
     view = tools.view()
-    return {**snap, "heard": rows, "heardLeftOut": left_out, "remoteTools": view, "listed": hits.recent(),
+    return {**snap, "tcp": [_with_its_file(c) for c in snap.get("tcp") or []],
+            "heard": rows, "heardLeftOut": left_out, "remoteTools": view, "listed": hits.recent(),
             "listedLifelines": _listed_lifelines(snap), "listsTooOld": threat_lists.too_old(),
+            "programs": connections.programs(),
             "remotePids": {pid: row["name"] for row in view["running"] for pid in row["pids"]}}
+
+
+def _with_its_file(row: dict) -> dict:
+    """A program that listens, with its file as Windows itself knows it (see novelty.file_of)."""
+    pid = row.get("pid")
+    if row.get("state") != "Listen" or not isinstance(pid, int) or isinstance(pid, bool) or not 0 < pid < 1 << 32:
+        return row
+    return {**row, "image": programs.path(pid)}
 
 
 def _listed_lifelines(snap: dict) -> list[dict]:
@@ -994,9 +1004,13 @@ def _questions_view() -> list[dict]:
         return [{f: q.get(f) for f in fields} for q in _questions.values()]
 
 
+CUT_SHORT = "…\n(The answer was longer than this. The rest is not shown.)"
+
+
 def _plain(text: str, limit: int) -> str:
-    """Untrusted multi-line text, kept as text: printable lines, bounded."""
-    return "\n".join(clean_text(line, 400) for line in text.splitlines())[:limit]
+    """Untrusted multi-line text, kept as text: printable lines, bounded. If it is cut, it says so."""
+    whole = "\n".join(clean_text(line, len(line)) for line in text.splitlines())
+    return whole if len(whole) <= limit else whole[:limit - len(CUT_SHORT)] + CUT_SHORT
 
 
 @app.route("/api/events")
@@ -1173,7 +1187,10 @@ def _firewall_view(force: bool = False) -> dict:
         rules.append({**rule, "concerns": list(dict.fromkeys(t for t in found if t))[:3]})
     # the ones a finding points at first
     rules.sort(key=lambda r: not r["concerns"])
-    check = fwcheck.check(poller.snapshot, view["rules"], view["error"], bool(view["readAt"]))
+    snap = poller.snapshot
+    if isinstance(snap.get("tcp"), list):           # a list that could not be read stays what it is
+        snap = {**snap, "tcp": [_with_its_file(c) for c in snap["tcp"]]}
+    check = fwcheck.check(snap, view["rules"], view["error"], bool(view["readAt"]))
     return {"ok": view["error"] is None, "error": view["error"], "readAt": view["readAt"],
             "recordError": view["recordError"],
             "busy": view["busy"], "checking": view["checking"], "rules": rules, "off": view["off"], "check": check}

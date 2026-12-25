@@ -1,6 +1,6 @@
 """For the integration tests in front of a pretend Windows: the dashboard as a
 process (Staged; the pretend Windows is staged_app.py), and state folders as
-2.0.0 left them."""
+2.0.0 and 2.1.0 left them."""
 import contextlib
 import json
 import os
@@ -15,7 +15,9 @@ from staged_app import Stage
 from test_integration import NO_WINDOW, ROOT, Dashboard, free_port
 
 HERE = Path(__file__).resolve().parent
-OLD = json.loads((HERE / "state_2_0_0.json").read_text(encoding="utf-8"))["files"]
+LEFT = {version: json.loads((HERE / f"state_{version.replace('.', '_')}.json").read_text(encoding="utf-8"))["files"]
+        for version in ("2.0.0", "2.1.0")}
+OLD = LEFT["2.0.0"]
 FOR_THE_AI = ("advisor.json", "claude-spend.json")
 KEY = "k" * 43                      # an access key as 2.0.0 would have made it, and plainly no real one
 OFF_IN_2_0_0 = "DemoGameServer-In"
@@ -100,17 +102,22 @@ def leave(folder: Path, name: str, text: str) -> Path:
 
 
 def leave_2_0_0(folder: Path, **changed: dict) -> dict:
-    """The files of 2.0.0, used until an hour ago. Returns what they hold."""
+    return leave_old(folder, "2.0.0", **changed)
+
+
+def leave_old(folder: Path, version: str, **changed: dict) -> dict:
+    """The files of that version, used until an hour ago. Returns what they hold."""
+    old = LEFT[version]
     then = time.time() - 3600
     held = {}
-    for name, kept in {**OLD, "api.key": KEY}.items():
+    for name, kept in {**old, "api.key": KEY}.items():
         text = re.sub(r"@(-?\d+)/(\d+)@", lambda m: str(int((then + int(m[1])) // int(m[2]))), kept)
         if name.endswith(".json"):
             data = {**json.loads(text), **changed.get(name.partition(".")[0], {})}
             held[name], text = data, json.dumps({**data, "from a later version": {"mode": "auto", "on": True}})
         leave(folder, name, text)
     held["history"] = [json.loads(line) for name in ("events.jsonl", "alerts.jsonl")
-                       for line in OLD[name].splitlines()]
+                       for line in old[name].splitlines()]
     (folder / "state").mkdir(exist_ok=True)
     Stage(folder).write("rules.json", [{**r, "enabled": r["name"] != OFF_IN_2_0_0} for r in demo.DEMO_RULES])
     return held

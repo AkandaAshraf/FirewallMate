@@ -41,6 +41,28 @@ def test_no_key_for_other_work_reaches_a_tool(started, preset):
     assert ("CLAUDE_CODE_OAUTH_TOKEN" in env) == (preset == "claude")
 
 
+@pytest.mark.parametrize("value", [
+    "postgres://me:secret@db.example/x", "redis://:secret@cache.example:6379", "https://secret@git.example/x.git",
+    "amqps://me:se/secret@queue.example", "jdbc:mysql://me:secret@db.example/x",
+    "Server=db.example;User=me;Password=secret", "server=db.example; pwd = secret"])
+@pytest.mark.parametrize("preset", ["agy", "claude", "codex"])
+def test_a_value_with_a_sign_in_in_it_does_not_reach_a_tool_whatever_its_name(started, monkeypatch, preset, value):
+    monkeypatch.setenv("ZTS_PLACE", value)
+    advisor.ask(advisor.PRESETS[preset], "x")
+    assert "secret" not in "".join(started[0][1].values())
+
+
+@pytest.mark.parametrize("name", ["HTTP_PROXY", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "NO_PROXY", "PATH",
+                                  "CLAUDE_CONFIG_DIR", "CODEX_HOME"])
+def test_what_the_tools_need_reaches_them(started, monkeypatch, name):
+    monkeypatch.setenv(name, "http://me:pass@proxy.example:8080")       # a proxy can need a sign-in
+    monkeypatch.setenv("ZTS_PAGE", "https://www.example:8443/a?b=c")
+    advisor.ask(advisor.PRESETS["claude"], "x")
+    env = {k.upper(): v for k, v in started[0][1].items()}
+    assert env[name.upper()] == "http://me:pass@proxy.example:8080" and "ZTS_PAGE" in env
+    assert env["CLAUDE_CODE_OAUTH_TOKEN"] == "the plan's own"
+
+
 def test_a_command_of_the_owners_own_gets_the_whole_environment(started):
     advisor.ask({"provider": "command", "command": ["claude", "-p", "--model", "x"]}, "x")
     assert started[0][1] is None

@@ -212,7 +212,7 @@ def test_restart_takes_the_key_to_no_other_address(stranger, status):
     right = stranger(lambda req: http(f"{status}\r\nLocation: http://127.0.0.1:{elsewhere.port}/x",
                                       '{"ok": true}' if status == "200 OK" else '{"ok": false}'))
     line = line.replace(":5055/", f":{right.port}/")
-    assert "5055" not in line                   # never the dashboard of this PC
+    assert ":5055/" not in line                 # never the dashboard of this PC (a free port can be 50550)
     proc = subprocess.run(
         [core.POWERSHELL, "-NoProfile", "-NonInteractive", "-Command",
          f"$ErrorActionPreference = 'Stop'; $key = '{KEY}'; try {{ {line}; [string]$r.ok }} catch {{ 'refused' }}"],

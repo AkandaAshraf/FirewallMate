@@ -82,6 +82,7 @@ def servers_end_with_their_file():
 def clean_state():
     """Start every test with an empty allowlist and history, no keys on file, and working notifications."""
     from ztmon import firewall, threat, web
+    core.DATA.mkdir(exist_ok=True)      # it is empty between two tests, and Windows clears such folders on a full disk
     threat._toast_state.update(failed=0, off="")
     core._storage_problems.clear()
     core._storage_notes.clear()
@@ -91,6 +92,7 @@ def clean_state():
     for path in (core.ALLOWLIST, core.EVENTS_LOG, core.ALERTS_LOG, *older,
                  core.DATA / "trusted_sources.json", core.DATA / "baseline.json",
                  core.DATA / "respond.json", core.DATA / "flows.json", core.DATA / "firewall-off.json", core.SETTINGS,
+                 core.DATA / "respond-asked.json", core.DATA / "flows-asked.json",
                  core.DATA / "remote-tools.json", core.DATA / "lists.json", *core.DATA.glob("watching-*.json"),
                  core.DATA / "own_addresses.json",
                  # a key left behind would let a test pass that forgot to make one
@@ -109,6 +111,12 @@ def screen(monkeypatch):
     monkeypatch.setattr(window, "OPEN_SECONDS", 0.05)       # where nothing opens, nothing is waited for
     monkeypatch.setattr("ztmon.open.forget", lambda: not desktop.did.append(("forget", None)))
     return desktop
+
+
+@pytest.fixture(autouse=True)
+def nothing_left_over(monkeypatch):
+    """No test looks through this PC's own ProgramData for folders to delete. Those about that have the real one."""
+    monkeypatch.setattr(advisor, "clear_left_overs", lambda: None)
 
 
 @pytest.fixture

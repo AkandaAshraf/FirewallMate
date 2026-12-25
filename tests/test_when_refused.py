@@ -22,6 +22,7 @@ import sentinel_app as app
 from ztmon import block, claude_api, core, install, prove, respond, web
 from ztmon import open as opener
 
+CLEAR = advisor.clear_left_overs         # the tests run without it, see conftest.py
 windows = pytest.mark.skipif(sys.platform != "win32", reason="asks Windows")
 GIT = shutil.which("git") or ""
 
@@ -223,9 +224,10 @@ def test_only_old_folders_of_our_own_are_cleared_away(base):
         os.utime(folder, (time.time() - 2 * 86400,) * 2)
     with advisor._workplace() as work:
         assert os.listdir(work) == [".git"]
-        assert not old.exists() and new.exists() and other.exists()
-        assert (planted / "file").exists()
     assert not os.path.exists(work)
+    CLEAR()
+    assert not old.exists() and new.exists() and other.exists()
+    assert (planted / "file").exists() and len(list(base.iterdir())) == 3
 
 
 # What such a tool does: from its folder up to the nearest project, and it reads the instructions on the way.
@@ -282,8 +284,59 @@ def test_folders_whose_permissions_cannot_be_read_are_left_alone(base, monkeypat
     install.make_folder(old, install.PRIVATE)
     os.utime(old, (time.time() - 2 * 86400,) * 2)
     monkeypatch.setattr(install, "sddl_of", lambda path: "")
+    CLEAR()
+    assert old.exists()
+
+
+@pytest.fixture
+def crowd(base, monkeypatch):
+    """Many old folders with our name for them, made by somebody else, and which of them were looked at."""
+    for n in range(40):
+        folder = base / f"{advisor.WORKPLACE}{n:016x}"
+        folder.mkdir()
+        os.utime(folder, (time.time() - 2 * 86400,) * 2)
+    looked, sddl_of = [], install.sddl_of
+    monkeypatch.setattr(install, "sddl_of", lambda path: looked.append(path) or sddl_of(path))
+    return looked
+
+
+@windows
+def test_a_crowd_of_folders_is_not_looked_through_for_a_question(crowd):
     with advisor._workplace():
-        assert old.exists()
+        pass
+    assert len(crowd) <= 1
+
+
+@windows
+def test_the_look_for_left_overs_ends_after_so_many_and_after_so_long(crowd, base, monkeypatch):
+    monkeypatch.setattr(advisor, "LEFT_OVERS_MOST", 10)
+    CLEAR()
+    assert 1 < len(crowd) <= 11                             # and one more, to know what ours look like
+    crowd.clear()
+    monkeypatch.setattr(advisor, "LEFT_OVERS_MOST", 1000)
+    monkeypatch.setattr(advisor, "LEFT_OVERS_SECONDS", -1.0)
+    CLEAR()
+    assert crowd == [] and len(list(base.iterdir())) == 40
+
+
+def test_left_overs_are_looked_for_once_an_hour_and_only_when_nothing_is_asked(monkeypatch):
+    did, now, waiting = [], [5000.0], [{"id": "q", "key": "status"}]
+    monkeypatch.setattr(advisor, "_api", lambda *a, **k: {"ok": True, "questions": list(waiting)})
+    monkeypatch.setattr(advisor.Loop, "_status", lambda self: {})
+    monkeypatch.setattr(advisor.Loop, "_answer", lambda self, question, now: did.append("answer"))
+    monkeypatch.setattr(advisor, "clear_left_overs", lambda: did.append("clear"))
+    monkeypatch.setattr(advisor.time, "monotonic", lambda: now[0])
+    loop = advisor.Loop({**enabled(), "enabled": False})
+    loop.tick(0.0)
+    assert did == ["answer"]
+    waiting.clear()
+    for _ in range(3):
+        loop.tick(0.0)
+        now[0] += 1700
+    assert did == ["answer", "clear"]
+    now[0] += 1700
+    loop.tick(0.0)
+    assert did == ["answer", "clear", "clear"]
 
 
 @pytest.fixture
@@ -377,6 +430,8 @@ def test_more_callers_than_seats_are_turned_away_and_the_page_goes_on(monkeypatc
         with socket.create_connection(door.getsockname(), 30) as third:
             third.sendall(b"GET /abcdefghij HTTP/1.1\r\n\r\n")
             assert third.recv(12) == b"HTTP/1.1 200"
+        while not proof._seats._value:                                  # the last one gives this seat back, not another
+            time.sleep(0.01)
     finally:
         door.close()
 

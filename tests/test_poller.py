@@ -6,9 +6,13 @@ single timeout meant the flag never got set, so every pass stayed an audit
 pass, every one timed out, and the dashboard served nothing at all - a
 permanent failure from one slow minute.
 """
+import threading
 import time
 
+import pytest
+
 from ztmon import core
+from ztmon.threat import Detector
 
 GOOD = {"ok": True, "ts": "T1", "host": "PC", "firewallAllowPorts": [{"port": 1}],
         "firewallWideAllows": [{"rule": "r"}], "firewallRulesScanned": True}
@@ -144,3 +148,61 @@ def test_rules_are_read_again_on_the_next_pass_when_asked(monkeypatch):
     for _ in range(3):
         poller._pass()
     assert asked == [True, False, False, True, False, False]
+
+
+def blocks_after(times, value=1.0):
+    """A pause that is read from a file: after so many reads another program holds that file, and the reader waits."""
+    held, reads = threading.Event(), []
+
+    def pause():
+        reads.append(1)
+        if len(reads) > times:
+            held.wait(60)
+        return value
+    return pause, held
+
+
+@pytest.mark.parametrize("reads, good, said", [
+    (0, True, "late"), (1, True, "late"),               # before the first pass, and in the pause after one
+    (1, False, "has not come back")])                   # and while a pass that failed is being counted
+def test_a_settings_file_that_does_not_answer_is_told_like_a_pass_that_does_not_end(monkeypatch, reads, good, said):
+    pause, held = blocks_after(reads)
+    told = []
+    monkeypatch.setattr(core, "run_collector", lambda **_kw: dict(GOOD) if good else {"ok": False, "fatal": "x"})
+    monkeypatch.setattr(core.Poller, "STUCK_AFTER", 0.3)
+    monkeypatch.setattr(core.Poller, "WATCH_EVERY", 0.05)
+    poller = core.Poller(interval=pause, on_health=lambda change, info: told.append((change, info)))
+    poller.start()
+    try:
+        give_up = time.monotonic() + 30
+        while not told and time.monotonic() < give_up:
+            time.sleep(0.02)
+        time.sleep(0.5)                                 # once, however long it lasts
+        assert [change for change, _ in told] == ["blind"] and said in told[0][1]["reason"]
+        state = poller.snapshot
+        assert state["blind"] and state["stale"] and said in state["staleReason"]
+        said_so = Detector(notify=False).health(*told[0])
+        assert "The checks have stopped" in said_so["detail"] and "0 collector" not in said_so["detail"]
+    finally:
+        poller.stop()
+        held.set()
+
+
+def test_a_long_pause_alone_is_not_called_stuck(monkeypatch):
+    """The watch counts its own wake-ups, so this needs no clock."""
+    poller, told = core.Poller(interval=60.0), []
+    monkeypatch.setattr(poller, "_stuck", lambda running, seconds: told.append((running, seconds)))
+    poller._begun_with, poller._running = 60.0, 2
+    wakes = []
+
+    def wait(seconds):
+        wakes.append(seconds)
+        return len(wakes) > 1 + (360 + 60) / poller.WATCH_EVERY
+    monkeypatch.setattr(poller._stop, "wait", wait)
+    poller._watch()
+    assert told == [(2, 360)] and len(told) < len(wakes) - 27           # only the last of them
+
+
+def test_that_the_checks_go_on_again_counts_no_failed_ones():
+    back = Detector(notify=False).health("recovered", {"failedPasses": 0, "blindSeconds": 400})
+    assert "The checks go on again" in back["detail"] and "about 7 min" in back["detail"]

@@ -19,6 +19,7 @@ import atexit
 import ctypes
 import functools
 import ipaddress
+import ntpath
 import os
 import struct
 import threading
@@ -435,7 +436,7 @@ def describe(path: str) -> tuple[str, str]:
     """The name to show for a program's file, and what sort of folder holds it."""
     if not path:
         return "unknown", "unknown"
-    low = path.lower().replace("/", "\\")
+    low = ntpath.normpath(path).lower()             # ".." can lead out of a folder again
     name = PureWindowsPath(path).name
     name = name[:-4] if name.lower().endswith(".exe") else name
 
@@ -468,6 +469,16 @@ def _image(pid: int) -> str:
     try:
         room = wintypes.DWORD(1024)
         text = ctypes.create_unicode_buffer(room.value)
-        return text.value if ask(handle, 0, text, ctypes.byref(room)) else ""
+        return _long(text.value) if ask(handle, 0, text, ctypes.byref(room)) else ""
     finally:
         close(handle)
+
+
+def _long(path: str) -> str:
+    """C:\\PROGRA~1\\... in full: a program started that way is in the same folder all the same."""
+    if "~" not in path:
+        return path
+    whole = ctypes.windll.kernel32["GetLongPathNameW"]
+    whole.argtypes, whole.restype = [ctypes.c_wchar_p, ctypes.c_wchar_p, wintypes.DWORD], wintypes.DWORD
+    text = ctypes.create_unicode_buffer(1024)
+    return text.value if 0 < whole(path, text, 1024) < 1024 else path

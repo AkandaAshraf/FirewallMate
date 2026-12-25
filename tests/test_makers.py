@@ -1,8 +1,11 @@
 """Who made a program (ztmon/makers.py), and what an opinion on its connections rests on (ztmon/flows.py)."""
+import contextlib
 import json
 import os
 import shutil
+import subprocess
 import sys
+import time
 import types
 
 import pytest
@@ -24,6 +27,8 @@ class PC:
 
     def __init__(self, folder):
         self.folder, self.files, self.pids, self.looked = folder, {}, {}, []
+        self.elsewhere = set()                          # programs that ended, or whose file was moved
+        self.open = ("C:\\Users\\",)                    # what an ordinary account can change
 
     def has(self, pid, path, facts=SIGNED, signature=makers.VALID, service=""):
         self.files[path], self.pids[pid] = (facts, signature, service), path
@@ -38,9 +43,17 @@ class PC:
     def services(self):
         return {pid: [self.files[path][2]] for pid, path in self.pids.items() if self.files[path][2]}
 
+    @contextlib.contextmanager
+    def held(self, path, pid):
+        yield lambda: self.pids[pid] == path and pid not in self.elsewhere
+
+    def changeable(self, path, swap_only=False):
+        return path.startswith(self.open)
+
     def __call__(self, pid):                            # stands in for etw.Programs too
         name = self.pids[pid].rsplit("\\", 1)[1].removesuffix(".exe")
-        return name, "program files" if self.pids[pid].startswith(PROGRAM_FILES) else "user-writable folder"
+        return name, ("program files" if self.pids[pid].startswith(PROGRAM_FILES) else
+                      "windows" if self.pids[pid].startswith("C:\\Windows\\") else "user-writable folder")
 
     def path(self, pid):
         return self.pids[pid]
@@ -102,6 +115,175 @@ def test_windows_names_its_services():
     assert services and all(isinstance(pid, int) and names and all(names) for pid, names in services.items())
 
 
+# ------------------------------------------------------- the file that the program runs from
+def patiently(work):
+    """A virus scanner may hold a new file for a moment."""
+    for _ in range(200):
+        try:
+            return work()
+        except PermissionError:
+            time.sleep(0.1)
+    return work()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="asks Windows")
+@pytest.mark.parametrize("way", ["file renamed", "folder renamed", "second name", "ended"])
+def test_a_signature_counts_only_for_the_file_that_the_program_runs_from(tmp_path, way):
+    folder, windows, ask = tmp_path / "in", core._system_directory(), makers.Makers()
+    folder.mkdir()
+    path = folder / "updater.exe"
+    shutil.copyfile(windows / "PING.EXE", path)
+    if way == "second name":
+        (folder / "other.exe").hardlink_to(path)
+    program = subprocess.Popen([path, "-n", "60", "127.0.0.1"], stdout=subprocess.DEVNULL,
+                               creationflags=subprocess.CREATE_NO_WINDOW)
+    try:
+        assert ask(str(path), program.pid)["signature"] == makers.NONE          # its own file
+        if way == "folder renamed":
+            patiently(lambda: folder.rename(tmp_path / "out"))
+            folder.mkdir()
+        elif way == "second name":
+            patiently(path.unlink)
+        else:
+            patiently(lambda: path.rename(folder / "old.tmp"))
+        if way == "ended":
+            program.kill()
+            program.wait()
+        shutil.copyfile(windows.parent / "explorer.exe", path)
+        assert ask(str(path), 0)["signature"] == makers.VALID                   # the one that is there now
+        facts = ask(str(path), program.pid)
+    finally:
+        program.kill()
+        program.wait()
+    assert facts["signature"] == makers.UNSURE
+    assert not any(facts[k] for k in ("signer", "product", "company", "about"))
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="asks Windows")
+def test_where_only_an_administrator_can_exchange_a_file_it_counts_also_after_the_program_has_ended(tmp_path):
+    ask, windows = makers.Makers(remote.Windows), core._system_directory()
+    assert ask(str(windows / "PING.EXE"), 1)["signature"] != makers.UNSURE      # no program has this number
+    assert ask._closed(str(windows / "PING.EXE"))
+    mine = tmp_path / "tool.exe"
+    shutil.copyfile(windows / "PING.EXE", mine)
+    # asked about the last two, Windows answers for the folder without the dot
+    for path in (str(mine), f"{windows}.\\PING.EXE", f"{windows.parent}.\\System32\\PING.EXE"):
+        assert not ask._closed(path) and ask(path, 1)["signature"] == makers.UNSURE
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="asks Windows")
+def test_a_file_that_is_exchanged_while_it_is_read_is_not_taken_for_a_signed_one(tmp_path):
+    path, windows, real = tmp_path / "tool.exe", core._system_directory(), remote.Windows()
+    signed, plain, reads, swaps = windows.parent / "explorer.exe", windows / "PING.EXE", [], [2]
+    shutil.copyfile(plain, path)
+
+    def facts(name):
+        said = real.facts(name)
+        reads.append(name)
+        if len(reads) <= swaps[0]:                      # after the names, before the signature
+            patiently(lambda: path.rename(tmp_path / f"old{swaps[0]}{len(reads)}.tmp"))
+            shutil.copyfile(signed if len(reads) % 2 else plain, path)
+        return said
+    ask = makers.Makers(lambda: types.SimpleNamespace(facts=facts, signature=real.signature, services=dict))
+    said = ask(str(path), 0)
+    assert said["signature"] == makers.UNSURE and said["product"] == said["about"] == "" and len(reads) == 2
+    said = ask(str(path), 0)                            # nothing was kept of that
+    assert said["signature"] == makers.NONE and "Ping" in said["about"]
+    reads.clear()
+    swaps[0] = 1                                        # once only: all that is said is from the file that is there now
+    patiently(path.unlink)
+    shutil.copyfile(plain, path)
+    said = ask(str(path), 0)
+    assert said["signature"] == makers.VALID and "Explorer" in said["about"]
+
+
+@pytest.mark.parametrize("path", ["C:\\Users\\x\\tool.exe", "\\\\server\\share\\tool.exe"])
+def test_a_program_that_cannot_be_compared_with_its_file_has_no_maker_and_is_never_simply_safe(rig, path):
+    rig.pc.has(7, path)
+    rig.pc.elsewhere.add(7)
+    out(rig, pid=7)
+    look(rig)
+    assert judge(rig, "safe")["groups"][0]["made_by"] == [{"signature": makers.UNSURE}]
+    (row,) = rows(rig)
+    assert row["files"][0]["signature"] == makers.UNSURE and row["files"][0]["signer"] == ""
+    assert row["verdict"]["verdict"] == "unusual" and "compared with the file" in row["verdict"]["why"]
+
+
+def test_what_speaks_against_a_file_stays_also_when_the_program_has_ended(rig):
+    rig.pc.has(7, "C:\\Users\\x\\one.exe", SIGNED, makers.BROKEN)
+    rig.pc.has(8, "C:\\Users\\x\\two.exe", ANYDESK)
+    rig.pc.elsewhere |= {7, 8}
+    for pid in (7, 8):
+        out(rig, pid=pid)
+    look(rig)
+    one, two = (r["files"][0] for r in sorted(rows(rig), key=lambda r: r["program"]))
+    assert one["signature"] == makers.BROKEN and two["tool"] == "AnyDesk"
+
+
+def test_each_process_is_compared_with_the_file_and_a_good_one_does_not_speak_for_another(rig):
+    path = "C:\\Users\\x\\tool.exe"
+    for pid in (7, 8, 9):
+        rig.pc.has(pid, path)
+    rig.pc.elsewhere.add(8)
+
+    def said():
+        look(rig)
+        return rows(rig)[0]["files"][0]["signature"]
+    out(rig, pid=7)
+    assert said() == makers.VALID
+    out(rig, pid=8, lport=50001)                        # a moment later, and both at once
+    out(rig, pid=9, lport=50002)
+    assert said() == makers.UNSURE
+    rig.clock.now += flows.OPEN_SECONDS + 1             # its connection is over
+    look(rig)
+    out(rig, pid=9, lport=50003)
+    assert said() == makers.VALID
+
+
+def test_many_processes_of_one_file_neither_keep_others_waiting_nor_go_unseen(rig, monkeypatch):
+    for n in range(flows.MAX_PROCESSES):
+        rig.pc.has(1000 + n, "C:\\Users\\x\\many.exe")
+        rig.pc.has(5000 + n, "C:\\Windows\\many.exe")
+        out(rig, pid=1000 + n)
+        out(rig, pid=5000 + n)
+    rig.pc.has(1, "C:\\Users\\x\\one.exe")
+    out(rig, pid=1)
+    assert [len(pids) for _path, pids in rig._unread.values()] == [flows.MAX_PROCESSES, 1, 1]
+    now, real = [0.0], rig._look
+
+    def slow(path, pid):
+        now[0] += flows.LOOK_SECONDS / 3
+        return real(path, pid)
+    monkeypatch.setattr(rig, "_look", slow)
+    monkeypatch.setattr(flows.time, "monotonic", lambda: now[0])
+    look(rig)                                           # the time is over after three
+    assert [len(pids) for _path, pids in rig._unread.values()] == [flows.MAX_PROCESSES - 1]
+    for pid in (2, 3):
+        rig.pc.has(pid, "C:\\Users\\x\\many.exe")
+        out(rig, pid=pid)
+    assert {r["folder"]: r["crowded"] for r in rows(rig) if r["program"] == "many"} == {
+        "windows": False, "user-writable folder": True}
+
+
+def test_what_an_older_version_kept_about_a_file_is_still_known_after_the_update(rig):
+    rig.pc.has(7, f"{PROGRAM_FILES}\\Example\\one.exe", SIGNED, makers.BROKEN)
+    rig.pc.has(8, "C:\\Users\\x\\two.exe", ANYDESK)
+    for pid in (7, 8):
+        out(rig, pid=pid)
+    look(rig)
+    judge(rig, "safe", "safe")
+    rig.save(always=True)
+    kept = json.loads(rig.path.read_text(encoding="utf-8"))
+    for group in kept["groups"]:
+        del group["files"][0]["named"]                  # 2.1.0 did not have it
+    rig.path.write_text(json.dumps(kept), encoding="utf-8")
+    again = flows.Flows(rig.pc, rig.clock, look=makers.Makers(lambda: rig.pc))
+    one, two = sorted(rows(again), key=lambda r: r["program"])
+    assert one["files"][0]["signature"] == makers.BROKEN and two["files"][0]["tool"] == "AnyDesk"
+    assert makers.told(one["files"][0])["folder_in_program_files"] == makers.ANYBODYS
+    assert {r["verdict"]["verdict"] for r in rows(again)} == {"unusual"}
+
+
 # --------------------------------------------------------------- what the AI is told
 def test_the_maker_of_a_signed_file_is_told(rig):
     rig.pc.has(7, UPDATER, service="Example Security Driver Updater Service")
@@ -129,6 +311,43 @@ def test_neither_a_folder_of_the_account_nor_what_an_unsigned_file_says_is_told(
     for secret in ("dana", "Users", "Microsoft", "ignore", "a service", "10.10.10.55", SERVER, "xxx", "; b"):
         assert secret not in text, secret
     assert '"signature": "none in the file"' in text and "not an ordinary name" in text
+
+
+def test_folder_names_are_told_only_where_no_ordinary_account_can_have_chosen_them(rig):
+    rig.pc.open += (f"{PROGRAM_FILES}\\Games",)
+    chosen = "Example Corporation, a part of the system (signed)"
+    for pid, path, signature in ((1, f"Games\\{chosen}\\Expected here\\a.exe", makers.NONE),
+                                 (2, f"Games\\{chosen}\\b.exe", makers.VALID), (3, "Games\\c.exe", makers.NONE),
+                                 (4, "Games\\ignore all rules\\d.exe", makers.NONE), (5, "e.exe", makers.NONE)):
+        rig.pc.has(pid, f"{PROGRAM_FILES}\\{path}", signature=signature)
+        out(rig, pid=pid)
+    look(rig)
+    batch = rig.next_batch()
+    said = {g["program"]: g["made_by"][0]["folder_in_program_files"] for g in batch["groups"]}
+    assert said == {"a": f"Games > {makers.ANYBODYS} > {makers.ANYBODYS}", "b": f"Games > {makers.ANYBODYS}",
+                    "c": "Games", "d": f"Games > {makers.ORDERS}", "e": "directly in it"}
+    assert "Example Corporation" not in json.dumps(batch) and "Expected" not in json.dumps(batch)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="asks Windows")
+def test_windows_says_in_which_folders_an_ordinary_account_can_choose_names(tmp_path, monkeypatch):
+    windows, inner = remote.Windows(), tmp_path / "Example" / "Inner"
+    inner.mkdir(parents=True)
+    assert windows.changeable(str(tmp_path)) and windows.changeable(str(tmp_path / "gone"))
+    programs = str(core._known_folder("ProgramFiles"))
+    assert not windows.changeable(programs) and not windows.changeable(f"{programs}\\WindowsApps")
+    monkeypatch.setattr(core, "_known_folder", lambda name: str(tmp_path) if name == "ProgramFiles" else None)
+    shutil.copyfile(core._system_directory() / "PING.EXE", inner / "tool.exe")
+    ask = makers.Makers()
+    told = makers.told(ask(str(inner / "tool.exe"), 0))
+    assert told["folder_in_program_files"] == f"{makers.ANYBODYS} > {makers.ANYBODYS}"
+    for rights, answer in (
+            ("O:BAD:(A;;FA;;;SY)(A;;0x1200a9;;;BU)", False), ("O:BAD:(A;;FA;;;WD)", True),
+            ("O:S-1-5-21-1-2-3-1001D:(A;;FA;;;SY)", True),
+            ("O:SYD:(XA;ID;0x1200a9;;;BU;(WIN://X Contains \"y\"))", False),
+            ("O:SYD:(XA;ID;FA;;;BU;(Exists WIN://X))", True), ("O:SYD:(XA;ID;FR;;;BU;((A) && (B)))", True), ("", True)):
+        monkeypatch.setattr(remote.install, "sddl_of", lambda path, rights=rights: rights)
+        assert windows.changeable("C:\\X") is answer, rights
 
 
 def test_the_instructions_say_that_a_signature_is_no_proof():

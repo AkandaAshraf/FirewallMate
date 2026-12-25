@@ -2,7 +2,7 @@
 import platform as _platform
 import sys as _sys
 
-__version__ = "2.1.0"
+__version__ = "2.1.1"
 
 if _sys.version_info < (3, 11):       # started by hand: setup does not take such a Python
     raise SystemExit("FirewallMate needs Python 3.11 or newer. An older one is not safe for it.")

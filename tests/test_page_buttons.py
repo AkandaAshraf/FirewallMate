@@ -28,7 +28,7 @@ from test_pages_say_what_they_know import ROOT
 
 import sentinel_app
 import sessions_app
-from ztmon import block, core, respond
+from ztmon import block, core, makers, respond
 
 # ruff: noqa: F811 - `line` is the fixture from test_page_clicks
 pytestmark = pytest.mark.integration
@@ -627,8 +627,9 @@ def test_a_worrying_connection_shows_its_file_and_can_be_asked_about(line, monke
 
     def facts(path, pid):
         _, signature, signer = files[pid]
-        return {"path": path, "signature": signature, "signer": signer, "product": "Example <i>VPN</i>",
-                "company": signer, "about": "", "service": "Example VPN" if pid == 7 else "", "tool": ""}
+        return {**dict.fromkeys(makers.FIELDS, ""), "path": path, "signature": signature, "signer": signer,
+                "product": "Example <i>VPN</i>", "company": signer, "service": "Example VPN" if pid == 7 else "",
+                "named": "1"}
 
     class Programs:
         def __call__(self, pid):
@@ -687,8 +688,9 @@ def test_nothing_that_a_program_or_an_ai_wrote_becomes_a_part_of_the_page(line, 
             return f"C:\\Program Files\\{bad}\\{pid}.exe"
     monkeypatch.setattr(flow, "_programs", Programs())
     monkeypatch.setattr(flow, "_look", lambda path, pid: {
-        "path": path, "signature": "valid" if pid == 7 else "not valid", "signer": bad, "product": bad,
-        "company": f"{bad}2", "about": bad, "service": bad, "tool": bad if pid == 7 else ""})
+        **dict.fromkeys(makers.FIELDS, ""), "named": "3", "path": path,
+        "signature": "valid" if pid == 7 else "not valid", "signer": bad, "product": bad, "company": f"{bad}2",
+        "about": bad, "service": bad, "tool": bad if pid == 7 else ""})
     monkeypatch.setattr(sentinel_app, "ADVISOR_FRESH_SECONDS", 3600)
     line.post("/api/advisor/poll", {"enabled": True, "preset": "agy", "ready": True, "choices": [
         {"name": n, "state": "ready", "why": "", "test": None} for n in sentinel_app.ADVISOR_PRESETS]})

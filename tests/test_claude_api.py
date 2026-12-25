@@ -303,6 +303,13 @@ def test_a_service_that_cannot_be_reached_counts_in_full(service, monkeypatch):
     assert err.value.__cause__ is None and api.Ledger().view()["day"] > 0
 
 
+def test_an_answer_of_brackets_without_end_is_a_failure_like_any_other(service):
+    service.answers = [(200, b"[" * 100_000)]
+    with pytest.raises(api.ApiError, match="could not be reached") as err:
+        api.ask("hello")
+    assert err.value.__cause__ is None and api.Ledger().view()["day"] == api.worst_cost(api.HAIKU, "hello")
+
+
 def test_an_answer_already_paid_for_is_used_even_if_the_record_is_stuck(service, monkeypatch):
     def stuck(self, *args):
         raise api.ApiError("the spending record is in use")

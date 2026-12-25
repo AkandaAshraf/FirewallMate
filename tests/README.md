@@ -105,10 +105,10 @@ belongs to nobody (192.0.2.7) for a moment.
 | `test_demo.py` | unit | the demo server (`demo.py`): its invented data raises the findings it is meant to show, uses only reserved addresses, and its stand-ins keep the dashboards away from the machine |
 | `test_install_steps.py` | unit, some on Windows only | what the installer's own Python does: folder rights, scheduled tasks, taking over from ZeroTier Sentinel, an interrupted copy, removal. Nothing on the machine is changed |
 | `test_installer.py` | unit | what goes into the one-file installer, its fixed downloads, that it is built only from what was tested, that it starts nothing but its own Python, and the program behind the shortcuts |
-| `ci_installer.ps1` | a throwaway machine only | the built installer for real: over 1.5.0, 1.6.0, 2.0.0 and 2.0.1, an update, the way back, removal, planted files |
+| `ci_installer.ps1` | a throwaway machine only | the built installer for real: over 1.5.0, 1.6.0, 2.0.0, 2.0.1 and 2.1.0, an update, the way back, removal, planted files |
 | `test_powershell.py` | Windows | every script parses; the installer's permission code on a real folder; the real collector's output |
 | `test_integration.py` | Windows, end to end | both dashboards started as real processes, reached over real HTTP, rendered in a real browser |
-| `test_integration_update.py` | Windows, end to end | FirewallMate as a started process on a folder as 2.0.0 left it: nothing is lost, nothing is switched on. State files that are damaged, empty or held by another program; the pause between checks; ended in the middle of a write or of a check |
+| `test_integration_update.py` | Windows, end to end | FirewallMate as a started process on a folder as 2.0.0 or 2.1.0 left it: nothing is lost, nothing is switched on. State files that are damaged, empty or held by another program; the pause between checks; ended in the middle of a write or of a check |
 | `test_integration_actions.py` | Windows, end to end | a block from the finding to the firewall, the history and the page; what Windows refuses; every address that changes something with every wrong key; what an AI is sent, bad answers and the spending limit, with a stand-in for the Claude API; alerts between two checks; remote-control programs |
 
 The tests marked `integration` start real processes: the dashboards on spare
@@ -125,8 +125,9 @@ In `test_integration_update.py` and `test_integration_actions.py` the program is
 real one, but Windows is not: `staged_app.py` starts it with stand-ins for PowerShell,
 the filters, the running programs and the connection events, and refuses anything that
 gets past them. The program itself has no switch for this. So they show what
-FirewallMate asks Windows to do, not that Windows does it. `state_2_0_0.json` is what
-version 2.0.0 itself wrote, by `make_state_2_0_0.py`, on invented data.
+FirewallMate asks Windows to do, not that Windows does it. `state_2_0_0.json` and
+`state_2_1_0.json` are what those versions themselves wrote, by `make_state.py`, on invented
+data. Each release adds its own.
 
 ## How much is noticed
 

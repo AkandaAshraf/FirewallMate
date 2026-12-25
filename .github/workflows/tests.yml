@@ -188,8 +188,8 @@ jobs:
           if-no-files-found: error
 
   # On a throwaway machine: over ZeroTier Sentinel 1.5.0 and 1.6.0 and FirewallMate
-  # 2.0.0 and 2.0.1, updated, back to 1.6.0, and removed, with planted libraries
-  # and variables around it.
+  # 2.0.0, 2.0.1 and 2.1.0, updated, back to 1.6.0, and removed, with planted
+  # libraries and variables around it.
   installer:
     needs: build-installer
     runs-on: ${{ matrix.os }}

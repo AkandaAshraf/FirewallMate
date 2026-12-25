@@ -136,6 +136,9 @@ class ManyFiles:
     def services(self):
         return {}
 
+    def changeable(self, path, swap_only=False):
+        return False
+
 
 def test_the_facts_of_files_are_not_held_without_end(tmp_path, monkeypatch):
     monkeypatch.setattr(makers, "KEPT", 40)

@@ -334,7 +334,7 @@ def ask(prompt: str, model: str = HAIKU, timeout: float = 180, ledger: Ledger | 
             with contextlib.suppress(ApiError):
                 book.settle(hour, reserved, 0)
         raise ApiError(_REFUSED.get(code, f"the Claude API failed ({code})")) from None
-    except (OSError, ValueError, http.client.HTTPException):
+    except (OSError, ValueError, RecursionError, http.client.HTTPException):
         # `from None`, and no detail: nothing about the request goes into a message
         raise ApiError("the Claude API could not be reached, or did not answer in time") from None
     usage = answer.get("usage") if isinstance(answer, dict) else None

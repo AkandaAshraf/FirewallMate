@@ -57,7 +57,7 @@
     }
     if (e.kind === "log-limit" && m.which === "missed") return "find what signs in";
     if (e.kind === "inbound-rule") {
-      return m.rules ? "one app each" : m.scoped ? "only one app" : "see the Firewall card";
+      return m.rules ? "one app each" : m.scoped && !m.newRule ? "only one app" : "see the Firewall card";
     }
     if (e.kind === "firewall") {
       if (m.problem === "other-product") return m.state === "on" ? "check it there" : "switch it on";
@@ -961,7 +961,7 @@
       : null;
     if (state.blind) {
       out.push(`<div class="banner err"><span class="banner-k">Blind</span><span>
-        The last ${esc(state.failedPasses)} looks at this PC failed
+        ${state.failedPasses ? `The last ${esc(state.failedPasses)} looks at this PC failed` : "The looks at this PC have stopped"}
         (${esc(state.staleReason || state.fatal || "unknown")}), so <strong>nothing new is being
         detected</strong>${age ? ` and the findings below are ${esc(age)} old` : ""}.
         Restart the PC if this does not clear by itself.
@@ -1276,6 +1276,7 @@
         + "and whoever is inside already is learned as normal.");
     }
     if (r.blockProblem) help.unshift(r.blockProblem);
+    if (r.settingsLost) help.unshift(r.settingsLost);
     if (r.mode === "auto") help.push("One address can be shared by several people or devices: a block stops them all until it ends.");
     $("resp-help").textContent = help.filter(Boolean).join(" ");
     const t = r.test || {}, running = Boolean(t.url);
@@ -1333,7 +1334,8 @@
     const by = f.signature === "valid" ? `signed by ${f.signer || "somebody"}, signature valid`
       : f.signature === "not valid" ? `signature not valid${f.signer ? `, it names ${f.signer}` : ""}`
         : f.signature === "none in the file" ? "no signature in the file"
-          : f.signature === "not checked, the file is very large" ? "file too large to check its signature" : "file not read";
+          : f.signature === "not checked, the file is very large" ? "file too large to check its signature"
+            : f.signature.startsWith("not known, ") ? `maker ${f.signature}` : "file not read";
     const what = [f.about || f.product, f.company !== f.signer ? f.company : ""].filter(Boolean).join(", ");
     const says = what && f.signature !== "valid" ? `calls itself ${what}` : what;
     return `<div class="faint${f.signature === "not valid" ? " cx-bad" : ""}">${esc([says, by].filter(Boolean).join("; "))}${
@@ -1360,6 +1362,7 @@
     $("cx-live").className = "chip " + (d.live ? "c-good" : "c-warn");
     const help = [];
     if (!d.live) help.push(`Short connections and UDP are missing: ${d.problem}.`);
+    if (d.askLimit && aiOn()) help.unshift(d.askLimit);
     if (d.learning) help.push("On the first day nothing is marked as new.");
     if (d.skipped) help.push(`${d.skipped} were not looked at, because too many came at once.`);
     if (d.lost) help.push(`Windows dropped at least ${d.lost} before they could be looked at.`);
@@ -1389,7 +1392,8 @@
         <td>${esc(g.network)}<div class="faint ip">${g.remotes.slice(0, 2).map(esc).join(", ")}${g.remoteCount > 2 ? ` and ${g.remoteCount - 2}${g.remoteCount >= 50 ? "+" : ""} more` : ""}</div></td>
         <td>${esc(g.protocol.toUpperCase())} ${esc(g.port === -1 ? "many ports" : g.port || "random")}<div class="faint">${g.service ? `usually ${esc(g.service)}` : ""}</div></td>
         <td>${esc(cxAgo(g.last))}<div class="faint">${esc(g.times)} seen</div></td>
-        <td class="cx-why"><span class="chip ${CX_CHIP[v.verdict] || ""}">${esc(v.verdict === "waiting" && !aiOn() ? "not judged, no AI" : CX_WORD[v.verdict] || v.verdict)}</span> ${esc(v.why)}
+        <td class="cx-why"><span class="chip ${CX_CHIP[v.verdict] || ""}">${esc(v.verdict === "waiting" && !aiOn() ? "not judged, no AI" : v.verdict === "waiting" && d.askLimit ? "not judged yet, limit reached"
+            : CX_WORD[v.verdict] || v.verdict)}</span> ${esc(v.why)}
           <div class="faint">${esc(by)}${g.old ? ` ${v.verdict === "safe" ? "" : "<strong>From before.</strong> "}It was given without ${
             g.files.length ? "all that is known now about who made this program" : "knowing who made this program"}${
             aiOn() && g.files.length ? ". The AI is asked again; until then this stays" : ""}.` : ""}</div>

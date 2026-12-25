@@ -296,7 +296,17 @@ def test_ollama_talks_only_to_this_pc_and_returns_the_reply(server):
     assert sent == {"model": "phi", "prompt": "the prompt", "stream": False}
 
 
-def test_ollama_problems_are_explained(server):
+@pytest.mark.parametrize("size", [100, 8000, 8001, 13_000, advisor.MAX_PROMPT_CHARS])
+def test_ollama_is_given_room_for_every_question_and_its_answer(server, size):
+    Stub.reply = json.dumps({"response": "fine"}).encode()
+    advisor.ask({"provider": "ollama", "url": f"http://127.0.0.1:{server}/api/generate"}, "x" * size)
+    sent = json.loads(Stub.seen[0][3])
+    assert len(sent["prompt"]) == size
+    # what Ollama takes unless it is asked for more; about three characters a token, and room for twenty verdicts
+    assert sent.get("options", {}).get("num_ctx", 4096) >= size // 3 + 1000
+
+
+def test_ollama_problems_are_explained(server, monkeypatch):
     cfg = {"provider": "ollama", "url": f"http://127.0.0.1:{server}/api/generate"}
     Stub.reply = b'{"response": ""}'
     with pytest.raises(advisor.AdvisorError, match="empty reply"):
@@ -304,6 +314,10 @@ def test_ollama_problems_are_explained(server):
     Stub.reply = b"not json"
     with pytest.raises(advisor.AdvisorError, match="did not answer"):
         advisor.ask(cfg, "p")
+    with monkeypatch.context() as held:                     # Python gives up on those in a way of its own. Not sent:
+        held.setattr("http.client.HTTPResponse.read", lambda *_: b"[" * 100_000)    # some PCs cut off a long answer
+        with pytest.raises(advisor.AdvisorError, match="did not answer: its answer has another form"):
+            advisor.ask(cfg, "p")
     with pytest.raises(advisor.AdvisorError, match="did not answer"):
         advisor.ask({"provider": "ollama", "url": "http://127.0.0.1:1/api/generate"}, "p")
 

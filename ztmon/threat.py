@@ -6,6 +6,7 @@ import functools
 import hashlib
 import ipaddress
 import json
+import ntpath
 import re
 import sys
 import threading
@@ -17,6 +18,7 @@ from typing import Any
 
 from . import core, etw, faults, lists, novelty, vpn
 from .core import append_event, clean_text, norm_ip, read_allowlist, run_powershell, to_itself
+from .names import MISPLACED, false_name, has_the_name
 from .novelty import Baseline
 
 SEVERITY_RANK = {"critical": 3, "warning": 2, "info": 1}
@@ -631,8 +633,142 @@ def _same_program(rule: str, owner: str) -> bool | None:
     return False
 
 
+def _what_rules_let_in(snap: dict, control: frozenset[int] | set[int]) -> dict[str, dict]:
+    """The Allow rules by what they open: one entry for a program or a port, however many rules it has.
+
+    `serious`: a program that is not where only administrators put programs, a port for remote control or file
+    access, a port for whatever program takes it, or very many at once. A rule with neither program nor port on
+    Public is told by _wide_rules.
+    """
+    found: dict[tuple, dict] = {}
+    wide = {r.get("name") for r in snap.get("firewallWideAllows") or [] if isinstance(r, dict) and r.get("name")}
+    for key, udp in ((k, u) for k in ("firewallAllowPorts", "firewallAllowPrograms", "firewallAllowOther")
+                     for u in (False, True)):
+        for r in snap.get(_UDP_RULES[key] if udp else key) or []:
+            if r.get("owned") and r.get("forApp") is not False:
+                continue                            # for one app of the store: Windows makes those itself
+            door = _door(r, snap, control, key == "firewallAllowPrograms" or _every_port(r), r.get("name") in wide)
+            if door is None:
+                continue
+            both = found.setdefault(door["mark"], door)
+            both["on"] = [p for p in _PROFILES if p in {*both["on"], *door["on"]}]
+            both["over"] |= {"UDP" if udp else "TCP"}
+    named = {_door_key(door["mark"], door["over"]): door for door in found.values()}
+    for key, door in list(named.items()):       # often there is one rule for work and another for home: one opening
+        at_home = [k for k in _wider(door) if k in named and named[k]["mark"][1:3] == (False, True)]
+        if door["mark"][1:3] == (False, False) and at_home:
+            named[at_home[0]]["on"] = [p for p in _PROFILES if p in {*named[at_home[0]]["on"], *door["on"]}]
+            del named[key]
+    return named
+
+
+_PROFILES = ("Domain", "Private", "Public")
+_WIDE = 1000                    # a rule for more ports than this is about none of them
+# Programs of Windows that do what somebody else hands them. A rule for one lets in whoever does.
+_FOR_OTHERS = frozenset({"bash", "cmd", "conhost", "cscript", "dllhost", "forfiles", "hh", "installutil", "msbuild",
+                         "mshta", "msiexec", "powershell", "powershell_ise", "regasm", "regsvcs", "regsvr32",
+                         "rundll32", "wmic", "wscript", "wsl"})
+
+
+_SIGNED_IN_TO = frozenset({"termservice", "lanmanserver", "winrm", "sshd"})
+# What is named first, where there is no room for all
+_DOORS_FIRST = ("everything", "remote control", "many ports", "program", "port")
+
+
+def _door_key(mark: tuple[str, bool, bool, str], over: set[str]) -> str:
+    what, public, home, limit = mark
+    return what + "p" * public + "h" * home + limit + "-" + "".join(sorted(p[0].lower() for p in over))
+
+
+def _wider(door: dict) -> list[str]:
+    """The keys of what lets in all that this one does, and more: who is known to have that has not become wider."""
+    what, public, home, limit = door["mark"]
+    keys = {_door_key((what, p, h, r), {*door["over"], more})
+            for p in {public, True} for h in {home, True} for r in {limit, ""} for more in ("TCP", "UDP")}
+    return sorted(keys - {_door_key(door["mark"], door["over"])})
+
+
+def _without_versions(path: str) -> str:
+    """A program's path without the numbers in its folders, as many have a new folder for each version. The name of
+    the file stays: whoever chooses that may choose any."""
+    folder, _, file = path.lower().rpartition("\\")
+    return re.sub(r"\d+(?:\.\d+)*", "#", folder) + "\\" + file
+
+
+def _door(rule: dict, snap: dict, control: frozenset[int] | set[int], every: bool, told: bool) -> dict | None:
+    """What one rule opens. None: nothing that can be named, or _wide_rules tells it (`told`)."""
+    path, service = str(rule.get("program") or "").strip().strip('"'), core.one_service(rule.get("service"))
+    path = ntpath.normpath(path) if path else ""                    # ".." can lead out of a folder again
+    proc, folder = ("System", "windows") if path.lower() == "system" else etw.describe(path)
+    public, home = _on_profile(rule, "Public"), _on_profile(rule, "Private")
+    restricted, who = remote_scope(rule, snap)
+    lo, hi = (0, 65535) if every else (rule.get("lo"), rule.get("hi"))
+    ports, wide, known = "any port" if every else f"port {lo}" if lo == hi else f"the ports {lo} to {hi}", every, ""
+    if isinstance(lo, int) and isinstance(hi, int):
+        wide = hi - lo >= _WIDE
+        inside = [p for p in (3389, 445, 5985, 22, *sorted(control)) if p in control and lo <= p <= hi]
+        known = (SENSITIVE_PORTS.get(inside[0]) or "remote control") if inside else ""
+    keyword, anybody = clean_text(rule.get("keyword") or "", 20), not path and not service
+    named = (f"the Windows service {clean_text(service, 40)}" if service else clean_text(proc, 60) if path
+             else "any program")
+    opens, note = "port", ""
+    if path and folder != "windows":                # the program is let in; which port it takes is its own choice
+        own, opens = path.lower() if folder == "program files" else _without_versions(path), "program"
+        what = clean_text(proc, 60) + {"user-writable folder": " (in a folder where any program can put files)",
+                                       "another folder": " (outside the Program Files folder)"}.get(folder, "")
+        serious, note = folder != "program files", novelty.LOOSE if folder == "user-writable folder" else ""
+        if known and not wide:                      # but here the rule names it
+            own, what, serious = f"{own}|{lo}-{hi}", f"{what} at {ports}: {known}", True
+    elif keyword:                                   # ports that Windows chooses when it runs
+        own, what = f"{path.lower()}|{service}|{keyword.lower()}", f"{named} at the ports that Windows calls {keyword}"
+        serious = keyword.upper().startswith("RPC")
+        if serious:
+            note = "Other machines manage Windows over those: its services, tasks and printers. "
+    elif not isinstance(lo, int) or not isinstance(hi, int) or (every and public and anybody and told):
+        return None
+    else:
+        own = f"{path.lower()}|{service}|{lo}-{hi}"
+        # All that Windows has to offer, or a service that is there for others to sign in to
+        whole = every and (service.lower() in _SIGNED_IN_TO if service else proc.lower() in ("system", "svchost"))
+        serious = bool(known and not wide) or (wide and not every) or whole
+        opens = ("everything" if every and anybody else "many ports" if wide else "remote control" if known else "port")
+        what = (f"{known} ({ports})" if known and not wide else f"{named} ({ports})" if service
+                else f"{named} at {ports}" + (f", {known} among them" if known and not every else ""))
+        if whole and proc == "System":
+            note = ("Windows itself listens there, among others for file sharing. It makes one such rule on its own, "
+                    "for wireless displays. ")
+    if opens != "program" and anybody:
+        serious = True
+        note = note or (f"The rule names {'an account and ' * bool(rule.get('owned'))}no program, so any one "
+                        f"{'of that account' if rule.get('owned') else 'that runs here'} can take connections there. ")
+    elif opens != "program" and not service and proc.lower() in _FOR_OTHERS:
+        serious, note = True, f"{named} does what other programs and files hand it, so any of them is let in. "
+    # An address limit counts by the addresses it names. ZeroTier's own networks are known only while it runs, so
+    # whether they are among them says something about now, and not about the rule.
+    limit = "r" + _short(",".join(sorted({str(a).strip().lower() for a in rule.get("remoteAddresses") or []})))[:8] \
+        if remote_scope(rule, {})[0] else ""
+    return {"mark": (_short(own), public, home, limit), "what": what, "opens": opens, "serious": serious, "note": note,
+            "loose": folder == "user-writable folder" and opens == "program",
+            "where": (", also on public networks" if public else " on home and work networks" if home else
+                      " on work networks (a domain) only"),
+            "on": [p for p in _PROFILES if _on_profile(rule, p)], "restricted": restricted, "who": who, "over": set(),
+            "rule": _rule_name(rule), "name": rule.get("name") if isinstance(rule.get("name"), str) else None,
+            "port": lo if lo == hi and not keyword else None, "proc": clean_text(proc, 48) if path else None}
+
+
+def _short(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:12]
+
+
 def _rule_name(rule: dict) -> str:
     return clean_text(rule.get("rule") or "unnamed rule", 80)
+
+
+def own_files(listener: dict | None) -> list[str]:
+    """The file of a program that listens: what Windows itself says it is ("image"), and what the collector says,
+    which is what the program has in its own memory (see novelty.files_of). A rule for either may let it in."""
+    said = [(listener or {}).get(key) for key in ("image", "path")]
+    return list(dict.fromkeys(_program(file) for file in said if file and isinstance(file, str))) or [""]
 
 
 def _profile_verdict(port: int, profile: str, snap: dict,
@@ -640,12 +776,19 @@ def _profile_verdict(port: int, profile: str, snap: dict,
     """What the allow rules on one profile say about one listener.
 
     Returns (why it is open, or None; reasons it cannot be called closed).
+    """
+    found = [_verdict_for(port, profile, snap, owner) for owner in own_files(listener)]
+    return next((why for why, _ in found if why), None), list(dict.fromkeys(text for _, more in found for text in more))
+
+
+def _verdict_for(port: int, profile: str, snap: dict, owner: str) -> tuple[str | None, list[str]]:
+    """The same for one listener whose program is `owner`, a path from `_program` ("" where it is not known).
+
     A rule can admit traffic by port, by program, or by a keyword Windows
     resolves at run time. Only the first can be matched to a listener with
     certainty; the others are matched when the program that owns the listener
     is known and otherwise leave the answer open, never "blocked".
     """
-    owner = _program((listener or {}).get("path"))
     doubts: list[str] = []
     narrow: str | None = None       # open, but only to certain addresses: another rule may open it to all
 
@@ -660,7 +803,11 @@ def _profile_verdict(port: int, profile: str, snap: dict,
         label = f'{profile}: allowed by "{r.get("rule") or "unnamed rule"}"'
         if r.get("owned"):
             # confined to one Store app or one user's processes
-            if not owner or "\\windowsapps\\" in owner:
+            if r.get("forApp") is False:
+                if not (program and owner) or _same_program(program, owner) is not False:
+                    doubt(f'the rule "{_rule_name(r)}" opens this port for the programs of one account, and whose '
+                          "the program is that owns the listener is not known")
+            elif not owner or "\\windowsapps\\" in owner:
                 doubt(f'the rule "{_rule_name(r)}" opens this port for one app, and the '
                       "program that owns the listener could not be matched to it")
             continue
@@ -928,7 +1075,10 @@ def classify_connection(conn: dict, listening: Listeners, classes: dict[str, dic
     stopped listening - what a one-shot bind shell does. The remote port is the
     other side's to choose, so it decides nothing, with one exception: facing
     a service port, a program here may have asked for a low port itself. That
-    is `unsure`.
+    is `unsure`. Some programs also call out from the very port they listen on
+    (programs that share files with strangers do): facing a service port that
+    is `either`. It stays inbound, for whoever comes in can choose such a port
+    to look like a server.
     """
     local = norm_ip(conn.get("local"))
     known = classes.get(local)
@@ -943,7 +1093,19 @@ def classify_connection(conn: dict, listening: Listeners, classes: dict[str, dic
     unlistened = low and not service
     return {"via": via, "product": known.get("product") if known else None,
             "direction": "inbound" if (inbound or unlistened) else "outbound",
-            "unlistened": unlistened, "unsure": low and service}
+            "unlistened": unlistened, "unsure": low and service, "either": inbound and service}
+
+
+def _visitors(rows: list[dict]) -> set[tuple[str, int]]:
+    return {(norm_ip(c.get("remote")), c["lport"]) for c in rows
+            if isinstance(c.get("lport"), int) and c.get("protocol") != "udp"}
+
+
+def _maybe_called(proc: str, rport: int) -> str:
+    who = "a program here" if proc == "?" else proc
+    return (f". The other side uses port {rport}, which is one for servers. Whoever comes in can choose such a port "
+            f"to look like one, but it may also be that {who} opened this connection itself, from the port it "
+            "listens on")
 
 
 def _is_public(ip: str) -> bool:
@@ -1030,19 +1192,28 @@ def _sign_in_place(logon: dict, ctx: _Context) -> str | None:
     return "unrecorded" if ltype == "3" and logon.get("remoteCaller") is True else None
 
 
+def _without_address(place: str) -> bool:
+    """Whether Windows kept no address of a sign-in there: it can have come from any machine."""
+    return place == "unrecorded" or place.startswith("local:")
+
+
 def remember_sources(account: str, snap: dict) -> None:
     """The owner has just trusted `account`: where it signed in from is known.
 
     That is what the page showed: the sign-ins of the last 24 hours, also those
-    without an address, and the file shares open now.
+    without an address, and the file shares open now. Of those without an
+    address only the ones that were there; the next can come from anybody.
     """
     ctx = _Context(snap)
     account = account.lower()
-    for logon in snap.get("netLogons") or []:
-        place = _sign_in_place(logon, ctx)
-        if place:
-            ctx.at(clean_text(logon.get("user") or "", 64), place)
     ctx.known.accounts.setdefault(account, [])
+    for logon in snap.get("netLogons") or []:
+        place, user = _sign_in_place(logon, ctx), clean_text(logon.get("user") or "", 64)
+        if place and _without_address(place):
+            if user.lower() == account:
+                ctx.known.cover(account, place, event_epoch(logon.get("time")) or 0.0)
+        elif place:
+            ctx.at(user, place)
     for source in sorted(ctx.present.get(account, set()))[: KnownSources.MAX_PER_ACCOUNT]:
         ctx.known.learn(account, source)
     ctx.known.save(ctx.allow_users)
@@ -1115,6 +1286,18 @@ class KnownSources:
         while len(sources) > self.MAX_PER_ACCOUNT:      # new ones never push out a confirmed one
             sources.remove(next((s for s in sources if (account, s) not in self.own), sources[0]))
         self._dirty = True
+
+    def covered(self, account: str, place: str) -> float:
+        """Until when the owner knows the sign-ins at a place without an address."""
+        times = [until for there, _, until in (s.rpartition("@") for s in self.accounts.get(account, ()))
+                 if there == place and until.isdecimal()]
+        return max(map(float, times), default=0.0)
+
+    def cover(self, account: str, place: str, until: float) -> None:
+        if until <= self.covered(account, place):
+            return
+        self.accounts[account] = [s for s in self.accounts.get(account, []) if s.rpartition("@")[0] != place]
+        self.learn(account, f"{place}@{int(until) + 1}")
 
     def save(self, trusted: set[str]) -> None:
         """Write changes; forget accounts that are no longer trusted."""
@@ -1395,11 +1578,13 @@ class Detector:
         ("_file_shares", "file sharing", "warning"),
         ("_exposure", "which services others can reach", "warning"),
         ("_wide_rules", "the firewall rules", "warning"),
+        ("_doors", "new firewall rules", "warning"),
         ("_firewall_off", "whether the firewall is on", "warning"),
         ("_other_vpns", "other VPNs", "warning"),
         ("_vpn_configs", "the settings of OpenVPN", "warning"),
         ("_posture", "how Windows is set up", "warning"),
         ("_unusual", "what is unusual for this PC", "warning"),
+        ("_false_names", "programs with a name of Windows", "warning"),
         ("_remote_tools", "remote-control programs", "critical"),
         ("_on_a_list", "the threat lists", "warning"),
     )
@@ -1420,10 +1605,15 @@ class Detector:
         self._worst: dict[str, int] = {}        # and the highest rank it was reported with
         # finding key -> [newest event seen, when it happened, when last alerted, rank]
         self._marks: dict[str, list] = {}
+        self._given: dict[str, set[str]] = {}   # finding key -> the names of machines given at the last pass
         self._guessing = ""                     # how guessing from many sources was last told: "hour" or "day"
         self._fresh: list[dict] = []
         self._unwritten: list[dict] = []        # told already, for the history once this pass's alerts are out
         self._listened: dict[tuple[str, int], tuple[float, object]] = {}    # address and port -> when, and by whom
+        self._whole_doors: dict[str, dict] | None = None        # what the rules let in, when last read with all details
+        self._in_part_since: float | None = None                # since when some of those are missing
+        self._new_serious: set[str] = set()                     # what new rules let in, at the last look
+        self._came_in: set[tuple[str, int]] = set()         # who is here, and at which port, that Windows saw come in
         self._introduced: dict[tuple[str, str], float] = {}
         self._last_notes: str | None = None         # which notes the history last counted
         self._sources: dict[str, list[str]] = {}        # where trusted accounts were known from, last time
@@ -1525,6 +1715,8 @@ class Detector:
             self.seen.pop(key, None)
         for key in [k for k in list(self._marks) if k not in self.seen]:
             self._marks.pop(key, None)
+        for key in [k for k in self._given if k not in self.seen]:
+            del self._given[key]
         for key in [k for k in self._worst if k not in self.seen]:
             del self._worst[key]
         for key in [k for k in self._met_since if k not in self.seen]:
@@ -1635,7 +1827,8 @@ class Detector:
 
         Every critical finding is covered: each gets its own notification, or
         when there are too many for that, the last slot says how many more
-        there are. Warnings get what is left. Sending in rule order let four
+        there are. Warnings get what is left, and one in any case: it names
+        those who got in first. Sending in rule order let four
         "connected to port N" warnings use up the pass and a successful
         remote sign-in in the same pass go unannounced.
         """
@@ -1646,8 +1839,9 @@ class Detector:
         for severity, mark, what in (("critical", "🚨", "critical findings"),
                                      ("warning", "⚠️", "warnings")):
             group = [e for e in fresh if e["severity"] == severity]
-            if not group or budget <= 0:
+            if not group:
                 continue
+            budget = max(budget, 1)
             last = budget - 2                           # the last one with a notification of its own, if there are more
             if len(group) > budget and last > 0 and self._order(group[last])[1] == 1:
                 # After a start how this PC is set up is all new: who comes in just then is not lost behind that.
@@ -1704,13 +1898,15 @@ class Detector:
         if change == "blind":
             reason = clean_text(info.get("reason") or "no reason given", 160)
             severity, title, mark = "critical", "FirewallMate cannot see", "🚨"
-            detail = (f"{failed} collector passes in a row failed ({reason}), so nothing new "
+            what = "The checks have stopped" if info.get("stopped") or not failed else (
+                f"{failed} collector passes in a row failed")
+            detail = (f"{what} ({reason}), so nothing new "
                       f"has been detected{age}. The dashboard is showing its last good "
                       "reading. If this does not clear by itself, restart the PC.")
         else:
             severity, title, mark = "info", "FirewallMate can see again", "✅"
-            detail = (f"A collector pass succeeded after {failed} failed ones; nothing was "
-                      f"being detected{age}. The findings are current again.")
+            what = f"A collector pass succeeded after {failed} failed ones" if failed else "The checks go on again"
+            detail = f"{what}; nothing was being detected{age}. The findings are current again."
         event = {"key": f"health:{change}", "severity": severity, "kind": "sentinel-blind",
                  "title": title, "detail": detail, "source": None,
                  "meta": {"state": "blind" if change == "blind" else "recovered",
@@ -2138,6 +2334,47 @@ class Detector:
                                         novelty.inbound_rows(visits), {ip: _last(r) for ip, r in refused.items()}):
             self._emit(out, **event)
 
+    def _false_names(self, out: list[dict], ctx: _Context) -> None:
+        """A program that uses the network under the name of one of Windows' own (names.py). Also in the first
+        days, when nothing else is called unusual: whatever is normal here, this is not.
+
+        `snap["programs"]` has the programs that Windows' connection events told of in the last day."""
+        found: dict[tuple[str, str], tuple[str, str]] = {}
+        for c in ctx.snap.get("tcp") or []:
+            if c.get("state") != "Listen":
+                continue
+            for path in novelty.files_of(c) or [""]:
+                its_own, folder = etw.describe(path)
+                # its file can have another name by now, and its name may not have been read
+                for proc in dict.fromkeys(clean_text(name or "", 48) for name in (c.get("proc"), path and its_own)):
+                    real = false_name(proc, folder, path)
+                    if real:
+                        found[(proc.lower(), folder)] = (proc, real)
+        for name, folder in ctx.snap.get("programs") or []:
+            proc = clean_text(name, 48)
+            real = false_name(proc, folder)
+            if real:
+                found.setdefault((proc.lower(), "windows" if folder == MISPLACED else folder), (proc, real))
+        for (key, folder), (proc, real) in found.items():
+            place = {"user-writable folder": "a folder where any program can put files, such as Downloads or Temp",
+                     "windows": "the Windows folder", "program files": "the Program Files folder",
+                     "unknown": "a folder that is not known"}.get(folder, "a folder outside Windows")
+            same = has_the_name(key, real)
+            # No harmless reason is named for svchost in Downloads: that is what this rule is there for
+            chance = folder == "program files" or (not same and folder != "user-writable folder")
+            self._emit(
+                out, key=f"unusual:false-name:{key}|{folder}", severity="warning", kind="unusual", source=None,
+                title=f"{proc} has {'the' if same else 'almost the'} name of a program of Windows and is not that one",
+                detail=(f"{proc} uses the network, and its file is in {place}. "
+                        + (f"Windows has a {real} of its own, and this is another file. " if same else
+                           f"The program of Windows is called {real}. ")
+                        + "Unwanted programs borrow such names so that nobody looks twice. "
+                        + ("Now and then an honest program has a name like that by chance, or brings a copy of the "
+                           "real one along. " if chance else "")
+                        + "If you do not know this one, end it and scan this PC with your antivirus."),
+                meta={"problem": "false-name", "proc": proc, "looksLike": real, "place": folder,
+                      **({"loose": True} if folder == "user-writable folder" else {})})
+
     # 1. Inbound connections ------------------------------------------------
     def _connections(self, out: list[dict], ctx: _Context, only_heard: bool = False) -> None:
         """Somebody else's machine connected to a port on this one.
@@ -2167,6 +2404,10 @@ class Detector:
         classes = vpn.interface_classes(snap)
         dynamic_start = dynamic_port_start(snap)
 
+        # Who came in by the word of Windows. That is told once, so it is kept for as long as the connection is there.
+        self._came_in |= _visitors([*(snap.get("heard") or []), *(snap.get("visits") or [])])
+        if not only_heard:
+            self._came_in &= _visitors([*(snap.get("tcp") or []), *(snap.get("heard") or [])])
         found: dict[str, dict] = {}
         strangers: dict[str, list[dict]] = {}       # program and port -> who came to it from the internet
         for c in [*(snap.get("tcp") or []), *(snap.get("heard") or [])]:
@@ -2191,6 +2432,10 @@ class Detector:
             tool = (snap.get("remotePids") or {}).get(c.get("pid"))
             proc = clean_text(c.get("proc") or "?", 48)
             svc, control = ctx.service(lport, proc)
+            # Nothing calls out from a port for remote control or files: whoever is there came in. A remote-control
+            # program at a port of its own may.
+            how["either"] = (how["either"] and not control and not heard
+                             and (remote, lport) not in self._came_in)
             if tool:
                 svc, control = f"{tool} (remote control)", True
             label = (svc if tool else _named(svc, lport, proc)) if svc else f"port {lport}"
@@ -2210,13 +2455,16 @@ class Detector:
                         # its temporary ports are one, unless nobody knows which program it is
                         at = lport if lport < dynamic_start or proc == "?" else "high"
                         strangers.setdefault(f"{proc.lower()}|{at}", []).append(
-                            {**c, "remote": remote, "local": local, "proc": proc, "service": svc})
+                            {**c, "remote": remote, "local": local, "proc": proc, "service": svc,
+                             "either": how["either"]})
                     continue
                 who = "Internet host" if internet else "LAN host"
                 where = f"address {local}"
                 sev = "critical" if internet else "warning"
             title = f"{who} connected to {label}"
             detail = f"{remote} is connected to your {label} on {where} (process: {proc})"
+            if how["either"]:
+                detail += _maybe_called(proc, c["rport"])
             if how["unlistened"]:
                 sev = "warning"
                 title = f"{who} connected to port {lport}, which nothing listens on"
@@ -2250,6 +2498,7 @@ class Detector:
                 "title": title, "detail": detail, "source": remote,
                 "meta": {"port": lport, "service": svc, "proc": proc, "via": via,
                          "nwid": c.get("ztNwid"), "local": local, "unlistened": how["unlistened"],
+                         **({"either": True} if how["either"] else {}),
                          **({"heard": True} if heard else {}), **({"protocol": "udp"} if udp else {})}}
         lately = [e for e in found.values() if e["meta"].get("heard")]
         for event in [*(e for e in found.values() if not (only_heard or e["meta"].get("heard"))),
@@ -2258,20 +2507,21 @@ class Detector:
         places: dict[int, set[tuple[str, str]]] = {}        # port -> which programs wait there, and in what folder
         for c in snap.get("tcp") or []:
             if c.get("state") == "Listen" and isinstance(c.get("lport"), int) and not is_loopback(c.get("local")):
-                path = str(c.get("path") or "")     # "System" is what the collector has for Windows itself: no file
+                path = novelty.file_of(c)          # "System": what the collector has for Windows itself, no file
                 places.setdefault(c["lport"], set()).add((clean_text(c.get("proc") or "?", 48).lower(),
                                                           "windows" if path == "System" else etw.describe(path)[1]))
         for name, came in strangers.items():
             seen = [c for c in came if not c.get("heard")]
             if only_heard and seen:
                 continue                            # told by the last pass, and still there
-            self._open_to_the_internet(out, name, seen or came, len({c["remote"] for c in came}), places)
+            self._open_to_the_internet(out, name, seen or came, len({c["remote"] for c in came}), places,
+                                       called=all(c["either"] for c in came))
 
     # Web servers are there to be reached, if an administrator put them there.
     WEB_PORTS = frozenset({80, 443})
 
     def _open_to_the_internet(self, out: list[dict], name: str, came: list[dict], count: int,
-                              places: dict[int, set[tuple[str, str]]]) -> None:
+                              places: dict[int, set[tuple[str, str]]], called: bool) -> None:
         """A program at an ordinary port took a connection from the internet: a server or a game that
         somebody opened on purpose, or a way in that nobody knows of. It is about the program and not
         the visitor, so it is told once, as a warning, and is a note from the next day on."""
@@ -2294,13 +2544,15 @@ class Detector:
             out, key=f"reached:{name}", severity="warning" if ago is None or ago < 86400 else "info", kind="inbound",
             title=f"{who} on this PC can be reached from the internet",
             detail=(f"{last['remote']}{others} on the internet connected to port {port} here{when}, and "
-                    f"{'a program' if proc == '?' else proc} took it. "
+                    f"{'a program' if proc == '?' else proc} took it"
+                    + (_maybe_called(proc, last["rport"]) if called else "") + ". "
                     + (novelty.LOOSE if loose else "")
                     + "A server, a game for several players or file sharing that you opened yourself does this, and "
                       "then all is well: it is not told again for 90 days. If you do not know why, close the "
                       "program and that port in your router, and scan this PC with your antivirus."),
             meta={"port": port, "service": last["service"], "proc": proc, "via": "lan", "nwid": None,
                   "local": last["local"], "unlistened": False, "visitors": count, "loose": loose,
+                  **({"either": True} if called else {}),
                   **({"heard": True} if last.get("heard") else {}), **({"quiet": True} if ago is not None else {})},
             again=ago is None)                  # after 90 days also if it was reached all the time
 
@@ -2441,6 +2693,7 @@ class Detector:
                 slowly[(origin, src)] = today
             zt_nwid = None
             source = None
+            unclear = False
             extra: dict = {}
 
             if origin == "self":
@@ -2521,17 +2774,19 @@ class Detector:
             elif origin == "unrecorded":
                 names = sorted({clean_text(i.get("workstation") or "", 48) for i in items}
                                - {"", "-"})
-                foreign = [w for w in names if w.upper() != ctx.host]
-                if foreign:
-                    sev = "critical" if n >= 5 else "warning"
-                else:
-                    sev = "warning" if n >= 5 else "info"
+                # The caller chooses the name, so it makes this no smaller. Under this PC's own name, or
+                # with none, it can be a program here as well: a few of those are told once a day only.
+                sev = "critical" if n >= 5 else "warning"
+                here_too = all(w.upper() == ctx.host for w in names)
+                unclear = n < 5 and here_too
                 title = f"{n} failed sign-in attempt{plural}, source not recorded by Windows"
                 detail = (f"{n} network sign-in{plural} as {who} failed and Windows recorded no "
                           "source address"
                           + (f". The caller gave the workstation name {', '.join(names[:3])}"
                              f"{'…' if len(names) > 3 else ''}, which the caller chooses and "
                              "which proves nothing" if names else "")
+                          + (". A program on this PC that signs in to the PC itself looks like this, and so does "
+                             "somebody on the network who gives this PC's name or none" if here_too else "")
                           + f". Latest: {latest}")
                 extra["workstations"] = len(names)
                 guessing += recent
@@ -2579,7 +2834,7 @@ class Detector:
                                str(items[0].get("logonType")),
                                clean_text(items[0].get("logonType"), 16))}, **extra),
                 # a note has nobody to tell twice; it only alerts again once it is worse
-                again=self._episode(key, items, sev, quiet=False) and sev != "info",
+                again=self._episode(key, items, sev, quiet=False, daily=unclear) and sev != "info",
             )
 
         # One guess from each of many addresses is, address by address, a note.
@@ -2657,7 +2912,15 @@ class Detector:
             if where not in named and where not in ctx.allow_ips:
                 self._a_nameless_session(out, ctx, where, rows)
 
-        for (where, user, ltype, unclear), rows in groups.items():
+        for (where, user, ltype, unclear), found in groups.items():
+            rows = found
+            trusted = user.lower() in ctx.allow_users
+            anywhere = trusted and _without_address(where)
+            if anywhere:                # those the owner was looking at when they trusted the account are known
+                known_until = ctx.known.covered(user.lower(), where)
+                rows = [r for r in rows if (event_epoch(r.get("time")) or float("inf")) > known_until]
+                if not rows:
+                    continue
             n = len(rows)
             _, _, when = _newest(rows)
             type_name = LOGON_TYPE_NAMES.get("10" if ltype == SESSION else ltype, ltype)
@@ -2665,7 +2928,6 @@ class Detector:
             many = f" ({n} sign-ins; this is the latest)" if n > 1 else ""
             zt_nwid = None
             source: str | None = None
-            trusted = user.lower() in ctx.allow_users
             note, claimed = "", None
 
             if where == "tunnel":
@@ -2729,7 +2991,12 @@ class Detector:
                 elif trusted and is_rdp:
                     note = " The account is trusted, but that does not cover Remote Desktop."
 
-            if trusted and (unclear or not note):
+            if anywhere:
+                title = f"Trusted account {name} signed in, source not recorded by Windows"
+                note += (" The account is trusted from the addresses it has used before, but here nobody can tell from "
+                         "which machine it was. So it is told all the same, once a day, and at once if another "
+                         "machine's name is given.")
+            elif trusted and not note:
                 account = user.lower()
                 pair = (account, where)
                 if ctx.known.known(account, where) \
@@ -2743,6 +3010,11 @@ class Detector:
                         "other until you say, under Trusted, that it is yours.")
 
             key = f"logon:{where}:{user}:{ltype}{':unclear' if unclear else ''}"
+            again = self._episode(key, rows, sev, quiet=True, daily=unclear or anywhere)
+            if anywhere:
+                given = {clean_text(r.get("workstation") or "", 48).upper() for r in rows} - {"", "-", ctx.host}
+                again = bool(given - self._given.get(key, given)) or again
+                self._given[key] = given
             self._emit(
                 out,
                 key=key,
@@ -2753,7 +3025,7 @@ class Detector:
                 source=source,
                 meta={"user": user, "logonType": type_name, "ztNwid": zt_nwid, "count": n, "newest": _last(rows),
                       "tunnel": where == "tunnel", "trustedAccount": trusted, "claimed": claimed},
-                again=self._episode(key, rows, sev, quiet=True, daily=unclear),
+                again=again,
             )
 
     def _a_nameless_session(self, out: list[dict], ctx: _Context, where: str, rows: list[dict]) -> None:
@@ -2910,9 +3182,9 @@ class Detector:
             service = core.one_service(r.get("service"))
             name = clean_text(r.get("rule") or r.get("name") or "an unnamed rule", 80)
             proto = clean_text(r.get("protocol") or "Any", 16)
-            # An owner or a package confines the rule to one user or app, a
-            # service to that service. With none of them, no program and no
-            # port, it confines nothing at all.
+            # A package confines the rule to one app, a service to that service.
+            # With none of them, no program and no port, it confines nothing at
+            # all, or no more than whose programs those are.
             restricted, who = remote_scope(r, snap)
             if restricted:
                 # Scoped to specific peers: the rule cannot be used by anyone
@@ -2926,6 +3198,10 @@ class Detector:
                 sev, scope = "info", (
                     f"it only permits {proto}, so a peer can ping this PC but "
                     "cannot open a session")
+            elif owner and r.get("forApp") is False:
+                sev, scope = "warning", (
+                    "it names an account, but no program and no port, so any program of "
+                    "that account can accept the traffic")
             elif owner:
                 sev, scope = "info", (
                     "it is confined to one app's container, so only that app can "
@@ -2940,7 +3216,8 @@ class Detector:
                     "accept the traffic" + ("" if r.get("service", "") is not None else
                                             " (whether it is for one Windows service only "
                                             "could not be read)"))
-            reach = "scoped" if restricted else "owned" if owner else "service" if service else "open"
+            reach = ("scoped" if restricted else "account" if owner and r.get("forApp") is False
+                     else "owned" if owner else "service" if service else "open")
             advice = ("Switch it off in the Firewall card if nothing here needs it. "
                       "You can switch it back on there.")
             names = {p.get("profile") for p in snap.get("firewall") or []}
@@ -2972,7 +3249,7 @@ class Detector:
                       "package": r.get("package") or None, "service": service or None,
                       "remoteAddresses": r.get("remoteAddresses") or [],
                       "remoteScope": who,
-                      "scoped": bool(owner or service) or restricted},
+                      "scoped": reach not in ("open", "account")},
             }
             if reach == "owned":
                 for_apps.append(event)
@@ -3000,6 +3277,102 @@ class Detector:
                        else "Connections you open are unaffected either way.")),
             source=None,
             meta={"rules": len(for_apps), "names": [e["meta"]["name"] for e in for_apps], "scoped": True})
+
+    # One rule after another is no reason for as many cards.
+    DOORS_SHOWN = 8
+    IN_PART_SECONDS = 7200.0        # so long the last whole reading of the rules counts, about four more tries
+
+    def _doors(self, out: list[dict], ctx: _Context) -> None:
+        """What the firewall rules let in, by what is new and what deserves a look.
+
+        Programs make such rules for themselves when they are installed, and unwanted ones do as well. Each that
+        was not there before is told for a day. At the first look they are all there already: then those that
+        open much are named once, together."""
+        snap = ctx.snap
+        if snap.get("firewallRulesScanned") is not True:
+            return
+        found = _what_rules_let_in(snap, CONTROL_PORTS | set(ctx.control))
+        errors, in_part = snap.get("errors") or {}, False
+        whole = not errors.get("firewallPolicyStore")       # without it the rules of an organisation are not there
+        if any(errors.get(f"firewall{part}Filters") for part in ("App", "Service", "Address")):
+            # Without one of those every rule looks like another one, or is not seen at all: all would be new, now or
+            # when it is read again.
+            now, whole = time.monotonic(), False
+            self._in_part_since = now if self._in_part_since is None else self._in_part_since
+            in_part = not errors.get("firewallAppFilters") and now - self._in_part_since >= self.IN_PART_SECONDS
+            if not in_part:
+                if self._whole_doors is None and self.baseline.doors is None:
+                    return                          # the first look at all: it has to be a whole one
+                # For a program it says nothing which service its rule is for: that one is told all the same
+                sure = {} if errors.get("firewallAppFilters") or errors.get("firewallAddressFilters") else \
+                    {name: door for name, door in found.items() if door["opens"] == "program"}
+                found = {**(self._whole_doors or {}), **sure}
+        else:
+            self._in_part_since, self._whole_doors = None, found
+        other, shut = firewall_owner(snap), blocking_all(snap)
+        idle = {name: bool(other) or (bool(d["on"]) and set(d["on"]) <= shut) for name, d in found.items()}
+        # Where Windows did not say who filters, none counts as applied for the first time.
+        unsure = snap.get("firewallOwnersRead") is False or not snap.get("firewall")
+        new, known = self.baseline.new_doors({name: _wider(door) for name, door in found.items()},
+                                             {name for name in found if idle[name] or unsure}, whole)
+        self.baseline.save()
+        asleep = (f" It is not being applied now, because {other['name']} has taken over the firewall, but it would be "
+                  "again if that product were removed." if other else
+                  " It is not being applied now, because the firewall is set to block all incoming connections there.")
+        since = self.baseline.doors or {}                   # of those alike, what came last goes first
+        order = sorted(new, key=lambda name: (idle[name], not found[name]["serious"], -abs(since[name][0]),
+                                              _DOORS_FIRST.index(found[name]["opens"]), name))
+        for name in order[:self.DOORS_SHOWN]:
+            door = found[name]
+            serious = door["serious"] and not idle[name]
+            self._emit(
+                out, key=f"fwrule:new:{name}" + (":idle" if idle[name] else ""), kind="inbound-rule",
+                severity="warning" if serious else "info", source=None,
+                title=f"A firewall rule now lets others reach {door['what']}",
+                detail=(f'The rule "{door["rule"]}" is new, was switched on, or lets in more than before. It lets '
+                        f"connections in to {door['what']}{door['where']} and {door['who']}"
+                        f"{'' if door['over'] == {'TCP'} else ' (' + ' and '.join(sorted(door['over'])) + ')'}. "
+                        + door["note"] + ("Windows did not give all details of its rules, so it can also be an old one "
+                                          "that looks like a new one. " if in_part else "")
+                        + "Windows makes such a rule when somebody clicks \"Allow\" in its question about a new "
+                          "program, and many installers make one. If that was not you, switch it off in the Firewall "
+                          "card and find out what made it." + (asleep if idle[name] else "")),
+                meta={"rule": door["rule"], "name": door["name"], "profiles": door["on"],
+                      "protocol": " and ".join(sorted(door["over"])),
+                      "newRule": True, "opens": door["opens"], "port": door["port"], "proc": door["proc"],
+                      "loose": door["loose"], "scoped": door["restricted"]})
+        earlier, self._new_serious = self._new_serious, {n for n in order if found[n]["serious"] and not idle[n]}
+        if len(order) > self.DOORS_SHOWN:
+            left = order[self.DOORS_SHOWN:]
+            unnamed = self._new_serious.intersection(left)
+            self._emit(
+                out, key="fwrule:new:more", kind="inbound-rule", source=None, again=bool(unnamed - earlier),
+                severity="warning" if unnamed else "info",
+                title=f"{len(left)} more firewall rules now let others reach something on this PC",
+                detail="So many at once are seldom chance, unless you have just installed a large program. The "
+                       "Firewall card lists all rules.",
+                meta={"newRule": True, "ruleCount": len(left), "scoped": False})
+        there = [n for n in known if found[n]["serious"] and not found[n]["restricted"]]
+        for asleep_now in (False, True):
+            doors = [found[n] for n in sorted(there, key=lambda n: (_DOORS_FIRST.index(found[n]["opens"]), n))
+                     if idle[n] is asleep_now]
+            if not doors:
+                continue
+            ago = self.baseline.told_reached("|rules" + ("|idle" if asleep_now else ""))
+            names = list(dict.fromkeys(d["what"] + d["where"] for d in doors))
+            self._emit(
+                out, key="fwrule:there" + (":idle" if asleep_now else ""), kind="inbound-rule", source=None,
+                severity="warning" if not asleep_now and (ago is None or ago < 86400) else "info",
+                title=(f"{len(names)} openings in the firewall deserve a look" if len(names) > 1 else
+                       "One opening in the firewall deserves a look"),
+                detail=("The rules of Windows Firewall let others reach: " + "; ".join(names[:12])
+                        + (f"; and {len(names) - 12} more" if len(names) > 12 else "") + ". Many programs and the "
+                        "remote desktop of Windows need such a rule, and then all is well. Switch off what you do not "
+                        "use in the Firewall card: you can switch it on again there."
+                        + (asleep.replace(" It is", " They are").replace("but it would", "but they would")
+                           if asleep_now else "")),
+                meta={"names": [d["name"] for d in doors if d["name"]][:100], "ruleCount": len(doors), "scoped": False,
+                      **({"quiet": True} if ago is not None else {})}, again=ago is None)
 
     # 7. Firewall disabled ------------------------------------------------------
     def _firewall_off(self, out: list[dict], ctx: _Context) -> None:

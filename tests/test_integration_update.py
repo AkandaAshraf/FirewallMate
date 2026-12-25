@@ -1,4 +1,4 @@
-"""End to end, second part: what a user of 2.0.0 finds after the update, and
+"""End to end, second part: what a user of 2.0.0 or 2.1.0 finds after the update, and
 what is left of it when files are damaged, held by another program, or the
 program is ended in the middle.
 
@@ -19,7 +19,7 @@ from pathlib import Path
 import demo
 import pytest
 from staged_app import Stage
-from staging import ANYDESK, FOR_THE_AI, KEY, OFF_IN_2_0_0, OLD, Staged, leave, leave_2_0_0, until
+from staging import ANYDESK, FOR_THE_AI, KEY, LEFT, OFF_IN_2_0_0, OLD, Staged, leave, leave_2_0_0, leave_old, until
 from stand_in import Stranger, http, nonce_of
 from test_integration import KEY_HEADER, Dashboard
 
@@ -39,19 +39,24 @@ def history_of(dash) -> list[dict]:
 
 # ------------------------------------------------------------- after the update
 @pytest.mark.parametrize("mode", ["auto", "ask", "advise"])
-def test_an_update_from_2_0_0_loses_nothing_and_switches_nothing_on(start, tmp_path, mode):
-    old = leave_2_0_0(tmp_path, respond={"mode": mode})
+@pytest.mark.parametrize("version", LEFT)
+def test_an_update_loses_nothing_and_switches_nothing_on(start, tmp_path, version, mode):
+    old = leave_old(tmp_path, version, respond={"mode": mode})
     dash = start()
     state = dash.ready()
     assert dash.key == KEY and dash.request("/api/state", key=True)[0] == 200
     assert dash.request(dash.sign_in_url().replace(dash.base, ""))[0] == 302
-    assert state["errors"] == {} and state["checkAfter"]["seconds"] == 20 and state["notify"] is True
+    assert state["errors"] == {} and state["notify"] is True
     # what the owner chose
+    later = version != "2.0.0"
+    assert state["checkAfter"]["seconds"] == (10 if later else 20)
+    assert (state["lists"]["on"], state["lists"]["asked"]) == (later, later)
+    assert [(r["tool"], r["read"]) for r in state["remote"]["stopped"]] == ([("anydesk", True)] if later else [])
     assert state["response"]["mode"] == mode and state["response"]["proven"] == old["respond.json"]["proven"]
     assert {k: state["allowlist"][k] for k in ("ips", "users", "vpns", "own")} == {
         k: old["allowlist.json"][k] for k in ("ips", "users", "vpns", "own")}
     assert state["accountAddresses"] == [{"account": "desktop-demo\\sam", "ip": demo.LAN_PEER, "yours": True}]
-    assert state["hidden"] == [] and state["remote"]["running"] == [] and state["remote"]["stopped"] == []
+    assert state["hidden"] == [] and state["remote"]["running"] == []
     # what it had learned and written down
     assert state["response"]["baseline"] == {"learning": False, "secondsLeft": 0, "peers": 2}
     history = history_of(dash)
@@ -59,7 +64,10 @@ def test_an_update_from_2_0_0_loses_nothing_and_switches_nothing_on(start, tmp_p
     groups = dash.json("/api/connections")[1]["groups"]
     judged = {(g["direction"], g["program"], g["port"]) for g in groups if (g["verdict"] or {}).get("by") == "Codex"}
     assert judged == {(g["direction"], g["program"], g["port"]) for g in old["flows.json"]["groups"]}
-    # nothing was changed in Windows, and the rule 2.0.0 switched off can be switched on again
+    # the files behind them are still known, so nobody is asked about them once more
+    assert {f["product"] for g in groups for f in g["files"]} == ({"Example Program"} if later else set())
+    assert not later or not [g for g in groups if g["verdict"]["by"] == "Codex" and g["old"]]
+    # nothing was changed in Windows, and the rule the old version switched off can be switched on again
     assert dash.did(*CHANGES) == [] and state["blocked"] == []
     [off] = dash.json("/api/firewall")[1]["off"]
     assert (off["name"], off["canSwitchOn"]) == (OFF_IN_2_0_0, True)
@@ -67,7 +75,7 @@ def test_an_update_from_2_0_0_loses_nothing_and_switches_nothing_on(start, tmp_p
     assert [(r["name"], r["on"]) for r in dash.did(*CHANGES)] == [(OFF_IN_2_0_0, True)]
     # every file is still there, beside a key for the AI helper that is not the owner's
     names = {p.name for p in dash.data.iterdir()}
-    assert names >= {n for n in OLD if n not in FOR_THE_AI} and not [n for n in names if "damaged" in n]
+    assert names >= {n for n in LEFT[version] if n not in FOR_THE_AI} and not [n for n in names if "damaged" in n]
     assert web.load_or_create_key(dash.data / "helper.key") != KEY
 
 
@@ -231,7 +239,11 @@ def test_state_that_goes_bad_while_it_runs_opens_nothing_either(start, stage, tm
         # the button that stops everything works in any case
         assert dash.say("/api/respond", action="stop")[0] in (200, 400) and dash.state()["response"]["mode"] == "advise"
     if how == "held":                                       # and is written down as soon as that can be done
-        until(lambda: json.loads(files["respond.json"].read_text(encoding="utf-8"))["mode"] == "advise", 20, "the mode")
+        def written() -> bool:
+            with contextlib.suppress(PermissionError):      # just while the new file takes the place of the old one
+                return json.loads(files["respond.json"].read_text(encoding="utf-8"))["mode"] == "advise"
+            return False
+        until(written, 20, "the mode")
         assert dash.state()["allowlist"]["ips"] == [demo.PEER_WEB]
     dash.end()
     again = start("--interval", "5", port=dash.port).ready()

@@ -201,16 +201,24 @@ def test_the_exposed_come_first_and_a_batch_is_bounded(rig):
     assert len(batch["groups"]) == flows.BATCH and batch["groups"][0]["direction"] == "in"
 
 
-def test_asking_is_limited(rig):
+def come_in(rig, n):
+    """Another machine reaches a program of its own: serious, so all the questions of a day are for that."""
+    PROGRAMS[100 + n] = (f"server{n}", "another folder")
+    rig.add("tcp", "in", 100 + n, MINE, 8443, SERVER, 40000 + n)
+
+
+@pytest.mark.parametrize("serious, most", [(True, flows.BATCHES_PER_DAY),
+                                           (False, flows.BATCHES_PER_DAY - flows.KEPT_FOR_SERIOUS)])
+def test_asking_is_limited(rig, serious, most):
     asked = 0
     for n in range(400):
-        out(rig, port=n + 1)
+        _ = come_in(rig, n) if serious else out(rig, port=n + 1)
         batch = rig.next_batch()
         if batch:
             asked += 1
             rig.answered(batch["id"], [], "x")
         rig.clock.now += 200
-    assert asked == flows.BATCHES_PER_DAY
+    assert asked == most == (12 if serious else 10)
 
 
 def test_a_port_that_another_program_has_on_this_pc_alone_does_not_turn_it_round(rig):
@@ -223,7 +231,7 @@ def test_a_port_that_another_program_has_on_this_pc_alone_does_not_turn_it_round
 @pytest.mark.parametrize("restart", [False, True])
 def test_setting_the_clock_back_does_not_begin_the_daily_limit_again(rig, restart):
     for n in range(flows.BATCHES_PER_DAY):
-        out(rig, port=n + 1)
+        come_in(rig, n)
         rig.answered(rig.next_batch()["id"], [], "x")
         rig.clock.now += flows.BATCH_EVERY + 1
     rig.clock.now -= 3 * 86400
@@ -231,11 +239,11 @@ def test_setting_the_clock_back_does_not_begin_the_daily_limit_again(rig, restar
         rig.save(always=True)
         rig, rig.clock = flows.Flows(lambda pid: PROGRAMS[pid], rig.clock), rig.clock
     for n in range(3):
-        out(rig, port=5000 + n)
+        come_in(rig, 50 + n)
         assert rig.next_batch() is None and rig.view()["asksLeft"] == 0
         rig.clock.now += flows.BATCH_EVERY + 1
     rig.clock.now += 86400
-    out(rig, port=6000)
+    come_in(rig, 60)
     assert rig.next_batch() and rig.view()["asksLeft"] == flows.BATCHES_PER_DAY - 1
 
 

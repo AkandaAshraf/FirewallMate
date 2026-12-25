@@ -1,179 +1,90 @@
-## FirewallMate 2.1.0: lists of known bad addresses, and a repair everybody needs
+## FirewallMate 2.1.1: repairs, and three things it now tells you
 
 **Not a finished product: use it at your own risk, and review the code first.**
 
-**Please update.** Versions 2.0.0 and 2.0.1 from the one-file installer have a serious
-security fault, see *Fixed*.
+**Please update.** Several faults in 2.1.0 could keep a warning from you. Versions 2.0.0 and
+2.0.1 from the one-file installer also have a serious security fault, which 2.1.0 closed.
 
-Download `FirewallMate-Setup-2.1.0.exe` below and double-click it, also to update.
+Download `FirewallMate-Setup-2.1.1.exe` below and double-click it, also to update.
 It is **not signed**, so Windows warns about an unknown publisher, and an antivirus may
 hold it back for a closer look, because few people have downloaded it yet. Do not switch
 off either of them; check the file instead:
 
 ```powershell
-Get-FileHash FirewallMate-Setup-2.1.0.exe -Algorithm SHA256      # compare with the .sha256 file
-gh attestation verify FirewallMate-Setup-2.1.0.exe --repo AkandaAshraf/FirewallMate `
+Get-FileHash FirewallMate-Setup-2.1.1.exe -Algorithm SHA256      # compare with the .sha256 file
+gh attestation verify FirewallMate-Setup-2.1.1.exe --repo AkandaAshraf/FirewallMate `
   --signer-workflow AkandaAshraf/FirewallMate/.github/workflows/release.yml `
-  --source-ref refs/tags/v2.1.0
+  --source-ref refs/tags/v2.1.1
 ```
 
-`FirewallMate-2.1.0.zip` holds the source, for those who bring their own
-Python 3.11 or newer, installed for all users. `FirewallMate-2.1.0-clamav.txt`
+`FirewallMate-2.1.1.zip` holds the source, for those who bring their own
+Python 3.11 or newer, installed for all users. `FirewallMate-2.1.1-clamav.txt`
 says what a ClamAV scan of these files gave; one scan cannot prove that a file is safe.
 
 ## Fixed
 
-- **A security fault in the one-file installer of 2.0.0 and 2.0.1.** A program running on
-  your account, without administrator rights, could get its own code run as administrator
-  through FirewallMate, without a prompt. It had to be on your PC already; nobody could use
-  it from the network. An install from the zip did not have this fault. The update closes it.
-- Each check now stands alone: if one fails, the others go on, and the page names it.
-- **Several ways to stop the watch, to hide something from the checks, or to get around their
-  limits, are closed.**
-- **Automatic does not block, and does not go on after a restart, when its limits could not be saved.**
-  The last questions of an hour and a day are kept for critical alerts.
-- A temporary block is shown as *added* until the test on the page has shown that blocks hold on your PC.
-- One card that cannot be drawn no longer takes the rest of the page with it. The page names it.
-- The page shows only the newest answer, says so when connections or rules do not come, and a
-  button that failed can be pressed again. A selected text stays selected.
-- A screen reader hears what changed, not every check.
-- **False alarms from this PC's own connections.** A connection this PC opened itself could be
-  taken for one that came in, because some program listened on the same port number of another
-  address. One result was "is trying one port after another" about a well-known DNS server.
-- After this PC gets a new address, its own earlier sign-in attempts are no longer reported as
-  another machine's.
-- One moment in which a file is held by another program, or the clock is wrong, no longer
-  throws away what was learned as normal or which addresses a trusted account uses.
-- Programs whose names only resemble a VNC server no longer count as one.
-- In the list of connections, a program that has just ended is named more reliably.
-- The Firewall card shows and checks every rule that Windows lists. The full check calls a port
-  blocked only if it knows the rules as they are now.
-- A block in Windows Firewall holds the address and a fixed note, no longer the title of the
-  finding: every account on the PC can read such a rule. Blocks made before keep theirs until
-  you undo them.
-- The finding about port forwarders says that its command removes all of them, also those you made.
-- Signing in works at once after Windows sets the clock back.
-- A finding you hid with **This was me** is still judged by the AI firewall, as the README says.
-- Ollama is asked only if the program that answers belongs to your account. **If you run Ollama
-  as a Windows service or under another account, it is refused now**, and the page says so.
-- A shortcut started as administrator no longer opens a browser with those rights. It says so
-  instead. (Where every program of your account has them anyway, it does open one.)
-- Reading OpenVPN configs has a time limit. What was not read is said on the page.
-- If you went back to ZeroTier Sentinel and now update again, the history and settings of the
-  program you used last count. The others are kept, and the installer's last page says where.
-- After an update from ZeroTier Sentinel, its old program folder could stay behind. Setup now waits up to
-  ten seconds for programs that still use it, and names the file if it cannot be deleted.
-- Uninstall removes the helper's empty working folders, and an update no longer gives
-  FirewallMate to another account. **To move it to another account, uninstall it first.**
+- **An automatic block that could not be made was closed without a word.** You are told now. If
+  Windows refused the block, it stays on the page as a suggestion you can approve.
+- **One program file that takes long to open held up the watch for remote-control programs.** The
+  others are looked at meanwhile now, and the page names the file.
+- If the regular check did not begin again after a pass, nobody was told. You hear of it now after
+  about six minutes, as you did before of a pass that does not end.
+- Many critical alerts at once could use up all notifications. One is always left for the warnings now.
+- If the file with your response settings is damaged or gone, a notification says so once, and the
+  page says it until you choose a mode again.
+- A program file that somebody wrote into is read again at the next look, also if its size and all
+  its times are the old ones.
 
 ## It misses less
 
-When in doubt, it now tells you. That brings a false alarm now and then; every one of
-them says why it is there, and can be put to an AI if you use one.
+When in doubt, it tells you. That brings a false alarm now and then; every one of them says why
+it is there, and can be put to an AI if you use one.
 
-- SSH, VNC, Telnet, Docker and most databases are known on another port too, by their program,
-  and Remote Desktop by the port that is set in Windows.
-- A port scan is noticed also when each visit is over before the next check, and also from the
-  home network and the internet.
-- Guessing of passwords that is spread over many addresses and a whole day is counted together.
-- A sign-in for which Windows kept no address is a warning, whatever name the caller gave.
-- A session without an account from ZeroTier, another VPN or the internet is a warning.
-- Remote Desktop that comes through a tunnel on this PC is told in more cases: also when somebody
-  goes back to a session that was still open, and when the password was wrong.
-- Wrong passwords that an SSH or web server on this PC was given are told as that, and they count
-  towards guessing from many addresses.
-- An OpenVPN config that waits for others counts as a server also if it names an address, and each
-  port it waits on is told. A running SoftEther VPN server has a row of its own.
-- Another program at a port that Windows uses with its neighbours is no longer taken for Windows.
-- A remote-control program is known by what its file says of itself, also under another name.
-  After a long check, FirewallMate looks for new ones again within seconds.
-- A program that the internet can reach is told of again after 90 days, also one that calls itself
-  a web server, unless it belongs to Windows or was installed for all users.
-- If there are more warnings of a kind than the page lists, it says how many.
-- A fault in one part of the watch no longer stops the parts behind it, and the page says so. If the
-  regular check itself stops, it begins again. Everything that watches also runs while the access key
-  cannot be read.
-- An alert is shown first and written to the history after that, so a disk that does not answer
-  cannot hold it back. Among those equally bad, who got in comes first.
-- A set of made-up attacks now runs with every change, with the number of false alarms beside it.
+- **New: firewall rules that let more in than before** are told for a day, as a warning if they open
+  much. Rules that open much and were there already are named once, together.
+- **New: a program that uses the network under the name of one of Windows' own**, such as svchost, or
+  under one that is easily misread as that, is a warning, unless it is the real one.
+- **New: a trusted account that signs in without an address**, over SSH for example, is told once a
+  day, and at once if the caller gives the name of another PC. Nobody can tell from which machine it came.
+- Failed sign-ins for which Windows kept no address are a warning from the first and critical from
+  five, whatever name the caller gave. If a program on your PC can look the same, the message says so.
+- A program that starts to listen is known by its name together with its folder, so another file
+  with a known name counts as new.
+- If the other side of a connection uses a server's port, the message says that the program here may
+  have called itself. It stays as serious as before.
 
-## A connection you do not know
+## If you use an AI
 
-- **Ask AI** stands beside every connection that looks unusual or suspicious, if you set up an AI.
-  The answer can be wrong, and the page says so.
-- The page and the AI now get facts about the program's file: where it is, who signed it,
-  whether the signature is valid, and what the file calls itself. A valid signature says who
-  made a program, not that it is safe. No row is hidden because of one.
-- Many files of one maker cost one question a day, not one each, and four questions of the day
-  are kept for what nobody has judged yet.
-- What FirewallMate sends to an AI leaves out the name of your PC and of your Windows account,
-  unless that is an everyday word or a well-known maker, such as admin, home or Dell. Claude
-  Code, Antigravity and Codex run under your account and can find it out by themselves. A program name that reads like an
-  instruction to it is not passed on, and one with invisible or mixed letters is never called safe.
-- Codex and Antigravity start in a folder that is marked as a project of its own, so that they do not
-  look for instructions in the folders above it.
-- What an AI said before it had these facts is shown as an old answer until it is asked again.
-- Another file in the place of a judged one is noticed within minutes. A program that keeps starting
-  from new files is asked about all the same, and no VPN config can keep the questions from being sent.
-- A warning is told also if the AI says that nothing has to be done.
-- Old alarms about ports that came from the fault with this PC's own connections are marked as
-  mistaken in the history.
-
-## One window
-
-- Each dashboard has one window. The shortcut brings it to the front, and an update closes the old ones.
-- A window that is signed out, as after a restart, says so and says how to get back.
-
-## Threat lists, if you want them
-
-- The page asks once whether FirewallMate may download public lists of known bad addresses
-  every day and compare them with what this PC talks to. **Off until you say yes.**
-- A connection with a listed address is a warning or a note. **Nothing is blocked because of a
-  list.** Lists have mistakes, so a hit is a reason to look, not proof.
-- The comparison happens on your PC. The owners of the lists see its internet address, the time,
-  and that FirewallMate is asking.
-- If you use an AI, it is told that a program met a listed address, with the program's name, the
-  port and the kind of list, never which address. A question whose answer can block somebody
-  says nothing of the lists.
-- With the same yes it asks GitHub, usually once a day, whether there is a newer FirewallMate, and
-  tells you. GitHub sees the same as the owners of the lists. It never updates itself.
-- If your PC's DNS server or router is on a list, you get a warning of its own, because somebody
-  may have changed that setting.
-
-## Another AI for when Ollama cannot answer
-
-- If your own PC is too small or too busy for Ollama, you can choose Claude Code, Antigravity or
-  Codex to answer instead. **None is chosen unless you do it**, because your data then goes to
-  that company. The page says who answered.
-
-## Quieter
-
-- Rules that several apps made for themselves share one note.
-- A browser asking Windows whether an account has a password is described calmly, without a count.
-- A ZeroTier that is switched off is no longer shown as a fault.
-- After a restart, the line that counts many notes is not written again if nothing changed.
-- If the program itself has a fault, a small file on your PC keeps its kind and place, nothing else
-  (`faults.log`). It is sent nowhere.
-- A slow PC gets more time for a check. If it is short of memory, the page says that this is why.
+- A signature counts only if the program really runs from the file that is there. Where that cannot
+  be told, because the program has ended or its file was moved, the page says that the maker is not
+  known, and the program is never called simply safe.
+- Of the 12 questions a day about connections, the last two are kept for what is serious, and the
+  very last for a program nobody asked about that day. When some have to wait, the page says why and
+  how long.
+- The number of questions is kept in two places, so a full disk, a damaged file or a restart does not
+  begin the limit again.
+- Ollama gets room for long questions, which its usual setting could have cut without saying so. An
+  answer that is too long to show says that it was cut.
+- More names of variables that hold a password are not passed on to Claude Code, Antigravity and
+  Codex, and neither is an address with a password in it, other than that of a proxy.
+- A folder or program whose name reads like instructions to an AI counts as unusual, and the name is
+  not passed on. The names of folders under Program Files are passed on only where only an
+  administrator can have chosen them.
 
 ## Known limits
 
-No independent expert has tested this version. It was checked by its own tests, by scanners
-and by AI reviewers. The last repairs had one such reading instead of two.
+**No independent person has reviewed this version.** It was checked by its own tests and by scanners. The
+changes since 2.1.0 were written by an AI and read again by the same one, not by a second reader.
 
-The installer is tried on Windows Server 2022 and 2025, also as an update of 1.5.0, 1.6.0, 2.0.0
-and 2.0.1.
-It has not been tried on Windows 10 or on a PC with an ARM processor.
+The installer is tried on Windows Server 2022 and 2025, also as an update of 1.5.0, 1.6.0, 2.0.0,
+2.0.1 and 2.1.0. It has not been tried on Windows 10 or on a PC with an ARM processor.
 
-**A list helps only a little.** Most bad addresses are on no list, and what goes through a proxy, or
-a VPN that is only in the browser, shows only the address of that. A file-sharing program meets listed addresses all the
-time. It can bring about five notifications on the first day after a start, and up to two a
-day after that, for each direction.
+The room for long questions was not tried with a real Ollama, only with a stand-in.
 
-**A block covers one address.** A device with both IPv4 and IPv6 can come in by the
-other one, and an IPv6 address from the internet changes easily.
+**A list helps only a little.** Most bad addresses are on no list. A block covers one address: a
+device with both IPv4 and IPv6 can come in by the other one. That a remote-control program runs is
+noticed, not whether somebody is in. The PC is watched only while you are signed in. See "Known
+limits" in the README, and SECURITY.md for what the reviews could and could not verify.
 
-The other AIs, as a second choice for Ollama, were tried with stand-ins, not with every version of
-their programs. That a remote-control program runs is noticed, not whether somebody is in. The PC
-is watched only while you are signed in. See "Known limits" in the README, and SECURITY.md for
-what the reviews could and could not verify.
+What came with 2.1.0, such as the lists of known bad addresses, is in
+[its own notes](https://github.com/AkandaAshraf/FirewallMate/releases/tag/v2.1.0).

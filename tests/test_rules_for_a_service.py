@@ -67,6 +67,8 @@ WIDE = {"rule": "Example wide", "name": "Example-Wide", "protocol": "Any", "prof
     ({"service": "ExampleService"}, "info", "confined to one Windows service"),
     ({"package": "S-1-15-2-1"}, "info", "confined to one app's container"),
     ({"owner": "S-1-5-21-1"}, "info", "confined to one app's container"),
+    ({"owner": "S-1-5-21-1", "forApp": True}, "info", "confined to one app's container"),
+    ({"owner": "S-1-5-21-1", "forApp": False}, "warning", "any program of that account can accept the traffic"),
 ])
 def test_only_a_rule_that_confines_nothing_is_a_warning(snap, analyse, change, severity, says):
     snap["firewallWideAllows"] = [{**WIDE, **change}]
@@ -92,8 +94,9 @@ $asked = New-Object System.Collections.ArrayList
 function One($r) {
   [PSCustomObject]@{ InstanceID = $r.name; Name = $r.name; DisplayName = $r.name; Direction = 'Inbound'
                      Action = 'Allow'; Enabled = $(if ($on[$r.name]) { 'True' } else { 'False' })
-                     Profile = 'Public'; Owner = $null
-                     DisplayGroup = ''; Group = ''; PolicyStoreSourceType = 'Local'; EdgeTraversalPolicy = 'Block' }
+                     Profile = 'Public'; Owner = $r.owner
+                     DisplayGroup = ''; Group = ''; PolicyStoreSourceType = 'Local'; EdgeTraversalPolicy = 'Block' } |
+    ForEach-Object { if ($null -ne $r.family) { $_ | Add-Member PackageFamilyName $r.family }; $_ }
 }
 function Get-NetFirewallRule { [CmdletBinding()] param($PolicyStore, $Direction, $Action, $Enabled, $Name)
   foreach ($r in $world) { if ((-not $Name -or $r.name -ceq $Name) -and (-not $Enabled -or $on[$r.name])) { One $r } }
@@ -101,7 +104,7 @@ function Get-NetFirewallRule { [CmdletBinding()] param($PolicyStore, $Direction,
 function Get-NetFirewallApplicationFilter { [CmdletBinding()]
   param([Parameter(ValueFromPipeline)]$Of, [switch]$All, $PolicyStore)
   process { foreach ($r in $world) { if ($All -or $r.name -ceq $Of.Name) {
-    [PSCustomObject]@{ InstanceID = $r.name; Program = $r.program; Package = $null } } } }
+    [PSCustomObject]@{ InstanceID = $r.name; Program = $r.program; Package = $r.package } } } }
 }
 function Get-NetFirewallPortFilter { [CmdletBinding()]
   param([Parameter(ValueFromPipeline)]$Of, [switch]$All, $PolicyStore)
@@ -126,8 +129,8 @@ function Enable-NetFirewallRule($Name) { $on[$Name] = $true }
 """
 
 
-def made_up(name, service="Any", program="Any", port="Any", on=True):
-    return {"name": name, "service": service, "program": program, "port": port, "on": on}
+def made_up(name, service="Any", program="Any", port="Any", on=True, **more):
+    return {"name": name, "service": service, "program": program, "port": port, "on": on, **more}
 
 
 def values(rules, broken=False, **extra):
@@ -166,12 +169,42 @@ def test_the_collector_says_which_service_a_rule_is_for(broken):
 
 
 @windows
+def test_the_collector_tells_a_rule_for_an_app_from_one_for_an_account():
+    """Windows gives both an owner. The app is named by its container, or only by its family."""
+    whose = {"container": {"package": "S-1-15-2-1", "family": ""}, "family": {"family": "Example.App_1"},
+             "account": {"family": ""}, "olderWindows": {}}
+    rules = [made_up(name + kind, port=at, owner="S-1-5-21-1-1001", **more) for name, more in whose.items()
+             for kind, at in (("", "Any"), ("Port", "3389"), ("Rpc", "RPC"))]
+    snap = collected(rules)
+    assert snap["firewallRulesScanned"] is True and not snap["errors"]
+    says = {"container": True, "family": True, "account": False, "olderWindows": None}
+    assert {r["rule"]: r["forApp"] for r in snap["firewallWideAllows"]} == says
+    assert {r["rule"]: r["forApp"] for r in snap["firewallAllowPorts"]} == {
+        "account": False, **{name + "Port": for_app for name, for_app in says.items()}}
+    assert {r["rule"]: (r["owned"], r["forApp"]) for r in snap["firewallAllowOther"]} == {
+        name + "Rpc": (True, for_app) for name, for_app in says.items()}
+    snap.update(firewall=[{"profile": "Public", "enabled": True, "effectiveInbound": "BlockInbound"}])
+    said, why = threat.port_reachable(22, {"Public"}, snap, {"path": SSHD})
+    assert said == "unknown" and "for the programs of one account" in why
+
+
+@windows
 def test_a_port_in_other_digits_does_not_end_the_reading_of_the_rules():
     odd = "\u0664\u0664\u0665"                             # digits to a pattern, but not to [int]
     snap = collected([made_up("odd", port=odd), made_up("range", port=f"{odd}-9"), *RULES])
     assert snap["firewallRulesScanned"] is True and not snap["errors"]
     read = {r["rule"] for r in snap["firewallAllowPorts"]}
     assert "port" in read and not {"odd", "range"} & read
+
+
+@windows
+def test_all_ports_by_number_are_any_port():
+    snap = collected([made_up("zero", port="0-65535"), made_up("one", port="1-65535"), made_up("less", port="2-65535"),
+                      made_up("program", program=SSHD, port="1-65535")])
+    assert [r["rule"] for r in snap["firewallWideAllows"]] == ["zero", "one"]
+    assert {(r["rule"], r["lo"], r["hi"]) for r in snap["firewallAllowPorts"]} == {
+        ("zero", 0, 65535), ("one", 0, 65535), ("less", 2, 65535)}
+    assert [r["rule"] for r in snap["firewallAllowPrograms"]] == ["program"]
 
 
 @windows

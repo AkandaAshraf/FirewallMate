@@ -3,19 +3,24 @@
 No such program is installed or started here. A pretend Windows says which
 programs run and what their files say about themselves.
 """
+import contextlib
 import copy
+import ctypes
 import json
 import os
+import shutil
 import subprocess
 import threading
 import time
+from ctypes import wintypes
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 import sentinel_app as app
 from conftest import LAN_IP, PEER, ZT_IP
-from ztmon import core, redact, remote
+from ztmon import core, makers, redact, remote
 from ztmon.remote import Facts, RemoteTools, recognise
 
 DOWNLOADS = "C:\\Users\\someone\\Downloads\\"
@@ -633,7 +638,12 @@ def test_a_file_that_stays_locked_is_read_a_few_times_and_its_program_leaves_the
     assert len(reads) == 4
 
 
-def test_a_file_that_was_exchanged_and_looks_the_same_is_read_again_after_half_a_day(pc, tmp_path):
+@pytest.mark.parametrize("wait", [
+    pytest.param(0, marks=pytest.mark.skipif(os.name != "nt", reason="asks Windows"), id="at once"),
+    pytest.param(12 * 3600, id="after half a day where Windows keeps no number")])
+def test_a_file_that_was_exchanged_and_looks_the_same_is_read_again(pc, tmp_path, monkeypatch, wait):
+    if wait:
+        monkeypatch.setattr(remote, "last_change", lambda path: 0)
     path, clock = tmp_path / "notes.exe", [1_800_000_000.0]
     path.write_bytes(b"harmless")
     seen = os.stat(path)
@@ -644,7 +654,7 @@ def test_a_file_that_was_exchanged_and_looks_the_same_is_read_again_after_half_a
     del pc.programs[10]
     path.write_bytes(b"anydesk!")                                    # the same size, file number and time
     os.utime(path, ns=(seen.st_atime_ns, seen.st_mtime_ns))
-    clock[0] += 12 * 3600
+    clock[0] += wait
     pc.start(11, str(path), ANYDESK)
     tools.scan()
     assert [r["tool"] for r in tools.view()["running"]] == ["anydesk"]
@@ -662,6 +672,172 @@ def test_what_the_file_says_later_corrects_the_entry(pc, name, says, left):
     assert tools.scan() is True and [r["tool"] for r in tools.view()["running"]] == left
     del pc.programs[10]
     assert tools.scan() is bool(left) and tools.view()["running"] == []
+
+
+def test_a_slow_look_does_not_put_off_the_next_one_for_long():
+    looks, over = [], threading.Event()
+
+    class Tools:
+        problem = ""
+
+        def scan(self):
+            looks.append(1)
+            if len(looks) == 2:
+                over.set()
+            time.sleep(1.5)
+            return False
+
+    watcher = remote.Watcher(Tools(), lambda: None)
+    watcher.LONGEST = 0.01
+    watcher.start()
+    assert over.wait(12)                                            # it was ten times as long as the look
+    watcher.stop()
+
+
+@pytest.fixture
+def reading(pc, monkeypatch):
+    """Files are read as they really are, on a pretend PC. Whoever opens held.exe waits until `let_go`."""
+    if os.name != "nt":
+        pytest.skip("asks Windows")
+    windows = remote.Windows()
+    windows.WAIT, windows.began, windows.let_go = 0.5, threading.Event(), threading.Event()
+
+    def details(path):
+        if path.endswith("held.exe"):
+            windows.began.set()
+            windows.let_go.wait(120)
+        said = pc.files[path]
+        return said.product, said.description, said.original, said.company
+    monkeypatch.setattr(windows, "_details", details)
+    monkeypatch.setattr(windows, "_signer", lambda path: pc.files[path].signer)
+    monkeypatch.setattr(pc, "facts", windows.facts)
+    yield windows
+    windows.let_go.set()
+
+
+def finishes(work, within=30):
+    thread = threading.Thread(target=work, daemon=True)
+    thread.start()
+    thread.join(within)
+    return not thread.is_alive()
+
+
+def running_after(tools, looks=200):
+    """What runs, once a look has found something."""
+    for _ in range(looks):
+        tools.scan()
+        if not tools.view()["problem"]:
+            break
+        time.sleep(0.05)
+    return {r["tool"]: r for r in tools.view()["running"]}
+
+
+def test_a_file_nobody_can_open_does_not_keep_the_others_from_being_looked_at(pc, reading):
+    tools = watched(pc)
+    running_after(tools)
+    pc.start(5000, DOWNLOADS + "held.exe")
+    pc.start(5001, DOWNLOADS + "x.exe", Facts(product="RustDesk"))
+    assert finishes(lambda: [tools.scan() or time.sleep(0.2) for _ in range(8)]), "still waiting for the file"
+    view = tools.view()
+    assert [r["tool"] for r in view["running"]] == ["rustdesk"] and "held.exe" in view["problem"]
+    reading.let_go.set()
+    found = running_after(tools)                                    # and it is not forgotten
+    assert found["anydesk"]["pids"] == [5000] and not found["anydesk"]["byName"] and found["anydesk"]["fresh"]
+
+
+def test_what_is_known_can_be_asked_for_while_a_file_is_read(pc, reading):
+    tools, reading.WAIT = watched(pc), 100
+    pc.start(5000, DOWNLOADS + "held.exe")
+    threading.Thread(target=tools.scan, daemon=True).start()
+    assert reading.began.wait(30)
+    assert finishes(tools.view) and finishes(lambda: tools.connected(4000)) and not reading.let_go.is_set()
+
+
+def test_one_that_ran_before_and_was_read_late_is_not_called_new(pc, reading):
+    pc.start(5000, DOWNLOADS + "held.exe")
+    tools = watched(pc)
+    assert tools.view()["running"] == []
+    reading.let_go.set()
+    assert running_after(tools)["anydesk"]["fresh"] is False
+
+
+@pytest.mark.skipif(os.name != "nt", reason="asks Windows")
+@pytest.mark.parametrize("asked", ["_details", "_signature", "_rights"])
+def test_the_regular_check_does_not_wait_for_such_a_file_either(tmp_path, monkeypatch, asked):
+    windows, let_go = remote.Windows(), threading.Event()
+    windows.WAIT = 0.05
+    monkeypatch.setattr(windows, asked, lambda path: let_go.wait(120), raising=False)
+    (tmp_path / "held.exe").write_bytes(b"MZ")
+    said = []
+    try:
+        assert finishes(lambda: said.append(makers.Makers(lambda: windows)(str(tmp_path / "held.exe"), os.getpid())))
+        assert said[0]["signature"] in (makers.UNKNOWN, makers.UNSURE)
+    finally:
+        let_go.set()
+
+
+class _Later(ctypes.Structure):
+    _fields_ = [("a", ctypes.c_void_p), ("b", ctypes.c_void_p), ("at", ctypes.c_uint64), ("event", wintypes.HANDLE)]
+
+
+@pytest.fixture
+def everybody_waits(tmp_path):
+    """A real file. Windows lets everybody who opens it wait until `let_go`, for that is what this program asked."""
+    if os.name != "nt":
+        pytest.skip("asks Windows")
+    path = tmp_path / "held.exe"
+    shutil.copyfile(core._system_directory() / "where.exe", path)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.restype = kernel.CreateEventW.restype = wintypes.HANDLE
+    file = wintypes.HANDLE(kernel.CreateFileW(str(path), 0x80000000, 0x7, None, 3, 0x40000000, None))
+    later, size = _Later(event=kernel.CreateEventW(None, True, False, None)), wintypes.DWORD()
+    kernel.DeviceIoControl(file, 0x90008, None, 0, None, 0, ctypes.byref(size), ctypes.byref(later))
+    granted, closed = ctypes.get_last_error() == 997, []
+
+    def let_go():
+        if not closed:
+            closed.append(kernel.CloseHandle(file))
+    if not granted:
+        let_go()
+        pytest.skip("this disk has no such locks")
+    yield SimpleNamespace(path=path, let_go=let_go)
+    let_go()
+    kernel.WaitForSingleObject(wintypes.HANDLE(later.event), 10_000)        # Windows writes into `later` until then
+    kernel.CloseHandle(wintypes.HANDLE(later.event))
+
+
+def test_a_real_file_that_lets_everybody_wait_is_neither_waited_for_nor_kept_open(everybody_waits):
+    windows, said, path = remote.Windows(), [], everybody_waits.path
+    windows.WAIT = 0.2
+    ask = makers.Makers(lambda: windows)
+    assert finishes(lambda: said.append(ask(str(path), os.getpid())), 60)
+    assert said[0]["signature"] in (makers.UNKNOWN, makers.UNSURE)
+
+    def hold():
+        with windows.held(str(path), os.getpid()):
+            said.append("held")
+
+    def try_it():
+        with contextlib.suppress(TimeoutError):
+            hold()
+    assert finishes(try_it, 60) and said[1:] == []
+    everybody_waits.let_go()
+    end = time.monotonic() + 60
+    while time.monotonic() < end:                                   # those who waited come now, and close it again
+        try:
+            path.rename(path.with_name("free.exe"))
+            break
+        except OSError:
+            time.sleep(0.05)
+    assert path.with_name("free.exe").exists()
+    path.with_name("free.exe").rename(path)
+    deadline = time.monotonic() + 60
+    while said[-1] != "held" and time.monotonic() < deadline:       # and it can be held like any other
+        with contextlib.suppress(OSError):
+            hold()
+        time.sleep(0.05)
+    assert said[-1] == "held"
+    path.unlink()
 
 
 @pytest.mark.parametrize("name", ["AnyDesk.exe", "help.exe"])

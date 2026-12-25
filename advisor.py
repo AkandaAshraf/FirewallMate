@@ -46,6 +46,7 @@ import copy
 import getpass
 import hashlib
 import http.client
+import itertools
 import json
 import os
 import re
@@ -67,7 +68,10 @@ from ztmon import claude_api, core, faults, loopback, makers, redact, web
 CONFIG_PATH = claude_api.FOLDER / "advisor.json"
 KEY_HEADER = "X-ZTS-Key"
 MAX_PROMPT_CHARS = 24000      # stays inside the Windows command-line limit
-MAX_REPLY_CHARS = 4000
+MAX_REPLY_CHARS = 4100         # a little more than the page shows, so that it can say when something is missing
+# Ollama's context is 4,096 tokens on a PC with an ordinary graphics card, for question and answer together, and
+# what does not fit is cut off in silence. A question longer than this gets one with room for the longest.
+OLLAMA_LONG, OLLAMA_CONTEXT = 8000, 12288      # characters, tokens
 MAX_OLLAMA_BYTES = 8_000_000   # its reply also holds a long list of numbers that is not used
 POLL_SECONDS = 3.0             # how often to check the dashboard for questions
 RETRY_SECONDS = 15.0           # while the dashboard does not answer
@@ -265,9 +269,12 @@ VERDICTS = ("safe", "unusual", "suspicious")
 KIND_NOTES: dict[str, str] = {
     "zt-inbound": ("Another machine on a ZeroTier network opened, or tried to open, a connection to a service on this "
                    "PC. udp_packet_only: no more than a packet arrived, and its sender can be forged. "
-                   "ports_reached_in_ten_minutes: it reached that many different ports, as a scan does."),
+                   "ports_reached_in_ten_minutes: it reached that many different ports, as a scan does. "
+                   "other_side_port_is_a_server_port: a program here may have made the connection itself, but whoever "
+                   "comes in can choose that port freely, so it does not make the visit harmless."),
     "inbound": ("A machine on another network (the local network or another VPN) connected in to a service on this PC. "
-                "udp_packet_only and ports_reached_in_ten_minutes mean the same as for zt-inbound. With "
+                "udp_packet_only, ports_reached_in_ten_minutes and other_side_port_is_a_server_port mean the same as "
+                "for zt-inbound. With "
                 "internet_addresses_that_connected it is about the program: machines on the internet reached it at an "
                 "ordinary port. That can be a game, a server or file sharing that the owner opened, or a back door. "
                 "program_in_a_folder_open_to_all: it runs from a folder where any program can put files."),
@@ -303,7 +310,10 @@ KIND_NOTES: dict[str, str] = {
                 "new-peer (an address that never connected here before), new-port (a known address using a "
                 "port it never used), odd-hour (a known address at an hour it was never here), slow-scan (one "
                 "address reaching many different ports within a day), returns (failed sign-ins from one "
-                "address on several days), new-listener (a program accepting connections that did not before)."),
+                "address on several days), new-listener (a program accepting connections that did not before), "
+                "false-name (a program with the name of one of Windows' own, or one that is easily read as that, "
+                "which is not that one: seldom harmless. Only in Program Files, or with a name that is not quite the "
+                "same, can it be an honest program's by chance, or a copy of the real one: see its_own_file_is_in)."),
     "remote-tool": ("A program that lets somebody else see and control this PC (such as AnyDesk or TeamViewer) is "
                     "running. It is used for honest help and by false call centres alike; which it is cannot be seen."),
     "listed": ("This PC connected, or tried to connect, to an address on a public list of known bad addresses "
@@ -573,6 +583,8 @@ def _find_tool(name: str) -> str | None:
 
 
 WORKPLACE = "FirewallMate-ai-"
+LEFT_OVERS_EVERY = 3600.0
+LEFT_OVERS_MOST, LEFT_OVERS_SECONDS = 2000, 2.0     # any account may fill ProgramData with folders of such a name
 
 
 def _own_project(folder: Path) -> None:
@@ -615,13 +627,6 @@ def _workplace(project: bool = True):
     try:
         if project:
             _own_project(folder)        # if that fails, the AI is not asked
-        mine = install.sddl_of(folder)
-        for old in base.glob(f"{WORKPLACE}*"):      # left by one that was cut off
-            with contextlib.suppress(OSError):
-                # Any account may make a folder with such a name. While one that others can write in is deleted,
-                # they could put a link into it, and what the link leads to would be deleted as well.
-                if time.time() - old.stat().st_mtime > 86400 and mine and install.sddl_of(old) == mine:
-                    shutil.rmtree(old, ignore_errors=True)
         yield str(folder)
     finally:
         for _ in range(20):             # Windows can keep it for a moment after a program in it was ended
@@ -631,13 +636,41 @@ def _workplace(project: bool = True):
             time.sleep(0.1)
 
 
-_SECRET = re.compile(r"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)S?$"
-                     r"|(?:^|[\W_])(KEY|APIKEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PAT|CREDENTIAL)S?(?=[\W_]|$)", re.IGNORECASE)
+def clear_left_overs() -> None:
+    """Delete the folders of tools that were cut off. Not while a question runs, and it ends soon, however many are there."""
+    base, until, mine = core._known_folder("ProgramData"), time.monotonic() + LEFT_OVERS_SECONDS, ""
+    if base is None:
+        return
+    from ztmon import install
+    with contextlib.suppress(OSError, AdvisorError), os.scandir(base) as entries:
+        for entry in itertools.islice(entries, LEFT_OVERS_MOST):
+            if time.monotonic() > until:
+                return
+            with contextlib.suppress(OSError):
+                if not entry.name.startswith(WORKPLACE) or time.time() - entry.stat().st_mtime <= 86400:
+                    continue
+                if not mine:                        # what one of ours looks like
+                    with _workplace() as made:
+                        mine = install.sddl_of(Path(made))
+                    if not mine:
+                        return
+                # Any account may make a folder with such a name. While one that others can write in is deleted,
+                # they could put a link into it, and what the link leads to would be deleted as well.
+                if install.sddl_of(Path(entry.path)) == mine:
+                    shutil.rmtree(entry.path, ignore_errors=True)
+
+
+_SECRET = re.compile(r"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|PASSPHRASE|CREDENTIAL|COOKIE)S?$"
+                     r"|(?:^|[\W_])(KEY|APIKEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|PASS|PASSPHRASE|PAT|CREDENTIAL|O?AUTH"
+                     r"|SESSION|COOKIE|DSN)S?(?=[\W_]|$)|CONN(ECTION)?_?STR(ING)?", re.IGNORECASE)
+# An address with a sign-in in front of the host, or a list of settings with a password in it
+_SIGN_IN = re.compile(r"://(?:[^\s/?#]{0,2000}|[^\s/:]{0,300}:\S{0,2000})@|(?:^|;)\s*(?:password|pwd)\s*=", re.IGNORECASE)
+_NEEDED = {"PATH", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "CLAUDE_CONFIG_DIR", "CODEX_HOME"}
 
 
 def _tool_env(argv: list[str]) -> dict[str, str] | None:
     """The environment for one of the built-in setups: ours, without what is a
-    key or a password by its name.
+    key or a password by its name, or holds a sign-in.
 
     Each of these tools has a sign-in of its own. A key left in the environment
     for other work would be used instead of it, and then every question is
@@ -648,7 +681,9 @@ def _tool_env(argv: list[str]) -> dict[str, str] | None:
         return None
     return {name: value for name, value in os.environ.items()
             if (argv[0] == "claude" and name.upper() == "CLAUDE_CODE_OAUTH_TOKEN")       # the plan's own
-            or not (_SECRET.search(name) or name.upper().startswith(("ANTHROPIC_", "CLAUDE_CODE_USE_", "OPENAI_")))}
+            or name.upper() in _NEEDED
+            or not (_SECRET.search(name) or name.upper().startswith(("ANTHROPIC_", "CLAUDE_CODE_USE_", "OPENAI_"))
+                    or _SIGN_IN.search(value))}
 
 
 def _run_command(cfg: dict, prompt: str) -> str:
@@ -716,7 +751,10 @@ def _ollama(url: str, seconds: float, body: dict | None = None) -> dict:
             resp = conn.getresponse()
             if resp.status != 200:
                 raise http.client.HTTPException(f"HTTP error {resp.status}: {resp.reason}")
-            answer = json.loads(resp.read(MAX_OLLAMA_BYTES).decode("utf-8"))
+            try:
+                answer = json.loads(resp.read(MAX_OLLAMA_BYTES).decode("utf-8"))
+            except RecursionError:                  # brackets in brackets without end
+                raise ValueError("its answer has another form") from None
         except (OSError, ValueError, http.client.HTTPException):
             if time.monotonic() >= until:
                 raise TimeoutError(f"its answer was not complete after {seconds} seconds") from None
@@ -741,6 +779,8 @@ def _run_ollama(cfg: dict, prompt: str) -> str:
     if parts.scheme not in ("http", "https") or (parts.hostname or "") not in ("127.0.0.1", "localhost", "::1"):
         raise AdvisorError("the ollama provider only talks to a model on this PC")
     body = {"model": cfg.get("model") or PRESETS["ollama"]["model"], "prompt": prompt, "stream": False}
+    if len(prompt) > OLLAMA_LONG:       # only then: it takes more memory, and Ollama loads the model again for it
+        body["options"] = {"num_ctx": OLLAMA_CONTEXT}
     try:
         said = _ollama(url, int(cfg.get("timeout_seconds") or 180), body).get("response")
     except (OSError, ValueError, http.client.HTTPException) as exc:
@@ -1020,6 +1060,7 @@ class Loop:
         self.next_look = 0.0
         self._choices: list[dict] = []
         self._choices_at = float("-inf")
+        self._cleared = float("-inf")           # when left-over folders were looked for
         self._tested: dict[str, dict] = {}      # results of this run, also those that could not be saved
         self._heard_of: dict[str, float] = {}   # programs whose names speak to an AI -> when the owner heard of it
         self.trouble = Trouble()
@@ -1172,6 +1213,9 @@ class Loop:
         elif self.cfg.get("enabled") and now >= self.next_look:
             self.next_look = now + self.interval
             self._look(now)
+        elif time.monotonic() - self._cleared >= LEFT_OVERS_EVERY:      # nothing is asked: time for the rest
+            self._cleared = time.monotonic()
+            clear_left_overs()
         return POLL_SECONDS
 
     @staticmethod

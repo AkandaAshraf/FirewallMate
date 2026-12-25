@@ -206,9 +206,9 @@ def test_firewall_rules_are_classified_or_declared_unread(audited):
         assert whole(row["lo"]) and whole(row["hi"]) and 0 <= row["lo"] <= row["hi"] <= 65535
         assert isinstance(row["owned"], bool) and isinstance(row["program"], str)
         assert isinstance(row["profiles"], list) and isinstance(row["remoteAddresses"], list)
-        assert ("port" in row) == (row["lo"] == row["hi"])
+        assert ("port" in row) == (row["lo"] == row["hi"]) and row["name"]
     for row in audited["firewallAllowPrograms"]:
-        assert row["program"] and "%" not in row["program"] and isinstance(row["profiles"], list)
+        assert row["program"] and "%" not in row["program"] and isinstance(row["profiles"], list) and row["name"]
     for row in audited["firewallAllowOther"]:
         assert row["keyword"] and not row["keyword"].isdigit()
     for row in audited["firewallUnclassified"]:

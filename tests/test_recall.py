@@ -32,17 +32,19 @@ from recall_cases import (
     clean_pc,
 )
 
-from ztmon import arrivals, core, lists, novelty, remote, threat
+from ztmon import arrivals, core, flows, lists, novelty, remote, threat
 
 # Neither may get worse. A new case raises the first; whoever makes false alarms fewer lowers the second.
-FLAGGED_AT_LEAST = 248
+FLAGGED_AT_LEAST = 286
 # The scanner that puts a page into a shared folder (twice, three alerts each) and the laptop that looks
 # for shares (two). Both are ordinary at home, and nothing in them says that they are not an attack.
 # And the program that signs in to this PC itself (one, however often in a day): Windows writes down the
 # same of somebody on the network who gives this PC's name.
 # And a new game that others on the internet join (one in 90 days for the same program and port): a back
 # door looks the same.
-FALSE_ALARMS_AT_MOST = 10
+# And once, at the first look, one card for that game's firewall rule (it is not in the Program Files folder),
+# Windows' own rule for wireless displays, and the rule of a tunnel that names a port and no program.
+FALSE_ALARMS_AT_MOST = 11
 
 REPLACED = ("firewall", "ztInterfaces", "remoteDesktopPorts")       # one state, not a list that something is added to
 NAMES = {pid: name for name, pid in PIDS.items()}
@@ -92,14 +94,22 @@ class Watched:
         self.find = lambda address: (listed[core.norm_ip(address)], "a network") if core.norm_ip(address) in listed \
             else None
 
-        def program(pid):
-            return NAMES.get(pid, "unknown"), "windows"
+        class Files:                                # as etw.Programs
+            def __call__(self, pid):
+                name = NAMES.get(pid, "unknown")
+                return name.removesuffix(" (downloads)").removesuffix(" (beside)"), \
+                    "user-writable folder" if name.endswith(" (downloads)") else "windows"
+
+            def path(self, pid):
+                return "C:\\Windows\\svchost.exe" if NAMES.get(pid, "").endswith(" (beside)") else ""
+        program = Files()
         self.detector = threat.Detector(notify=False)
         self.windows = Programs()
         self.tools = remote.RemoteTools(self.windows, clock.time, ("c:\\program files\\", "c:\\windows\\"))
         self.visitors = arrivals.Arrivals(program, clock.time)
         self.visitors.remote_control = self.tools.tool_of
         self.hits = lists.Hits(self.find, program, clock.time)
+        self.connections = flows.Flows(program, clock.time)
 
     def snapshot(self, step: Step) -> dict:
         snap = copy.deepcopy(PC)
@@ -118,6 +128,7 @@ class Watched:
         for protocol, direction, pid, local, lport, there, rport in step.flows:
             self.visitors.add(protocol, direction, pid, local, lport, there, rport)
             self.hits.add(protocol, direction, pid, lport, there, rport)
+            self.connections.add(protocol, direction, pid, local, lport, there, rport)
         if step.check:
             self.visitors.learn(snap)
             listening, temporary = self.detector.listeners(snap), threat.dynamic_port_start(snap)
@@ -126,6 +137,7 @@ class Watched:
         view = self.tools.view()
         lifelines = [(address, self.find(address)) for address in snap["lifelines"]]
         snap = {**snap, "heard": rows, "heardLeftOut": left_out, "remoteTools": view, "listed": self.hits.recent(),
+                "programs": self.connections.programs(),
                 "listedLifelines": [{"remote": a, "list": on[0], "network": on[1]} for a, on in lifelines if on],
                 "remotePids": {pid: row["name"] for row in view["running"] for pid in row["pids"]}}
         self.events = self.detector.analyse({**snap, "visits": self.visitors.visits()}) if step.check \

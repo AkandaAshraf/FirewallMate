@@ -313,18 +313,17 @@ output being trusted.
   titles and details) are never copied in. What somebody else can
   choose is the file name of a program on this PC, the names in its file if its
   signature is good, and, for a program under Program Files, the names of its folders
-  there and of its Windows service (section 7). Only names of a plain shape are passed on,
-  none that looks like an address or an id, and none that holds the name of this PC or
-  of its account, also when that is joined to other words (a name of up to four letters only as a
-  word of its own). A name that is merely like it, such as a first name or a nickname, can still
-  pass, and so does an everyday word or the name of a well-known maker (*user*, *office*, *Dell*) even if
-  your account or PC is called that. One that reads like instructions
-  (two or more words such as *ignore*, *choice* or *nothing*) is replaced by *a name
-  that reads like instructions*, the page calls such a program unusual, and an AI's word that
-  nothing needs to be done is then shown to you as *worth a look*: with every warning, and for notes
-  once a day for each such name. No list of
-  such words is complete. Only somebody who can already start a program on this PC can
-  choose these names;
+  there, as far as only an administrator can have chosen them, and of its Windows service (section
+  7). Only names of a plain shape are passed on, none that looks like an address or an id, and
+  none that holds the name of this PC or of its account, also when that is joined to other words
+  (a name of up to four letters only as a word of its own). A name that is merely like it, such as
+  a first name or a nickname, can still pass, and so does an everyday word or the name of a
+  well-known maker (*user*, *office*, *Dell*) even if your account or PC is called that. One that
+  reads like instructions (two or more words such as *ignore*, *choice* or *nothing*) is replaced
+  by *a name that reads like instructions*, the page calls such a program unusual, and an AI's
+  word that nothing needs to be done is then shown to you as *worth a look*: with every warning,
+  and for notes once a day for each such name. No list of such words is complete. Only somebody
+  who can already start a program on this PC can choose these names;
 - a final check refuses to send if an address or network id that was replaced
   or withheld is still present, or anything else with the form of an address, a
   ZeroTier network id, an e-mail address, a Windows account id or a path; the `--preview` option of `advisor.py` shows the prompt of a review (the
@@ -393,11 +392,11 @@ output being trusted.
   others in the same way. This keeps the
   account name out of the working folder only: the tool runs as you, with your
   environment variables, because it needs your profile for its sign-in, so it
-  can still see that name. Variables that are a key, token or password by their
-  name are left out, so that a key kept there for other work is neither handed
-  over nor billed. That goes by a list of words, which is not complete: a password
-  in a variable with some other name, such as `MYSQL_PWD` or one that ends in
-  `PASSPHRASE`, is handed over. One exception: `claude`, and only `claude`, gets
+  can still see that name. Variables that are a key, token, session or password by their
+  name, or hold an address with a password in it, are left out, so that a key kept there
+  for other work is neither handed over nor billed. No list of such names is complete. The
+  address of a proxy is passed on as it is, also with a password in it, or the tool could not
+  reach its service. One exception: `claude`, and only `claude`, gets
   `CLAUDE_CODE_OAUTH_TOKEN` if you have set it, because that is the sign-in of
   your Claude plan. A command you wrote into `advisor.json` yourself gets all your
   variables. `claude` and `codex` read the summary from their standard input. `agy`
@@ -499,7 +498,8 @@ blocked; or blocks that were never made being believed.
 - blocks are inbound only and in memory only. They sit in a dynamic session
   that Windows deletes when the process ends, and each has a deadline; if one
   cannot be lifted in time, the whole session is ended;
-- unreadable or damaged settings lead to the mode that never blocks. If Automatic
+- unreadable or damaged settings lead to the mode that never blocks. A notification says
+  so once, and the page until you choose a mode again. If Automatic
   was on and its limits could not be saved, or are damaged, it is off after a
   restart: a notification says so once, and the page until you choose again;
 - the block test (`ztmon/prove.py`) opens a port on one address you pick, for
@@ -570,14 +570,22 @@ receives who, where and which port for each TCP and UDP flow, and no content.
   these words. A program running as you can make Windows trust a certificate for your
   account, so a good signature is no proof against such a program. Whether a certificate
   was withdrawn is not looked up, because that would need a request to the internet.
+- **Another file in its place.** What is at a program's path need not be what runs. So
+  Windows is asked whether the program was started from the file that is there, and the file
+  is held while it is read. If that is not so or cannot be told, no maker is named, and the
+  program is never called simply safe. That is also the case for a harmless program that had ended
+  before its file was looked at. Where only an administrator can exchange the file, it is
+  not asked. *Residual risk:* the question is one that Windows answers but Microsoft does not
+  document. If a later Windows no longer answers it, no maker is named for programs outside such folders.
 - **What leaves the PC.** Fixed words, numbers, that file name, those names, and for
   a program under Program Files the folders it is in and its Windows service. Of any
   other folder only its kind is told, because a path can hold the name of the account. The
   advisor looks for addresses once more and refuses to send if it finds one.
 - **A wrong verdict.** A verdict is shown and blocks nothing. When the AI newly calls a
   connection suspicious, a notification says so too. The page calls a verdict an
-  opinion that can be wrong. A known remote-control program and a file whose signature is not
-  valid are never called safe, whatever the AI says. A verdict given before the file
+  opinion that can be wrong. A known remote-control program, a file whose signature is not
+  valid and a program that could not be compared with its file are never called safe, whatever
+  the AI says. A verdict given before the file
   was looked at, or before another maker's file turned up under the same name, stays
   on the page as an old one until the AI has answered again. *Residual risk:* an
   AI can call malware safe. A malicious program can use an ordinary name, port
@@ -589,6 +597,9 @@ receives who, where and which port for each TCP and UDP flow, and no content.
 the publisher named in the file's signature and the details in the file, with Windows' own functions
 and never over the network. A file that cannot be read yet, because an antivirus is checking it,
 say, is tried three more times; until then its program is known by its name only.
+One that makes everybody wait who opens it holds up neither the page nor the look at the
+others for more than a few seconds: the page names it, and it is asked again at each look.
+After a slow look the next one can come up to ten seconds later.
 
 - **What it can close.** Only what matches its fixed list, and only after a click on
   the dashboard, for which the access key is needed. The AI helper's key does not open
@@ -719,9 +730,9 @@ installer on the release page could replace that file too. The statement is the
 stronger check, and strongest when it also has to name the workflow and the tag:
 
 ```powershell
-gh attestation verify FirewallMate-Setup-2.1.0.exe --repo AkandaAshraf/FirewallMate `
+gh attestation verify FirewallMate-Setup-2.1.1.exe --repo AkandaAshraf/FirewallMate `
   --signer-workflow AkandaAshraf/FirewallMate/.github/workflows/release.yml `
-  --source-ref refs/tags/v2.1.0
+  --source-ref refs/tags/v2.1.1
 ```
 
 **FirewallMate never updates itself.** If you switched the threat lists on, it asks GitHub

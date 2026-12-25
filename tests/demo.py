@@ -515,9 +515,10 @@ class DemoPrograms:
 
 def demo_look(path: str, pid: int) -> dict:
     """Stands in for makers.Makers, which would read the files."""
+    from ztmon import makers
     path, signature, signer, product, about, service = DEMO_FILES[pid]
-    return {"path": path, "signature": signature, "signer": signer, "product": product, "company": signer,
-            "about": about, "service": service, "tool": ""}
+    return {**dict.fromkeys(makers.FIELDS, ""), "path": path, "signature": signature, "signer": signer,
+            "product": product, "company": signer, "about": about, "service": service}
 
 
 class DemoProof:

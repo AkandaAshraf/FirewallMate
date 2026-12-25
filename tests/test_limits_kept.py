@@ -11,12 +11,14 @@ import ctypes
 import json
 import os
 import stat
+from types import SimpleNamespace
 
 import pytest
 from pretend_blocks import PretendBlocks
+from test_flows import Clock
 from test_respond import BAD, GOOD_LAYER, Rig, finding
 
-from ztmon import core, respond
+from ztmon import core, flows, respond
 
 windows = pytest.mark.skipif(os.name != "nt", reason="how Windows holds and protects a file")
 
@@ -109,8 +111,157 @@ def test_once_it_can_be_saved_again_automatic_goes_on_and_still_counts(auto):
 
 def test_a_block_windows_refused_uses_up_none_of_the_hour(auto):
     auto.blocks.error = "adding the temporary block failed"
-    assert auto.decide("block_hour")["state"] == "closed"
+    assert auto.decide("block_hour")["state"] == "suggested"
     assert auto.r._auto == [] and restarted(auto)._auto == []
+
+
+# ------------------------------------------------------------ what the AI was asked
+def asked(rig, r, most=99):
+    """How many questions it gets now, each about another address. The AI sees no need to act."""
+    done = 0
+    for _ in range(min(most, respond.ASKS_PER_HOUR + 2)):
+        rig.others = getattr(rig, "others", 0) + 1
+        r.consider([finding(f"198.51.100.{rig.others}", key=f"q{rig.others}")], lambda ip: "")
+        case = r.next_case()
+        if case:
+            r.taken(case["id"])
+            r.decide(case["id"], "nothing", "", "claude", lambda ip: "", "")
+            done += 1
+    return done
+
+
+@pytest.fixture
+def usual():
+    """As after the first start, with the usual settings on file."""
+    rig = Rig()
+    rig.now = 1_000_000.0
+    assert rig.r._save()
+    yield rig
+    core._storage_problems.clear()
+
+
+@pytest.mark.parametrize("broken", WAYS)
+@pytest.mark.parametrize("back_before_the_restart", [False, True])
+def test_what_was_asked_while_nothing_could_be_saved_still_counts_after_a_restart(usual, broken,
+                                                                                  back_before_the_restart):
+    with broken(usual.r.path):
+        before = asked(usual, usual.r, 4)
+        if not back_before_the_restart:
+            after = asked(usual, restarted(usual))
+    if back_before_the_restart:
+        after = asked(usual, restarted(usual))
+    assert before == 4 and after == respond.ASKS_PER_HOUR - 4
+    usual.now += 3601
+    assert asked(usual, restarted(usual)) == respond.ASKS_PER_HOUR      # and none counts twice
+
+
+@pytest.mark.parametrize("junk", ["junk", '{"mode": "ask", "asked": [', "[]"])
+def test_a_damaged_file_does_not_begin_the_limit_again(usual, junk):
+    asked(usual, usual.r)
+    usual.r.path.write_text(junk, encoding="utf-8")
+    try:
+        assert asked(usual, restarted(usual)) == 0
+    finally:
+        usual.r.path.with_name("respond.damaged.json").unlink(missing_ok=True)
+
+
+def test_a_question_that_nothing_can_count_is_not_asked_and_the_page_says_so(usual, monkeypatch):
+    with full_disk(usual.r.path), pytest.MonkeyPatch.context() as patch:
+        patch.setattr(core, "note_down", lambda path, times: False)
+        usual.r.consider([finding()], lambda ip: "")
+        with pytest.raises(respond.RespondError, match="could not be counted"):
+            usual.r.taken(usual.r.next_case()["id"])
+        assert usual.r.next_case() is None and usual.r._asked == []
+        assert "is not asked about threats now" in usual.r.view(GOOD_LAYER)["askLimit"]
+    assert usual.r.next_case() and usual.r.view(GOOD_LAYER)["askLimit"] == ""       # it is still the same question
+    assert asked(usual, usual.r) == respond.ASKS_PER_HOUR
+
+
+@pytest.mark.parametrize("file", ["respond.json", "respond-asked.json"])
+def test_questions_from_a_clock_that_was_ahead_do_not_block_those_of_every_day_after(usual, file):
+    ahead = [usual.now + 9_000_000] * respond.ASKS_PER_DAY
+    (core.DATA / file).write_text(json.dumps({"mode": "ask", "asked": ahead, "auto": [], "spared": {}}), "utf-8")
+    for _ in range(2):
+        assert asked(usual, restarted(usual)) == 0      # switched on for a few hours a day
+        usual.now += 13 * 3600
+    assert asked(usual, restarted(usual)) == respond.ASKS_PER_HOUR
+
+
+def test_a_count_that_cannot_be_read_is_waited_for_but_not_for_more_than_a_day(usual, monkeypatch):
+    read = core.read_kept
+    asked(usual, usual.r, 2)
+    usual.r._note.unlink()                              # as an older version left it
+    monkeypatch.setattr(core, "read_kept", lambda path, what: (None, False))
+    now = restarted(usual)
+    assert asked(usual, now) == 0 and "is not known" in now.view(GOOD_LAYER)["askLimit"]
+    monkeypatch.setattr(core, "read_kept", read)
+    assert asked(usual, now) == respond.ASKS_PER_HOUR - 2
+    usual.r._note.unlink()
+    monkeypatch.setattr(core, "read_kept", lambda path, what: (None, False))
+    for _ in range(2):
+        assert asked(usual, restarted(usual)) == 0
+        usual.now += 13 * 3600
+    assert asked(usual, restarted(usual)) == respond.ASKS_PER_HOUR
+
+
+@pytest.fixture
+def listed():
+    """The list of connections on file, and something new in it at each step."""
+    clock, made = Clock(), []
+
+    def start():
+        made.append(flows.Flows(lambda pid: (f"server{pid}", "another folder"), clock))
+        return made[-1]
+
+    def ask(r, times=1):
+        done = 0
+        for _ in range(times):
+            clock.now += flows.BATCH_EVERY + 1
+            r.add("tcp", "in", int(clock.now) % 100_000, "192.168.50.20", 8443, "203.0.113.80", 40000)
+            batch = r.next_batch()
+            if batch:
+                done += 1
+                r.answered(batch["id"], [], "x")
+        return done
+    first = start()
+    assert ask(first) == 1
+    yield SimpleNamespace(start=start, ask=ask, r=first, clock=clock)
+    core._storage_problems.clear()
+
+
+@pytest.mark.parametrize("broken", WAYS)
+def test_what_was_asked_about_connections_while_nothing_could_be_saved_counts_too(listed, broken):
+    with broken(listed.r.path):
+        assert listed.ask(listed.r, 5) == 5
+    assert listed.ask(listed.start(), 20) == flows.BATCHES_PER_DAY - 6
+    listed.clock.now += 86400
+    assert listed.ask(listed.start(), 1) == 1
+
+
+def test_a_damaged_list_of_connections_does_not_begin_the_limit_again(listed):
+    assert listed.ask(listed.r, 11) == 11
+    listed.r.path.write_text("junk", encoding="utf-8")
+    try:
+        assert listed.ask(listed.start(), 3) == 0
+    finally:
+        listed.r.path.with_name("flows.damaged.json").unlink(missing_ok=True)
+
+
+def test_connections_are_not_asked_about_while_nothing_can_count_it(listed):
+    with full_disk(listed.r.path), pytest.MonkeyPatch.context() as patch:
+        patch.setattr(core, "note_down", lambda path, times: False)
+        assert listed.ask(listed.r, 3) == 0
+        assert "is not asked about connections now" in listed.r.view()["askLimit"]
+        assert listed.r.view()["asksLeft"] == flows.BATCHES_PER_DAY - 1
+    assert listed.ask(listed.r) == 1 and listed.r.view()["askLimit"] == ""
+
+
+@pytest.mark.parametrize("text", ["", "junk", "[]", '{"asked": 5}', '{"asked": ["x", null, true, NaN, 9e99, -1]}',
+                                  '{"asked": [' + "9" * 400 + "]}"])
+def test_nonsense_in_the_second_count_is_no_question_and_no_fault(text):
+    (core.DATA / "respond-asked.json").write_text(text, encoding="utf-8")
+    (core.DATA / "flows-asked.json").write_text(text, encoding="utf-8")
+    assert respond.Responder(PretendBlocks())._asked == flows.Flows()._asked == []
 
 
 # ------------------------------------------------------------ a block the owner lifted
@@ -272,3 +423,71 @@ def test_half_a_file_is_the_careful_mode(auto, cut):
 def test_a_file_that_is_gone_is_as_on_a_new_pc(auto):
     auto.r.path.unlink()
     assert restarted(auto).mode == "ask"
+
+
+# --------------------------------------------- settings that are lost: never back to less without a word
+LOST = "⚠️ Your response settings are lost"
+
+
+def lost_in_history():
+    return [e["severity"] for e in core.read_events() if e["title"] == LOST.removeprefix("⚠️ ")]
+
+
+@pytest.fixture
+def no_leftover():
+    yield
+    (core.DATA / "respond.damaged.json").unlink(missing_ok=True)
+
+
+@pytest.mark.parametrize("left", ["junk", '{"mode": "auto", "proven": "2026-0', "[]", "", '{"mode": "all"}', "{}",
+                                  None])
+def test_lost_settings_are_told_once_and_stay_on_the_page_until_a_mode_is_chosen(auto, no_leftover, left):
+    assert asked(auto, auto.r, 1) == 1
+    if left is None:
+        auto.r.path.unlink()                                        # gone, and the count beside it is still there
+    else:
+        auto.r.path.write_text(left, encoding="utf-8")
+    now = restarted(auto)                                           # and once more, before there was a pass
+    now = restarted(auto)
+    for _ in range(3):
+        now.consider([], lambda ip: "")
+    mode = "ask" if left is None else "advise"
+    assert (now.mode, auto.told.count(LOST), lost_in_history()) == (mode, 1, ["warning"])
+    now = restarted(auto)
+    now.consider([], lambda ip: "")
+    assert (now.mode, auto.told.count(LOST), lost_in_history()) == (mode, 1, ["warning"])
+    assert "what you had chosen is not known" in now.view(GOOD_LAYER)["settingsLost"]
+    now.set_mode(mode, GOOD_LAYER)                                  # the owner has decided, also for the one in use
+    assert now.view(GOOD_LAYER)["settingsLost"] == "" == restarted(auto).view(GOOD_LAYER)["settingsLost"]
+
+
+def test_nothing_is_said_to_be_lost_on_a_new_pc_or_after_an_ordinary_start(usual):
+    usual.r.path.unlink()
+    for _ in range(2):
+        now = restarted(usual)
+        asked(usual, now, 1)
+        assert now.view(GOOD_LAYER)["settingsLost"] == "" and usual.told == []
+
+
+@pytest.mark.parametrize("later", ["held", "damaged"])
+def test_a_mode_chosen_while_the_file_was_held_stays_in_use(auto, monkeypatch, later):
+    monkeypatch.setattr(core, "read_kept", lambda path, what: (None, False))
+    monkeypatch.setattr(respond.Responder, "_disarm", lambda self: False)
+    now = restarted(auto)
+    with pytest.raises(respond.RespondError):                       # it could not be saved, and that was said
+        now.set_mode("ask", GOOD_LAYER)
+    if later == "damaged":
+        monkeypatch.setattr(core, "read_kept", lambda path, what: (None, True))
+    now.consider([], lambda ip: "")
+    assert now.mode == "ask" and LOST not in auto.told
+
+
+def test_settings_that_stay_unreadable_are_told_once(auto, monkeypatch):
+    monkeypatch.setattr(core, "read_kept", lambda path, what: (None, False))
+    now = restarted(auto)
+    now.consider([], lambda ip: "")
+    assert now.mode == "advise" and auto.told == []                 # a scanner holds a file for a moment
+    for _ in range(3):
+        auto.now += respond.UNREAD_TOLD
+        now.consider([], lambda ip: "")
+    assert auto.told == ["⚠️ Your response settings cannot be read"]

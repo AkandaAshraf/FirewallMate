@@ -185,8 +185,8 @@ def test_a_block_windows_refuses_is_not_claimed(rig):
     rig.auto()
     rig.blocks.error = "temporary blocks need administrator rights"
     case = rig.decide("block_hour")
-    assert case["state"] == "closed" and "administrator" in case["note"]
-    assert rig.r.view(GOOD_LAYER)["blocks"] == []
+    assert case["state"] == "suggested" and "administrator" in case["note"]
+    assert rig.r.view(GOOD_LAYER)["blocks"] == [] and rig.r._auto == []
 
 
 # ------------------------------------------------------------------------- limits
@@ -321,6 +321,7 @@ def held(monkeypatch):
 
 def test_settings_that_were_held_at_the_start_count_again_once_they_can_be_read(held):
     path, before = core.DATA / "respond.json", (core.DATA / "respond.json").read_bytes()
+    assert core.note_down(core.DATA / "respond-asked.json", [NOW - 50])     # so the count is known all the same
     r = respond.Responder(PretendBlocks(), clock=lambda: NOW, wall=lambda: NOW)
     assert r.mode == "advise" and "cannot read the response settings" in core.storage_error()
     r.consider([finding()], allowed)

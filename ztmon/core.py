@@ -16,7 +16,7 @@ import threading
 import time
 import unicodedata
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from heapq import merge
 from pathlib import Path
 
@@ -585,6 +585,8 @@ class Poller:
                   "firewallAllowOther", "firewallUnclassified", "firewallOwnedProfiles",
                   "firewallUdpAllowPorts", "firewallUdpAllowPrograms", "firewallUdpAllowOther",
                   "firewallUdpOwnedProfiles", "firewallRulesTotal")
+    # Without one of these the rules were read, but not all that they say
+    _RULES_IN_PART = ("firewallAppFilters", "firewallAddressFilters", "firewallServiceFilters")
     _POSTURE_KEYS = ("portProxies", "auditPolicy", "dynamicPortStart")
     _AUDIT_ERRORS = ("firewallPolicyStore", "firewallPortFilters", "firewallWideAllows", "firewallAppFilters",
                      "firewallAddressFilters", "firewallServiceFilters", "firewallRules", "portProxies",
@@ -598,6 +600,7 @@ class Poller:
         self._begun: list[float] = []           # when the last few passes began, with this pause
         self._took: list[int] = []              # and how long each took
         self._begun_with = 0.0
+        self._last_pause = 0.0                  # what the pause was when last read: the watch reads no file for it
         self.lookback_minutes = lookback_minutes
         self.on_snapshot = on_snapshot
         # Called as on_health("blind" | "recovered", info) once per change, so
@@ -610,6 +613,7 @@ class Poller:
         # for callers that never look at firewall state.
         self.firewall_rules_seconds = firewall_rules_seconds
         self._fw_carry: dict = {}
+        self._fw_lacks: dict = {}       # why the rules carried on do not say all
         self._posture_carry: dict = {}
         self._audit_errors: dict = {}
         self._old_rules: dict = {}      # said until the rules could be read again
@@ -652,10 +656,12 @@ class Poller:
     def every(self) -> float:
         """The pause after a pass, in seconds, as it is chosen now."""
         try:
-            return max(float(self.interval() if callable(self.interval) else self.interval), 1.0)
+            pause = max(float(self.interval() if callable(self.interval) else self.interval), 1.0)
         except Exception as exc:        # short of memory, say: asked in every pause, it must not end the watch
             faults.note(exc)
-            return float(CHECK_AFTER_USUAL)
+            pause = float(CHECK_AFTER_USUAL)
+        self._last_pause = pause
+        return pause
 
     def reached(self) -> dict:
         """What this PC really does: how long a pass takes and how often one begins.
@@ -708,8 +714,9 @@ class Poller:
             self._pause()
 
     def _watch(self) -> None:
-        """Say so when a pass does not come back, or when the thread of the passes has ended.
+        """Say so when a pass does not come back or the next one does not begin, or when their thread has ended.
 
+        Between two passes the settings are read, for the pause: whoever holds that file could hold up the watch.
         Time is counted in wake-ups, not read from a clock: a PC that slept in
         the middle of a pass has not been stuck all night.
         """
@@ -719,12 +726,13 @@ class Poller:
                 if self._thread and not self._thread.is_alive() and not self._stop.is_set():
                     self._ended()
                 running = self._running
-                if running % 2 == 0 or running != pass_seen:
+                if running != pass_seen:
                     pass_seen, waited = running, 0.0
                     continue
                 waited += self.WATCH_EVERY
-                if waited >= self.STUCK_AFTER:
-                    self._stuck(running, int(waited))
+                late = waited - (0 if running % 2 else max(self._begun_with, self._last_pause))
+                if late >= self.STUCK_AFTER:
+                    self._stuck(running, int(late))
             except Exception as exc:    # nobody watches this one: it looks again the next time
                 with contextlib.suppress(Exception):
                     faults.note(exc)
@@ -739,7 +747,9 @@ class Poller:
             self._begin()
 
     def _stuck(self, running: int, seconds: int) -> None:
-        self._cannot_see(running, f"a pass has been running for {seconds // 60} minutes and has not come back")
+        minutes = seconds // 60
+        self._cannot_see(running, f"a pass has been running for {minutes} minutes and has not come back" if running % 2
+                         else f"the next pass is {minutes} minutes late")
 
     def _cannot_see(self, running: int, reason: str) -> None:
         with self._lock:
@@ -752,13 +762,14 @@ class Poller:
                 return
             self._blind = True
             since = self._last_good
-            info = {"failedPasses": self._failed_passes + 1, "reason": reason,
+            info = {"failedPasses": self._failed_passes + 1, "stopped": True, "reason": reason,
                     "blindSeconds": int(time.time() - since) if since else None}
         self._tell("blind", info)
 
     def _health(self, good: bool, reason: str = "") -> None:
         """Track failed passes in a row; report once on going blind and on recovery."""
         change: tuple[str, dict] | None = None
+        every = 0.0 if good else self.every()       # reads a file, so not while the page waits for this lock
         with self._lock:
             now = time.time()
             if good:
@@ -772,7 +783,7 @@ class Poller:
                 self._failed_passes += 1
                 if self._failed_passes == 1:
                     self._failing_since = time.monotonic()
-                long_enough = self.every() >= 15 or time.monotonic() - self._failing_since >= self.BLIND_SECONDS
+                long_enough = every >= 15 or time.monotonic() - self._failing_since >= self.BLIND_SECONDS
                 if self._failed_passes >= self.BLIND_AFTER and long_enough and not self._blind:
                     self._blind = True
                     since = self._last_good
@@ -816,6 +827,7 @@ class Poller:
                 self._fw_asked = True
         if snap.get("firewallRulesScanned"):
             self._fw_carry = {key: snap[key] for key in self._RULE_KEYS if key in snap}
+            self._fw_lacks = {k: v for k, v in (snap.get("errors") or {}).items() if k in self._RULES_IN_PART}
             self._fw_rules_seen = True
             self._old_rules = {}
         elif self._fw_rules_seen:
@@ -823,6 +835,7 @@ class Poller:
             # would flap between "closed" and "unknown" every other poll.
             snap.update(self._fw_carry)
             snap["firewallRulesScanned"] = True
+            snap["errors"] = {**self._fw_lacks, **(snap.get("errors") or {})}
             if scan_fw:
                 self._old_rules = {"firewallRules": "the last try to read the rules failed, so what was changed in "
                                                     "them since the time before is not known"}
@@ -973,6 +986,56 @@ def _atomic_write(path: Path, text: str) -> None:
         with contextlib.suppress(OSError):
             tmp.unlink()                # it takes room on a disk that may be full
         raise
+
+
+NOTE_SIZE = 1024
+
+
+def note_down(path: Path, times: list[float]) -> bool:
+    """Keep the times of questions to the AI a second time, beside the file that they belong to. Whether it worked.
+
+    This file is small, always of one size and written over in place. So it works on a full disk, and while another
+    program holds the other file: a restart must not begin a limit again.
+    """
+    text = json.dumps({"asked": [round(t) for t in times]}).ljust(NOTE_SIZE).encode()
+    for mode in ("r+b", "xb"):
+        try:
+            with path.open(mode) as fh:
+                fh.write(text)
+                fh.flush()
+                os.fsync(fh.fileno())
+            return True
+        except FileNotFoundError:
+            continue
+        except OSError:
+            break
+    return False
+
+
+def noted(path: Path, now: float) -> list[float] | None:
+    """Those of the last day, or None if there are none to read. Later than now means that the clock was set back since:
+    that counts as now, and is written down as that, or it would be now again after each start."""
+    try:
+        found = json.loads(path.read_text(encoding="utf-8"))
+        times = [t for t in found["asked"] if isinstance(t, (int, float)) and now - 86400 < t < 1e12]
+    except (OSError, ValueError, RecursionError, KeyError, TypeError):
+        return None
+    counted = [min(t, now) for t in times]
+    if counted != times:
+        note_down(path, counted)
+    return counted
+
+
+def both(one: Iterable[float], other: Iterable[float]) -> list[float]:
+    """The times in either list. Two that are nearly the same are one question, which each file wrote in its own way."""
+    found, left = [*one], [*one]
+    for at in other:
+        twin = next((t for t in left if abs(t - at) < 2), None)
+        if twin is None:
+            found.append(at)
+        else:
+            left.remove(twin)
+    return sorted(found)
 
 
 def load_allowlist() -> dict:

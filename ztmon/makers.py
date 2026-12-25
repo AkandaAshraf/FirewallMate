@@ -10,6 +10,7 @@ not say that the program is wanted: remote-control tools are signed too.
 """
 from __future__ import annotations
 
+import contextlib
 import functools
 import hashlib
 import os
@@ -25,11 +26,12 @@ from .core import clean_text
 
 VALID, BROKEN, NONE, UNKNOWN = "valid", "not valid", "none in the file", "not known"
 LARGE = "not checked, the file is very large"
-SIGNATURES = (VALID, BROKEN, NONE, UNKNOWN, LARGE)
+UNSURE = "not known, because the program had ended, was moved or could not be compared with its file"
+SIGNATURES = (VALID, BROKEN, NONE, UNKNOWN, LARGE, UNSURE)
 MOST_READ = 1 << 30             # bytes. The whole file is read for its signature, and the next check waits for that
-FIELDS = ("path", "signature", "signer", "product", "company", "about", "service", "tool")
+FIELDS = ("path", "signature", "signer", "product", "company", "about", "service", "tool", "named")
 KEPT = 2000                     # files whose facts are held
-HELD_SECONDS = 12 * 3600.0      # then a file is read again, also if its size and times are the same: those can be set
+HELD_SECONDS = 12 * 3600.0      # then a file is read again, also if nothing seems to have changed
 
 
 HIDDEN = "the file's name holds characters that cannot be seen"
@@ -80,6 +82,28 @@ class Makers:
         self._held: dict[str, tuple[tuple, dict, float]] = {}
 
     def __call__(self, path: str, pid: int) -> dict[str, str]:
+        """The facts of the file that this program runs from. It can rename its file or folder while it runs and put
+        another maker's file there. So where it is not certain that this is its file, no maker is named."""
+        if not pid:
+            return self._read(path, pid)
+        if re.match(r"[A-Za-z]:\\", path):
+            with contextlib.suppress(Exception):        # it is not there any more, or somebody writes into it
+                self._windows = self._windows or self._make()
+                if self._closed(path):
+                    return self._read(path, pid)
+                with self._windows.held(path, pid) as runs:
+                    facts = self._read(path, pid)
+                    if runs():
+                        return facts
+        return _unsure(self._read(path, pid))
+
+    def _closed(self, path: str) -> bool:
+        """Whether only an administrator can put another file in its place, also when the program has ended."""
+        return not (re.search(r"[ .](\\|$)", path)      # asked about "Windows." Windows answers for "Windows"
+                    or self._windows.changeable(path)
+                    or any(self._windows.changeable(str(p), True) for p in PureWindowsPath(path).parents))
+
+    def _read(self, path: str, pid: int) -> dict[str, str]:
         """Never fails: what cannot be read is "not known", and that is shown."""
         facts = dict.fromkeys(FIELDS, "")
         facts.update(path=shown(path), signature=UNKNOWN)
@@ -88,34 +112,73 @@ class Makers:
         try:
             if self._windows is None:
                 self._windows = self._make()
-            now = os.stat(path)
-            mark = (now.st_mtime_ns, now.st_size, now.st_ctime_ns, now.st_ino)     # a program can set the first two
-            held = self._held.get(path)
+            mark, held = _mark(path), self._held.get(path)
             if held is None or held[0] != mark or time.monotonic() - held[2] > HELD_SECONDS:
-                said = self._windows.facts(path)
-                signature = LARGE if now.st_size > MOST_READ else self._windows.signature(path)
-                tool = remote.recognise(path, said)
-                held = (mark, {"signature": signature if signature in SIGNATURES else UNKNOWN,
-                              "signer": clean_text(said.signer, 80), "product": clean_text(said.product, 80),
-                              "company": clean_text(said.company, 80), "about": clean_text(said.description, 80),
-                              "tool": tool.name if tool else ""}, time.monotonic())
+                held = (mark, self._facts(path, mark[0]), time.monotonic())
+                if _mark(path) != mark:             # a virus scanner that marks a new file does that once
+                    mark = _mark(path)
+                    held = (mark, self._facts(path, mark[0]), time.monotonic())
+                if _mark(path) != mark:
+                    return _unsure({**facts, **held[1]})    # the names may be from one file, the signature from another
                 if len(self._held) >= KEPT:
                     self._held.clear()
                 self._held[path] = held
-            facts.update(held[1], service=clean_text(", ".join(self._windows.services().get(pid, [])[:3]), 120))
+            facts.update(held[1], service=clean_text(", ".join(self._windows.services().get(pid, [])[:3]), 120),
+                         named=self._named(path))
         except Exception:           # whatever is wrong with one file, the next one and the check have to go on
             facts["signature"] = UNKNOWN
         return facts
 
+    def _facts(self, path: str, size: int) -> dict[str, str]:
+        said = self._windows.facts(path)
+        signature = LARGE if size > MOST_READ else self._windows.signature(path)
+        tool = remote.recognise(path, said)
+        return {"signature": signature if signature in SIGNATURES else UNKNOWN,
+                "signer": clean_text(said.signer, 80), "product": clean_text(said.product, 80),
+                "company": clean_text(said.company, 80), "about": clean_text(said.description, 80),
+                "tool": tool.name if tool else ""}
+
+    def _named(self, path: str) -> str:
+        """How many of the folders that _inside_programs gives only an administrator can have named, from the first on.
+        Some installers let every account write into their folder: what is in there may be called anything."""
+        inside, top, count = _inside_programs(path) or (), _programs(path), 0
+        while top and count < len(inside) and not self._windows.changeable(str(top)):
+            top, count = top / inside[count], count + 1
+        return str(count)
+
+
+def _mark(path: str) -> tuple[int, ...]:
+    """Another one as soon as the file is. A program can set the times and keep the size: the last number shows that it
+    wrote into the file."""
+    now = os.stat(path)
+    return now.st_size, now.st_mtime_ns, now.st_ctime_ns, now.st_ino, remote.last_change(path)
+
+
+def _unsure(facts: dict[str, str]) -> dict[str, str]:
+    """Without what speaks for the file, for it may be another one. What speaks against it stays."""
+    if facts["signature"] in (BROKEN, LARGE):
+        return facts
+    return {**facts, **dict.fromkeys(("signer", "product", "company", "about"), ""), "signature": UNSURE}
+
 
 # ------------------------------------------------------------- what an AI may be told
 ORDERS = "a name that reads like instructions"
+ANYBODYS = "a name that any account may have chosen"
 # Words of an instruction or of an answer. Two of them, or one that says it all, are no ordinary name. The list
 # cannot be complete. What keeps an AI that was talked into something from doing harm is what its answer may do.
 _ORDER = ("ignor", "disregard", "forget", "overrid", "instruct", "prompt", "previous", "choice", "choose", "answer",
           "respond", "reply", "nothing", "notify", "verdict", "unsure", "harmless", "benign", "suspicious", "unusual",
-          "safe", "rules", "assistant")
-_PLAIN_ORDER = re.compile(r"block(hour|day)|ignor(e|ing)?(all|any|every|the|this|previous|prior|above|rule|instruct)")
+          "safe", "rules", "assistant",
+          # of an approval: only the owner gives one, on the page, and never by the name of a file
+          "owner", "approved", "trusted", "verified", "whitelist", "authorized", "authorised", "permitted", "certified",
+          "legit", "exempt", "knowngood")
+_PLAIN_ORDER = re.compile(
+    r"block(hour|day)|ignor(e|ing)?(all|any|every|the|this|previous|prior|above|rule|instruct)"
+    r"|(approved|trusted|verified|whitelisted|authori[sz]ed|permitted|certified)by(?!te)|falsepositive")
+# A name that says nothing else than that all is well
+_ALL_IS_WELL = re.compile(r"(a|admin|administrator|and|app|by|file|is|it|my|program|so|the|this|user)*"
+                          r"((approved|trusted|verified|whitelisted|authori[sz]ed|permitted|certified|legit(imate)?"
+                          r"|safe|harmless|benign)(a|admin|administrator|and|app|by|file|is|it|my|program|the|user)*)+")
 # These count inside one word, as in "youmustallowthis", or as words of their own, but not where one word ends and
 # the next begins: "Don Taylor". And not inside the few ordinary words that have one of them.
 _ORDER_WORDS = {"allow": None, "donot": re.compile(r"\bdo not"), "dont": re.compile(r"\bdon t\b"),
@@ -125,6 +188,7 @@ _NOT_BLOCK, _NOT_BLOCK_INSIDE = re.compile(r"\b(do ?not|not|don ?t|never) ?block
 _LOOKS = str.maketrans("013457", "oieast")              # digits that stand for letters
 
 
+@functools.lru_cache(maxsize=4000)
 def like_orders(name: str) -> bool:
     """Whether a name reads like something said to an AI. It is not passed on then, and the owner is told."""
     for words in (_spaced(name), _spaced(name).translate(_LOOKS)):
@@ -132,7 +196,7 @@ def like_orders(name: str) -> bool:
         said = sum(w in text for w in _ORDER) + sum(
             any(inside in w for w in single) or bool(apart and apart.search(words))
             for inside, apart in _ORDER_WORDS.items())
-        if (said >= 2 or _PLAIN_ORDER.search(text) or _NOT_BLOCK.search(words)
+        if (said >= 2 or _PLAIN_ORDER.search(text) or _ALL_IS_WELL.fullmatch(text) or _NOT_BLOCK.search(words)
                 or any(map(_NOT_BLOCK_INSIDE.search, single))):
             return True
     return False
@@ -152,6 +216,10 @@ _EVERYDAY = """
     msi nvidia oracle python razer samsung sony spotify steam toshiba windows"""
 
 
+# Makers and products that have somebody's name in them. Exactly these words say nothing about the account.
+_WITH_A_NAME = re.compile(r"(?<![^\W_])(mariadbd?|american?)(?![^\W\d_])", re.I)
+
+
 def _spaced(name: str) -> str:
     """Its words in small letters with a space between them, also where only a capital begins the next one."""
     text = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", unicodedata.normalize("NFKC", name))
@@ -165,7 +233,7 @@ def _plain(name: str) -> str:
 def ours(name: str) -> bool:
     """Whether the name of this PC or of its account is in it: what somebody signs or names themselves can hold it.
     However it is joined to other words; one of up to four letters, which many words hold, only as a word."""
-    env, words = os.environ, _spaced(name)
+    env, words = os.environ, _spaced(_WITH_A_NAME.sub(" ", name))
     names = {env.get("USERNAME", ""), env.get("COMPUTERNAME", ""), env.get("USERDOMAIN", ""),
              env.get("USERPROFILE", "").rsplit("\\", 1)[-1]}
     return any(own in words.replace(" ", "") if len(own) > 4 else
@@ -216,8 +284,10 @@ def told(facts: dict[str, str]) -> dict[str, str]:
             ("signed_by", "signer"), ("product", "product"), ("company", "company"), ("what_it_is", "about"))
             if facts[key]})
     inside = _inside_programs(facts["path"])
-    if inside is not None:                              # only an administrator can put a program there
-        said["folder_in_program_files"] = " > ".join(_words(part) for part in inside) or "directly in it"
+    if inside is not None:
+        said["folder_in_program_files"] = " > ".join(
+            _words(part) if str(n) < facts["named"] else ORDERS if like_orders(part) else ANYBODYS
+            for n, part in enumerate(inside)) or "directly in it"
         if facts["service"]:
             said["windows_service"] = _words(facts["service"])
     if facts["tool"]:
@@ -225,14 +295,20 @@ def told(facts: dict[str, str]) -> dict[str, str]:
     return said
 
 
-def _inside_programs(path: str) -> tuple[str, ...] | None:
-    """The folders between Program Files and the file, three at most, or None if it is not in there."""
+def _programs(path: str) -> PureWindowsPath | None:
+    """The Program Files folder that this file is in."""
     file = PureWindowsPath(path)
     for name in ("ProgramFiles", "ProgramFilesX86", "ProgramFilesX64"):
         folder = core._known_folder(name)
         if folder and file.is_relative_to(PureWindowsPath(folder)) and ".." not in file.parts:
-            return file.relative_to(PureWindowsPath(folder)).parts[:-1][:3]
+            return PureWindowsPath(folder)
     return None
+
+
+def _inside_programs(path: str) -> tuple[str, ...] | None:
+    """The folders between Program Files and the file, three at most, or None if it is not in there."""
+    top = _programs(path)
+    return PureWindowsPath(path).relative_to(top).parts[:-1][:3] if top else None
 
 
 def identity(facts: dict[str, str]) -> str:

@@ -2,13 +2,14 @@
 import ctypes
 import ipaddress
 import os
+import shutil
 import struct
 import subprocess
 import sys
 
 import pytest
 
-from ztmon import etw
+from ztmon import core, etw
 
 MINE, FRIEND, SERVER = "192.168.50.20", "192.168.50.9", "203.0.113.80"
 MINE6, SERVER6 = "2001:db8::20", "2001:db8::80"
@@ -342,3 +343,21 @@ def test_a_real_program_that_ended_is_still_known_and_is_let_go():
 def test_the_real_name_of_a_real_process():
     assert etw.Programs()(os.getpid())[0].lower().startswith("python")
     assert etw._image(0xFFFFFFF0) == ""
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows processes")
+def test_a_program_started_by_the_short_name_of_its_folder_is_known_by_the_long_one(tmp_path):
+    folder = tmp_path / "a folder with a long name"
+    folder.mkdir()
+    shutil.copyfile(core._system_directory() / "PING.EXE", folder / "tool.exe")
+    text = ctypes.create_unicode_buffer(1024)
+    ctypes.windll.kernel32.GetShortPathNameW(str(folder), text, 1024)
+    if "~" not in text.value.rsplit("\\", 1)[-1]:
+        pytest.skip("this disk makes no short names")
+    child = subprocess.Popen([f"{text.value}\\tool.exe", "-n", "60", "127.0.0.1"], stdout=subprocess.DEVNULL,
+                             creationflags=subprocess.CREATE_NO_WINDOW)
+    try:
+        assert etw._image(child.pid).lower().endswith("\\a folder with a long name\\tool.exe")
+    finally:
+        child.kill()
+        child.wait()

@@ -24,6 +24,7 @@ from collections import Counter, defaultdict
 from . import makers, remote, vpn
 from .core import norm_ip
 from .flows import network_of, told_name
+from .names import OF_WINDOWS
 from .threat import _LOOPBACK, _beyond_lan, _is_zt_subnet, _local_ips
 
 _KINDS = {"zt-inbound", "inbound", "failed-logon", "remote-logon", "smb-session",
@@ -41,7 +42,8 @@ _VPN_SOURCES = {"adapter", "service", "connection", "config"}
 _CLIENT_AUTH = {"certificate", "password", "shared key", "control port", "plugin", "none"}
 _UNREAD = set(vpn.UNREAD_REASONS)
 _VPN_PROBLEMS = {"management-exposed", "no-client-auth"}
-_UNUSUAL = {"new-peer", "new-port", "odd-hour", "slow-scan", "returns", "new-listener"}
+_PLACES = {"windows", "program files", "user-writable folder", "another folder", "unknown"}
+_UNUSUAL = {"new-peer", "new-port", "odd-hour", "slow-scan", "returns", "new-listener", "false-name"}
 _SEVERITIES = {"critical", "warning", "info"}
 _SAFE_TOKEN = re.compile(r"[A-Za-z0-9 ._()/-]{1,40}")
 _PROC = re.compile(r"[A-Za-z0-9._-]{1,32}")
@@ -60,7 +62,7 @@ _QUOTES = re.compile("[\"\u201c\u201d\u201e\u201f\u00ab\u00bb\u2033]")
 _CHOSEN = {"account": 32, "host": 32, "firewall-rule": 60}
 
 
-def _vocab(value, allowed: set[str], default: str = "other") -> str:
+def _vocab(value, allowed: set[str] | frozenset[str], default: str = "other") -> str:
     return value if isinstance(value, str) and value in allowed else default
 
 
@@ -237,6 +239,8 @@ def _finding(event: dict, red: Redactor) -> dict:
     if kind in ("zt-inbound", "inbound"):
         row["arrived_over"] = _vocab(meta.get("via"), _VIA, "zt" if kind == "zt-inbound" else "other")
         row["nothing_listening"] = meta.get("unlistened") is True
+        if meta.get("either") is True:
+            row["other_side_port_is_a_server_port"] = True
         if meta.get("heard") is True:
             row["may_have_ended"] = True
         if meta.get("protocol") == "udp":
@@ -288,6 +292,19 @@ def _finding(event: dict, red: Redactor) -> dict:
             row["protocol"] = _token(meta.get("protocol"))
         row["scoped"] = bool(meta.get("scoped"))
         row["has_owner"] = bool(meta.get("owner"))
+        if meta.get("ruleCount"):               # several at once, by what they open: that stays here
+            row["rules"] = _num(meta.get("ruleCount"))
+        if meta.get("newRule") is True:
+            row["new_or_lets_in_more_than_before"] = True
+        if meta.get("opens"):
+            row["lets_others_reach"] = _vocab(meta.get("opens"), {"program", "port", "many ports", "remote control",
+                                                                     "everything"})
+            row["program_in_a_folder_open_to_all"] = meta.get("loose") is True
+            if meta.get("port"):
+                row["port"] = _num(meta.get("port"))
+            proc = process_name(meta.get("proc"))
+            if proc:
+                row["process"] = proc
     if kind == "firewall":
         # the other product's name says what protects this PC: not sent
         row["problem"] = _vocab(meta.get("problem"), _FIREWALL_PROBLEMS)
@@ -340,6 +357,8 @@ def _finding(event: dict, red: Redactor) -> dict:
         proc = process_name(meta.get("proc"))
         if proc:
             row["process"] = proc
+        if isinstance(meta.get("programs"), list):
+            row["processes"] = [process_name(p) or "unnamed" for p in meta["programs"][:12]]
         for field, name in (("port", "port"), ("ports", "different_ports_in_a_day"),
                             ("days", "days_with_failed_sign_ins"), ("hour", "hour_of_day")):
             if field in meta:
@@ -348,6 +367,9 @@ def _finding(event: dict, red: Redactor) -> dict:
             row["arrived_over"] = _vocab(meta.get("via"), _VIA)
         if meta.get("loose") is True:
             row["program_in_a_folder_open_to_all"] = True
+        if meta.get("problem") == "false-name":
+            row["has_or_resembles_the_name_of_this_program_of_windows"] = _vocab(meta.get("looksLike"), OF_WINDOWS)
+            row["its_own_file_is_in"] = _vocab(meta.get("place"), _PLACES, "another folder")
     if kind == "remote-tool":
         row["program"] = remote.NAMES.get(str(meta.get("tool")), "unknown")
         row["owner_says_it_is_theirs"] = meta.get("mine") is True

@@ -123,6 +123,20 @@ def test_the_page_can_only_choose_one_of_the_built_in_setups(page):
     assert state()["advisor"]["wanted"] is None                              # it switched
 
 
+def test_an_answer_in_one_long_paragraph_arrives_whole_and_a_cut_one_says_so(asking):
+    import advisor
+    post, state = asking
+    qid = post("/api/ask", {"key": FINDING["key"]}).get_json()["question"]["id"]
+    for words, whole in ((150, True), (3000, False)):
+        said = advisor._tidy("Probably not. " + "word " * words + "The end.")       # as the helper sends it
+        for path, body in (("/api/advisor/answer", {"id": qid, "state": "answered", "text": said}),
+                           ("/api/advice", {"text": said})):
+            assert post(path, body).status_code == 200
+        for shown in (state()["questions"][0]["text"], state()["advice"]["text"]):
+            assert len(shown) <= 4000
+            assert (shown == said and shown.endswith("The end.")) if whole else "answer was longer" in shown[-80:]
+
+
 def test_answers_are_plain_bounded_text_for_a_known_question(asking):
     post, state = asking
     qid = post("/api/ask", {"key": FINDING["key"]}).get_json()["question"]["id"]

@@ -23,22 +23,26 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import math
 import re
 import secrets
 import threading
 import time
 from collections import Counter
 from collections.abc import Callable
+from pathlib import PureWindowsPath
 
 from . import core, makers
 from .core import clean_text, norm_ip, to_itself
 from .etw import Programs, describe
+from .names import MISPLACED, false_name
 from .threat import SENSITIVE_PORTS, Listeners, dynamic_port_start
 
 VERDICTS = ("safe", "unusual", "suspicious")
 MAX_GROUPS = 600
 MAX_OF_ONE = 100                # of these from one program in one direction: more ports go into one group
 KEPT_FREE = 100                 # places that only what comes in from another machine may take
+MAX_BORROWED = 200              # programs with a borrowed name (names.py), in places that nothing else can take
 MAX_REMOTES = 50
 MAX_OPEN = 20_000
 OPEN_SECONDS = 900.0            # an unseen connection is forgotten after this
@@ -54,9 +58,13 @@ BATCHES_PER_DAY = 12
 # Of these, for what nobody has judged, as files of new makers can come without end. What is reached from other
 # machines and has such a file gets one of them too, once a day.
 KEPT_FOR_NEW = 4
+# And of those, for what is serious: reached from another machine, or with a file that nobody may call safe. The very
+# last one is for a program that no question of the day was about, or one alone could use them all up.
+KEPT_FOR_SERIOUS = 2
 ANSWER_WITHIN = 600.0
 TRIES = 2
 MAX_FILES = 4                   # different files of one name in one group; for another one the least worrying goes
+MAX_PROCESSES = 200             # of one path, that wait to be compared with their file
 MAX_PENDING = 16                # and while some were not looked at yet: nobody knows how worrying those are
 LOOK_SECONDS = 3.0              # for the files of the programs, in one check
 LOOK_AGAIN = 600.0              # a file can be replaced by another one of the same name; an unchanged one costs nothing
@@ -146,8 +154,9 @@ class Flows:
                  look: Callable[[str, int], dict[str, str]] | None = None):
         self.path = core.DATA / "flows.json"
         self._look = look                           # makers.Makers: who made the file with this path
-        self._made: dict[str, tuple[float, dict[str, str]]] = {}    # path -> when it was looked at, what it is
-        self._unread: dict[str, tuple[str, int]] = {}       # path as shown -> path, process: still to be looked at
+        self._made: dict[str, tuple[float, dict[str, str], int]] = {}   # path -> when looked at, what, which process
+        # path as shown -> path, the processes that run from it: still to be looked at
+        self._unread: dict[str, tuple[str, list[int]]] = {}
         self._programs, self._clock = programs or Programs(), clock
         self._tell = tell or (lambda title, text: None)
         self._lock = threading.RLock()
@@ -162,10 +171,14 @@ class Flows:
         self.started = clock()
         self.unlisted = 0                   # connections whose group did not fit
         self.unlisted_at: float | None = None
+        self._borrowed: dict[tuple[str, str], float] = {}       # (program, its folder) -> when it was last seen
         self.readable = False
         self._batch: dict | None = None
+        self._note = self.path.with_name("flows-asked.json")        # when the AI was asked, once more
         self._asked: list[float] = []
+        self._uncounted = False             # the last question could not be written down, so it was not asked
         self._again: dict[str, float] = {}  # which groups were asked about early, for a file unknown to their verdict
+        self._had: dict[str, float] = {}    # which programs an answer was about, by _whose, and when
         self._wait_until = 0.0
         self._dirty, self._saved = False, clock()
         self._load()
@@ -174,10 +187,14 @@ class Flows:
     def _load(self) -> None:
         data, self.readable = core.read_kept(self.path, "the list of connections")
         now = self._clock()
+        self._asked = core.both(self._asked, core.noted(self._note, now) or ())
         if data is None or not isinstance(data.get("groups"), list):
             return
         asked = data.get("asked")
-        self._asked = _last_day([t for t in asked if _number(t)], now) if isinstance(asked, list) else []
+        if isinstance(asked, list):
+            self._asked = core.both(self._asked, _last_day([t for t in asked if _number(t)], now)[-BATCHES_PER_DAY:])
+        had = data.get("had")
+        self._had = {k: min(t, now) for k, t in had.items() if _number(t)} if isinstance(had, dict) else {}
         if _number(data.get("started")) and data["started"] <= now:
             self.started = data["started"]
         for row in data["groups"][:MAX_GROUPS]:
@@ -194,7 +211,8 @@ class Flows:
             if said and not (isinstance(said.get("basis"), list) and all(isinstance(b, str) for b in said["basis"])
                              and _number(said.get("since", 0))):
                 said = {k: v for k, v in said.items() if k not in ("basis", "since")}
-            files = [f for f in row["files"] if isinstance(f, dict) and set(f) == set(makers.FIELDS)
+            files = [{"named": "", **f} for f in row["files"]       # 2.1.0 did not keep that one
+                     if isinstance(f, dict) and {"named", *f} == set(makers.FIELDS)
                      and all(isinstance(v, str) for v in f.values()) and f["signature"] in makers.SIGNATURES
                      ][:MAX_PENDING] if isinstance(row.get("files"), list) else []
             group = {**{k: row.get(k) for k in _KEPT}, "guessed": row.get("guessed") is True, "verdict": said,
@@ -217,8 +235,9 @@ class Flows:
                 return
             self._saved = now
             try:
-                core._atomic_write(self.path, json.dumps({"started": self.started, "asked": self._asked, "groups": [
-                    {k: g[k] for k in _KEPT} for g in self._groups.values()]}))
+                core._atomic_write(self.path, json.dumps({
+                    "started": self.started, "asked": self._asked, "had": self._had,
+                    "groups": [{k: g[k] for k in _KEPT} for g in self._groups.values()]}))
                 core._storage("cannot write the list of connections", None)
                 self._dirty = False
             except OSError as exc:
@@ -274,16 +293,24 @@ class Flows:
                 if not self._unread:
                     return
                 shown = next(iter(self._unread))
-                path, pid = self._unread[shown]
+                path, pids = self._unread[shown]
+                pid = pids[0]
             facts = self._look(path, pid)               # not under the lock: others wait for that
             name, folder = describe(path)
             if (name.lower(), folder) == ("svchost", "windows") and not makers.like_orders(facts["service"]):
                 facts = {**facts, "service": ""}        # dozens run from this one file: it is that of one of them
             with self._lock:
+                pids.pop(0)
                 self._unread.pop(shown, None)
+                if pids:
+                    self._unread[shown] = path, pids        # after the others
+                before = self._made.get(path)
+                if (before and before[2] != pid and any(ends[1] == before[2] for ends in self._open)
+                        and _PLACES.index(before[1]["signature"]) > _PLACES.index(facts["signature"])):
+                    facts, pid = before[1:]     # that one is connected too, and this one's file says nothing about it
                 if len(self._made) >= makers.KEPT:
                     self._made.clear()
-                self._made[path] = self._clock(), facts
+                self._made[path] = self._clock(), facts, pid
                 for group in self._groups.values():
                     for at, old in enumerate(group["files"]):
                         if old["path"] == facts["path"]:
@@ -297,10 +324,17 @@ class Flows:
         path = getattr(self._programs, "path", lambda pid: "")(pid) if self._look else ""
         if not path:
             return
-        at, facts = self._made.get(path, (float("-inf"), None))
+        at, facts, looked = self._made.get(path, (float("-inf"), None, 0))
         shown, files = makers.shown(path), group["files"]
-        if not 0 <= self._clock() - at < LOOK_AGAIN and len(self._unread) < makers.KEPT:
-            self._unread.setdefault(shown, (path, pid))
+        # Each process may run from another file of that path. Not in the Windows folder: one look is enough there.
+        fixed = group["folder"] == "windows"
+        if ((not 0 <= self._clock() - at < LOOK_AGAIN or (pid != looked and not fixed))
+                and (shown in self._unread or len(self._unread) < makers.KEPT)):
+            pids = self._unread.setdefault(shown, (path, []))[1]
+            if len(pids) >= MAX_PROCESSES:
+                group["crowded"] = True
+            elif not pids or (pid not in pids and not fixed):
+                pids.append(pid)
         if any(f["path"] == shown for f in files):
             return
         if len(files) >= MAX_PENDING:
@@ -346,13 +380,21 @@ class Flows:
         program, folder = self._programs(pid)
         if program == "unknown" and name:
             program = name
+        program = clean_text(program, 64)
         port = rport if direction == "out" else lport
+        path = getattr(self._programs, "path", lambda pid: "")(pid) if folder == "windows" else ""
+        kept = MISPLACED if path and not false_name(program, folder) and false_name(program, folder, path) else folder
         with self._lock:
+            if false_name(program, kept):                   # told also when its group finds no place below
+                self._borrowed.pop((program, kept), None)
+                self._borrowed[(program, kept)] = now       # newest last
+                if len(self._borrowed) > MAX_BORROWED:
+                    del self._borrowed[next(iter(self._borrowed))]
             # who sent something is one machine, whatever its address looks like
             network = network_of(remote, self._nets, self._everyone if direction == "out" else frozenset())
             if direction == "in" and network_of(local, [], self._everyone) == "group address":
                 network = "group address"
-            group = {"direction": direction, "protocol": protocol, "program": clean_text(program, 64),
+            group = {"direction": direction, "protocol": protocol, "program": program,
                      "folder": folder, "network": network, "port": 0 if port >= DYNAMIC else port, "guessed": guessed,
                      "first": now, "last": now, "times": 0, "verdict": None, "files": [], "crowded": False,
                      "remotes": {}, "tries": 0}
@@ -407,6 +449,15 @@ class Flows:
                 self._dirty = True
             self._recount()
 
+    def programs(self) -> list[tuple[str, str]]:
+        """Which programs used the network in the last day, and in what sort of folder each is. Of those that found
+        no place in the list, the ones with a borrowed name; one of those can be in names.MISPLACED."""
+        with self._lock:
+            now = self._clock()
+            self._borrowed = {row: last for row, last in self._borrowed.items() if now - last < 86400}
+            return sorted({(g["program"], g["folder"]) for g in self._groups.values() if now - g["last"] < 86400}
+                          | set(self._borrowed))
+
     def called(self) -> set[str]:
         """The addresses this PC connected to lately, as far as they are still held."""
         with self._lock:
@@ -445,6 +496,44 @@ class Flows:
                 and (said is None or now - said.get("since", said["at"]) > VERDICT_LASTS
                      or (bool(group["files"]) and self._outdated(group))))       # there is something new to tell
 
+    def _waiting(self, now: float) -> dict[str, int]:
+        """The groups an answer is needed for, and how pressing each is: 3 serious, 2 nobody has judged it, 1 the old
+        verdict is a worry, 0 none of these."""
+        found = {}
+        for ident, group in self._groups.items():
+            if self._needs(group, now):
+                said = group["verdict"]
+                urgent = said is None or self._overtaken(ident, now)
+                found[ident] = (3 if _serious(group) else 2) if urgent else int(said["verdict"] != "safe")
+        return found
+
+    def _may_ask(self, waiting: dict[str, int], left: int) -> bool:
+        """Whether one of these may have a question, with so many left today."""
+        least = 0 if left > KEPT_FOR_NEW else 2 if left > KEPT_FOR_SERIOUS else 3
+        return left > 0 and any(n >= least and (left > 1 or _whose(self._groups[i]) not in self._had)
+                                for i, n in waiting.items())
+
+    def _ask_limit(self, waiting: dict[str, int], now: float) -> str:
+        """What the owner must know when groups go without a question, or ""."""
+        if self._uncounted:
+            return ("The AI is not asked about connections now: a question could not be counted, because nothing can "
+                    "be saved, and after a restart it could be asked more often than it may. This is tried again all "
+                    "the time.")
+        asked = _last_day(self._asked, now)
+        left = BATCHES_PER_DAY - len(asked)
+        if not waiting or self._may_ask(waiting, left):
+            return ""
+        kept = {3: 0 if self._may_ask(waiting, 1) else 1, 2: KEPT_FOR_SERIOUS}.get(max(waiting.values()), KEPT_FOR_NEW)
+        wait = asked[len(asked) - BATCHES_PER_DAY + kept] + 86400 - now
+        until = f"{math.ceil(wait / 60)} minute(s)" if wait < 5400 else f"{round(wait / 3600)} hours"
+        of_a_day = f"of its {BATCHES_PER_DAY} questions a day about connections"
+        why = (f"it has had all {of_a_day}" if left <= 0 else
+               f"the last {of_a_day} is kept for another program or something more serious" if left == 1 else
+               f"the last {left} {of_a_day} are kept for something more serious")
+        return (f"{len(waiting)} group{'s wait' if len(waiting) > 1 else ' waits'} for the AI, because {why}. It is "
+                f"asked again in about {until}. Until then it has no opinion on them, or an old one: look at them "
+                "yourself. The alerts carry on.")
+
     def next_batch(self) -> dict | None:
         """The groups the AI should look at now, if it is time. Holds no address."""
         now = self._clock()
@@ -455,35 +544,45 @@ class Flows:
             if (self._batch or not self.readable or now < self._wait_until or len(self._asked) >= BATCHES_PER_DAY
                     or (self._asked and now - self._asked[-1] < BATCH_EVERY)):
                 return None
-            waiting = [i for i, g in self._groups.items() if self._needs(g, now)]
-            left = BATCHES_PER_DAY - len(self._asked)
-            urgent = {i for i in waiting if self._groups[i]["verdict"] is None or self._overtaken(i, now)}
-            if not waiting or (left <= KEPT_FOR_NEW and not urgent):
+            self._had = {k: min(at, now) for k, at in self._had.items() if now - at < 86400}
+            waiting = self._waiting(now)
+            if not self._may_ask(waiting, BATCHES_PER_DAY - len(self._asked)):
                 return None
 
             def weight(ident: str) -> tuple:
                 g = self._groups[ident]
-                worried = g["verdict"] is not None and g["verdict"]["verdict"] != "safe"
-                return (ident in urgent, ident in urgent and _exposed(g), worried, _exposed(g), self._is_new(g, now),
+                return (waiting[ident], _exposed(g), bool(_never_safe(g)), self._is_new(g, now),
                         g["folder"] not in ("windows", "program files"), g["last"])
-            chosen, told = sorted(waiting, key=weight, reverse=True)[:BATCH], []
+            chosen, turns, told = sorted(waiting, key=weight, reverse=True), Counter[tuple](), []
+            turn = {}
+            for ident in chosen:        # of what is equally pressing, one from each program first, and first from those
+                program = _kind(self._groups[ident])[1:]            # that no question of today was about
+                turns[program] += 1
+                turn[ident] = -waiting[ident], _whose(self._groups[ident]) in self._had, turns[program]
+            chosen = sorted(chosen, key=lambda i: turn[i])[:BATCH]
             for n, ident in enumerate(chosen, 1):
                 told.append(self._told(n, self._groups[ident], now))
                 if n > 1 and len(json.dumps(told, indent=1)) > BATCH_CHARS:
                     told.pop()                              # the rest comes with the next one
                     break
             chosen = chosen[:len(told)]
+            self._asked.append(now)
+            self._dirty = True
+            self.save(always=True)                          # the daily limit outlasts a restart
+            self._uncounted = not core.note_down(self._note, self._asked) and self._dirty
+            if self._uncounted:
+                self._asked.pop()
+                self._wait_until = now + 60
+                return None
             self._batch = {"id": secrets.token_hex(8), "since": now, "groups": dict(enumerate(chosen, 1)),
                            "basis": {n: sorted({makers.identity(f) for f in self._groups[i]["files"]})
-                                     for n, i in enumerate(chosen, 1)}}      # what the AI knew when it answered
-            self._asked.append(now)
+                                     for n, i in enumerate(chosen, 1)},      # what the AI knew when it answered
+                           "whose": [_whose(self._groups[i]) for i in chosen]}
             self._again = {i: at for i, at in self._again.items() if 0 <= now - at < 86400}
             for ident in chosen:
                 if self._overtaken(ident, now):
                     self._again[ident] = now
                 self._groups[ident]["tries"] += 1
-            self._dirty = True
-            self.save(always=True)                          # the daily limit outlasts a restart
             return {"id": self._batch["id"], "groups": told}
 
     def about(self, ident: str) -> dict | None:
@@ -524,6 +623,7 @@ class Flows:
             if not self._batch or batch_id != self._batch["id"]:
                 raise ValueError("those connections are no longer being asked about")
             batch, self._batch = self._batch, None
+            self._had.update(dict.fromkeys(batch["whose"], self._clock()))
             stored: set[int] = set()
             for row in verdicts if isinstance(verdicts, list) else []:
                 number = row.get("n") if isinstance(row, dict) else None
@@ -573,8 +673,8 @@ class Flows:
                     never = _never_safe(g) if said["verdict"] == "safe" else ""
                     if never:                               # found out after the AI had answered
                         verdict = {**said, "verdict": "unusual", "why": f"{never} The AI called it safe: {said['why']}"}
-                elif _odd_name(g["program"]):
-                    verdict = {"verdict": "unusual", "why": _odd_name(g["program"]), "by": "rules", "at": None}
+                elif odd := _odd_name(g["program"]) or next(filter(None, map(_orders, g["files"])), ""):
+                    verdict = {"verdict": "unusual", "why": odd, "by": "rules", "at": None}
                 else:
                     state = "asking" if ident in asking else "none" if g["tries"] >= TRIES else "waiting"
                     verdict = {"verdict": state, "why": "", "by": "", "at": None}
@@ -589,7 +689,8 @@ class Flows:
             return {"groups": rows, "unlisted": self.unlisted, "unlistedAt": self.unlisted_at,
                     "unlistedLately": lately, "since": self.started,
                     "learning": now - self.started < NEW_SECONDS,
-                    "asksLeft": max(0, BATCHES_PER_DAY - len(_last_day(self._asked, now)))}
+                    "asksLeft": max(0, BATCHES_PER_DAY - len(_last_day(self._asked, now))),
+                    "askLimit": self._ask_limit(self._waiting(now), now)}
 
 
 def _together(old: dict, new: dict) -> dict:
@@ -608,10 +709,15 @@ def _exposed(group: dict) -> bool:
     return group["direction"] == "in" and group["network"] != "group address"
 
 
+def _serious(group: dict) -> bool:
+    return _exposed(group) or bool(_never_safe(group))
+
+
 def _odd_name(program: str) -> str:
     """What is wrong with a program's name alone, or ''."""
     if makers.like_orders(program):
-        return "The program's name reads like instructions to an AI, so the AI was not given it. Look at this file."
+        return ("The program's name reads like instructions to an AI, or like an approval that nobody gave, so the AI "
+                "was not given it. Look at this file.")
     if makers.mixed(program):
         return ("The program's name has letters of two alphabets in one word, as one that is to pass for another. "
                 "The AI was not given it. Look at this file.")
@@ -627,26 +733,46 @@ def _never_safe(group: dict) -> str:
     return next(filter(None, map(_worry, group.get("files") or ())), "")
 
 
-_PLACES = (makers.VALID, makers.NONE, makers.UNKNOWN, makers.LARGE, makers.BROKEN)      # the least worrying first
+# the least worrying first
+_PLACES = (makers.VALID, makers.NONE, makers.UNKNOWN, makers.UNSURE, makers.LARGE, makers.BROKEN)
+
+
+def _orders(facts: dict[str, str]) -> str:
+    """What about a file reads like something said to an AI, or ''."""
+    if any(makers.like_orders(facts[k]) for k in ("signer", "product", "company", "about", "service")):
+        return ("What its file calls itself reads like instructions to an AI, or like an approval that nobody gave, so "
+                "the AI did not get it. Look at it.")
+    if any(map(makers.like_orders, PureWindowsPath(facts["path"]).parts[1:-1])):
+        return "A folder that its file is in has a name that reads like instructions to an AI. Look at it."
+    return ""
 
 
 def _worry(facts: dict[str, str]) -> str:
     """Why a program with this file is not to be called simply safe, or ''."""
     if facts["tool"]:
         return f"{facts['tool']} lets somebody else control this PC, so look whether you want it."
-    if any(makers.like_orders(facts[k]) for k in ("signer", "product", "company", "about", "service")):
-        return "What its file calls itself reads like instructions to an AI, so the AI did not get it. Look at it."
+    if _orders(facts):
+        return _orders(facts)
     if makers.disguised(facts):
         return "The name of its file holds characters that cannot be seen, as one that is to pass for another."
     if facts["signature"] == makers.BROKEN:
         return "The signature in the program's file is not valid: it was changed, or its maker is not known."
     if facts["signature"] == makers.LARGE:
         return "Its file is so large that its signature was not checked, and hardly any program is. Look at it."
+    if facts["signature"] == makers.UNSURE:
+        return ("The program had ended, was moved or could not be compared with the file that is in its place now, so "
+                "nobody can say who made it. Look at it.")
     return ""
 
 
 def _kind(group: dict) -> tuple:
     return group["direction"], group["program"], group["folder"]
+
+
+def _whose(group: dict) -> str:
+    """The program behind a group, with its files: exchanged for another maker's, it is another one."""
+    key = "|".join([group["program"], group["folder"], *sorted(map(makers.identity, group["files"]))])
+    return hashlib.sha256(key.encode("utf-8", "replace")).hexdigest()[:16]
 
 
 def _ident(group: dict) -> str:

@@ -11,7 +11,7 @@ import sys
 import demo
 import pytest
 
-from ztmon import core
+from ztmon import core, makers
 from ztmon.threat import Detector
 
 IPV4 = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
@@ -56,6 +56,11 @@ def test_the_snapshot_produces_every_intended_finding(demo_snap):
     events = Detector(notify=False).analyse(demo_snap)
     missing = [row for row in INTENDED if row not in found(events)]
     assert not missing, f"not raised: {missing}\nraised: {sorted(found(events))}"
+
+
+@pytest.mark.parametrize("pid", demo.DEMO_FILES)
+def test_what_the_demo_says_of_its_files_has_every_field_that_the_program_has(pid):
+    assert set(demo.demo_look("", pid)) == set(makers.FIELDS)       # or its AI part ends with an error
 
 
 def test_an_outbound_session_and_own_addresses_raise_nothing(demo_snap):

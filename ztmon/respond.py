@@ -29,6 +29,7 @@ import os
 import secrets
 import threading
 import time
+from collections.abc import Iterable
 
 from . import core
 from .core import clean_text, norm_ip
@@ -58,6 +59,7 @@ _HELD_BACK = {0: (KEPT_PER_HOUR, KEPT_PER_DAY, "the last questions of the hour a
               1: (CRITICAL_PER_HOUR, CRITICAL_PER_DAY, "the last questions of the hour and the day are kept for "
                                                        "critical alerts, so the AI is asked about this later")}
 _KEPT_NOTES = tuple(text for _, _, text in _HELD_BACK.values())
+UNREAD_TOLD = 300.0             # settings that cannot be read for so long are told: a scanner lets go of them sooner
 MUCH_MORE = 10                  # this many times the wrong passwords is a new question
 _LIVE = {"zt-inbound", "inbound", "smb-session"}        # on the page only while it is happening
 
@@ -75,6 +77,17 @@ LIFT_NOT_KEPT = ("The block is lifted, but that could not be saved, so after a r
 # Automatic was on, and this start could not go on with it. Said once, and on the page until a mode is chosen.
 LOST = ("Automatic is off since FirewallMate started again: its limits could not be saved before that, or their file "
         "was damaged. It asks you first now. To have Automatic again, test that blocks hold, then switch it on.")
+
+# The file with the choices was damaged or is gone. Said once, and on the page until a mode is chosen.
+GONE = ("The file with your response settings was damaged or is gone, so what you had chosen is not known, and neither "
+        "is which blocks you had lifted. {now} Choose the mode again on the dashboard. For Automatic, test first that "
+        "blocks hold.")
+_NOW = {"advise": "Until you choose, the AI only gives advice: nothing is blocked, and no block is suggested to you.",
+        "ask": "Until you choose, it asks you before each block."}
+
+NOT_ASKED = ("The AI is not asked about threats now: a question could not be counted, because nothing can be saved, "
+             "and after a restart it could be asked more often than it may. This is tried again all the time. The "
+             "alerts carry on.")
 
 A_LIFELINE = "it is this PC's router, DNS or DHCP server"
 
@@ -174,9 +187,13 @@ class Responder:
         self._judged: dict[str, tuple[int, float, str]] = {}
         self._guesses: dict[str, int] = {}      # finding -> failed sign-ins when asked about, or under a block since
         self._newest: dict[str, int | float | None] = {}        # and the newest thing in it then
-        # finding -> how serious it was, when last seen under a block made after it was asked about; its address
+        # finding -> how serious it was, when last seen under a block made after it was asked about; its address.
+        # Also when Automatic could not make that block.
         self._was_blocked: dict[str, tuple[int, float, str]] = {}
+        self._note = self.path.with_name("respond-asked.json")      # when the AI was asked, once more
         self._asked: list[float] = []
+        self._assumed: float | None = None      # so many as it may be were asked then: neither file could be read
+        self._uncounted = False                 # the last question could not be written down, so it was not asked
         self._auto: list[float] = []
         self._spared: dict[str, float] = {}
         self._why: dict[str, str] = {}          # blocked address -> what for
@@ -188,6 +205,8 @@ class Responder:
         self._armed = False                     # and what it says may be "auto", with fewer limits than these
         self._chosen = False                    # the mode was set, or the block tested, since the start
         self._lost = ""                         # Automatic could not go on after a start: "new", then "told"
+        self._gone = ""                         # what was chosen is not known: "new", then "told"
+        self._began, self._unread_told = clock(), False
         self.readable = False
         self._load()
 
@@ -195,15 +214,36 @@ class Responder:
     def _load(self) -> None:
         there = self.path.exists()
         data, self.readable = core.read_kept(self.path, "the response settings")
+        now, wall = self._clock(), self._wall()
+
+        def lately(at, seconds: float) -> bool:
+            return _a_time(at) and wall - at < seconds
+
+        def here(at: float) -> float:           # later than now: the clock was set back since, so it counts as now
+            return now - max(0.0, wall - at)
+        again = core.noted(self._note, wall)
+        self._asked = core.both(self._asked, map(here, again or ()))
+        if self.readable and self._assumed is not None:
+            self._asked, self._assumed = [t for t in self._asked if t != self._assumed], None
+        elif not self.readable and again is None and self._assumed is None:
+            self._asked, self._assumed = [now] * ASKS_PER_DAY, now
+            self._count()                       # so that it ends after a day, also if the PC is switched off meanwhile
         if data is None:
-            if there:                           # damaged, or held by another program: the careful mode
-                self.mode = "advise"
-                if self.readable:
-                    self._save()                # or the next start would find no file, and take the usual one
+            if not self._chosen:                # or what was chosen since then counts
+                if there:                       # damaged, or held by another program: the careful mode
+                    self.mode = "advise"
+                if self.readable and (there or again is not None):      # a count, and no settings beside it
+                    self._gone = "new"
+            if there and self.readable:
+                self._save()                    # or the next start would find no file, and take the usual one
             return
         if not self._chosen:                    # read late, what was chosen since then counts
             mode, proven, beside = data.get("mode"), data.get("proven"), data.get("provenWith")
             self.mode = mode if mode in MODES else "advise"
+            if mode not in MODES:
+                self._gone, self._unsaved = "new", True
+            elif mode != "auto" and data.get("gone") in ("new", "told"):
+                self._gone = data["gone"]
             self.proven = clean_text(proven, 40) if isinstance(proven, str) and proven else None
             self.proven_with = clean_text(beside, 200) if isinstance(beside, str) and beside else None
             # Not what was written: Automatic does not go on without its limits
@@ -214,21 +254,17 @@ class Responder:
         elif self.mode == "auto" and not _limits(data):
             self._lose()
         # The limits and the lifted blocks outlast a restart
-        now, wall = self._clock(), self._wall()
-
-        def lately(at, seconds: float) -> bool:
-            return _a_time(at) and wall - at < seconds
-
-        def here(at: float) -> float:           # later than now: the clock was set back since, so it counts as now
-            return now - max(0.0, wall - at)
         asked, auto, spared = data.get("asked"), data.get("auto"), data.get("spared")
         if isinstance(asked, list):
-            self._asked = sorted([*self._asked, *(here(t) for t in asked if lately(t, 86400))])
+            self._asked = core.both(self._asked, sorted(here(t) for t in asked if lately(t, 86400))[-ASKS_PER_DAY:])
         if isinstance(auto, list):
             self._auto = sorted([*self._auto, *(here(t) for t in auto if lately(t, 3600))])
         if isinstance(spared, dict):
             self._spared = {**{norm_ip(ip): here(t) for ip, t in spared.items() if lately(t, SPARE_SECONDS)},
                             **self._spared}
+        for found in (asked, auto, spared.values() if isinstance(spared, dict) else ()):
+            if isinstance(found, Iterable) and any(_a_time(at) and at > wall for at in found):
+                self._unsaved = True            # written down as now, or it would be now again after each start
 
     def _lose(self) -> None:
         """Automatic cannot go on. As after a full disk, a block has to be shown to hold again."""
@@ -239,6 +275,7 @@ class Responder:
         now, wall = self._clock(), self._wall()
         text = json.dumps({
             "mode": self.mode, "proven": self.proven, "provenWith": self.proven_with, "lost": self._lost,
+            "gone": self._gone,
             "asked": [wall - (now - t) for t in self._asked], "auto": [wall - (now - t) for t in self._auto],
             "spared": {ip: wall - (now - t) for ip, t in self._spared.items() if now - t < SPARE_SECONDS}})
         try:
@@ -259,6 +296,11 @@ class Responder:
         core._storage("cannot write the response settings", None)
         return True
 
+    def _count(self) -> bool:
+        """Write down when the AI was asked, where that also works while the settings cannot be saved."""
+        now, wall = self._clock(), self._wall()
+        return core.note_down(self._note, [wall - (now - t) for t in self._asked])
+
     def _disarm(self) -> bool:
         """The file could not be replaced, and may still say "auto". It must not.
 
@@ -274,7 +316,8 @@ class Responder:
             # was with does not fit here, and it can be tested again
             lost = "new" if self.mode == "auto" else self._lost
             short = json.dumps({"mode": "ask" if self.mode == "auto" else self.mode,
-                                **({"lost": lost} if lost else {})}).encode()
+                                **({"lost": lost} if lost else {}),
+                                **({"gone": self._gone} if self._gone else {})}).encode()
             if len(short) <= size:
                 with self.path.open("r+b") as fh:
                     fh.write(short.ljust(size))
@@ -329,9 +372,9 @@ class Responder:
         if problem:
             raise RespondError(problem)
         with self._lock:
-            if mode == self.mode and self.readable and not self._unsaved:
+            if mode == self.mode and self.readable and not self._unsaved and not self._gone:
                 return
-            changed, self.mode, self._chosen, self._lost = mode != self.mode, mode, True, ""
+            changed, self.mode, self._chosen, self._lost, self._gone = mode != self.mode, mode, True, "", ""
             saved = self._save()
             if changed:
                 self._log(f"Response mode set to {mode}", "Chosen on the dashboard.")
@@ -351,7 +394,7 @@ class Responder:
         All of it is done before anything that went wrong is reported.
         """
         with self._lock:
-            self.mode, self._chosen, self._lost = "advise", True, ""
+            self.mode, self._chosen, self._lost, self._gone = "advise", True, "", ""
             saved = self._save()
             for case in self._cases.values():
                 if case["state"] in _OPEN:
@@ -389,6 +432,18 @@ class Responder:
                 if self.readable:
                     self._log(f"The response settings can be read again: {self.mode}",
                               "Another program had held the file since FirewallMate started.")
+                elif not (self._chosen or self._unread_told) and now - self._began >= UNREAD_TOLD:
+                    self._unread_told = True
+                    text = ("Another program holds the file, or it is damaged. Until it can be read, the AI only gives "
+                            "advice: nothing is blocked, and no block is suggested to you. You can choose a mode on "
+                            "the dashboard.")
+                    self._log("Your response settings cannot be read", text, severity="warning")
+                    self._tell("⚠️ Your response settings cannot be read", text)
+            if self._gone == "new":
+                self._gone = "told"
+                self._save()
+                self._log("Your response settings are lost", self._gone_text(), severity="warning")
+                self._tell("⚠️ Your response settings are lost", self._gone_text())
             if self._lost == "new":
                 self._lost = "told"
                 self._tell("⚠️ Automatic is off", LOST)
@@ -435,11 +490,15 @@ class Responder:
                     del self._cases[done]
                 case = {"id": secrets.token_hex(8), "key": key, "keys": {key}, "source": source, "rank": rank,
                         "title": title, "opened": now, "since": now, "tries": 0, "not_before": 0.0,
-                        "state": "waiting", "choice": None, "reason": "", "provider": "", "note": ""}
+                        "state": "waiting", "choice": None, "reason": "", "provider": "", "note": "",
+                        "held": False}          # Automatic would have blocked it, and could not at that moment
                 self._cases[case["id"]] = case
                 if len(self._cases) > 4 * CASES_KEPT:
                     self._make_room()           # thousands at once would make each one slower than the last
             self._make_room()
+
+    def _gone_text(self) -> str:
+        return GONE.format(now=_NOW.get(self.mode, "")) if self._gone else ""
 
     def release(self, belonging, routers=()) -> None:
         """Lift each temporary block on an address that turned out to be one of ours.
@@ -517,9 +576,9 @@ class Responder:
             return None
         return (max(asked[0], held[0]), max(asked[1], held[1])) if held else asked[:2]
 
-    def _under_a_block(self, source: str) -> None:
-        """What was asked about this address is a new question if it goes on after the block. Also what is gone by
-        now: the visitor may have left before the owner's click."""
+    def _new_if_it_goes_on(self, source: str) -> None:
+        """What was asked about this address is a new question if it goes on after its block, or after the one that
+        Automatic could not make. Also what is gone by now: the visitor may have left before the owner's click."""
         for key, (rank, _, whose) in self._judged.items():
             if whose == source:
                 self._was_blocked[key] = (rank, self._clock(), source)
@@ -558,6 +617,8 @@ class Responder:
                 self._again(case, "the AI did not answer in time")
             elif case["state"] == "suggested" and now - case["since"] > SUGGESTION_LASTS:
                 case.update(state="closed", note="not acted on in time")
+                if case["held"]:
+                    self._new_if_it_goes_on(case["source"])
 
     def _again(self, case: dict, why: str) -> None:
         """No answer is not an answer: ask again later, a few times, ever further apart."""
@@ -574,6 +635,9 @@ class Responder:
         with self._lock:
             self._expire(now)
             self._asked = [t for t in self._asked if 0 <= now - t < 86400]
+            if self._uncounted and self._unsaved and not self._count():
+                return None
+            self._uncounted = False
             day = ASKS_PER_DAY - len(self._asked)
             hour = ASKS_PER_HOUR - sum(1 for t in self._asked if now - t < 3600)
             if (day <= 0 or hour <= 0
@@ -594,9 +658,13 @@ class Responder:
         """The advisor has started on this case."""
         with self._lock:
             case = self._find(case_id, "waiting")
-            case.update(state="asking", since=self._clock(), note="" if case["note"] in _KEPT_NOTES else case["note"])
             self._asked.append(self._clock())
             self._save()
+            if not self._count() and self._unsaved:
+                self._asked.pop()
+                self._uncounted = True
+                raise RespondError(NOT_ASKED)
+            case.update(state="asking", since=self._clock(), note="" if case["note"] in _KEPT_NOTES else case["note"])
 
     def _find(self, case_id, *states: str) -> dict:
         case = self._cases.get(case_id) if isinstance(case_id, str) else None
@@ -648,9 +716,17 @@ class Responder:
                     except RespondError as exc:
                         self._auto.pop()            # nothing was blocked, so nothing is used up
                         self._save()
-                        case.update(state="closed", note=str(exc))
-                else:
-                    case.update(state="suggested", note=hold)
+                        self._log("The AI would block an address, but it was not blocked", str(exc), case["source"],
+                                  "warning")
+                        if isinstance(exc.__cause__, WfpError):
+                            hold = str(exc)         # Windows refused: the owner can try it again
+                        else:                       # while it may not be blocked, consider() leaves it alone
+                            case.update(state="closed", note=str(exc))
+                            self._new_if_it_goes_on(case["source"])
+                            self._tell("🔎 The AI would block this address, but it was not blocked",
+                                       f"{case['title']}. {exc}")
+                if case["state"] == "asking":
+                    case.update(state="suggested", note=hold, held=bool(hold) and not self._is_spared(case["source"]))
                     self._tell("🛡️ Block suggested - your decision", f"{case['title']}. Open the dashboard to "
                                "approve or dismiss it.")
             return dict(case)
@@ -662,9 +738,12 @@ class Responder:
             return auto_problem
         if len(self._auto) >= AUTO_BLOCKS_PER_HOUR:
             return "the limit for automatic blocks this hour is reached"
-        if now - self._spared.get(case["source"], float("-inf")) < SPARE_SECONDS:
+        if self._is_spared(case["source"]):
             return "you lifted a block on this address not long ago"
         return ""
+
+    def _is_spared(self, source: str) -> bool:
+        return self._clock() - self._spared.get(source, float("-inf")) < SPARE_SECONDS
 
     def _block(self, case: dict, refused, by: str, shown: bool) -> None:
         source, seconds = case["source"], CHOICES[case["choice"]]
@@ -673,13 +752,13 @@ class Responder:
             raise RespondError(f"{source} was not blocked: {why_not}")
         if self.blocks.active().get(source, 0) > seconds:       # an older, milder answer never shortens one
             case.update(state="blocked", since=self._clock(), note="already blocked for longer")
-            self._under_a_block(source)
+            self._new_if_it_goes_on(source)
             return
         try:
             self.blocks.add(source, seconds)
         except WfpError as exc:
             raise RespondError(f"{source} was not blocked: {exc}") from exc
-        self._under_a_block(source)
+        self._new_if_it_goes_on(source)
         self._why[source] = case["title"]
         self._routers_then[source] = self._routers
         length = "a day" if seconds >= 86400 else "an hour"
@@ -748,16 +827,22 @@ class Responder:
                 "asksLeft": max(0, min(ASKS_PER_DAY - sum(1 for t in self._asked if 0 <= now - t < 86400),
                                        ASKS_PER_HOUR - sum(1 for t in self._asked if 0 <= now - t < 3600))),
                 "askLimit": self._ask_limit(now),
+                "settingsLost": self._gone_text(),
             }
 
     def _ask_limit(self, now: float) -> str:
         """What the owner must know once the AI has had all the questions it may get, or ""."""
+        if self._uncounted:
+            return NOT_ASKED
         asked = sorted(t for t in self._asked if 0 <= now - t < 86400)
         wait = max((asked[-most] + span - now for most, span in ((ASKS_PER_DAY, 86400), (ASKS_PER_HOUR, 3600))
                     if len(asked) >= most), default=0)
         if wait <= 0:
             return ""
         until = f"{math.ceil(wait / 60)} minute(s)" if wait < 5400 else f"{round(wait / 3600)} hours"
+        if self._assumed is not None:
+            return ("How often the AI was asked today is not known, because the response settings cannot be read. It "
+                    f"is asked about threats again once they can be, or in about {until}. The alerts carry on.")
         return (f"The AI has had all the questions it may get for now, {ASKS_PER_HOUR} an hour and {ASKS_PER_DAY} a "
                 f"day. Many addresses at once can use them up. It is asked again in about {until}. Until then it "
                 "judges no new threat, and no new one is blocked because of it. The alerts carry on.")

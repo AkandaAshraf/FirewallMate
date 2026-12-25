@@ -1,7 +1,8 @@
 <#
 .SYNOPSIS
   The one-file installer for real, on a throwaway machine: over ZeroTier
-  Sentinel 1.5.0 and 1.6.0 and FirewallMate 2.0.0 and 2.0.1, an update in place, the way back, and uninstall.
+  Sentinel 1.5.0 and 1.6.0 and FirewallMate 2.0.0, 2.0.1 and 2.1.0, an update in place, the way back,
+  and uninstall.
 
 .DESCRIPTION
   Run by the "installer" job in .github/workflows/tests.yml. It needs
@@ -442,22 +443,29 @@ Uninstall-New @('/PURGE')
 Check 'the empty folder of the AI helper is gone' (-not (Test-Path $workplace))
 Remove-LocalUser -Name 'fm-ci-other'
 
-# ------------------------------------- the published FirewallMate 2.0.1, updated
-Install-Published '2.0.1' '6A2940DF4FBD4B2037E604405A46C032E6E528D785D24ED8D26EBE0634F8AB3C'
-foreach ($name in $values.Keys) { [IO.File]::WriteAllText((Join-Path $new.State $name), $values[$name] + "`n") }
-$before = Get-Hashes $new.State
-$code = Invoke-Installer @()
-Check 'the update from 2.0.1 exits 0' ($code -eq 0)
-foreach ($name in $tasks) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
-Stop-Ours
-foreach ($name in 'api.key', 'allowlist.json', 'firewall-off.json', 'respond.json', 'settings.json') {
-    Check "$name is as it was in 2.0.1" ((Get-FileHash (Join-Path $new.State $name)).Hash -eq $before[$name])
+# --------------------------- the published FirewallMate 2.0.1 and 2.1.0, updated
+$later = [ordered]@{
+    '2.0.1' = '6A2940DF4FBD4B2037E604405A46C032E6E528D785D24ED8D26EBE0634F8AB3C'
+    '2.1.0' = '94B86BC27805EE7DD95981B65B138486B884401B67DB2181884706F687EF21BD'
 }
-Check 'the program is the new one' ((Get-Content $versionFile) -contains $mine)
-Check 'the task for the threat lists is there now' (Test-Task 'FirewallMate Lists')
-Test-Running "$($new.Program)\python\python.exe" $new.Program $new.State
-Check 'nothing planted was loaded by the updated dashboard' (-not (Test-Path $marker))
-Uninstall-New @('/PURGE')
+foreach ($version in $later.Keys) {
+    Install-Published $version $later[$version]
+    foreach ($name in $values.Keys) { [IO.File]::WriteAllText((Join-Path $new.State $name), $values[$name] + "`n") }
+    $before = Get-Hashes $new.State
+    $code = Invoke-Installer @()
+    Check "the update from $version exits 0" ($code -eq 0)
+    foreach ($name in $tasks) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
+    Stop-Ours
+    foreach ($name in 'api.key', 'allowlist.json', 'firewall-off.json', 'respond.json', 'settings.json') {
+        Check "$name is as it was in $version" ((Get-FileHash (Join-Path $new.State $name)).Hash -eq $before[$name])
+    }
+    Check "the history of $version is still there" ((Get-Content (Join-Path $new.State 'alerts.jsonl') -Raw) -match 'ci-200-alert')
+    Check 'the program is the new one' ((Get-Content $versionFile) -contains $mine)
+    Check 'the task for the threat lists is there' (Test-Task 'FirewallMate Lists')
+    Test-Running "$($new.Program)\python\python.exe" $new.Program $new.State
+    Check 'nothing planted was loaded by the updated dashboard' (-not (Test-Path $marker))
+    Uninstall-New @('/PURGE')
+}
 
 Write-Host ''
 if ($failed.Count) {

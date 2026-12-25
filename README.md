@@ -87,7 +87,7 @@ holes and teach with it (section 5A).
   from another machine, also when Windows kept no address of it; a session
   opened without an account (Windows calls it `ANONYMOUS LOGON`) over ZeroTier,
   another VPN or the internet; two to four failed sign-ins from elsewhere, or a
-  single one that has no address and names another PC; a burst
+  single one for which Windows kept no address; a burst
   from a trusted address; five or more failed sign-ins at the keyboard or by a
   local program, or so many from this PC's own address that something here may
   be passing them on; a trusted account signing in from an address it has not
@@ -389,6 +389,21 @@ resolves at run time. Reachability is **open**, **blocked**, or
 them could apply to the program that owns the listener. Unconfirmed says so
 rather than guessing.
 
+**New firewall rules.** What the inbound Allow rules open is written down at the first look (marks
+only, in `baseline.json`). A program or port that a new rule lets in, or an old one that is switched
+on or lets in from more or other places than before, is told for a day, also if it is made
+narrower meanwhile: as a warning if the program
+is outside the Windows and Program Files folders, or if the rule opens a port for remote control or
+file access, a port for whatever program takes it, more than a thousand ports, the ports over which
+Windows is managed (RPC), or lets in Windows itself, a service of Windows that others sign in to at
+any port, or a program of Windows that runs what others hand it (such as `powershell`); otherwise as
+a note. Those of that kind that were there at the first look are named together, as a warning once in
+90 days. The rules are read about every 30 minutes, so one that was there for a shorter time can be
+missed. Rules that Windows makes for one app from its store, and that name no program, are left
+out. Of a program outside
+Program Files that has a rule already, a newer version is not told if only the numbers in its folder
+are others.
+
 Addresses are compared in one canonical form, so `10.0.0.5` and
 `::ffff:10.0.0.5` are the same peer. Whether a source is "on my ZeroTier
 network" is decided from the real subnet size Windows reports for the
@@ -398,10 +413,11 @@ A finding alerts once while it stays present, and is forgotten ten minutes
 after it goes. Sign-ins are tracked by event record: a new sign-in after ten
 quiet minutes, or more failed attempts ten minutes after the last alert,
 alerts again. Sessions without an account alert once a day for each address,
-sign-ins without an address under this PC's own name once a day for each account, and
+sign-ins without an address under this PC's own name once a day for each account, those of
+a trusted account without an address once a day as well, and
 guessing that is spread over a whole day once a day, and at once when it becomes fast. **Remind me again** clears that memory at once. When several findings are new in
 one pass, critical ones are notified first and are never dropped in favour of
-lesser ones. Alerts are appended to `alerts.jsonl` and notes to `events.jsonl` in
+lesser ones, and one notification is always left for the warnings. Alerts are appended to `alerts.jsonl` and notes to `events.jsonl` in
 the state folder (about 10 MB each), so a flood of notes cannot push alerts out.
 Some alerts are easy to cause by the thousand: those about connections, about something
 unusual here, about listed addresses, about failed sign-ins from other addresses and about
@@ -422,7 +438,9 @@ report as it is. A fault that goes on is written the 1st, the 10th and the 100th
 **Trust has limits.** It opens nothing in the firewall. A trusted address still warns if it produces a burst of
 failed sign-ins, and a trusted account is quiet only from the addresses it was
 signed in from in the 24 hours before you trusted it, and those reported since: look at
-the list before you trust one. Trust does not cover a
+the list before you trust one. A sign-in for which Windows kept no address, over SSH for
+example, can have come from any machine, so it is told also for a trusted account: once a day,
+and at once if the caller gives the name of another PC. Trust does not cover a
 Remote Desktop sign-in, nor going back to a session that was only disconnected,
 which Windows records as an unlock from another address. An address that starts with
 `fe80:` or `169.254.` is trusted on every network this PC is on, though another
@@ -433,7 +451,8 @@ know may be somebody with the password.
 
 If the collector fails three passes in a row FirewallMate says so with a
 notification ("FirewallMate cannot see"), and again when it recovers, instead
-of quietly showing old findings. It does the same when only the sign-ins, the
+of quietly showing old findings. It does so too when a pass does not end, or the
+next one does not begin, for about six minutes, and when only the sign-ins, the
 connections, the file shares, this PC's addresses or the firewall cannot be
 read. If one of its own checks stops with an error, the others go on, and a
 finding names the one that stopped. Once an hour it asks Windows whether its
@@ -563,10 +582,16 @@ that never connected before, a known one using a new port, one seen on at least
 seven different days that comes at an unusual hour, and a program that starts
 listening. Those are notes, or warnings for a remote-control service and for a program
 in a folder of a Windows account, in `C:\ProgramData` or in an open folder inside the
-Windows folder. Two more need no learning: one address
-at five or more ports within a day, even if each visit was over before a check,
-and failed sign-ins from one address on
-several days. What it learns stays in `baseline.json` on your PC. An address that
+Windows folder. A program is known by its name together with its folder: another file with
+the name of a known one counts as new. Of a program that makes itself a new folder in Temp at each
+start that is told once a day, and when more than three such programs start to listen at once,
+they share a card that names each. Three more need no learning: one address at five or more ports
+within a day, even if each visit was over before a check, failed sign-ins from one address on
+several days, and a program that uses the network under the name of one of Windows' own, such
+as `svchost`, but is not where Windows keeps that one. So is a program whose name is easily read as
+one of those, in whatever folder: a letter more, less or different, letters of another
+alphabet, or another ending, such as `svchost.scr`. What it learns stays in `baseline.json` on
+your PC. An address that
 tries port after port is not learned for a day after that. Somebody who
 is already inside and quiet during those days is learned as normal; the fixed
 rules above still apply to them.
@@ -691,14 +716,18 @@ and who said so.
   `svchost`, the one file that most of Windows' own services share). A good
   signature says who made a file and that nobody changed it since. It does not say that you
   want the program: remote-control tools are signed too. Whether the certificate behind it was
-  withdrawn is not looked up, because that would need a request to the internet.
+  withdrawn is not looked up, because that would need a request to the internet. A signature counts
+  only if the program really runs from that file. Where that cannot be told, because the program had
+  ended already, say, or its file was moved, the card says that its maker is not known. In a folder
+  that only an administrator can change, Windows' own and most of Program Files, it always counts.
 - **What the AI is told:** direction, protocol, port and what that port is usually
   for, the program's file name, the kind of folder it is in, the kind of network
   at the other end, how many different machines (from five up only roughly), how
   often it was seen, whether it was first seen today, this week or earlier, and
   whether it is new for this PC. Of the program's file: whether the signature is good and, only
   then, the signer, product, company and description in it; under Program Files also the folders
-  the file is in and its Windows service; and whether it is a known remote-control program. Of a
+  the file is in, by name where only an administrator can have named them, and its Windows
+  service; and whether it is a known remote-control program. Of a
   file elsewhere the folder is not told, because it can hold your name. No addresses, and so
   no way for it to know that an address is a bad one.
 - **What a verdict does:** a Windows notification tells you about a suspicious one, three at
@@ -706,9 +735,10 @@ and who said so.
   the history, so with notifications off you see it only in this card, where the suspicious
   ones come first. It blocks nothing. It is an
   opinion and can be wrong, in both directions. A known remote-control program and a file whose
-  signature is not valid are never called *safe*, whatever the AI says, and neither is a
-  program whose name cannot be seen in full, mixes the letters of two alphabets in one word, or reads
-  like instructions to an AI. The card lists up to four files of one name. For another one the least
+  signature is not valid are never called *safe*, whatever the AI says. Neither is a program that
+  could not be compared with its file, nor one whose name cannot be seen in full, mixes the
+  letters of two alphabets in one word, or reads like instructions to an AI, which goes for the
+  folders it is in too. The card lists up to four files of one name. For another one the least
   worrying of them gives way.
 - **Ask AI** on an unusual or suspicious group asks what the program most likely is, how worried to
   be and how to check it. The AI is told the same of the group as above, and the summary that goes
@@ -773,8 +803,8 @@ how narrowly each is scoped:
 
 - limited by `RemoteAddress` to hosts outside your ZeroTier subnet: `info`
 - ICMP only (a peer can ping you, nothing more): `info`
-- confined to one app, one user or one Windows service: `info`
-- open to any address: `warning`
+- confined to one app or one Windows service: `info`
+- open to any address, for every program or for every program of one user: `warning`
 
 A rule for Private networks only is not reported here, and `harden.ps1` does not touch it. If
 you made a ZeroTier network Private, look at *Which rules let in too much?* on the Firewall
@@ -950,7 +980,8 @@ It is **off by default**:
   question about connections go the maker, product, company and description in a file whose signature
   Windows finds good, and for a program under Program Files its folders and its Windows
   service. Two kinds of names are replaced: one that holds the name of this PC or your
-  account, and one that reads like instructions to an AI, such as `ignore.rules`. The page
+  account, and one that reads like instructions to an AI, such as `ignore.rules`, or like an
+  approval that nobody gave, such as `owner.approved`. The page
   calls a program of that second kind unusual, and an answer of the AI that nothing needs to be done
   is then shown to you as *worth a look* all the same: with every warning, and for mere notes once a
   day for each such name.
@@ -1005,7 +1036,8 @@ and `claude` have been tried for real; `codex`, `ollama` and `claude-api` only
 against stand-ins, so test those first.
 
 They use their own sign-in. Variables of your account that hold a key, token or
-password by their name (such as `ANTHROPIC_API_KEY`) are not passed on to these three, because
+password by their name (such as `ANTHROPIC_API_KEY`), or an address with a password in it (other than
+that of a proxy), are not passed on to these three. No list of such names is complete. They are left out because
 with one of those every question would be billed to that key and not to your
 plan. This goes by a list of words, which is not complete: a variable that holds a password
 under some other name, such as `MYSQL_PWD` or one that ends in `PASSPHRASE`, is passed on. One is passed on, to `claude` only: `CLAUDE_CODE_OAUTH_TOKEN`, if you have
@@ -1015,6 +1047,10 @@ settings is out of our reach.
 Ollama has to run under your own Windows account, as it does when you install it the
 usual way. FirewallMate checks that each time before it sends anything, because any account
 on this PC can answer at that address; one that runs as a Windows service is refused.
+For a long question, such as the one about connections, FirewallMate asks Ollama for room for
+12,288 tokens (its setting `num_ctx`). On most PCs Ollama takes 4,096 by itself and cuts off
+what does not fit without saying so. The model then takes more memory and is loaded again, so
+such an answer can take longer. This has not been tried with a real Ollama yet.
 
 Gemini CLI was offered up to version 2.0.0 and no longer is. It has no switch
 that forbids its tools, and in the way FirewallMate has to start it, its plan
@@ -1037,9 +1073,12 @@ While an AI is switched on, it is asked without a click in three cases: a review
 of all findings when the AI helper starts, when they change (at most once per
 `interval_minutes`, default 30), and once a day even if nothing changed; the [AI
 firewall](#the-ai-firewall)'s threats, at most 6 an hour and 30 a day; and new
-groups of connections, at most every 10 minutes and 12 times a day. Questions you
-ask on the page are answered straight away. With `claude-api` each of these costs
-money, up to [your limits](#using-the-claude-api-with-your-own-key).
+groups of connections, at most every 10 minutes and 12 times a day. The last four of those
+are kept for groups that nobody has judged, and the last two for what another machine
+reached or whose file nobody may call safe; the very last one is for a program that no
+question of the day was about. When groups are left out, the card says how many, why and
+for how long. Questions you ask on the page are answered straight away. With `claude-api`
+each of these costs money, up to [your limits](#using-the-claude-api-with-your-own-key).
 
 ### When Ollama cannot answer
 
@@ -1250,7 +1289,7 @@ Please report security problems privately: see [SECURITY.md](SECURITY.md).
   are reported as "source not recorded", and the workstation name shown is
   whatever the caller claimed. A program on this PC that signs in to the PC itself
   looks the same as somebody who gives this PC's own name or none. So both are a
-  warning, once a day at most for each account. Those as this PC's own machine account
+  warning, once a day at most for each account, and five or more failed ones are critical. Those as this PC's own machine account
   come from Windows all day and are not reported.
 - **Audit policy.** If Windows is not auditing sign-ins there is nothing to
   read; this is detected only on English-language Windows.
@@ -1364,6 +1403,7 @@ ztmon/core.py       paths, PowerShell bridge, background poller, event log
 ztmon/threat.py     detection rules and Windows notifications
 ztmon/block.py      firewall block / unblock
 ztmon/novelty.py    learns what is normal on this PC and points out what is not
+ztmon/names.py      programs that borrow the name of one of Windows' own
 ztmon/respond.py    the AI firewall: modes, limits, and who is never blocked
 ztmon/remote.py     remote-control programs: noticed as they start, closed on a click
 ztmon/etw.py        hears of every TCP and UDP connection from Windows

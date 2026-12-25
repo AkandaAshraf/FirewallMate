@@ -7,10 +7,10 @@ import copy
 import time
 
 import pytest
-from test_respond import BAD, GOOD_LAYER, Rig, allowed, finding
+from test_respond import BAD, FRIEND, GOOD_LAYER, Rig, allowed, finding
 
 from conftest import LAN_IP, PEER, ZT_IP
-from ztmon import redact, respond
+from ztmon import core, redact, respond
 from ztmon.threat import Detector
 
 START = 1_800_000_000.0
@@ -48,10 +48,10 @@ class Pc(Rig):
         case = self.r.next_case()
         return self.r._cases[case["id"]]["keys"] if case else set()
 
-    def answer(self, choice):
+    def answer(self, choice, problem=""):
         case = self.r.next_case()
         self.r.taken(case["id"])
-        return self.r.decide(case["id"], choice, "because", "claude", allowed, "")
+        return self.r.decide(case["id"], choice, "because", "claude", allowed, problem)
 
     def pass_time(self, seconds):
         self.now += seconds
@@ -219,6 +219,59 @@ def test_what_got_worse_is_asked_about_when_the_owner_lifted_the_block(rig):
     rig.r.consider([worse], allowed)
     rig.r.lift(BAD)
     rig.r.consider([worse], allowed)
+    assert rig.r.next_case()
+
+
+@pytest.mark.parametrize("why", ["the limit", "a failed check", "windows"])
+def test_what_automatic_could_not_block_at_that_moment_is_a_new_question_if_it_goes_on(pc, why):
+    pc.auto()
+    signs_in(pc)
+    pc.look()
+    if why == "the limit":
+        pc.r._auto = [pc.now] * respond.AUTO_BLOCKS_PER_HOUR
+    pc.blocks.error = "Windows is busy" if why == "windows" else None
+    problem = "the firewall could not be read" if why == "a failed check" else ""
+    assert pc.answer("block_hour", problem)["state"] == "suggested" and pc.blocks.held == {} and len(pc.told) == 1
+    pc.blocks.error = None
+    pc.now += respond.SUGGESTION_LASTS + 20                 # nobody clicked
+    assert pc.look() == set()
+    signs_in(pc)
+    assert pc.look() == {f"logon:{BAD}:alice:3"}
+    assert pc.answer("block_hour")["state"] == "blocked"
+
+
+@pytest.mark.parametrize("full", [True, False])
+def test_a_suggestion_nobody_took_is_no_new_question_where_the_owner_decides(rig, full):
+    door = finding(kind="zt-inbound")
+    rig.decide("block_hour", door)                          # asks first
+    rig.now += respond.SUGGESTION_LASTS + 1
+    rig.r.consider([door], allowed)
+    assert rig.r.next_case() is None
+    rig.auto()
+    other = finding(FRIEND, kind="zt-inbound")
+    rig.decide("block_hour", other)
+    rig.r.lift(FRIEND)
+    rig.r._auto = [rig.now] * respond.AUTO_BLOCKS_PER_HOUR * full
+    held = rig.decide("block_hour", finding(FRIEND, key="worse"))
+    assert held["state"] == "suggested"                     # the owner lifted one, whatever else is in the way
+    rig.now += respond.SUGGESTION_LASTS + 1
+    rig.r.consider([other], allowed)
+    assert rig.r.next_case() is None
+
+
+def test_a_block_that_was_refused_is_told_and_looked_at_again_when_it_may_be_made(rig):
+    rig.auto()
+    door = finding(kind="zt-inbound")
+
+    def not_now(ip):
+        return "this PC has not been read lately"
+    assert rig.decide("block_hour", door, refused=not_now)["state"] == "closed" and rig.blocks.held == {}
+    assert len(rig.told) == 1 and "was not blocked" in rig.told[0]
+    [line] = [e for e in core.read_events() if "was not blocked" in e["title"]]
+    assert line["severity"] == "warning" and line["source"] == BAD and "has not been read" in line["detail"]
+    rig.r.consider([door], not_now)
+    assert rig.r.next_case() is None
+    rig.r.consider([door], allowed)
     assert rig.r.next_case()
 
 

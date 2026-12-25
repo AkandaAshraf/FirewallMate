@@ -1198,6 +1198,8 @@ try {
 #   firewallOwnedProfiles  profiles with a rule confined to one Store app or
 #                          user by its Owner or Package. Those look wide open
 #                          (Program=Any, LocalPort=Any) and are not.
+# Of a rule with an owner, forApp says whether it is for one app of the Store.
+# Without one it is for the programs of an account, whichever those are.
 #   firewallUnclassified   rules whose detail could not be read. While any
 #                          exist nothing on their profile is called "blocked".
 # Rules come from the active policy store, so that rules pushed by Group Policy
@@ -1307,12 +1309,16 @@ if ($IncludeFirewallRules) {
         elseif ($program) { $program = LongPath ([Environment]::ExpandEnvironmentVariables($program)) }
         $package = [string]$af.Package
         $owned = [bool]$r.Owner -or [bool]$package
+        # Windows names the app by its container or by its family. $null: this Windows does not have the second.
+        $forApp = $null
+        if ($package) { $forApp = $true }
+        elseif ($r.PSObject.Properties['PackageFamilyName']) { $forApp = [bool]$r.PackageFamilyName }
         # its name, 'Any', or $null where Windows did not say
         $service = $null
         if ($serviceFilters.ContainsKey($rid)) { $service = [string]$serviceFilters[$rid].Service }
         $specs = @($pf.LocalPort | ForEach-Object { [string]$_ } |
           ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-        $anyPort = ($specs.Count -eq 0) -or ($specs -contains 'Any')
+        $anyPort = ($specs.Count -eq 0) -or ($specs -contains 'Any') -or @($specs -match '^[01]-65535$').Count
         $remote = @()
         if ($addrFilters.ContainsKey($rid)) {
           $remote = @($addrFilters[$rid].RemoteAddress | Where-Object { $_ } | ForEach-Object { [string]$_ })
@@ -1334,6 +1340,7 @@ if ($IncludeFirewallRules) {
               protocol = $(if ($proto) { $proto } else { 'Any' })
               owner = [string]$r.Owner
               package = $package
+              forApp = $forApp
               service = $service
               remoteAddresses = AsArray $remote
             })
@@ -1350,15 +1357,16 @@ if ($IncludeFirewallRules) {
           if ($anyPort) {
             if ($program) {
               $fw.programs.Add([ordered]@{
-                program = $program; profiles = AsArray $profiles; rule = [string]$r.DisplayName
+                program = $program; profiles = AsArray $profiles; rule = [string]$r.DisplayName; name = [string]$r.Name
                 protocol = $proto; service = $service; remoteAddresses = AsArray $remote
               })
-            } elseif ($owned) {
-              foreach ($p in $profiles) { $fw.owned[$p] = $true }
-            } else {
+              continue
+            }
+            if ($owned) { foreach ($p in $profiles) { $fw.owned[$p] = $true } }
+            if (-not $owned -or $forApp -eq $false) {
               $fw.ports.Add([ordered]@{
-                lo = 0; hi = 65535; profiles = AsArray $profiles; rule = [string]$r.DisplayName
-                program = ''; owned = $false; service = $service; remoteAddresses = AsArray $remote
+                lo = 0; hi = 65535; profiles = AsArray $profiles; rule = [string]$r.DisplayName; name = [string]$r.Name
+                program = ''; owned = $owned; forApp = $forApp; service = $service; remoteAddresses = AsArray $remote
               })
             }
             continue
@@ -1371,15 +1379,17 @@ if ($IncludeFirewallRules) {
             elseif ($spec -in 'RPC-EPMap', 'RPCEPMap') { $lo = 135; $hi = 135 }
             if ($null -ne $lo) {
               $row = [ordered]@{
-                lo = $lo; hi = $hi; profiles = AsArray $profiles; rule = [string]$r.DisplayName
-                program = $program; owned = [bool]$owned; service = $service; remoteAddresses = AsArray $remote
+                lo = $lo; hi = $hi; profiles = AsArray $profiles; rule = [string]$r.DisplayName; name = [string]$r.Name
+                program = $program; owned = [bool]$owned; forApp = $forApp; service = $service
+                remoteAddresses = AsArray $remote
               }
               if ($lo -eq $hi) { $row['port'] = $lo }
               $fw.ports.Add($row)
             } else {
               $fw.other.Add([ordered]@{
-                keyword = $spec; program = $program; profiles = AsArray $profiles
-                rule = [string]$r.DisplayName; remoteAddresses = AsArray $remote
+                keyword = $spec; program = $program; profiles = AsArray $profiles; service = $service
+                rule = [string]$r.DisplayName; name = [string]$r.Name; owned = [bool]$owned; forApp = $forApp
+                remoteAddresses = AsArray $remote
               })
             }
           }

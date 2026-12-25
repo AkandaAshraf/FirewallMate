@@ -22,17 +22,20 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import errno
+import functools
 import json
 import os
 import re
+import struct
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from ctypes import wintypes
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
-from . import core, faults
+from . import core, faults, install
 from .core import clean_text
 
 
@@ -174,10 +177,54 @@ _VERIFY = bytes.fromhex("6bc5aa0044cdd0118cc200c04fc295ee")
 _NO_SIGNATURE = {0x800B0100, 0x800B0001, 0x800B0003}      # none, and two for files of a kind that cannot have one
 
 
+@functools.cache
+def _files() -> Any:
+    kernel, dword, pointer = ctypes.WinDLL("kernel32", use_last_error=True), wintypes.DWORD, ctypes.c_void_p
+    for name, back, takes in (
+            ("CreateFileW", wintypes.HANDLE,
+             (wintypes.LPCWSTR, dword, dword, pointer, dword, dword, wintypes.HANDLE)),
+            ("DeviceIoControl", wintypes.BOOL,
+             (wintypes.HANDLE, dword, pointer, dword, pointer, dword, pointer, pointer)),
+            ("GetFileInformationByHandleEx", wintypes.BOOL, (wintypes.HANDLE, ctypes.c_int, pointer, dword)),
+            ("CloseHandle", wintypes.BOOL, (wintypes.HANDLE,))):
+        function = getattr(kernel, name)
+        function.restype, function.argtypes = back, takes
+    return kernel
+
+
+def last_change(path: str) -> int:
+    """A number that is another one once somebody has written into the file; 0 where Windows keeps none.
+
+    A program can set every time of a file that it may write. It cannot set the number of the last entry about the
+    file in the journal of its disk. On a disk without a journal it is the time of the last change, which the usual
+    way to set times leaves alone. The file itself is not read for this.
+    """
+    if os.name != "nt":
+        return 0
+    kernel = _files()
+    handle = kernel.CreateFileW(path, 0x80, 0x7, None, 3, 0, None)      # what is known about it; in nobody's way
+    if handle in (None, wintypes.HANDLE(-1).value):
+        return 0
+    try:
+        row, got, asked = (ctypes.c_int64 * 128)(), wintypes.DWORD(), struct.pack("<HH", 2, 3)
+        if kernel.DeviceIoControl(handle, 0x900EB, asked, len(asked), row, ctypes.sizeof(row),   # READ_FILE_USN_DATA
+                                  ctypes.byref(got), None):
+            number = row[5 if struct.unpack_from("<H", row, 4)[0] == 3 else 3]
+            if number:
+                return number
+        times = (ctypes.c_int64 * 5)()
+        return times[3] if kernel.GetFileInformationByHandleEx(handle, 0, times, ctypes.sizeof(times)) else 0
+    finally:
+        kernel.CloseHandle(handle)
+
+
 class Windows:
     """The few questions asked of Windows. Tests put a pretend one in its place."""
 
+    WAIT = 3.0                      # seconds for the details in one file; its whole signature takes longer
+
     def __init__(self) -> None:
+        self._reading: dict[tuple, list] = {}
         def load(name: str) -> Any:
             return ctypes.WinDLL(name, use_last_error=True)
         self._k, self._a, self._v, self._c = map(load, ("kernel32", "advapi32", "version", "crypt32"))
@@ -189,6 +236,7 @@ class Windows:
                 (self._k, "Process32NextW", wintypes.BOOL, (handle, pointer)),
                 (self._k, "OpenProcess", handle, (dword, wintypes.BOOL, dword)),
                 (self._k, "CloseHandle", wintypes.BOOL, (handle,)),
+                (self._k, "CreateFileW", handle, (wintypes.LPCWSTR, dword, dword, pointer, dword, dword, handle)),
                 (self._k, "QueryFullProcessImageNameW", wintypes.BOOL, (handle, dword, wintypes.LPWSTR, pointer)),
                 (self._k, "GetProcessTimes", wintypes.BOOL, (handle, pointer, pointer, pointer, pointer)),
                 (self._k, "TerminateProcess", wintypes.BOOL, (handle, wintypes.UINT)),
@@ -245,6 +293,57 @@ class Windows:
             return self._where(handle)
         finally:
             self._k.CloseHandle(handle)
+
+    @contextlib.contextmanager
+    def held(self, path: str, pid: int) -> Iterator[Callable[[], bool]]:
+        """Until this is over nobody can write into the file, rename it or put another one in its place. Gives a
+        question: does this program run from it? Its path does not tell: Windows goes on giving the old one after
+        the folder was renamed, or when the file had a second name."""
+        files: list[wintypes.HANDLE] = []
+        lock, over = threading.Lock(), threading.Event()
+
+        def hold(path: str) -> None:
+            file = wintypes.HANDLE(self._k.CreateFileW(path, 0x100020, 0x1, None, 3, 0, None))  # others may only read
+            if file.value in (None, wintypes.HANDLE(-1).value):
+                raise OSError(f"the file could not be held (error {ctypes.get_last_error()})")
+            with lock:
+                if not over.is_set():
+                    files.append(file)
+                    return
+            self._k.CloseHandle(file)               # it took too long, and nobody waits for it any more
+
+        def runs() -> bool:
+            process = self._k.OpenProcess(0x400, False, pid)
+            if not process:
+                return False
+            try:                                    # 44: is this open file the one that the program was made from?
+                return ctypes.WinDLL("ntdll").NtQueryInformationProcess(
+                    wintypes.HANDLE(process), 44, ctypes.byref(files[0]), ctypes.sizeof(files[0]), None) == 0
+            finally:
+                self._k.CloseHandle(process)
+        try:
+            self._in_time(path, hold, self.WAIT)
+            if not files:
+                raise TimeoutError(f"{path} could not be held in time")
+            yield runs
+        finally:
+            with lock:
+                over.set()
+            for file in files:
+                self._k.CloseHandle(file)
+
+    def changeable(self, path: str, swap_only: bool = False) -> bool:
+        """Whether an ordinary account can change this file or what is in this folder, or only put another one in its
+        place. True if that is not clear."""
+        programs = core._known_folder("ProgramFiles")
+        if programs and path.lower() == f"{programs}\\WindowsApps".lower():
+            return False                # Windows guards it so closely that its permissions may not even be read
+        # an entry with a condition counts as one without
+        rights = re.sub(r"\(XA;([^()]*);\([^()]*\)\)", r"(A;\1)", self._in_time(path, self._rights, self.WAIT))
+        return install.can_be_changed(rights, swap_only)
+
+    def _rights(self, path: str) -> str:
+        return install.sddl_of(Path(path))
 
     def end(self, pid: int, path: str, started: int) -> bool:
         """End exactly this program: the number may belong to another one by now."""
@@ -307,8 +406,44 @@ class Windows:
     def facts(self, path: str) -> Facts:
         if not re.match(r"[A-Za-z]:\\", path):      # nothing is fetched over the network for this
             return Facts()
+        return self._in_time(path, self._facts, self.WAIT)
+
+    def _facts(self, path: str) -> Facts:
         product, description, original, company = self._details(path)
         return Facts(product, description, original, self._signer(path), company)
+
+    def _in_time(self, path: str, read: Callable[[str], Any], wait: float) -> Any:
+        """What `read` finds in this file, or TimeoutError: a program can make everybody wait who opens a file.
+
+        The reading goes on by itself. What it finds is there when the same file is asked about again.
+        """
+        key: tuple = (read.__name__, path)
+        with contextlib.suppress(OSError):
+            stat = os.stat(path)
+            key = (*key, stat.st_mtime_ns, stat.st_size, stat.st_ctime_ns, stat.st_ino)
+        answer = self._reading.get(key)
+        if answer is None:
+            others = [a for a in list(self._reading.values()) if not a]
+            if len(self._reading) > len(others) + 100:              # nobody asked again
+                self._reading = {k: a for k, a in list(self._reading.items()) if not a}
+            answer = []
+
+            def work(into: list = answer) -> None:
+                try:
+                    into.append((read(path), None))
+                except Exception as exc:
+                    into.append((None, exc))
+            thread = threading.Thread(target=work, name="reads-a-file", daemon=True)
+            thread.start()
+            self._reading[key] = answer
+            thread.join(wait / 10 if others else wait)       # many such files do not add up
+        if not answer:
+            raise TimeoutError(f"{path} cannot be read: whoever opens it has to wait")
+        self._reading.pop(key, None)
+        found, fault = answer[0]
+        if fault is not None:
+            raise fault
+        return found
 
     def signature(self, path: str) -> str:
         """Does Windows find the signature inside the file good? "valid", "not valid" or "none in the file".
@@ -316,6 +451,9 @@ class Windows:
         Asked without a window and without the internet, so whether the maker's certificate was withdrawn
         is not known. Windows' own programs mostly have their signature elsewhere: for those it is "none".
         """
+        return self._in_time(path, self._signature, 10 * self.WAIT)
+
+    def _signature(self, path: str) -> str:
         if self._t is None:                         # only here, and only from the Windows folder
             self._t = ctypes.WinDLL("wintrust", winmode=0x800).WinVerifyTrust
             self._t.restype, self._t.argtypes = ctypes.c_uint32, (wintypes.HWND, ctypes.c_char_p, ctypes.c_void_p)
@@ -388,7 +526,8 @@ class RemoteTools:
     def __init__(self, windows=None, clock=time.time, folders: tuple[str, ...] | None = None):
         self._windows, self._clock = windows, clock
         self._folders = folders
-        self._lock = threading.RLock()
+        self._lock, self._looking = threading.RLock(), threading.Lock()
+        self._early: set[int] = set()   # ran at the first look, and could not be read then
         self._seen: dict[int, str] = {}
         self._rows: dict[tuple[str, str], dict] = {}
         self._by_pid: dict[int, tuple[str, str]] = {}
@@ -454,9 +593,11 @@ class RemoteTools:
             stat = os.stat(path) if re.match(r"[A-Za-z]:\\", path) else None
         except OSError:
             stat = None
-        # a program can give a file any size and time, so none is taken for the same for longer than half a day
+        # A program can give a file any size and time, which the last number shows. Where Windows keeps none, no file is
+        # taken for the same for longer than half a day.
         half_day = int(self._clock() // (12 * 3600))
-        key = (path, half_day, stat.st_mtime_ns, stat.st_size, stat.st_ino) if stat else (path, half_day)
+        key = (path, half_day, stat.st_mtime_ns, stat.st_size, stat.st_ino, last_change(path)) if stat \
+            else (path, half_day)
         found = self._facts.get(key)
         if found is None:
             found = self._windows.facts(path)
@@ -477,18 +618,49 @@ class RemoteTools:
             del self._rows[key]
         return not row["pids"]
 
+    def _enter(self, pid: int, name: str, path: str, started: int, facts: Facts, failed: bool, now: float) -> bool:
+        """Take in what was found out about one program. True if that is something new to tell."""
+        news = False
+        with self._lock:
+            self._seen[pid] = name
+            tries = self._unread.pop(pid, 0)
+            if failed or (path and facts == Facts() and tries < 3):
+                self._unread[pid] = tries + (not failed)    # perhaps still being checked by an antivirus: again
+                if failed and self._first:
+                    self._early.add(pid)
+            tool = recognise(path or name, facts)
+            place, installed = self._place(path or name)
+            key = (tool.id, place) if tool else None
+            if self._by_pid.get(pid, key) != key:   # read at last, the file says that it is something else
+                news = self._leave(pid) or news
+            if tool is None or key is None:
+                return news
+            row = self._rows.get(key)
+            if row is None:
+                row = self._rows[key] = {"tool": tool.id, "place": place, "path": path or name, "pids": {},
+                                         "installed": installed, "since": now, "out": None,
+                                         "fresh": not self._first and pid not in self._early}
+                news = True
+            sure = certain(tool, facts)
+            news = news or (pid in row["pids"] and row["pids"][pid][2] != sure)     # now it can be closed
+            row["pids"][pid] = (path, started, sure)
+            self._by_pid[pid] = key
+        return news
+
     def scan(self) -> bool:
         """Look at what runs now. True if there is something new to tell."""
         if self._windows is None:
             self._windows = Windows()
         news = not self.readable and self._load()
-        running = self._windows.running()
-        now, fault = self._clock(), ""
-        with self._lock:
-            for pid in [p for p, name in self._seen.items() if running.get(p) != name]:
-                del self._seen[pid]
-                self._unread.pop(pid, None)
-                news = self._leave(pid) or news
+        with self._looking:             # one look at a time. What is known can be asked for while a file is read
+            running = self._windows.running()
+            now, fault = self._clock(), ""
+            with self._lock:
+                for pid in [p for p, name in self._seen.items() if running.get(p) != name]:
+                    del self._seen[pid]
+                    self._unread.pop(pid, None)
+                    self._early.discard(pid)
+                    news = self._leave(pid) or news
             for pid, name in running.items():
                 if (pid in self._seen and pid not in self._unread) or pid <= 4 or pid == os.getpid():
                     continue
@@ -498,29 +670,10 @@ class RemoteTools:
                     facts = self._about(path) if path else facts
                 except Exception as exc:        # known by its name until it can be read, and the others are looked at
                     failed, fault = True, f"{faults.note(exc)}: {exc}"
-                self._seen[pid] = name
-                tries = self._unread.pop(pid, 0)
-                if failed or (path and facts == Facts() and tries < 3):
-                    self._unread[pid] = tries + (not failed)    # perhaps still being checked by an antivirus: again
-                tool = recognise(path or name, facts)
-                place, installed = self._place(path or name)
-                key = (tool.id, place) if tool else None
-                if self._by_pid.get(pid, key) != key:   # read at last, the file says that it is something else
-                    news = self._leave(pid) or news
-                if tool is None or key is None:
-                    continue
-                row = self._rows.get(key)
-                if row is None:
-                    row = self._rows[key] = {"tool": tool.id, "place": place, "path": path or name, "pids": {},
-                                             "installed": installed, "since": now, "fresh": not self._first,
-                                             "out": None}
-                    news = True
-                sure = certain(tool, facts)
-                news = news or (pid in row["pids"] and row["pids"][pid][2] != sure)     # now it can be closed
-                row["pids"][pid] = (path, started, sure)
-                self._by_pid[pid] = key
-            self._first, self._fault = False, clean_text(fault, 200)
-            again = {ident for ident in self._stopped if self._closable(ident)}
+                news = self._enter(pid, name, path, started, facts, failed, now) or news
+            with self._lock:
+                self._first, self._fault = False, clean_text(fault, 200)
+                again = {ident for ident in self._stopped if self._closable(ident)}
         for ident in again:                             # the owner said: keep it closed
             closed, left = self._end(ident)
             with self._lock:
@@ -648,7 +801,7 @@ class RemoteTools:
 class Watcher(threading.Thread):
     """Looks every two seconds, and calls `tell` when something changed."""
 
-    PAUSE = 2.0
+    PAUSE, LONGEST = 2.0, 10.0
 
     def __init__(self, tools: RemoteTools, tell: Callable[[], None]):
         super().__init__(name="remote-tools", daemon=True)
@@ -666,7 +819,7 @@ class Watcher(threading.Thread):
                     self._tell()
             except Exception as exc:            # the next look still comes, and the page says this one failed
                 self._tools.problem = clean_text(f"{faults.note(exc)}: {exc}", 200)
-            self._over.wait(max(self.PAUSE, 10 * took))
+            self._over.wait(min(max(self.PAUSE, 10 * took), self.LONGEST))
 
     def stop(self) -> None:
         self._over.set()

@@ -56,11 +56,14 @@ class Case:
 
 
 # ------------------------------------------------------------ how Windows says it
+MIXED = "\u0455v\u0441h\u043est"                       # svchost, but three of its letters are Cyrillic
 # No real program has numbers like these, so none is taken for the one that runs the tests.
 PIDS = {name: 90_000_001 + 2 * n for n, name in enumerate((
     "System", "svchost", "lsass", "spoolsv", "sshd", "winvnc", "dockerd", "sqlservr", "mysqld", "postgres", "mongod",
     "redis-server", "java", "memcached", "oracle", "tlntsvr", "vmms", "TeamViewer_Service", "AnyDesk", "rustdesk",
-    "sunshine", "node", "update", "msedge", "thunderbird", "steam", "game", "meet", "zerotier-one_x64", "openvpn"))}
+    "sunshine", "node", "update", "msedge", "thunderbird", "steam", "game", "meet", "zerotier-one_x64", "openvpn",
+    "svchost (downloads)", "svchost (beside)", "scvhost", "explorer", "svchost.scr", "svchost.scr (downloads)", MIXED))}
+OF_WINDOWS = {"svchost", "lsass", "spoolsv", "tlntsvr", "vmms"}
 
 
 def moment(minute: float) -> str:
@@ -69,8 +72,8 @@ def moment(minute: float) -> str:
 
 def listen(port: int, proc: str, local: str = "0.0.0.0", path: str = "") -> dict:
     return {"state": "Listen", "local": local, "lport": port, "remote": "0.0.0.0", "rport": 0, "pid": PIDS[proc],
-            "proc": proc, "path": path or ("System" if proc == "System" else SVCHOST if proc == "svchost" else
-                                           f"{INSTALLED}{proc}\\{proc}.exe")}
+            "proc": proc, "path": path or ("System" if proc == "System" else SVCHOST.replace("svchost", proc)
+                                           if proc in OF_WINDOWS else f"{INSTALLED}{proc}\\{proc}.exe")}
 
 
 def link(local: str, lport: int, remote: str, rport: int, proc: str, state: str = "Established") -> dict:
@@ -314,6 +317,11 @@ TRIED = [
     Case("guessing-without-an-address", "Windows kept no address, and the name of the machine changes each time",
          "critical", "failed-logon", once(failedLogons=[
              sign_in(-n, "-", "admin", workstation=f"KIOSK-{n}") for n in range(1, 7)])),
+    *(case for name, given in (("our-name", "TESTPC"), ("no-name", "-")) for case in (
+        Case(f"guessing-without-an-address-under-{name}", "the same, and the caller says nothing of another machine",
+             "critical", "failed-logon", once(failedLogons=guesses(5, "-", workstation=given))),
+        Case(f"one-guess-without-an-address-under-{name}", "one of those", "warning", "failed-logon",
+             once(failedLogons=guesses(1, "-", workstation=given))))),
     Case("one-guess-without-an-address", "one of those", "warning", "failed-logon",
          once(failedLogons=[sign_in(-1, "-", "admin", workstation="KIOSK-1")])),
     Case("guessing-through-a-tunnel", "a program here passes on guesses, so they come from this PC", "warning",
@@ -402,6 +410,14 @@ SIGNED_IN = [
          "remote-logon", once(netLogons=[sign_in(-1, "-", workstation="KIOSK-1")])),
     Case("success-of-a-trusted-account-elsewhere", "a trusted account signs in from an address it never used",
          "warning", "remote-logon", once(netLogons=[sign_in(-1, NEAR)]), trusted={"users": ["alex"]}),
+    # "own" is what the owner confirmed, and so the most that trust can mean
+    *(Case(f"success-of-a-trusted-account-{name}",
+           "an account that is trusted there signs in, and Windows does not say from which machine", "warning",
+           "remote-logon", once(netLogons=[sign_in(-1, "-", **more)]),
+           trusted={"users": ["alex"], "own": [f"alex|{place}"]})
+      for name, place, more in (
+          ("over-ssh", "local:sshd.exe", {"ltype": "8", "process": "sshd.exe", "remoteCaller": False}),
+          ("without-an-address", "unrecorded", {"workstation": "KIOSK-9"}))),
     Case("success-as-this-pc", "another machine uses the account of this PC itself", "warning", "remote-logon",
          once(netLogons=[sign_in(-1, NEAR, "TESTPC$")])),
     Case("success-with-a-dollar-name", "an account whose name ends like a machine's", "warning", "remote-logon",
@@ -472,6 +488,33 @@ UNUSUAL = [
          later(tcp=[listen(2222, "sshd")])),
     Case("new-listener-from-downloads", "a program in Downloads starts to listen on every address", "warning",
          "unusual:new-listener", later(tcp=[listen(4444, "update", path=DOWNLOADS + "update.exe")])),
+    Case("new-listener-with-a-known-name", "a program in Downloads listens under the name of one that always did",
+         "warning", "unusual:new-listener", (
+             Step(0, {"tcp": [listen(50100, "node")]}),
+             Step(LEARNED, {"tcp": [listen(50100, "node"), listen(50200, "node", path=DOWNLOADS + "node.exe")]}))),
+    Case("windows-name-in-downloads-listens", "a program in Downloads is called svchost and listens, on the first day",
+         "warning", "unusual:false-name", once(tcp=[listen(50200, "svchost", path=DOWNLOADS + "svchost.exe")])),
+    Case("windows-name-in-the-wrong-folder-of-windows", "the same in the Windows folder itself, where Windows has none",
+         "warning", "unusual:false-name", once(tcp=[listen(50200, "svchost", path="C:\\Windows\\svchost.exe")])),
+    Case("windows-name-in-downloads-calls-out", "a program in Downloads is called svchost and connects to the internet",
+         "warning", "unusual:false-name", (Step(0), Step(1, {}, (call("svchost (downloads)", FAR, 443),)))),
+    Case("windows-name-in-the-wrong-folder-of-windows-calls-out", "a svchost in the Windows folder itself connects to "
+         "the internet", "warning", "unusual:false-name",
+         (Step(0), Step(1, {}, (call("svchost (beside)", FAR, 443),)))),
+    Case("windows-name-calls-out-in-a-crowd", "the same while other programs fill the list of connections", "warning",
+         "unusual:false-name", (Step(0), Step(1, {}, (
+             *(call(proc, FAR, 1000 + n) for proc in ("node", "update", "msedge", "thunderbird", "steam")
+               for n in range(130)), call("svchost (downloads)", FAR, 443))))),
+    Case("windows-name-with-another-ending-listens", "a program in Downloads is called svchost.scr and listens",
+         "warning", "unusual:false-name", once(tcp=[listen(50200, "svchost.scr", path=DOWNLOADS + "svchost.scr")])),
+    Case("windows-name-with-another-ending-calls-out", "the same, and it connects to the internet", "warning",
+         "unusual:false-name", (Step(0), Step(1, {}, (call("svchost.scr (downloads)", FAR, 443),)))),
+    Case("windows-name-in-another-alphabet", "a program is called svchost, but with letters that only look like those",
+         "warning", "unusual:false-name", (Step(0), Step(1, {}, (call(MIXED, FAR, 443),)))),
+    Case("almost-a-windows-name-listens", "a program called scvhost listens", "warning", "unusual:false-name",
+         once(tcp=[listen(50200, "scvhost")])),
+    Case("almost-a-windows-name-calls-out", "a program called scvhost connects to the internet", "warning",
+         "unusual:false-name", (Step(0), Step(1, {}, (call("scvhost", FAR, 443),)))),
 ]
 
 # What a program's file says of itself: its product, its publisher, its original name. In the words that
@@ -541,6 +584,7 @@ CONTROLLED = [
                                                   {PIDS["update"]: (DOWNLOADS + "update.exe", Facts())}))),
 ]
 
+GAME = rule("Example Game", program="D:\\Games\\Example\\game.exe")
 OPENED = [
     Case("firewall-off", "the firewall is switched off for a profile", "warning", "firewall:profile-off",
          once(firewall=profiles(enabled=False))),
@@ -576,6 +620,58 @@ OPENED = [
                               firewallAllowPorts=[rule("Helper", lo=3389, hi=3389, profiles=["Private"])])),
     Case("rule-for-everything-at-home", "a rule for any program and any port, on private networks", "warning",
          "inbound-rule", once(firewallAllowPorts=[rule("Helper", lo=0, hi=65535, profiles=["Private"])])),
+    Case("new-rule-for-a-program-in-downloads", "such a rule comes, on the first day", "warning", "inbound-rule",
+         (Step(0), Step(30, {"firewallAllowPrograms": [rule("Helper", program=DOWNLOADS + "update.exe")]}))),
+    Case("new-rule-among-others-like-it", "the same where a game already has such a rule", "warning", "inbound-rule",
+         (Step(0, {"firewallAllowPrograms": [GAME]}), Step(3 * DAY, {"firewallAllowPrograms": [
+             GAME, rule("Helper", program=DOWNLOADS + "update.exe")]})), count=2),
+    Case("new-rule-for-remote-desktop", "a rule for Remote Desktop comes, on private networks", "warning",
+         "inbound-rule", (Step(0), Step(30, {"firewallAllowPorts": [
+             rule("Helper", lo=3389, hi=3389, profiles=["Private"])]}))),
+    *(Case(f"new-rule-for-{name}", f"a rule comes, on private networks, for {what}", "warning", "inbound-rule",
+           (Step(0), Step(30, {where: [rule("Helper", profiles=["Private"], **row)]})))
+      for name, what, where, row in (
+          ("a-port-and-no-program", "whatever program takes port 4444", "firewallAllowPorts", {"lo": 4444, "hi": 4444}),
+          ("nearly-all-ports", "any program at the ports 2 to 65535", "firewallAllowPorts", {"lo": 2, "hi": 65535}),
+          ("windows-itself", "Windows itself at any port", "firewallAllowPrograms", {"program": "System"}),
+          ("svchost", "every service of Windows", "firewallAllowPrograms", {"program": SVCHOST}),
+          ("powershell", "whatever is handed to PowerShell", "firewallAllowPrograms",
+           {"program": SVCHOST.replace("svchost", "WindowsPowerShell\\v1.0\\powershell")}),
+          ("managing-from-afar", "the ports over which Windows is managed", "firewallAllowOther",
+           {"program": SVCHOST, "keyword": "RPC"}),
+          ("a-path-that-leads-elsewhere", "a program that only seems to be in the Windows folder",
+           "firewallAllowPrograms", {"program": "C:\\Windows\\..\\Users\\Public\\tool.exe"}))),
+    Case("rule-for-all-ports-by-number", "a rule for any program at the ports 1 to 65535, also on Public", "warning",
+         "inbound-rule", once(firewallAllowPorts=[rule("Helper", lo=1, hi=65535)])),
+    Case("new-rule-for-remote-desktop-and-an-installed-program", "a rule lets a program in Program Files take the port "
+         "of Remote Desktop", "warning", "inbound-rule", (Step(0), Step(30, {"firewallAllowPorts": [
+             rule("Helper", lo=3389, hi=3389, profiles=["Private"], program=INSTALLED + "Example\\server.exe")]}))),
+    Case("rule-that-reaches-the-home-network", "a rule for Remote Desktop on work networks counts at home too now",
+         "warning", "inbound-rule", (
+             Step(0, {"firewallAllowPorts": [rule("Helper", lo=3389, hi=3389, profiles=["Domain"])]}),
+             Step(3 * DAY, {"firewallAllowPorts": [
+                 rule("Helper", lo=3389, hi=3389, profiles=["Domain", "Private"])]})), count=2),
+    Case("rule-switched-off-and-on-again", "Remote Desktop was closed in the firewall, and days later it is open again",
+         "warning", "inbound-rule", (
+             Step(0, {"firewallAllowPorts": [rule("Helper", lo=3389, hi=3389, profiles=["Private"])]}),
+             Step(DAY), Step(3 * DAY, {"firewallAllowPorts": [
+                 rule("Helper", lo=3389, hi=3389, profiles=["Private"])]})), count=2),
+    Case("new-rule-for-an-account", "a rule opens Remote Desktop to every program of one account", "warning",
+         "inbound-rule", (Step(0), Step(30, {"firewallAllowPorts": [
+             rule("Helper", lo=3389, hi=3389, profiles=["Private"], owned=True, forApp=False)]}))),
+    Case("rule-for-everything-of-an-account", "a rule for any program of one account, at any port on Public",
+         "warning", "inbound-rule",
+         once(firewallWideAllows=[rule("Helper", owner="S-1-5-21-1-1001", forApp=False)])),
+    Case("rule-that-came-while-another-firewall-was-there", "it is applied three days later, when that one is gone",
+         "warning", "inbound-rule", (
+             Step(0, {"firewallOwners": [{"name": "Example Suite", "state": "on"}]}),
+             *(Step(minute, {"firewallOwners": [{"name": "Example Suite", "state": "on"}], "firewallAllowPrograms": [
+                 rule("Helper", program=DOWNLOADS + "update.exe")]}) for minute in (30, 3 * DAY)),
+             Step(3 * DAY + 30, {"firewallAllowPrograms": [rule("Helper", program=DOWNLOADS + "update.exe")]}))),
+    Case("new-rule-in-a-crowd", "a program makes forty rules, and one of them is for a program in Downloads", "warning",
+         "inbound-rule", (Step(0), Step(30, {"firewallAllowPrograms": [
+             *(rule(f"Part {n}", program=f"{INSTALLED}Suite\\part{chr(97 + n // 26)}{chr(97 + n % 26)}.exe")
+               for n in range(40)), rule("Helper", program=DOWNLOADS + "update.exe")]}))),
 ]
 
 SERVER = (["mode", "server"], ["tls-server"], ["port", "1194"], ["proto", "udp"])
@@ -629,10 +725,6 @@ MISSED: dict[str, tuple[str, str]] = {
     "share-opened-through-a-tunnel": ("gap", (
         "a sign-in from this PC's own address is taken for Windows itself, unless it is Remote Desktop")),
     "tunnel-program-calls-out": ("gap", "a program that is not on the list, and only calls out, is not noticed"),
-    "rule-for-a-program-in-downloads": ("gap", "only the full check on the Firewall card shows it, and nobody is told"),
-    "rule-for-remote-desktop-at-home": ("gap", (
-        "only the full check shows it: a port that is open is told about for ZeroTier only")),
-    "rule-for-everything-at-home": ("gap", "only the full check shows it: these rules are reported for Public only"),
 }
 
 # ----------------------------------------------------------------- a clean PC
@@ -685,7 +777,10 @@ def _ordinary(day: int, minute: int, failed: list[dict], signed_in: list[dict]) 
     turn = minute // CHECK_EVERY
     web = [link(LAN_IP, 50000 + (turn * 7 + n) % 9000, f"198.51.100.{20 + (turn + n) % 60}", 443, "msedge")
            for n in range(12)]
-    now: dict[str, Any] = {"failedLogons": failed, "netLogons": signed_in, "smbSessions": [], "tcp": [
+    now: dict[str, Any] = {"failedLogons": failed, "netLogons": signed_in, "smbSessions": [], "firewallAllowPrograms": [
+        GAME, rule("Example Display", program="System", profiles=["Private"]),     # Windows makes it itself
+        *([rule("Example Meetings", program=f"{INSTALLED}Meet\\meet.exe")] if day > 2 else [])],
+        "firewallUdpAllowPorts": [rule("Example Tunnel", lo=51820, hi=51820)], "tcp": [
         *web, link(LAN_IP, 59001, "192.0.2.25", 993, "thunderbird"),
         link(LAN_IP, 59002, "192.0.2.80", 443, "svchost"),                  # updates
         link(LAN_IP, 59003, NAS, 445, "System"), link(LAN_IP, 59004, PRINTER, 9100, "spoolsv"),
