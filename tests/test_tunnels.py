@@ -961,8 +961,8 @@ READ_AS_OPENVPN = {
     "stray-end-ended": (LISTENS + DECOY + b"</ca>\n" + OPEN_SERVER + b"<//ca>\n", ("unknown", None)),
     "open-inside": (LISTENS + b"<connection>\n" + DECOY + b"<x>\n</connection>\n", ("unknown", None)),
     "no-name": (LISTENS + b"<>\n" + DECOY + b"</>\n", ("server", "none")),
-    # where C stops reading a line, and Windows perhaps a file
-    "nul": (LISTENS + b"<ca>\0\n" + DECOY + b"</ca>\n", ("unknown", None)),
+    # where C stops reading a line, and Windows perhaps a file (no name "nul": to Windows 10 that is a device)
+    "zero": (LISTENS + b"<ca>\0\n" + DECOY + b"</ca>\n", ("unknown", None)),
     "end-of-file": (LISTENS + b"\x1a\n" + DECOY, ("unknown", None)),
     # what is known to be bad is said; how a server checks its clients is not, if that is not certain
     "nul-open-server": (LISTENS + OPEN_SERVER + b"# \0\n", ("server", "none")),

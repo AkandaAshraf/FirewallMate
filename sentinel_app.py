@@ -766,7 +766,10 @@ def _own_addresses_known() -> bool:
 
 
 def _json_body() -> dict:
-    body = request.get_json(silent=True)
+    try:
+        body = request.get_json(silent=True)
+    except RecursionError:              # brackets inside brackets, thousands deep: no form either
+        return {}
     return body if isinstance(body, dict) else {}
 
 

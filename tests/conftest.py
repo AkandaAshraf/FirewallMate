@@ -4,6 +4,7 @@ Every test runs against a throwaway state folder. The fixtures are synthetic,
 and must never land in a real alert history, allowlist or access key.
 """
 import atexit
+import contextlib
 import os
 import shutil
 import sys
@@ -54,6 +55,27 @@ BASE = {
 @pytest.fixture
 def snap():
     return copy.deepcopy(BASE)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def servers_end_with_their_file():
+    """The web servers that the tests of a file started end after it. Those of hundreds of tests hold more open
+    connections than select() can watch on Linux, and then the next server answers nobody."""
+    from waitress import server, wasyncore
+    started, run = [], server.BaseWSGIServer.run
+
+    def noted(self):
+        started.append(self)
+        run(self)
+    with pytest.MonkeyPatch.context() as held:
+        held.setattr(server.BaseWSGIServer, "run", noted)
+        yield
+    for one in started:
+        def end(one=one):               # in the server's own thread, which has nothing to watch after that
+            wasyncore.close_all(one._map)
+            one.task_dispatcher.shutdown()
+        with contextlib.suppress(OSError):
+            one.trigger.pull_trigger(end)
 
 
 @pytest.fixture(autouse=True)

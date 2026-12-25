@@ -796,6 +796,29 @@ def test_a_message_of_no_form_is_refused_and_breaks_nothing(pc, body):
     assert hand(pc, run, "drop4").status_code == 200 and taken(pc)
 
 
+def too_deep(*_args, **_named):
+    """What Python 3.11 to 3.13 say to brackets inside brackets, thousands deep. A newer one only says it to
+    more of them than fit into a message."""
+    raise RecursionError("maximum recursion depth exceeded while decoding")
+
+
+def test_brackets_too_deep_to_read_are_refused_on_every_python(pc, monkeypatch):
+    run = pc.begin()
+    with monkeypatch.context() as patch:
+        patch.setattr(app.app.json, "loads", too_deep)
+        for path in sorted(p for _, p in OPEN if not p.endswith("job")):
+            got = pc.post(path, None, data=b"[[", content_type="application/json")
+            assert got.status_code in (400, 409, 410), (path, got.status_code)
+    assert hand(pc, run, "drop4").status_code == 200 and taken(pc)
+
+
+def test_an_answer_too_deep_to_read_is_no_answer_on_every_python(servers, key, monkeypatch):
+    dashboard = fetch_lists.Dashboard(servers(holder(page("[["))).port)
+    monkeypatch.setattr(fetch_lists, "json", SimpleNamespace(dumps=json.dumps, loads=too_deep))
+    with pytest.raises(fetch_lists.NoDashboard):
+        dashboard.tell("/api/lists/job", {})
+
+
 SCRIPT = "<script>alert(1)</script>"
 ENTRIES = [SCRIPT, "<img src=x onerror=alert(1)>", "20.1.2.0/24<b>", "20.1.2.0/24\u202e", "20.1.2.0/24\u200b",
            "\uff12\uff10.1.2.0/24", "20.1.2.0/\uff12\uff14", "20.1.2.0/24\x00", "\x1b[2J20.1.2.0/24",

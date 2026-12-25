@@ -3,6 +3,7 @@ import json
 import os
 import shutil
 import sys
+import types
 
 import pytest
 from test_flows import SERVER, Clock, out, rows
@@ -45,10 +46,15 @@ class PC:
         return self.pids[pid]
 
 
+def files_say(monkeypatch, stat):
+    """What the look at a file finds. Only for that module: pathlib and pytest go on asking the real `os`."""
+    monkeypatch.setattr(makers, "os", types.SimpleNamespace(environ=os.environ, stat=stat))
+
+
 @pytest.fixture
 def pc(tmp_path, monkeypatch):
     monkeypatch.setattr(core, "_known_folder", lambda name: PROGRAM_FILES if name.startswith("ProgramFiles") else None)
-    monkeypatch.setattr(makers.os, "stat", lambda path: os.stat_result((0,) * 10))
+    files_say(monkeypatch, lambda path: os.stat_result((0,) * 10))
     return PC(tmp_path)
 
 

@@ -10,7 +10,7 @@ import sys
 
 import pytest
 from test_flows import SERVER, out, rows, whole
-from test_makers import ANYDESK, PC, PROGRAM_FILES, UPDATER, judge, look, pc, rig
+from test_makers import ANYDESK, PC, PROGRAM_FILES, UPDATER, files_say, judge, look, pc, rig
 
 import advisor
 from ztmon import core, flows, makers, redact
@@ -210,7 +210,7 @@ def test_a_program_that_always_starts_from_a_new_file_is_asked_about_all_the_sam
 
 def test_a_huge_file_does_not_hold_up_the_check_and_is_never_simply_safe(rig, monkeypatch):
     size, path = [makers.MOST_READ], f"{APPS}\\Chat\\chat.exe"
-    monkeypatch.setattr(makers.os, "stat", lambda path: os.stat_result((0, 1, 0, 0, 0, 0, size[0], 0, size[0], 0)))
+    files_say(monkeypatch, lambda path: os.stat_result((0, 1, 0, 0, 0, 0, size[0], 0, size[0], 0)))
     read, real = [], rig.pc.signature
     monkeypatch.setattr(rig.pc, "signature", lambda path: read.append(path) or real(path))
     rig.pc.has(1, path, of("Example Chat Inc."))
@@ -238,7 +238,7 @@ def test_reading_one_file_does_not_go_through_all_groups(rig, monkeypatch):
 
 def test_another_file_in_the_place_of_a_judged_one_is_noticed_within_minutes(rig, monkeypatch):
     stamp = [1]
-    monkeypatch.setattr(makers.os, "stat", lambda path: os.stat_result((0, stamp[0], 0, 0, 0, 0, 1000, 0, stamp[0], 0)))
+    files_say(monkeypatch, lambda path: os.stat_result((0, stamp[0], 0, 0, 0, 0, 1000, 0, stamp[0], 0)))
     path = f"{APPS}\\Chat\\chat.exe"
     rig.pc.has(1, path, of("Example Chat Inc."))
     out(rig, pid=1, lport=40000)

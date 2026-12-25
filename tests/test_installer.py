@@ -284,8 +284,8 @@ def test_without_the_key_no_listener_can_prove_anything(monkeypatch):
             with conn:
                 nonce = re.search(rb"n=([0-9a-f]+)", conn.recv(4096))[1].decode()
                 said = opener.web.hello_answer(key, port, nonce)
-                conn.sendall(f"HTTP/1.1 200 OK\r\nContent-Length: {len(said)}\r\n\r\n{said}".encode())
                 tried.append(key)
+                conn.sendall(f"HTTP/1.1 200 OK\r\nContent-Length: {len(said)}\r\n\r\n{said}".encode())
     threading.Thread(target=answer, daemon=True).start()
     monkeypatch.setattr(opener, "BOARDS", {"sessions": (port, "FirewallMate Active Sessions")})
     monkeypatch.setattr(opener, "read_key", lambda: "")

@@ -227,7 +227,8 @@ def test_the_pretend_ai_helper_answers_and_takes_a_choice(sentinel, monkeypatch)
     try:
         for _ in range(40):
             state = client.get("/api/state", headers=headers).get_json()
-            if all(q["state"] == "answered" for q in state["questions"]):
+            # the page's data is not put together in one moment: the answer can come between two parts of it
+            if state["advice"] and all(q["state"] == "answered" for q in state["questions"]):
                 break
             stop.wait(0.25)
     finally:

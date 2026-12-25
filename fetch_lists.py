@@ -144,7 +144,7 @@ class Dashboard:
             if code == 409:
                 raise lists.ListError("the dashboard did not take it") from None
             raise NoDashboard(f"the dashboard answered {code}") from None
-        except (OSError, ValueError, http.client.HTTPException):
+        except (OSError, ValueError, RecursionError, http.client.HTTPException):
             raise NoDashboard("the dashboard did not answer") from None
         return answer if isinstance(answer, dict) else {}
 

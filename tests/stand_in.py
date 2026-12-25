@@ -46,11 +46,13 @@ class Stranger:
                         data += chunk
                     # give a client that would send a body the chance to
                     conn.settimeout(0.2)
-                    try:
-                        if data:
-                            data += conn.recv(65536)
-                    except OSError:
-                        pass
+                    if data:
+                        data += conn.recv(65536)
+                except OSError:
+                    pass
+                # written down before it is answered: who has the answer may look at once
+                self.received.append(data)
+                try:
                     # a connection that says nothing (a port probe) gets nothing
                     reply = self.respond(data) if data else None
                     if reply:
@@ -59,7 +61,6 @@ class Stranger:
                         time.sleep(1.0)         # asked, and staying silent
                 except OSError:
                     pass
-                self.received.append(data)
 
     def wait_for(self, count: int) -> None:
         deadline = time.time() + 5

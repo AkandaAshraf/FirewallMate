@@ -238,6 +238,7 @@ print("project here:", top == here, "read:", [f.name for w in way for f in w.glo
 """
 
 
+@windows
 def test_an_ai_tool_does_not_take_what_lies_above_its_folder_for_its_project(base):
     (base / ".git").mkdir()
     (base / "AGENTS.md").write_text("an invented text of somebody else", encoding="ascii")
@@ -246,6 +247,7 @@ def test_an_ai_tool_does_not_take_what_lies_above_its_folder_for_its_project(bas
     assert not list(base.glob(f"{advisor.WORKPLACE}*"))
 
 
+@windows
 @pytest.mark.skipif(not GIT, reason="needs git")
 def test_git_too_sees_a_project_there_and_learns_no_name_from_it(base, monkeypatch):
     subprocess.run([GIT, "init", "-q", str(base)], check=True, timeout=60)
@@ -263,6 +265,7 @@ def test_git_too_sees_a_project_there_and_learns_no_name_from_it(base, monkeypat
     assert not os.path.exists(work)
 
 
+@windows
 def test_the_ai_is_not_asked_when_its_folder_cannot_be_made_a_project(base, monkeypatch):
     def full(folder):
         raise OSError(28, "no space left")
