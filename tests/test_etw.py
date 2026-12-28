@@ -772,6 +772,21 @@ ONE_PACKET = ("import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRA
               "s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 0); s.sendto(b'x', ('239.255.77.77', {port}))")
 
 
+def _through_the_shell(shell: str, port: int) -> subprocess.CompletedProcess:
+    """One line and not a list: cmd.exe reads quotation marks in its own way, and Python writes those of a list in
+    another."""
+    packet = [sys._base_executable, "-I", "-S", "-c", ONE_PACKET.format(port=port)]
+    return subprocess.run(f'"{shell}" /d /s /c "{subprocess.list2cmdline(packet)}"', check=False, capture_output=True,
+                          creationflags=subprocess.CREATE_NO_WINDOW)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows processes")
+def test_the_program_that_the_next_test_starts_does_start():
+    """That one needs rights that a developer's PC mostly does not give, and would be wrong unnoticed there."""
+    done = _through_the_shell(str(core._system_directory() / "cmd.exe"), 47000)
+    assert (done.returncode, done.stdout, done.stderr) == (0, b"", b"")
+
+
 @pytest.mark.skipif(sys.platform != "win32" or not ctypes.windll.shell32.IsUserAnAdmin(),
                     reason="Windows' events need administrator rights (GitHub's tests have them)")
 def test_real_programs_that_live_for_a_moment_are_named_by_windows_own_events():
@@ -784,13 +799,13 @@ def test_real_programs_that_live_for_a_moment_are_named_by_windows_own_events():
     assert listener.start(), listener.problem
     try:
         for n in range(20):
-            packet = [sys._base_executable, "-I", "-S", "-c", ONE_PACKET.format(port=port + n)]
-            subprocess.run([shell, "/d", "/s", "/c", f'"{subprocess.list2cmdline(packet)}"'], check=True,
-                           creationflags=subprocess.CREATE_NO_WINDOW)
+            done = _through_the_shell(shell, port + n)
+            assert done.returncode == 0, (n, done.stderr)
         end = time.monotonic() + 30
         while time.monotonic() < end and len({p for p in seen if port <= p < port + 20}) < 20:
             time.sleep(0.2)
         assert who._told and not listener.failed, listener.fault
+        assert not (missing := [n for n in range(20) if port + n not in seen]), (missing, len(seen), listener.lost)
         for n in range(20):
             (name, _), path, sure, line = seen[port + n]
             assert name.lower().startswith("python") and sure, (n, name, path)

@@ -175,9 +175,31 @@ def test_a_window_that_a_test_leaves_open_does_not_hang():
 
 def test_without_a_desktop_it_says_so(monkeypatch):
     import tkinter
+    tries = []
 
     def none():
+        tries.append(1)
         raise tkinter.TclError("no display name")
     monkeypatch.setattr(tkinter, "Tk", none)
+    monkeypatch.setattr(window, "PAUSES", (0, 0))
     with pytest.raises(window.NoWindow, match="no display name"):
         window.approve("t", "w", [])
+    assert len(tries) == 3                              # and it does not try for ever
+
+
+def test_a_file_that_cannot_be_read_for_a_moment_does_not_keep_the_window_away(monkeypatch):
+    import tkinter
+    real, tries = tkinter.Tk, []
+
+    def twice_not():
+        tries.append(1)
+        if len(tries) < 3:
+            raise tkinter.TclError("Can't find a usable init.tcl")
+        return real()
+    monkeypatch.setattr(tkinter, "Tk", twice_not)
+    monkeypatch.setattr(window, "PAUSES", (0, 0, 0))
+
+    def person(w):
+        spin(w)
+        w.parts["sign"].invoke()
+    assert window.approve("t", "w", ["one line"], person, look_first=0) is True and len(tries) == 3

@@ -10,15 +10,28 @@ Windows account can click too, and can use the key without asking anybody.
 from __future__ import annotations
 
 import contextlib
+import time
 from collections.abc import Callable
 from typing import Any
 
 LOOK_FIRST_MS = 2000            # a click meant for the window that was there a moment ago signs nothing
 WIDTH, HEIGHT = 760, 620
+PAUSES = (0.1, 0.3, 1.0)        # seconds before the next try to open one
 
 
 class NoWindow(Exception):
     """There is no desktop to show a window on."""
+
+
+def _opened(tk: Any) -> Any:
+    """A new window. It reads many small files of Python for that. On a computer of GitHub one of them could not be read
+    for a moment, twice in a few seconds, and why is not known: so it is tried again before it is given up."""
+    for pause in PAUSES:
+        try:
+            return tk.Tk()
+        except tk.TclError:
+            time.sleep(pause)
+    return tk.Tk()
 
 
 class Window:
@@ -32,7 +45,7 @@ class Window:
         try:
             import tkinter as tk
             from tkinter import ttk
-            self.root = tk.Tk()
+            self.root = _opened(tk)
         except Exception as exc:                # a Python without tkinter, or Tcl without a desktop
             raise NoWindow(f"no window can be shown here ({exc})") from None
         self.tk, self.ttk = tk, ttk
