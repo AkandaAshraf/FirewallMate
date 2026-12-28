@@ -207,5 +207,5 @@ def test_an_error_in_a_window_of_its_own_waits_to_be_read(tmp_path, name):
                       "function Read-Host($text) { 'waited' }\n" + trap.replace("$null = ", "")
                       + "\nthrow 'the reason'\n", encoding="ascii")
     done = subprocess.run([core.POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script),
-                           "-OwnWindow"], capture_output=True, text=True, timeout=120)
+                           "-OwnWindow"], capture_output=True, encoding="utf-8", errors="replace", timeout=120)
     assert "the reason" in done.stdout and "waited" in done.stdout and done.returncode == 1

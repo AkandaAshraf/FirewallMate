@@ -191,6 +191,7 @@ def test_started_by_hand_on_an_older_python_it_says_what_it_needs(program):
     code = ("import flask, runpy, sys; sys.version_info = (3, 10, 11, 'final', 0); "
             f"sys.argv = [{program!r}, '--help']; "         # should the check be gone, nothing starts
             f"runpy.run_path({program!r}, run_name='__main__')")
-    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60, cwd=ROOT)
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, encoding="utf-8", errors="replace",
+                          timeout=60, cwd=ROOT)
     assert done.stderr.startswith("FirewallMate needs Python 3.11 or newer."), done.stderr[-400:]
     assert done.returncode == 1 and "Traceback" not in done.stderr and not done.stdout

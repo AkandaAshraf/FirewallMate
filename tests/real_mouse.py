@@ -7,15 +7,15 @@ those from real ones.
 import base64
 import json
 import os
-import socket
 import struct
 import subprocess
 import time
-import urllib.request
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import test_integration as e2e
+
+from ztmon import again
 
 
 class Browser:
@@ -40,15 +40,15 @@ class Browser:
         end = time.monotonic() + 120
         while True:
             try:
-                port = int(told.read_text().splitlines()[0])
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/json", timeout=5) as resp:
+                port = int(told.read_text(encoding="utf-8").splitlines()[0])
+                with again.opener().open(f"http://127.0.0.1:{port}/json", timeout=5) as resp:
                     page = next(t for t in json.load(resp) if t["type"] == "page")
                 break
             except (OSError, ValueError, IndexError, StopIteration):
                 if time.monotonic() > end:
                     raise
                 time.sleep(0.1)
-        self.sock = socket.create_connection(("127.0.0.1", port), timeout=120)
+        self.sock = again.connection(("127.0.0.1", port), timeout=120)
         key = base64.b64encode(os.urandom(16)).decode()
         self.sock.sendall((f"GET {urlsplit(page['webSocketDebuggerUrl']).path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
                            "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"

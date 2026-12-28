@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import copy  # noqa: E402
 
+import nothing_real  # noqa: E402
 import pytest  # noqa: E402
 from pretend_blocks import PretendBlocks  # noqa: E402
 from pretend_windows import PretendDesktop  # noqa: E402
@@ -27,6 +28,7 @@ import advisor  # noqa: E402
 from ztmon import claude_api, core, firewall, remote, window  # noqa: E402
 
 assert str(core.DATA) == _TMP, "tests must not touch real state"
+nothing_real.begin()
 
 # No test may read the owner's real key or spending record, or reach the real service.
 claude_api.FOLDER = Path(_TMP) / "appdata"
@@ -94,13 +96,28 @@ def clean_state():
                  core.DATA / "respond.json", core.DATA / "flows.json", core.DATA / "firewall-off.json", core.SETTINGS,
                  core.DATA / "respond-asked.json", core.DATA / "flows-asked.json",
                  core.DATA / "remote-tools.json", core.DATA / "lists.json", *core.DATA.glob("watching-*.json"),
-                 core.DATA / "own_addresses.json",
+                 core.DATA / "patterns.signed", core.DATA / "patterns-state.json", core.DATA / "patterns-told.json",
+                 core.DATA / "own_addresses.json", core.DATA / "zerotier.json",
                  # a key left behind would let a test pass that forgot to make one
                  web.key_path(), web.helper_key_path(), web.lists_key_path()):
         try:
             path.unlink()
         except OSError:
             pass
+
+
+@pytest.fixture(autouse=True)
+def nothing_real_happened():
+    yield
+    if tried := nothing_real.told():
+        pytest.fail("This test " + "; it ".join(dict.fromkeys(tried)))
+
+
+def pytest_sessionfinish(session):
+    """One that came after the last test is no less wrong."""
+    if tried := nothing_real.told():
+        print("\nAfter the last test, one " + "; one ".join(dict.fromkeys(tried)))
+        session.exitstatus = 1
 
 
 @pytest.fixture(autouse=True)
@@ -117,6 +134,14 @@ def screen(monkeypatch):
 def nothing_left_over(monkeypatch):
     """No test looks through this PC's own ProgramData for folders to delete. Those about that have the real one."""
     monkeypatch.setattr(advisor, "clear_left_overs", lambda: None)
+
+
+@pytest.fixture(autouse=True)
+def nobody_looks_at_the_sessions_page(monkeypatch):
+    """Whether somebody had that page open in an earlier test, or chose a pause there, does not count in the next."""
+    if sessions := sys.modules.get("sessions_app"):
+        monkeypatch.setattr(sessions, "_asked_at", float("-inf"))
+        monkeypatch.setattr(sessions.poller, "interval", sessions._rest)
 
 
 @pytest.fixture
@@ -141,6 +166,12 @@ def sentinel(monkeypatch):
     """
     import sentinel_app
     from ztmon import web
+    # What the watcher learned in one test would be known in the next one, and then the order of the tests counts.
+    for name, value in vars(sentinel_app.threat.Detector()).items():
+        monkeypatch.setattr(sentinel_app.detector, name, value)
+    monkeypatch.setattr(sentinel_app, "_findings_at", None)
+    monkeypatch.setattr(sentinel_app, "_health_event", None)
+    monkeypatch.setattr(sentinel_app, "_listened_again", float("-inf"))
     monkeypatch.setattr(sentinel_app.blocker, "list_blocks", list)
     monkeypatch.setattr(sentinel_app.firewall, "_read_rules", lambda names: [])
 
@@ -169,6 +200,12 @@ def sentinel(monkeypatch):
         sentinel_app.threat_lists.find, lambda pid: ("unknown", "unknown")))
     monkeypatch.setattr(sentinel_app, "_lists_choice", None)
     monkeypatch.setattr(sentinel_app, "_lists_choice_read", False)
+    monkeypatch.setattr(sentinel_app, "_patterns_daily", None)
+    monkeypatch.setattr(sentinel_app, "pattern_set", sentinel_app.patterns.Patterns(sentinel_app._patterns_wanted))
+    monkeypatch.setattr(sentinel_app, "pattern_hits", sentinel_app.lists.Hits(
+        lambda address: sentinel_app.pattern_set.find(address),      # noqa: PLW0108 - whichever set is there then
+        lambda pid: ("unknown", "unknown")))
+    monkeypatch.setattr(sentinel_app, "_patterns_last", {})
 
     def no_download():
         raise AssertionError("a test started the real download")
@@ -180,15 +217,7 @@ def sentinel(monkeypatch):
     monkeypatch.setattr(sentinel_app, "_advisor_backup", "none")
     monkeypatch.setattr(sentinel_app, "_latest_events", [])
     monkeypatch.setattr(sentinel_app, "_failed_at_once", {})
-    monkeypatch.setattr(sentinel_app.detector, "seen", {})
-    monkeypatch.setattr(sentinel_app.detector, "_marks", {})
-    monkeypatch.setattr(sentinel_app.detector, "_toasted", [])
-    monkeypatch.setattr(sentinel_app.detector, "_untold", [])
-    monkeypatch.setattr(sentinel_app.detector, "_told_tools", {})
-    monkeypatch.setattr(sentinel_app.detector, "_allow", None)
-    monkeypatch.setattr(sentinel_app.detector, "own_before", sentinel_app.threat.OwnBefore())
     monkeypatch.setattr(sentinel_app.detector, "baseline", sentinel_app.threat.Baseline())
-    monkeypatch.setattr(sentinel_app.detector, "notify", True)
     monkeypatch.setattr(sentinel_app.poller, "_snapshot", {"ok": False, "fatal": "starting up", "errors": {}})
     if not sentinel_app.app.config.get("_ZTS_PROTECTED"):
         web.protect(sentinel_app.app, 5055, key=SENTINEL_KEY, helper_key=HELPER_KEY, lists_key=LISTS_KEY)

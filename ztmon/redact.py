@@ -21,7 +21,7 @@ import ipaddress
 import re
 from collections import Counter, defaultdict
 
-from . import makers, remote, vpn
+from . import makers, mesh, remote, vpn
 from .core import norm_ip
 from .flows import network_of, told_name
 from .names import OF_WINDOWS
@@ -30,7 +30,7 @@ from .threat import _LOOPBACK, _beyond_lan, _is_zt_subnet, _local_ips
 _KINDS = {"zt-inbound", "inbound", "failed-logon", "remote-logon", "smb-session",
           "exposure", "inbound-rule", "firewall", "other-vpn", "vpn-server", "vpn-config",
           "vpn-unread", "conn-flood", "log-limit", "audit-policy", "port-proxy", "sentinel-blind", "summary",
-          "unusual", "response", "remote-tool", "listed"}
+          "unusual", "response", "remote-tool", "listed", "pattern", "zerotier"}
 # Every kind above is written out field by field in _finding. A kind that is
 # not listed is sent as "other" with its severity and nothing else, so a new
 # finding cannot leak a field by being forgotten here.
@@ -44,8 +44,12 @@ _UNREAD = set(vpn.UNREAD_REASONS)
 _VPN_PROBLEMS = {"management-exposed", "no-client-auth"}
 _PLACES = {"windows", "program files", "user-writable folder", "another folder", "unknown"}
 _UNUSUAL = {"new-peer", "new-port", "odd-hour", "slow-scan", "returns", "new-listener", "false-name"}
+_ZEROTIER = {"other-device", "new-device", "first-look", "new-network", "settings"}
 _SEVERITIES = {"critical", "warning", "info"}
 _SAFE_TOKEN = re.compile(r"[A-Za-z0-9 ._()/-]{1,40}")
+_PATTERN_ID = re.compile(r"[a-z][a-z0-9-]{2,39}")
+_PATTERN_TEXT = re.compile(r"[A-Za-z0-9 .,;:()'/+-]+")
+PATTERN_SAYS = 350              # of what the pattern database says of a finding
 _PROC = re.compile(r"[A-Za-z0-9._-]{1,32}")
 # What an address, a ZeroTier network id, an e-mail address, a Windows account
 # id or a path looks like. Nothing in a digest has one of these forms.
@@ -386,6 +390,36 @@ def _finding(event: dict, red: Redactor) -> dict:
         proc = process_name(meta.get("proc"))
         if proc:
             row["process"] = proc
+    if kind == "pattern":
+        # Its words are the database's, not this program's: only what has the plain shape that the
+        # database's own check asks for, cut short, and named as what the database says.
+        row["found_by"] = "a pattern of the downloaded pattern database, not by a check of the tool itself"
+        row["pattern_is_about"] = _vocab(meta.get("what"), {"program", "port", "address", "path"})
+        # A name that has the form of an id or an address would stop the whole question further on.
+        if (isinstance(meta.get("pattern"), str) and _PATTERN_ID.fullmatch(meta["pattern"])
+                and not identifying(meta["pattern"])):
+            row["pattern"] = meta["pattern"]
+        said = " - ".join(t for t in (meta.get("name"), meta.get("says")) if isinstance(t, str))
+        if said and _PATTERN_TEXT.fullmatch(said) and not identifying(said):
+            row["the_database_says"] = said[:PATTERN_SAYS]
+        if meta.get("state"):
+            row["state_of_the_database"] = _vocab(meta.get("state"), {"expired", "failing"})
+        if meta.get("port") is not None:
+            row["port"] = _num(meta.get("port"))
+        if meta.get("direction"):
+            row["direction"] = _vocab(meta.get("direction"), {"in", "out"})
+        proc = process_name(meta.get("proc"))
+        if proc:
+            row["process"] = proc
+    if kind == "zerotier":              # the numbers of devices say whose they are: not sent
+        row["what"] = _vocab(meta.get("problem"), _ZEROTIER)
+        row["how_many"] = _num(meta.get("count"), 1)
+        if meta.get("problem") == "other-device":
+            row["address_was_trusted"] = meta.get("trusted") is True
+        if meta.get("problem") == "new-device":
+            row["anybody_may_join_that_network"] = meta.get("open") is True
+        if isinstance(meta.get("changed"), list):
+            row["changed"] = [_vocab(name, set(mesh.SETTINGS)) for name in meta["changed"][:len(mesh.SETTINGS)]]
     if kind == "sentinel-blind":
         row["state"] = _vocab(meta.get("state"), {"blind", "recovered"})
         row["failed_passes"] = _num(meta.get("failedPasses"))
@@ -575,7 +609,8 @@ def build_digest(state: dict, history: list[dict],
     """
     def kept(rows) -> list[dict]:
         return [e for e in rows or [] if isinstance(e, dict) and norm_ip(e.get("source")) not in leave_out]
-    events = kept(state.get("events"))
+    # The program's own findings first: where a list is cut, what the pattern database found goes first.
+    events = sorted(kept(state.get("events")), key=lambda e: e.get("kind") == "pattern")
     found = state.get("zt")
     zt: dict = found if isinstance(found, dict) else {}
     networks = [n for n in (zt.get("networks") or []) if isinstance(n, dict)]
@@ -604,6 +639,8 @@ def build_digest(state: dict, history: list[dict],
         },
         "zerotier": {
             "api_ok": bool(zt.get("ok")),
+            # not the same as one that does not answer: then nothing goes unseen
+            "installed": zt.get("installed") is not False, "switched_off": zt.get("stopped") is True,
             "peers": _num(zt.get("peerCount")),
             "direct_peers": _num(zt.get("directPeers")),
             "networks": [{

@@ -96,6 +96,26 @@ def watched(pc):
     return tools
 
 
+def test_only_what_runs_now_is_compared_with_the_pattern_database(pc):
+    tools, seen, real = watched(pc), [], pc.facts
+    pc.start(5000, DOWNLOADS + "AnyDesk.exe")
+    pc.start(5001, DOWNLOADS + "tool.exe", Facts(product="Tool"))
+    tools.scan()
+    assert {(pid, path) for pid, path, _ in tools.programs()} == {
+        (4000, "C:\\Windows\\explorer.exe"), (5000, DOWNLOADS + "AnyDesk.exe"), (5001, DOWNLOADS + "tool.exe")}
+    tools.stop("anydesk")                                       # closed by this program itself
+    assert {pid for pid, _, _ in tools.programs()} == {4000, 5001}
+    pc.start(5001, DOWNLOADS + "other.exe", Facts(product="Other"))     # the number belongs to another one now
+
+    def facts(path):                                            # its file can take seconds to be read
+        seen.append({pid for pid, _, _ in tools.programs()})
+        return real(path)
+    pc.facts = facts
+    tools.scan()
+    assert seen == [{4000}]
+    assert (5001, DOWNLOADS + "other.exe", Facts(product="Other")) in tools.programs()
+
+
 @pytest.fixture
 def page(sentinel, snap, pc, monkeypatch):
     """The dashboard beside a PC where nothing of the kind runs yet."""
@@ -303,6 +323,16 @@ def test_other_programs_are_left_alone_and_so_is_one_that_took_over_the_number(p
     page.pc.start(10, "C:\\Windows\\notepad.exe", Facts("Notepad"))         # AnyDesk ended; its number is used again
     page.say("stop")
     assert sorted(page.pc.programs) == [10, 20, 4000]
+
+
+def test_the_service_that_got_the_number_of_an_ended_program_is_not_stopped(page):
+    page.pc.start(10, INSTALLED + "AnyDesk\\AnyDesk.exe")
+    page.pc.start(11, INSTALLED + "AnyDesk\\AnyDesk.exe")
+    page.look()
+    page.pc.start(10, "C:\\Windows\\System32\\svchost.exe", Facts("Microsoft Windows"))       # since the last look
+    code, said = page.say("stop")
+    assert code == 200, said
+    assert page.pc.stopped == [{11}] and set(page.pc.programs) == {4000, 10}
 
 
 def test_what_cannot_be_closed_is_said(page):

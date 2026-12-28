@@ -91,10 +91,10 @@
           check do not need one.</p>
         <p class="ai-help">While an AI is chosen, FirewallMate asks it by itself, without a click: about new
           threats, about the connections of this PC, and for a review when something changed and once a day.</p>
-        <p class="ai-help">It is sent what was found, how often and when, port numbers, and which programs use the network.
-          Of a program: its name, the kind of folder it is in, whether it is signed, and whether it is known for remote
-          control. If the signature is good, also who signed it, which can be a person's name, and the product, company
-          and description in the file. Inside Program Files, also its folders and its Windows service.</p>
+        <p class="ai-help">It is sent what was found, how often and when, port numbers, which programs use the network, and
+          what started them. Of a program: its name, the kind of folder it is in, whether it is signed, and whether it is
+          known for remote control. If the signature is good, also who signed it, which can be a person's name, and the
+          product, company and description in the file. Inside Program Files, also its folders and its Windows service.</p>
         <p class="ai-help">It is also sent the state of the firewall, of ZeroTier and of FirewallMate, whether you marked
           something as trusted, blocked or your own, and which other VPNs (WireGuard, OpenVPN, Tailscale and so on) are
           here with some of their settings. Addresses, account names, this PC's name and network names are left out or
@@ -160,9 +160,9 @@
       <div class="row ai-bar">
         <span class="chip" id="cx-live">checking…</span>
         <select class="inp" id="cx-which" aria-label="Which connections to show">
-          <option value="all">In and out</option>
-          <option value="in">Coming in</option>
-          <option value="out">Going out</option>
+          <option value="all">Incoming and outgoing</option>
+          <option value="in">Incoming: another device opened it</option>
+          <option value="out">Outgoing: this PC opened it</option>
           <option value="look">Unusual or suspicious</option>
           <option value="new">New for this PC</option>
         </select>
@@ -211,6 +211,28 @@
         sees the internet address of your PC, the time of the download, and that FirewallMate is asking, and nothing about
         your connections. At the same time GitHub is asked whether there is a newer FirewallMate, and sees the same. If
         you use an AI, it is told that a program met a listed address, never which one.</div>
+    </div>
+  </section>
+
+  <!-- the pattern database: data that is renewed apart from the program -->
+  <section class="card" id="patterns-card" style="margin-bottom:18px" hidden>
+    <div class="card-head">
+      <h2 class="eyebrow">Detection patterns <em>a signed database, renewed apart from the program</em></h2>
+      <span class="eyebrow" id="patterns-count"></span>
+    </div>
+    <div class="card-body pad">
+      <div class="row ai-bar">
+        <span class="chip" id="patterns-state">checking…</span>
+        <button class="btn" id="patterns-now">Update now</button>
+        <button class="btn" id="patterns-daily" aria-pressed="true">Daily check: on</button>
+      </div>
+      <div class="ai-help" id="patterns-result" role="status"></div>
+      <div class="ai-help" id="patterns-help"></div>
+      <div class="ai-help" style="margin:8px 0 0">The patterns name programs, ports, addresses and folders that are
+        worth a warning. They can only add notes and warnings: nothing is trusted, blocked or closed because of a
+        pattern, and what FirewallMate checks by itself does not depend on them. A new database is used only if it is
+        signed by FirewallMate's maker and newer than the one here. The server it comes from sees the internet address
+        of your PC and the time, and nothing about this PC.</div>
     </div>
   </section>
 

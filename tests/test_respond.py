@@ -564,7 +564,8 @@ def test_tricking_it_into_blocking_what_this_pc_needs(whole, target):
 
 def test_an_address_confirmed_for_a_trusted_account_is_not_blocked(whole):
     core.save_allowlist({"ips": [], "users": ["Alex"], "own": [f"alex|{BAD}", f"eve|{FRIEND}"]})
-    (core.DATA / "trusted_sources.json").write_text(json.dumps({"accounts": {"alex": [BAD, "203.0.113.200"]}}))
+    (core.DATA / "trusted_sources.json").write_text(json.dumps({"accounts": {"alex": [BAD, "203.0.113.200"]}}),
+                                                    encoding="utf-8")
     refused = whole.app._refusal(whole.app.poller.snapshot)
     assert refused(BAD) == "it is trusted"
     assert refused(FRIEND) == "" and refused("203.0.113.200") == ""     # not a trusted account; not confirmed

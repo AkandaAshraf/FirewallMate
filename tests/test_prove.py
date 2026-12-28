@@ -11,7 +11,7 @@ import time
 import pytest
 from pretend_blocks import PretendBlocks
 
-from ztmon import prove, respond
+from ztmon import again, prove, respond
 
 PHONE = "127.0.0.2"             # this PC's own address is never the device that is tested
 LAYER = (True, "Example Security is the firewall on this PC, and says it is on.")
@@ -28,7 +28,7 @@ class Phone(threading.Thread):
         self.over = threading.Event()
 
     def get(self, path):
-        with socket.create_connection((self.host, int(self.port)), 30, source_address=(PHONE, 0)) as s:
+        with again.connection((self.host, int(self.port)), 30, source_address=(PHONE, 0)) as s:
             s.sendall(f"GET {path} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
             data = b""
             while part := s.recv(4096):
@@ -231,7 +231,7 @@ def test_this_pc_opening_its_own_page_is_not_the_device(rig):
     url = rig.proof.start("127.0.0.1")
     host, port, path = re.fullmatch(r"http://(.+):([0-9]+)(/[a-z0-9]+)", url).groups()
     for _ in range(prove.KNOCKS_FIRST + 1):
-        with socket.create_connection((host, int(port)), 30) as s:      # from 127.0.0.1 itself
+        with again.connection((host, int(port)), 30) as s:      # from 127.0.0.1 itself
             s.sendall(f"GET {path}/k?n=0 HTTP/1.1\r\nHost: x\r\n\r\n".encode())
             assert s.recv(4096).startswith(b"HTTP/1.1 200")
     assert rig.proof._device == "" and rig.proof._knocks == [] and rig.blocks.held == {}

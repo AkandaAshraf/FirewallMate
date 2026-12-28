@@ -21,7 +21,7 @@ from stand_in import Stranger, http, nonce_of
 from test_every_route import APPS, PORTS, door  # noqa: F401 - door is a fixture
 
 from conftest import SENTINEL_KEY
-from ztmon import web
+from ztmon import again, web
 
 ROOT = Path(__file__).resolve().parent.parent
 KEY = f"{web.HEADER}: {SENTINEL_KEY}\r\n"
@@ -51,7 +51,7 @@ def wait_for(port: int) -> None:
 
 def say(port: int, request: str) -> tuple[int, str]:
     """(status, the whole answer) to exactly these characters."""
-    with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+    with again.connection(("127.0.0.1", port), timeout=10) as sock:
         sock.sendall(request.encode("latin-1"))
         sock.settimeout(10)
         answer = b""
@@ -199,7 +199,7 @@ def test_a_dashboard_listens_on_its_one_port_of_this_pc_and_on_nothing_else(star
     dash.ready()
     assert dash.state()["ok"] is True and dash.request("/")[0] == 401
     assert listening(dash.port) == {("TCP", f"127.0.0.1:{dash.port}")}
-    with socket.create_server(("127.0.0.1", 0)) as free:
+    with again.ask(lambda: socket.create_server(("127.0.0.1", 0))) as free:
         port = free.getsockname()[1]
     sessions = subprocess.Popen([sys.executable, "-c", SESSIONS, str(ROOT), str(port)], stdout=subprocess.DEVNULL,
                                 env=dict(os.environ, ZTSENTINEL_DATA=str(tmp_path / "state")),

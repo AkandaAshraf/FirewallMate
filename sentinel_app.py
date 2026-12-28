@@ -40,6 +40,8 @@ from ztmon import (
     lists,
     makers,
     measure,
+    patterns,
+    plain,
     prove,
     remote,
     respond,
@@ -165,6 +167,7 @@ def _heard(protocol: str, direction: str, pid: int, local: str, lport: int, ther
 
     for who, tell in (
             ("threat lists (at once)", lambda: hits.add(protocol, direction, pid, lport, there, rport)),
+            ("detection patterns (at once)", lambda: pattern_hits.add(protocol, direction, pid, lport, there, rport)),
             ("visitors (at once)", visitor), ("remote control (at once)", remote_control),
             ("connections card", lambda: connections.add(protocol, direction, pid, local, lport, there, rport))):
         _apart(who, tell)
@@ -190,18 +193,35 @@ def _is_far(address) -> bool:
         return False
 
 
-def _with_news(snap: dict) -> dict:
-    """The last check, with what was noticed since: who came in, and which remote-control programs run."""
+def _with_news(snap: dict, whole: bool = False) -> dict:
+    """The last check, with what was noticed since: who came in, and which remote-control programs run.
+    `whole`: for the regular check. Only that compares the pattern database, which can take a second when
+    it is large; a look at one thing between two checks takes what the last check found."""
+    global _patterns_last
     rows, left_out = visitors.recent()
     for c in snap.get("tcp") or []:
         if threat.is_live(c) and tools.tool_of(c.get("pid")) and _is_far(c.get("remote")):
             tools.connected(c["pid"])
     view = tools.view()
+    known = {pid: row["name"] for row in view["running"] for pid in row["pids"]}
+    if whole:
+        _patterns_last = _patterns_found(snap, known)
     return {**snap, "tcp": [_with_its_file(c) for c in snap.get("tcp") or []],
             "heard": rows, "heardLeftOut": left_out, "remoteTools": view, "listed": hits.recent(),
             "listedLifelines": _listed_lifelines(snap), "listsTooOld": threat_lists.too_old(),
             "programs": connections.programs(),
-            "remotePids": {pid: row["name"] for row in view["running"] for pid in row["pids"]}}
+            "patterns": _patterns_last, "remotePids": known}
+
+
+_patterns_last: dict = {}           # what the pattern database named at the last regular check
+
+
+def _patterns_found(snap: dict, known: dict) -> dict:
+    """What the pattern database names now. If that fails, the rule about it says so, and no other is touched."""
+    try:
+        return pattern_set.found(tools.programs(), snap, pattern_hits.recent(), known)
+    except Exception as exc:
+        return {"rows": [], "faulty": [f"all of them: {faults.note(exc)}"], "version": 0}
 
 
 def _with_its_file(row: dict) -> dict:
@@ -258,6 +278,42 @@ threat_lists = lists.Lists(_lists_chosen, __version__, talked_to=connections.cal
 hits = lists.Hits(threat_lists.find, programs)
 
 
+# ------------------------------------------------------- the detection patterns
+# A signed file of data, renewed apart from the program (patterns.py). The check for a newer one is
+# on until the owner switches it off; fetch_lists.py brings the file, and this side checks it.
+_patterns_daily: bool | None = None         # None: not read yet
+
+
+def _patterns_wanted() -> bool:
+    global _patterns_daily
+    if trial:
+        return False
+    if _patterns_daily is None:
+        data, readable = core.read_kept(core.SETTINGS, "the settings")
+        if not readable:
+            return False                    # not now: at the next look it is known
+        _patterns_daily = (data or {}).get("patternsDaily") is not False
+    return _patterns_daily
+
+
+pattern_set = patterns.Patterns(_patterns_wanted)
+pattern_hits = lists.Hits(lambda address: pattern_set.find(address), programs)   # noqa: PLW0108 - the set of then
+
+
+def _patterns_view() -> dict | None:
+    """For the page. None in a trial copy, which downloads nothing."""
+    return None if trial else pattern_set.view()
+
+
+def _fetch_patterns(by_hand: bool = False) -> str:
+    if not pattern_set.begin(by_hand):
+        return "a check is going on, or was a moment ago"
+    why = _start_fetching()
+    if why:
+        pattern_set.give_up(why)
+    return why
+
+
 def _start_fetching() -> str:
     """Start the part that downloads. Returns why it could not be, or ''."""
     if core._installed():
@@ -289,8 +345,11 @@ def _fetch_lists(by_hand: bool = False) -> str:
 def _keep_lists() -> None:
     """Called every half minute: is it time for a download?"""
     _read_lists_choice()
+    both = threat_lists.due() and pattern_set.due() and pattern_set.begin()     # then one start brings both
     if threat_lists.due():
         _fetch_lists()
+    elif not both and pattern_set.due():
+        _fetch_patterns()
 
 
 def _on_listed() -> None:
@@ -336,7 +395,7 @@ def _through(ident: str) -> str:
     return "yes" if "yes" in found else "maybe" if "maybe" in found else ""
 
 
-listener = etw.Listener(_heard, connections.mine)
+listener = etw.Listener(_heard, connections.mine, programs=programs)
 LISTEN_AGAIN_AFTER = 300.0
 _listened_again = float("-inf")
 
@@ -408,9 +467,13 @@ def _look(snap: dict) -> None:
     def compare() -> None:
         listening, temporary = detector.listeners(snap), threat.dynamic_port_start(snap)
         hits.snapshot(snap, lambda row: listening.take(row, temporary))
+        pattern_hits.snapshot(snap, lambda row: listening.take(row, temporary))
     _apart("visitors (at once)", lambda: visitors.learn(snap))
     _apart("threat lists (open connections)", compare)
-    _latest_events = detector.analyse({**_with_news(snap), "visits": visitors.visits()})
+    _latest_events = detector.analyse({**_with_news(snap, whole=True), "visits": visitors.visits()})
+    if detector.said_expired:           # only when the notification really went out
+        detector.said_expired = False
+        pattern_set.told()              # once for each version, also after a restart
     _findings_at = time.time()
     responder.release(_belongs(snap), snap.get("routers"))
     responder.consider(_latest_events, _refusal(snap))
@@ -466,16 +529,33 @@ def _list(words: list[str], most: int = 3) -> str:
 FIRST_LOOK_FAILED = "The first look at this PC failed"
 
 
+def _shown(events: list[dict]) -> list[dict]:
+    """The findings for the page. Where they are too many, what the pattern database found makes room first."""
+    if len(events) <= ROWS_SHOWN:
+        return events
+    room = ROWS_SHOWN - sum(1 for e in events if e.get("kind") != "pattern")
+    kept = []
+    for event in events:
+        if event.get("kind") == "pattern":
+            room -= 1
+            if room < 0:
+                continue
+        kept.append(event)
+    return kept[:ROWS_SHOWN]
+
+
 def _threat_level(events: list[dict], unchecked: list[str] | None = None, stale: bool = False) -> tuple[str, str]:
     """The verdict at the top of the page. It is only green when everything was looked at just now."""
     if any(e.get("kind") == "sentinel-blind" and e["severity"] == "critical" for e in events):
         return "critical", "FirewallMate cannot see right now"
     if any(e["severity"] == "critical" for e in events):
         return "critical", "Something needs your attention now"
+    if any(e["severity"] == "warning" and e.get("kind") != "pattern" for e in events):
+        return "warning", "Something is worth a look"
+    if unchecked:               # said before what the pattern database found: that is somebody else's word
+        return "warning", f"Could not check {_list(unchecked)}"
     if any(e["severity"] == "warning" for e in events):
         return "warning", "Something is worth a look"
-    if unchecked:
-        return "warning", f"Could not check {_list(unchecked)}"
     if stale:
         return "warning", "The last look at this PC failed"
     if any(e["severity"] == "info" for e in events):
@@ -686,7 +766,7 @@ _trust_lock = threading.Lock()
 def _state_file(path: Path, what: str) -> dict:
     """A state file that must be understood, or known not to exist yet."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = plain.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
     except (OSError, ValueError):
@@ -799,7 +879,8 @@ def api_state():
     events, hidden = _split_hidden(list(_latest_events))
     no_lists = request.args.get("without") == "lists"      # for a question whose answer can block somebody
     if no_lists:
-        events, hidden = ([e for e in part if e["kind"] != "listed"] for part in (events, hidden))
+        # and so are the pattern database's: both are what somebody else wrote
+        events, hidden = ([e for e in part if e["kind"] not in ("listed", "pattern")] for part in (events, hidden))
     if _health_event and snap.get("blind"):
         events.insert(0, _health_event)     # nothing below it is current
     starting = not snap.get("ok") and not snap.get("pollCount") and not snap.get("blind")
@@ -867,7 +948,7 @@ def api_state():
             "warning": sum(1 for e in events if e["severity"] == "warning"),
             "info": sum(1 for e in events if e["severity"] == "info"),
         },
-        "events": events[:ROWS_SHOWN],          # the most serious come first
+        "events": _shown(events),               # the most serious come first
         "eventsLeftOut": max(0, len(events) - ROWS_SHOWN),
         "zt": zt,
         "ztConnections": over_zt[:ROWS_SHOWN],
@@ -883,6 +964,7 @@ def api_state():
         "vpns": vpns,
         "allowlist": allowlist,
         "accountAddresses": _account_addresses(allowlist),
+        "ztMoved": detector.mesh.moved()[:ROWS_SHOWN],
         "blocked": blocked,
         "blockedKnown": _blocks_known,
         # said for as long as it is true, not once: a block that does nothing
@@ -892,6 +974,7 @@ def api_state():
         "notify": detector.notify,
         "version": __version__,
         "lists": listed,
+        "patterns": _patterns_view(),
         "response": {**responder.view(fwcheck.first_layer(snap)), "baseline": detector.baseline.view(),
                      "lifelinesRead": snap.get("lifelinesRead") is True,
                      "test": {**proof.view(), "addresses": _test_addresses(snap)}},
@@ -1023,8 +1106,8 @@ def api_events():
     # the newest alerts are returned however many notes were written since.
     wanted = {s for s in request.args.get("severity", "").split(",")
               if s in ("critical", "warning", "info")}
-    rows = read_events(limit=max(1, min(limit, 2000)), severities=wanted or None)
-    return jsonify({"events": [{**row, "mistaken": core.mistaken(row)} for row in rows]})
+    rows = core.dated_events(max(1, min(limit, 2000)), wanted or None)
+    return jsonify({"events": [{**row, "moment": moment, "mistaken": core.mistaken(row)} for moment, row in rows]})
 
 
 @app.route("/api/allowlist", methods=["POST"])
@@ -1066,7 +1149,8 @@ def api_allowlist():
                 f"{row['account']}|{row['ip']}" for row in _account_addresses(data)}:
             return jsonify({"ok": False, "error": "no trusted account has signed in from there"}), 400
         items = data.setdefault(bucket, [])
-        if action == "add" and value not in items:
+        newly = action == "add" and value not in items
+        if newly:
             if len(items) >= 500:
                 return jsonify({"ok": False, "error": "the allowlist is full"}), 400
             items.append(value)
@@ -1080,6 +1164,8 @@ def api_allowlist():
         except OSError as exc:
             return jsonify({"ok": False, "error":
                             f"the trusted list could not be saved: {exc.strerror or exc.__class__.__name__}"}), 500
+        if newly and bucket in ("ips", "own"):          # the device that is there now is the one that is trusted
+            detector.mesh.accept(value if bucket == "ips" else value.rpartition("|")[2])
         if bucket == "users" and action == "add":
             # where it is signed in from now is what the owner is looking at
             threat.remember_sources(value, poller.snapshot)
@@ -1348,6 +1434,21 @@ def api_advisor_tested():
     return jsonify({"ok": True})
 
 
+@app.route("/api/zerotier/mine", methods=["POST"])
+def api_zerotier_mine():
+    """The owner says that the ZeroTier device now at an address is theirs too. Trust counts there again."""
+    body = _json_body()
+    ip, network, device = (_text(body.get(name), 64) for name in ("ip", "nwid", "device"))
+    if not _is_ip(ip) or not device:
+        return jsonify({"ok": False, "error": "bad request"}), 400
+    with threat.SOURCES_LOCK:
+        if not detector.mesh.accept(norm_ip(ip), network, device):
+            return jsonify({"ok": False, "error": "that is not so any more: look at the finding once more"}), 409
+        detector.mesh.save()
+    detector.forget(norm_ip(ip))
+    return jsonify({"ok": True})
+
+
 @app.route("/api/hide", methods=["POST"])
 def api_hide():
     """"This was me": take one known sign-in off the page, or put it back."""
@@ -1472,7 +1573,70 @@ def api_lists_now():
 @app.route("/api/lists/job", methods=["POST"])
 def api_lists_job():
     """The part that downloads asks what is wanted."""
-    return jsonify({"ok": True, **(threat_lists.job() or {})})
+    wanted = pattern_set.job()
+    return jsonify({"ok": True, **(threat_lists.job() or {}), **({"patterns": wanted} if wanted else {})})
+
+
+@app.route("/api/patterns/daily", methods=["POST"])
+def api_patterns_daily():
+    """The owner's switch: whether a newer pattern database is looked for once a day."""
+    global _patterns_daily
+    on = _json_body().get("on")
+    if not isinstance(on, bool):
+        return jsonify({"ok": False, "error": "on must be true or false"}), 400
+    if trial:
+        return jsonify({"ok": False, "error": "a trial copy downloads nothing"}), 409
+    try:
+        core.change_settings(lambda data: data.update(patternsDaily=on))
+    except OSError as exc:
+        return jsonify({"ok": False, "error": f"could not be saved: {exc.strerror or 'disk error'}"}), 500
+    _patterns_daily = on
+    return jsonify({"ok": True, "patterns": _patterns_view()})
+
+
+@app.route("/api/patterns/now", methods=["POST"])
+def api_patterns_now():
+    """Look for a newer pattern database now."""
+    if trial:
+        return jsonify({"ok": False, "error": "a trial copy downloads nothing"}), 409
+    view = pattern_set.view()
+    if not view["setUp"]:
+        return jsonify({"ok": False, "error": "pattern updates are not set up in this version of FirewallMate"}), 409
+    if view["running"]:
+        return jsonify({"ok": False, "error": "a check is going on"}), 409
+    if view["wait"]:
+        return jsonify({"ok": False, "error": f"the last check was a moment ago - try again in {view['wait']} "
+                                              "seconds"}), 409
+    why = _fetch_patterns(by_hand=True)
+    return jsonify({"ok": not why, "error": why, "patterns": _patterns_view()}), 409 if why else 200
+
+
+@app.route("/api/patterns/part", methods=["POST"])
+def api_patterns_part():
+    body = _json_body()
+    try:
+        pattern_set.part(body.get("run"), body.get("text"))
+    except patterns.NotAsked as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 410
+    except patterns.PatternError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 409
+    return jsonify({"ok": True})
+
+
+@app.route("/api/patterns/done", methods=["POST"])
+def api_patterns_done():
+    """The signed file is complete, or why it could not be had. It is checked here, from the beginning."""
+    body = _json_body()
+    try:
+        if "error" in body:
+            pattern_set.failed(body.get("run"), body["error"])
+        else:
+            pattern_set.done(body.get("run"), body.get("size"))
+    except patterns.NotAsked as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 410
+    except patterns.PatternError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 409
+    return jsonify({"ok": True})
 
 
 @app.route("/api/lists/part", methods=["POST"])
@@ -1865,7 +2029,7 @@ def _write_down(port: int) -> None:
 def _is_copy(port: int) -> bool:
     """Does the process that wrote itself down for this port still run?"""
     try:
-        held = json.loads(_holder(port).read_text(encoding="utf-8"))
+        held = plain.loads(_holder(port).read_text(encoding="utf-8"))
         pid, started = held["pid"], held["started"]
     except (OSError, ValueError, LookupError, TypeError):
         return False

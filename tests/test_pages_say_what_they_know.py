@@ -53,8 +53,8 @@ def test_a_program_that_has_just_started_says_so_on_both_pages(module, view):
     """In a process of its own: what the other tests put in place would hide what is really there."""
     code = (f"import json, {module} as m\nwith m.app.test_request_context():\n"
             f"    d = m.{view}().get_json()\nprint(json.dumps([d['starting'], d.get('threatLevel')]))")
-    got = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True,
-                         timeout=120, check=True)
+    got = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, encoding="utf-8",
+                         errors="replace", timeout=120, check=True)
     assert json.loads(got.stdout.splitlines()[-1]) in ([True, "info"], [True, None])
 
 

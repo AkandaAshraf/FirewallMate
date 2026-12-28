@@ -18,6 +18,7 @@ VIEWER = ("tcp", "out", 7, "192.168.50.20", 50000, "20.5.8.77", 443)
 def started(line, monkeypatch):
     """How often a download was started. None really is."""
     times = []
+    monkeypatch.setattr(app, "_patterns_daily", False)          # they have a card and a switch of their own
     monkeypatch.setattr(app, "_start_fetching", lambda: times.append(1) or "")
     monkeypatch.setattr(app.hits, "_program", lambda pid: ("viewer", "program folder"))
     assert not line.page.text("#lists-ask")         # not asked before it is known whether they answered already
@@ -34,7 +35,7 @@ def test_it_asks_once_and_the_answer_counts(line, started):
     app._keep_lists()
     assert started == []
     page.click('[data-lists="no"]')
-    says(page, "Off. Nothing is downloaded.")
+    says(page, "Off. No list is downloaded.")
     page.until("!document.getElementById('lists-ask').textContent.trim()")
     assert core.load_settings()["lists"] == {"on": False, "at": "12:00"}
     page.click("#lists-toggle")
@@ -72,7 +73,7 @@ def test_yes_a_time_a_download_a_warning_and_off_again(line, started):
     row = ("[...document.querySelectorAll('.alert')].find((a) => a.textContent.includes('viewer contacted'))")
     assert not page.value(f"!!{row}.querySelector('[data-block]')")
     page.click("#lists-toggle")
-    says(page, "Off. Nothing is downloaded or compared any more.")
+    says(page, "Off. No list is downloaded or compared any more.")
     page.until("!document.body.innerText.includes('viewer contacted an address on a threat list')")
 
 

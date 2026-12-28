@@ -42,7 +42,8 @@ The key itself never goes into an address or a cookie:
   ztmon/window.py).
 * Scripts send the key in the X-ZTS-Key header, after the /hello check.
 * The AI helper has a second key, which opens only HELPER_ROUTES, and the part
-  that downloads the threat lists a third, which opens only LISTS_ROUTES.
+  that downloads the threat lists and the pattern database a third, which opens
+  only LISTS_ROUTES.
 
 What this does not stop: software already running as you can read the key
 file, exactly as it can read anything else of yours.
@@ -68,7 +69,7 @@ from urllib.parse import urlsplit
 from flask import Flask, g, jsonify, make_response, redirect, request
 from werkzeug.exceptions import HTTPException, InternalServerError
 
-from . import core, faults
+from . import again, core, faults
 
 KEY_FILE_NAME = "api.key"
 # The AI helper has a key of its own. It opens what the helper needs to do its
@@ -81,7 +82,8 @@ HELPER_ROUTES = frozenset({
     ("POST", "/api/advisor/tested")})
 # The part that downloads the threat lists (fetch_lists.py) has a key for that and nothing else.
 LISTS_KEY_FILE_NAME = "lists.key"
-LISTS_ROUTES = frozenset({("POST", "/api/lists/job"), ("POST", "/api/lists/part"), ("POST", "/api/lists/done")})
+LISTS_ROUTES = frozenset({("POST", "/api/lists/job"), ("POST", "/api/lists/part"), ("POST", "/api/lists/done"),
+                          ("POST", "/api/patterns/part"), ("POST", "/api/patterns/done")})
 HEADER = "X-ZTS-Key"
 PAGE_HEADER = "X-ZTS-Page"
 RUN_HEADER = "X-ZTS-Run"
@@ -263,7 +265,7 @@ def _greet(port: int, key: str, timeout: float = 4.0, helper: bool = False, list
     port = int(port)
     nonce = secrets.token_hex(16)
     try:
-        sock = socket.create_connection(("127.0.0.1", port), timeout=1.0)   # never through a proxy
+        sock = again.connection(("127.0.0.1", port), timeout=1.0)           # never through a proxy
     except OSError:
         return FREE, ""
     with sock:
@@ -338,7 +340,9 @@ def listen_socket(port: int) -> socket.socket:
         exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
         if exclusive is not None:
             sock.setsockopt(socket.SOL_SOCKET, exclusive, 1)
-        sock.bind(("127.0.0.1", int(port)))
+        # "in use" is an answer here, unless any port will do
+        refusals = (again.NO_ROOM,) if port else (again.NO_ROOM, again.IN_USE)
+        again.ask(lambda: sock.bind(("127.0.0.1", int(port))), refusals)
     except OSError:
         sock.close()
         raise

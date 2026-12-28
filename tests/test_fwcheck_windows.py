@@ -107,7 +107,7 @@ def icacls(path, *args) -> None:
 @pytest.fixture(scope="module")
 def me() -> str:
     out = subprocess.run([SYSTEM32 + r"\whoami.exe", "/user", "/fo", "csv", "/nh"],
-                         capture_output=True, text=True, check=True).stdout
+                         capture_output=True, encoding="utf-8", errors="replace", check=True).stdout
     return "*" + next(csv.reader([out.strip()]))[1]
 
 
@@ -644,13 +644,29 @@ _PROFILE_FAKES = r"""
 $ErrorActionPreference = 'Stop'
 $errors = [ordered]@{}
 $world = ConvertFrom-Json $env:ZTS_WORLD
-function netsh { }
+function netsh { $world.netsh }
 $netshExe = 'netsh'
 function Get-NetFirewallProfile {
   [CmdletBinding()] param([string]$PolicyStore)
   return $world.profiles
 }
+function Test-Path($LiteralPath) { return $null -ne $world.registry.$LiteralPath }
+function Get-ItemProperty { [CmdletBinding()] param($LiteralPath) return $world.registry.$LiteralPath }
 """
+_POLICIES = r"HKLM:\SOFTWARE\Policies\Microsoft\WindowsFirewall"
+_OWN = r"HKLM:\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy"
+_ON = {rf"{_OWN}\{name}": {"EnableFirewall": 1, "DefaultInboundAction": 1}
+       for name in ("DomainProfile", "StandardProfile", "PublicProfile")}
+
+
+def profiles_read(rows: list[dict], netsh: tuple = (), registry: dict | None = None) -> dict:
+    """What the collector says of the three profiles, on a PC that is made up."""
+    script = (_PROFILE_FAKES + between(COLLECTOR, "function Note(", "$elevated = ")
+              + between(COLLECTOR, "$firewall = NewList", "# Who filters the traffic.")
+              + "ConvertTo-Json -Depth 4 -Compress -InputObject "
+                "([ordered]@{ ok = $true; errors = $errors; firewall = AsArray $firewall })")
+    world = {"profiles": rows, "netsh": list(netsh), "registry": _ON if registry is None else registry}
+    return core.normalise_snapshot(run(script, {"ZTS_WORLD": json.dumps(world)}))
 
 
 @pytest.mark.parametrize("given,allow,left_out", [
@@ -662,15 +678,79 @@ function Get-NetFirewallProfile {
 def test_block_all_incoming_and_adapters_left_out_are_collected(given, allow, left_out):
     row = {"Name": "Public", "Enabled": "True", "DefaultInboundAction": "Block",
            "DefaultOutboundAction": "Allow", **given}
-    script = (_PROFILE_FAKES + between(COLLECTOR, "function Note(", "$elevated = ")
-              + between(COLLECTOR, "$firewall = NewList", "# Who filters the traffic.")
-              + "ConvertTo-Json -Depth 4 -Compress -InputObject "
-                "([ordered]@{ ok = $true; errors = $errors; firewall = AsArray $firewall })")
-    snap = core.normalise_snapshot(run(script, {"ZTS_WORLD": json.dumps({"profiles": [row]})}))
+    snap = profiles_read([row])
     assert snap["errors"] == {}
     [got] = snap["firewall"]
     assert got["enabled"] is True and got["effectiveInbound"] == "BlockInbound"
     assert got["allowRules"] is allow and got["disabledInterfaces"] == left_out
+
+
+def netsh_says(profile: str, state: str, policy: str, own: str) -> list[str]:
+    """netsh's words, which are Windows' own language: here English and one that nobody speaks."""
+    return ["", f"{profile} {own}: ", "-" * 70, f"{state[0]:38}{state[1]}", f"{policy[0]:38}{policy[1]}", "Ok.", ""]
+
+
+def in_english(state: str, policy: str = "BlockInbound") -> list[str]:
+    return [line for name in ("Domain", "Private", "Public") for line in netsh_says(
+        name, ("State", state), ("Firewall Policy", f"{policy},AllowOutbound"), "Profile Settings")]
+
+
+IN_ANOTHER_LANGUAGE = [line for name in ("Domeno", "Privata", "Publika") for line in netsh_says(
+    name, ("Stato", "NE"), ("Regularo", "BlokuVenantajn"), "Profilaj Agordoj")]
+OFF, LET_IN = {"EnableFirewall": 0, "DefaultInboundAction": 1}, {"EnableFirewall": 1, "DefaultInboundAction": 0}
+ALL_ON = {"Domain": (True, "BlockInbound"), "Private": (True, "BlockInbound"), "Public": (True, "BlockInbound")}
+
+
+@pytest.mark.parametrize("netsh, registry, differs", [
+    (IN_ANOTHER_LANGUAGE, _ON, {}),
+    (IN_ANOTHER_LANGUAGE, {**_ON, rf"{_OWN}\PublicProfile": OFF}, {"Public": (False, "BlockInbound")}),
+    (IN_ANOTHER_LANGUAGE, {**_ON, rf"{_OWN}\StandardProfile": OFF}, {"Private": (False, "BlockInbound")}),
+    (IN_ANOTHER_LANGUAGE, {**_ON, rf"{_OWN}\DomainProfile": LET_IN}, {"Domain": (True, "AllowInbound")}),
+    # a policy counts before this PC's own settings, whichever of them is the safer one
+    (IN_ANOTHER_LANGUAGE, {**_ON, rf"{_POLICIES}\PublicProfile": OFF}, {"Public": (False, "BlockInbound")}),
+    (IN_ANOTHER_LANGUAGE,
+     {**_ON, rf"{_OWN}\PublicProfile": OFF, rf"{_POLICIES}\PublicProfile": {"EnableFirewall": 1}}, {}),
+    (IN_ANOTHER_LANGUAGE, {**_ON, rf"{_POLICIES}\StandardProfile": OFF},
+     {"Private": (False, "BlockInbound"), "Public": (False, "BlockInbound")}),
+    ([], {**_ON, rf"{_OWN}\PublicProfile": OFF}, {"Public": (False, "BlockInbound")}),
+    # what netsh said in English is not asked for again
+    (in_english("ON"), {**_ON, rf"{_OWN}\PublicProfile": OFF}, {}),
+    (in_english("OFF"), _ON, dict.fromkeys(ALL_ON, (False, "BlockInbound"))),
+])
+def test_the_second_opinion_on_the_firewall_in_any_language(netsh, registry, differs):
+    """The first one says on everywhere. The less safe of the two is reported."""
+    rows = [{"Name": name, "Enabled": "True", "DefaultInboundAction": "NotConfigured", "DefaultOutboundAction": "Allow",
+             "AllowInboundRules": "True", "DisabledInterfaceAliases": None} for name in ALL_ON]
+    snap = profiles_read(rows, netsh, registry)
+    assert snap["errors"] == {}
+    said = {row["profile"]: (row["enabled"], row["effectiveInbound"]) for row in snap["firewall"]}
+    assert said == {**ALL_ON, **differs}
+
+
+def test_no_second_opinion_is_said():
+    row = {"Name": "Public", "Enabled": "True", "DefaultInboundAction": "Block", "DefaultOutboundAction": "Allow",
+           "AllowInboundRules": "True", "DisabledInterfaceAliases": None}
+    snap = profiles_read([row], IN_ANOTHER_LANGUAGE, {})
+    assert "neither netsh nor the registry" in snap["errors"]["netshFirewall"]
+    assert [(got["profile"], got["enabled"]) for got in snap["firewall"]] == [("Public", True)]     # the first stays
+
+
+@pytest.mark.parametrize("given, says", [
+    ({}, "Public   on, blocks what no rule lets in"),
+    ({"Enabled": "False"}, "Public   OFF"),
+    ({"DefaultInboundAction": "Allow"}, "Public   on, but lets in what no rule blocks"),
+    ({"AllowInboundRules": "False"}, "Public   on, blocks everything from outside"),
+    ({"Enabled": "False", "DefaultInboundAction": "Allow", "AllowInboundRules": "False"}, "Public   OFF"),
+    (None, "could not be read: no such store"),
+])
+def test_harden_shows_the_state_of_the_firewall_in_any_language(given, says):
+    text = (Path(__file__).resolve().parent.parent / "harden.ps1").read_text(encoding="ascii")
+    script = (_PROFILE_FAKES + ("function Get-NetFirewallProfile { throw 'no such store' }\n" if given is None else "")
+              + between(text, "function Show-Posture {", "Show-OtherFirewall")
+              + "ConvertTo-Json -Compress -InputObject @(Show-Posture 6>&1 | ForEach-Object { ([string]$_).Trim() })")
+    row = {"Name": "Public", "Enabled": "True", "DefaultInboundAction": "NotConfigured", "AllowInboundRules": "True",
+           **(given or {})}
+    assert run(script, {"ZTS_WORLD": json.dumps({"profiles": [row]})}) == ["Current inbound posture:", says]
 
 
 @pytest.mark.parametrize("products,broken,says", [

@@ -123,6 +123,54 @@ def test_groups_and_verdicts_survive_a_restart_and_addresses_are_not_kept(rig):
     assert group["verdict"]["verdict"] == "safe" and group["times"] == 1 and group["remotes"] == []
 
 
+class Unsure:
+    """Programs of which some may have been another one: those with an odd number."""
+
+    def __call__(self, pid):
+        return PROGRAMS.get(1 + pid % 2, ("unknown", "unknown"))
+
+    def sure(self, pid):
+        return pid % 2 == 0
+
+
+def test_a_name_that_may_be_wrong_is_counted_kept_and_told_to_the_ai():
+    clock = Clock()
+    rig = flows.Flows(Unsure(), clock)
+    out(rig, pid=2)                                             # browser, certain
+    out(rig, pid=3, port=53, protocol="udp")                    # svchost, not certain
+    rig._programs = lambda pid: PROGRAMS[1]                     # one that cannot say counts as certain
+    out(rig, lport=50009)
+    rig._programs = Unsure()
+    found = {g["program"]: (g["unsure"], g["times"]) for g in rows(rig)}
+    assert found == {"browser": (0, 2), "svchost": (1, 1)}
+    told = {rig.about(g["id"])["program"]: rig.about(g["id"])["name_confirmed"] for g in rows(rig)}
+    assert told == {"browser": "yes", "svchost": "no"}
+    out(rig, pid=5, port=53, protocol="udp", lport=50010)
+    rig._programs.sure = lambda pid: True
+    out(rig, pid=7, port=53, protocol="udp", lport=50011)
+    (group,) = [g for g in rows(rig) if g["program"] == "svchost"]
+    assert (group["unsure"], group["times"]) == (2, 3) and rig.about(group["id"])["name_confirmed"] == "not every time"
+    rig.save(always=True)
+    again = flows.Flows(Unsure(), clock)
+    assert [(g["program"], g["unsure"]) for g in rows(again)] == [(g["program"], g["unsure"]) for g in rows(rig)]
+
+
+@pytest.mark.parametrize("kept, unsure", [(None, 3), (-1, 3), ("2", 3), (True, 3), (1, 1), (0, 0), (99, 3)])
+def test_rows_of_earlier_versions_were_never_checked_for_the_right_name(rig, kept, unsure):
+    for n in range(3):
+        out(rig, lport=50000 + n)
+    rig.save(always=True)
+    data = json.loads(rig.path.read_text(encoding="utf-8"))
+    data["groups"][0].pop("unsure")
+    if kept is not None:
+        data["groups"][0]["unsure"] = kept
+    rig.path.write_text(json.dumps(data), encoding="utf-8")
+    again = flows.Flows(lambda pid: PROGRAMS[pid], rig.clock)
+    assert rows(again)[0]["unsure"] == unsure
+    out(again, lport=50009)                                     # seen again, and this time it is certain
+    assert (rows(again)[0]["unsure"], rows(again)[0]["times"]) == (unsure, 4)
+
+
 def test_it_is_written_now_and_then(rig, snap):
     out(rig)
     rig.snapshot(snap)
@@ -297,6 +345,26 @@ def test_an_answer_that_is_too_late_does_not_count(rig):
     assert rig.next_batch()["id"] != old["id"]
     with pytest.raises(ValueError):
         rig.answered(old["id"], [], "x")
+
+
+@pytest.mark.parametrize("way,network,guessed,words", [
+    ("out", "internet", False, "this PC opened a connection to the internet"),
+    ("out", "local network", True, "this PC most likely opened a connection to the local network"),
+    ("in", "internet", False, "another device opened a connection to this PC, from the internet"),
+    ("in", "ZeroTier", False, "another device opened a connection to this PC, from the ZeroTier network"),
+    ("out", "group address", False, "this PC called a group of devices on the network"),
+    ("in", "group address", False, "another device called a group of devices on the network")])
+def test_who_opened_a_connection_is_said_in_words(rig, way, network, guessed, words):
+    out(rig)
+    (ident, group), = rig._groups.items()
+    group.update(direction=way, network=network, guessed=guessed, unsure=group["times"])
+    assert rig.title(ident) == f"{group['program']}: {words}"
+    batch = rig.next_batch()
+    rig.answered(batch["id"], [{"n": 1, "verdict": "suspicious", "why": "x"}], "claude")
+    assert rig.told == [(
+        f"🔎 An {'incoming' if way == 'in' else 'outgoing'} connection looks suspicious",
+        f"{group['program']}: {words}. It is not certain that it was {group['program']}. "
+        "The All connections card on the dashboard says why. Nothing was blocked.")]
 
 
 def test_only_known_words_about_things_asked_are_stored(rig):

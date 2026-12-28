@@ -16,7 +16,7 @@ import pytest
 from flask import Flask
 from stand_in import IMPOSTORS, KEY, Stranger, assert_nothing_secret_reached, http, nonce_of
 
-from ztmon import core, web
+from ztmon import again, core, web
 
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell only")
 
@@ -26,10 +26,10 @@ SCRIPTS = ("launch.ps1", "restart.ps1")
 KNOWN_HMAC = "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
 
 
-def handshake(port: int, key: str = KEY) -> dict:
+def handshake(port: int, key: str = KEY, no_port: int = 0) -> dict:
     proc = subprocess.run(
         [core.POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(HELPER),
-         "-Repo", str(ROOT), "-Port", str(port), "-Key", key],
+         "-Repo", str(ROOT), "-Port", str(port), "-Key", key, "-NoPort", str(no_port)],
         capture_output=True, text=True, timeout=120, encoding="utf-8", errors="replace")
     assert proc.returncode == 0, f"PowerShell failed:\n{proc.stdout}\n{proc.stderr}"
     return json.loads(proc.stdout.strip())
@@ -67,7 +67,7 @@ def test_a_listener_that_proves_it_holds_the_key_is_accepted(stranger):
 @pytest.mark.parametrize("start", [b"HTTP/1.1 200 OK\r\nX-Slow: ",
                                    b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\n"], ids=["headers", "body"])
 def test_an_answer_that_never_ends_is_given_up_on_in_time(start):
-    door, over = socket.create_server(("127.0.0.1", 0)), threading.Event()
+    door, over = again.ask(lambda: socket.create_server(("127.0.0.1", 0))), threading.Event()
 
     def drip(conn):
         with conn:
@@ -116,9 +116,15 @@ def test_a_right_answer_for_the_wrong_nonce_is_refused(stranger):
     assert_nothing_secret_reached(listener)
 
 
+def test_windows_having_no_port_for_the_question_is_not_a_port_nobody_listens_on(stranger):
+    listener = stranger(lambda req: http("200 OK", web.hello_answer(KEY, listener.port, nonce_of(req))))
+    result = handshake(listener.port, no_port=2)
+    assert [result[script]["state"] for script in SCRIPTS] == ["ours", "ours"]
+
+
 def test_a_port_nobody_listens_on_is_free():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
+        again.ask(lambda: sock.bind(("127.0.0.1", 0)))
         port = sock.getsockname()[1]
     result = handshake(port)
     for script in SCRIPTS:
@@ -178,10 +184,10 @@ def test_the_module_path_is_pinned_before_anything_else_runs(name):
 def test_the_launcher_never_puts_the_key_anywhere_it_could_leak():
     text = (ROOT / "launch.ps1").read_text(encoding="ascii")
     assert "?k=" not in text and "X-ZTS-Key" not in text
-    # the key is only ever an argument to the two functions that hash with it
+    # the key is only ever an argument to the functions that hash with it
     uses = [line.strip() for line in text.splitlines() if re.search(r"\$key\b", line, re.I)
             and not line.strip().startswith("#")]
-    allowed = r"Test-Dashboard|New-Ticket|Read-AccessKey|Get-HmacHex|HMACSHA256|param\(|-not \$key"
+    allowed = r"(Test|Read)-Dashboard|New-Ticket|Read-AccessKey|Get-HmacHex|HMACSHA256|param\(|-not \$key"
     for line in uses:
         assert re.search(allowed, line, re.I), line
     # the browser is started only after the listener has proved itself
@@ -216,7 +222,7 @@ def test_restart_takes_the_key_to_no_other_address(stranger, status):
     proc = subprocess.run(
         [core.POWERSHELL, "-NoProfile", "-NonInteractive", "-Command",
          f"$ErrorActionPreference = 'Stop'; $key = '{KEY}'; try {{ {line}; [string]$r.ok }} catch {{ 'refused' }}"],
-        capture_output=True, text=True, timeout=60)
+        capture_output=True, encoding="utf-8", errors="replace", timeout=60)
     right.wait_for(1)
     assert ("True" in proc.stdout) is (status == "200 OK"), proc.stdout + proc.stderr
     assert elsewhere.received == [] and right.everything.count(KEY.encode()) == 1

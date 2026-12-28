@@ -17,10 +17,10 @@ import time
 import unicodedata
 import uuid
 from collections.abc import Callable, Iterable
-from heapq import merge
+from datetime import datetime
 from pathlib import Path
 
-from . import __version__, faults
+from . import __version__, faults, plain
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -389,13 +389,59 @@ def run_collector(lookback_minutes: int = 1440, max_events: int = 400,
         err = (proc.stderr or "").strip()[:600] or "collector produced no output"
         return {"ok": False, "fatal": err, "errors": {}}
     try:
-        data = json.loads(out)
+        data = plain.loads(out)
     except json.JSONDecodeError as exc:
         return {"ok": False, "fatal": f"bad JSON from collector: {exc}", "errors": {}}
     if not isinstance(data, dict):
         return {"ok": False, "fatal": "collector returned something other than an object",
                 "errors": {}}
-    return {**normalise_snapshot(data), "remoteDesktopPorts": remote_desktop_ports()}
+    snap = {**normalise_snapshot(data), "remoteDesktopPorts": remote_desktop_ports()}
+    if include_firewall_rules and snap.get("elevated"):
+        _sign_ins_recorded(snap)
+    return snap
+
+
+class _AuditSetting(ctypes.Structure):              # AUDIT_POLICY_INFORMATION
+    _fields_ = [("subcategory", ctypes.c_ubyte * 16), ("records", ctypes.c_uint32), ("category", ctypes.c_ubyte * 16)]
+
+
+SIGN_INS = "0CCE9215-69AE-11D9-BED3-505054503030"   # what the audit policy calls "Logon"
+
+
+def audit_setting(subcategory: str = SIGN_INS) -> dict | None:
+    """Whether Windows writes down what succeeds and what fails, asked of Windows itself: no words, so in any language.
+
+    None if it does not say. It tells administrators only.
+    """
+    windll = getattr(ctypes, "WinDLL", None)
+    if windll is None:
+        return None
+    dll = windll("advapi32", winmode=0x800)                     # System32 only
+    ask, free = dll.AuditQuerySystemPolicy, dll.AuditFree
+    ask.argtypes, ask.restype = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p], ctypes.c_ubyte
+    free.argtypes, free.restype = [ctypes.c_void_p], None
+    which = (ctypes.c_ubyte * 16).from_buffer_copy(uuid.UUID(subcategory).bytes_le)
+    found = ctypes.POINTER(_AuditSetting)()
+    if not ask(ctypes.byref(which), 1, ctypes.byref(found)) or not found:
+        return None
+    try:
+        records = found[0].records                              # 1: what succeeds, 2: what fails, 0 or 4: neither
+    finally:
+        free(found)
+    return {"logonSuccess": bool(records & 1), "logonFailure": bool(records & 2)}
+
+
+def _sign_ins_recorded(snap: dict) -> None:
+    """auditpol answers in the language of Windows. Where that was not English, Windows itself is asked."""
+    said, errors = snap.get("auditPolicy"), snap.setdefault("errors", {})
+    if isinstance(said, dict) and isinstance(said.get("logonFailure"), bool):
+        return
+    asked = audit_setting()
+    if asked is None:
+        errors.setdefault("auditPolicy", "Windows did not say whether it records sign-ins")
+    else:
+        snap["auditPolicy"] = asked
+        errors.pop("auditPolicy", None)
 
 
 def remote_desktop_ports() -> list[int] | None:
@@ -484,7 +530,7 @@ _ROW_LISTS = ("ztInterfaces", "tcp", "udp", "failedLogons", "netLogons",
               "firewallAllowPorts", "firewallWideAllows", "firewallAllowPrograms",
               "firewallAllowOther", "firewallUnclassified",
               "netAdapters", "vpnConnections", "runningServices",
-              "ztNeighbors", "tcpRemoteCounts", "portProxies",
+              "ztNeighbors", "ztCards", "tcpRemoteCounts", "portProxies",
               "firewallUdpAllowPorts", "firewallUdpAllowPrograms", "firewallUdpAllowOther",
               "openvpnConfigs", "openvpnProcesses", "wireguardTunnels")
 _FIREWALL_RULE_LISTS = ("firewallAllowPorts", "firewallWideAllows", "firewallAllowPrograms",
@@ -936,7 +982,7 @@ def read_kept(path: Path, what: str) -> tuple[dict | None, bool]:
     """
     for wait in (0.05, 0.2, 0.0):
         try:
-            found = json.loads(path.read_text(encoding="utf-8"))
+            found = plain.loads(path.read_text(encoding="utf-8"))
             if not isinstance(found, dict):
                 raise ValueError("not what was written")
             _storage(f"cannot read {what}", None)
@@ -944,7 +990,7 @@ def read_kept(path: Path, what: str) -> tuple[dict | None, bool]:
         except FileNotFoundError:
             _storage(f"cannot read {what}", None)
             return None, True
-        except (ValueError, RecursionError):
+        except ValueError:
             aside = path.with_name(f"{path.stem}.damaged{path.suffix}")
             try:
                 os.replace(path, aside)
@@ -1016,9 +1062,9 @@ def noted(path: Path, now: float) -> list[float] | None:
     """Those of the last day, or None if there are none to read. Later than now means that the clock was set back since:
     that counts as now, and is written down as that, or it would be now again after each start."""
     try:
-        found = json.loads(path.read_text(encoding="utf-8"))
+        found = plain.loads(path.read_text(encoding="utf-8"))
         times = [t for t in found["asked"] if isinstance(t, (int, float)) and now - 86400 < t < 1e12]
-    except (OSError, ValueError, RecursionError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError):
         return None
     counted = [min(t, now) for t in times]
     if counted != times:
@@ -1054,7 +1100,7 @@ def read_allowlist() -> dict | None:
         try:
             text = ALLOWLIST.read_text(encoding="utf-8")
             _storage("cannot read the trusted list", None)
-            loaded = json.loads(text)
+            loaded = plain.loads(text)
             return _allowed(loaded) if isinstance(loaded, dict) else None
         except FileNotFoundError:
             _storage("cannot read the trusted list", None)   # nothing trusted yet
@@ -1062,7 +1108,7 @@ def read_allowlist() -> dict | None:
         except OSError as exc:
             _storage("cannot read the trusted list", exc)
             time.sleep(wait)
-        except (ValueError, RecursionError):
+        except ValueError:
             return None
     return None
 
@@ -1120,14 +1166,14 @@ def lists_choice(value) -> dict | None:
 def load_settings() -> dict:
     data, problem = {}, None
     try:
-        data = json.loads(SETTINGS.read_text(encoding="utf-8"))
+        data = plain.loads(SETTINGS.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise ValueError("not what was written")
     except FileNotFoundError:
         pass                            # nothing was chosen yet
     except OSError as exc:
         problem = exc
-    except (ValueError, RecursionError):
+    except ValueError:
         data = {}
         _storage_notes["the settings"] = ("The file with the settings is damaged, so the usual ones count "
                                           "until you choose again")
@@ -1136,6 +1182,7 @@ def load_settings() -> dict:
     return {"notify": data.get("notify") is not False,
             "checkAfter": pause if type(pause) is int and pause in CHECK_AFTER else CHECK_AFTER_USUAL,
             "lists": lists_choice(data.get("lists")),
+            "patternsDaily": data.get("patternsDaily") is not False,
             "hidden": {k: v for k, v in hidden.items() if isinstance(v, dict)} if isinstance(hidden, dict) else {}}
 
 
@@ -1257,11 +1304,8 @@ def _tail(path: Path, limit: int) -> list[dict]:
         line = raw_line.strip()
         if not line:
             continue
-        try:
-            row = json.loads(line)
-        except (ValueError, RecursionError):
-            continue
-        if isinstance(row, dict):
+        row = plain.row(line)
+        if row is not None:
             out.append(row)
     out.reverse()  # newest first
     return out
@@ -1284,8 +1328,54 @@ def mistaken(event: dict) -> str:
     return ""
 
 
+_CLOCK_SET = 86400.0            # a clock that is set right goes back by hours at most, as after another system ran here
+_FRACTION = re.compile(r"(\.\d{6})\d+")
+
+
+def event_epoch(value) -> float | None:
+    """When an event happened, as seconds since 1970, or None if unreadable.
+
+    The collector writes times with seven decimal places and an offset. A time
+    without an offset is this PC's local time.
+    """
+    text = _FRACTION.sub(r"\1", str(value or "").strip())
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        when = datetime.fromisoformat(text)
+        return (when if when.tzinfo else when.astimezone()).timestamp()
+    except (ValueError, OSError, OverflowError):
+        return None
+
+
+def _with_moments(rows: list[dict]) -> list[tuple[float, dict]]:
+    """Rows of one log, newest first, each with its moment. They stay in the order they were written in. One whose time
+    cannot be right, because it is unreadable, still to come or long before that of an earlier row, counts as written
+    just before the next good one, and as new if there is none: a wrong clock must not hide an alert."""
+    moments: list[float | None] = []
+    latest, now = 0.0, time.time()
+    for row in reversed(rows):                              # the oldest first
+        when = event_epoch(row.get("ts"))
+        good = when is not None and latest - _CLOCK_SET <= when <= now
+        if when is not None and good:
+            latest = max(latest, when)
+        moments.append(latest if good else None)
+    found, at = [], now
+    for row, moment in zip(rows, reversed(moments), strict=True):
+        at = at if moment is None else moment
+        found.append((at, row))
+    return found
+
+
 def read_events(limit: int = 500, severities=None) -> list[dict]:
-    """The newest `limit` events, newest first, from the tails of both logs.
+    """The newest `limit` events, newest first."""
+    return [row for _, row in dated_events(limit, severities)]
+
+
+def dated_events(limit: int = 500, severities=None) -> list[tuple[float, dict]]:
+    """The newest `limit` events, newest first, from the tails of both logs, each with its moment (`_with_moments`).
 
     `severities` keeps only those severities, and is applied before the
     limit: asking for the 300 newest alerts returns 300 alerts however many
@@ -1293,7 +1383,8 @@ def read_events(limit: int = 500, severities=None) -> list[dict]:
     """
     limit = max(1, min(int(limit), 5000))
     wanted = {s for s in (severities or ()) if isinstance(s, str)}
-    found: list[list[dict]] = []
+    alerts: list[tuple[float, dict]] = []
+    notes: list[tuple[float, dict]] = []
     problem: OSError | None = None
     for path in (ALERTS_LOG, EVENTS_LOG):
         if wanted and path == ALERTS_LOG and not wanted & set(_ALERT_SEVERITIES):
@@ -1313,12 +1404,11 @@ def read_events(limit: int = 500, severities=None) -> list[dict]:
             problem = exc
             continue
         if wanted:
-            rows = [row for row in rows if row.get("severity") in wanted]
-        if rows:
-            found.append(rows)
+            rows = [row for row in rows if str(row.get("severity")) in wanted]      # a list there is no word
+        if path == ALERTS_LOG:
+            alerts = _with_moments(rows)
+        else:
+            notes = _with_moments(rows)
     _storage("cannot read the alert history", problem)
-    if len(found) == 2:
-        # Both are newest first; interleave them by time. Timestamps are
-        # written by this program in one format, so they sort as text.
-        return list(merge(*found, key=lambda row: str(row.get("ts") or ""), reverse=True))[:limit]
-    return found[0] if found else []
+    # By the moment and not by the text of the time: an hour is written twice when summer time ends
+    return sorted([*alerts, *notes], key=lambda row: row[0], reverse=True)[:limit]

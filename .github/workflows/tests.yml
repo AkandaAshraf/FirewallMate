@@ -41,13 +41,45 @@ jobs:
 
   # The real thing: Windows, every supported Python, including the tests that
   # start the dashboards, run the collector and render the pages in a browser.
+  # In two parts side by side. GitHub runs twenty jobs at once, and with more
+  # parts than that they would wait for each other.
   windows:
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         os: [windows-2022, windows-2025]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+        part: [1, 2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+          allow-prereleases: true
+      - run: "python -m pip install --disable-pip-version-check --require-hashes --only-binary :all: -r requirements.txt"
+      - run: "python -m pip install --disable-pip-version-check --require-hashes --only-binary :all: -r requirements-dev.txt"
+      - run: python tools/in_parts.py run ${{ matrix.part }} 2 "${{ runner.temp }}/out"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: tests-${{ matrix.os }}-${{ matrix.python-version }}-${{ matrix.part }}
+          path: ${{ runner.temp }}/out
+          if-no-files-found: error
+          include-hidden-files: true      # .coverage
+          retention-days: 5
+
+  # Nothing may get lost between the parts: every test file was run on each
+  # Windows with each Python, and the coverage of the parts reaches the limit.
+  windows-whole:
+    needs: windows
+    runs-on: windows-2025
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
         python-version: ["3.11", "3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -59,7 +91,16 @@ jobs:
           allow-prereleases: true
       - run: "python -m pip install --disable-pip-version-check --require-hashes --only-binary :all: -r requirements.txt"
       - run: "python -m pip install --disable-pip-version-check --require-hashes --only-binary :all: -r requirements-dev.txt"
-      - run: python -m pytest --cov -v
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: tests-windows-2022-${{ matrix.python-version }}-*
+          path: windows-2022
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: tests-windows-2025-${{ matrix.python-version }}-*
+          path: windows-2025
+      - run: python tools/in_parts.py together 2 windows-2022
+      - run: python tools/in_parts.py together 2 windows-2025
 
   # A real install on a throwaway machine. The runner is an administrator, so
   # this runs the parts of setup.ps1 that the tests above can only read: an
@@ -188,7 +229,7 @@ jobs:
           if-no-files-found: error
 
   # On a throwaway machine: over ZeroTier Sentinel 1.5.0 and 1.6.0 and FirewallMate
-  # 2.0.0, 2.0.1 and 2.1.0, updated, back to 1.6.0, and removed, with planted
+  # 2.0.0, 2.0.1, 2.1.0 and 2.1.1, updated, back to 1.6.0, and removed, with planted
   # libraries and variables around it.
   installer:
     needs: build-installer

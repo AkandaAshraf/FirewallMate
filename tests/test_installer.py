@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from ztmon import core
+from ztmon import again, core
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = (ROOT / "installer" / "FirewallMate.iss").read_text(encoding="ascii")
@@ -87,7 +87,7 @@ def test_every_program_starts_with_the_installed_python_and_only_its_own_modules
     env = dict(os.environ, ZTSENTINEL_DATA=str(tmp_path / "state"), APPDATA=str(tmp_path), PYTHONPATH=str(other))
     for args in STARTED:
         done = subprocess.run([str(installed / "python" / "python.exe"), "-E", "-s", *args, "--help"], env=env,
-                              cwd=installed, capture_output=True, text=True, timeout=120)
+                              cwd=installed, capture_output=True, encoding="utf-8", errors="replace", timeout=120)
         assert done.returncode == 0 and "usage:" in done.stdout, done.stderr[-600:]
         assert not marker.exists(), args
 
@@ -107,7 +107,8 @@ runpy.{"run_module" if len(args) > 1 else "run_path"}({args[-1]!r}, run_name="on
 print(seen[0])
 """
     env = dict(os.environ, ZTSENTINEL_DATA=str(tmp_path), APPDATA=str(tmp_path))
-    done = subprocess.run([sys.executable, "-c", code], cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
+    done = subprocess.run([sys.executable, "-c", code], cwd=ROOT, env=env, capture_output=True, encoding="utf-8",
+                          errors="replace", timeout=120)
     assert done.stdout.strip() == "ztmon.clean_start", done.stderr[-600:]
 
 
@@ -275,7 +276,7 @@ def test_nothing_is_opened_unless_it_is_proved_to_be_ours(opener, monkeypatch, s
 def test_without_the_key_no_listener_can_prove_anything(monkeypatch):
     # one that answers with every key somebody could know, so with the one a program would fall back to
     from ztmon import open as opener
-    door = socket.create_server(("127.0.0.1", 0))
+    door = again.ask(lambda: socket.create_server(("127.0.0.1", 0)))
     port, tried, shown = door.getsockname()[1], [], []
 
     def answer():
@@ -321,7 +322,7 @@ def test_with_administrator_rights_of_its_own_no_browser_is_started_at_all(opene
 def test_windows_is_asked_whether_the_rights_are_this_programs_alone():
     from ztmon import open as opener
     said = subprocess.run([str(core._system_directory() / "whoami.exe"), "/groups", "/fo", "csv"],
-                          capture_output=True, text=True, errors="replace", timeout=60).stdout
+                          capture_output=True, encoding="utf-8", errors="replace", timeout=60).stdout
     high = "S-1-16-12288" in said or "S-1-16-16384" in said
     assert opener.elevated() is high
     assert high or opener.lent() is False
@@ -353,7 +354,7 @@ def test_launch_starts_no_program_as_administrator_that_anybody_can_replace(tmp_
     start = LAUNCH.format(exists=exists, admin=admin, lent=lent)
     script.write_text(start + text[text.index("# 4. open in a browser"):], encoding="ascii")
     done = subprocess.run([core.POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
-                           str(script)], capture_output=True, text=True, timeout=120)
+                           str(script)], capture_output=True, encoding="utf-8", errors="replace", timeout=120)
     assert re.match(does, done.stdout.replace("\n", " ")), done.stdout + done.stderr
 
 
@@ -374,9 +375,9 @@ def test_launch_leaves_the_window_to_the_same_program_as_the_installers_shortcut
     $how = {starts}; "$how $FilePath $ArgumentList in $WorkingDirectory" }}
 $ErrorActionPreference = 'Stop'; $root = '{home}'; $App = 'sessions'; $lent = {lent}
 """ + text[text.index("# ztmon/open.py does the rest"):text.index("# 3. sign the browser in")] + "'went on'\n",
-                      encoding="ascii")
+                      encoding="utf-8-sig")       # Windows PowerShell reads a folder's name rightly only with the mark
     done = subprocess.run([core.POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
-                           str(script)], capture_output=True, text=True, timeout=120)
+                           str(script)], capture_output=True, encoding="utf-8", errors="replace", timeout=120)
     assert re.search(does, done.stdout.strip()), done.stdout + done.stderr
     assert "$key" not in text[text.index("# ztmon/open.py does the rest"):text.index("# 3. sign the browser in")]
 

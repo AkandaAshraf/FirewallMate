@@ -43,7 +43,8 @@ def state(ready):
 
 
 # ------------------------------------------------------------------ the question
-def test_nothing_is_downloaded_until_the_owner_says_yes(ready, monkeypatch):
+def test_no_list_is_downloaded_until_the_owner_says_yes(ready, monkeypatch):
+    monkeypatch.setattr(app, "_patterns_daily", False)              # they have a switch of their own: see below
     started = []
     monkeypatch.setattr(app, "_start_fetching", lambda: started.append(1) or "")
     app._keep_lists()
@@ -57,6 +58,17 @@ def test_nothing_is_downloaded_until_the_owner_says_yes(ready, monkeypatch):
     app._keep_lists()
     app._keep_lists()
     assert started == [1] and state(ready)["lists"]["running"] is True
+
+
+def test_the_daily_check_of_the_patterns_brings_no_list_without_that_yes(ready, monkeypatch):
+    client, headers, _ = ready
+    started = []
+    monkeypatch.setattr(app, "_start_fetching", lambda: started.append(1) or "")
+    app._keep_lists()
+    app._keep_lists()
+    job = client.post("/api/lists/job", json={}, headers={**headers, web.HEADER: LISTS_KEY}).get_json()
+    assert started == [1] and set(job) == {"ok", "patterns"}        # no list is wanted, and no version either
+    assert state(ready)["lists"]["running"] is False
 
 
 def test_the_answer_is_there_after_a_restart(ready):
@@ -98,7 +110,8 @@ def test_a_trial_copy_downloads_nothing_and_does_not_ask(ready, monkeypatch):
 # ------------------------------------------------------------------ the third key
 ROUTES = sorted({(method, rule.rule) for rule in app.app.url_map.iter_rules() if rule.endpoint != "static"
                  for method in rule.methods - {"HEAD", "OPTIONS"}} - {("GET", "/hello"), ("GET", "/logout")})
-OPEN = {("POST", "/api/lists/job"), ("POST", "/api/lists/part"), ("POST", "/api/lists/done")}
+OPEN = {("POST", "/api/lists/job"), ("POST", "/api/lists/part"), ("POST", "/api/lists/done"),
+        ("POST", "/api/patterns/part"), ("POST", "/api/patterns/done")}     # the pattern database comes the same way
 
 
 @pytest.mark.parametrize("method, path", ROUTES)

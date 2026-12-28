@@ -165,6 +165,24 @@ def test_connections_that_do_not_come_are_named_until_they_do(line):
     page.until(f"{UNDRAWN} === ''")
 
 
+def test_firewall_rules_that_do_not_come_at_first_are_asked_for_again_and_the_card_says_so(line):
+    page = line.page
+    # without what the page does every minute, which would hide that nothing else asks again
+    calm = """(() => { const every = window.setInterval;
+        window.setInterval = (does, ms) => ms < 60000 && every(does, ms); })()"""
+    for source in (SPY, calm, "window.__net.hold = '/api/firewall'; window.__net.fails = 500"):
+        page.call("Page.addScriptToEvaluateOnNewDocument", source=source)
+    page.call("Page.reload")
+    page.until("window.__net && __net.open.length === 1 && document.readyState === 'complete'")
+    page.value("__net.open.splice(0).forEach((go) => go())")
+    page.until("document.getElementById('fw-status').textContent.includes('did not answer')")
+    assert not page.value("!!document.querySelector('.fw-verdict')")
+    page.until("__net.open.length === 1")               # asked again by itself
+    page.value("__net.let()")                           # that one fails too, and the next does not
+    page.until("!!document.querySelector('.fw-verdict')")
+    assert "did not answer" not in page.text("#fw-status")
+
+
 def test_a_rule_that_could_not_be_switched_on_can_be_tried_again(line, walls, monkeypatch):
     page, rules = line.page, walls.rules._rules
     page.click("#fw-reload")
@@ -388,7 +406,7 @@ CARDS = """[...document.querySelectorAll(".card-head, .schematic-head")].map((he
 
 def test_each_card_has_a_heading_to_jump_to_and_signed_out_is_heard(line):
     page = line.page
-    assert page.value(CARDS).strip("|") == "" and page.value("document.querySelectorAll('h2.eyebrow').length") == 13
+    assert page.value(CARDS).strip("|") == "" and page.value("document.querySelectorAll('h2.eyebrow').length") == 14
     line.down = 401
     page.until("(document.querySelector('#banners [role=alert]')?.textContent || '').includes('Signed out')")
 

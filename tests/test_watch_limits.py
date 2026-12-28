@@ -212,10 +212,10 @@ def test_notifications_that_cannot_be_shown_become_a_banner(sentinel, monkeypatc
 # ------------------------------------------------------ J. the alert history
 def test_notes_cannot_push_alerts_out_of_the_history(monkeypatch):
     monkeypatch.setattr(core, "EVENTS_MAX_BYTES", 2000)
-    core.append_event({"ts": "2030-01-01T00:00:00", "severity": "critical", "kind": "remote-logon",
+    core.append_event({"ts": "2024-01-01T00:00:00", "severity": "critical", "kind": "remote-logon",
                        "key": "the alert"})
     for n in range(400):                                                # rotates the notes file many times
-        core.append_event({"ts": f"2030-01-01T00:{n // 60:02d}:{n % 60:02d}", "severity": "info",
+        core.append_event({"ts": f"2024-01-01T00:{n // 60:02d}:{n % 60:02d}", "severity": "info",
                            "kind": "exposure", "key": f"note {n}", "pad": "x" * 100})
     assert core.ALERTS_LOG.exists() and core.EVENTS_LOG.with_name("events.jsonl.1").exists()
     assert "the alert" in core.ALERTS_LOG.read_text(encoding="utf-8")
@@ -229,8 +229,8 @@ def test_notes_cannot_push_alerts_out_of_the_history(monkeypatch):
 
 
 def test_the_two_history_files_are_read_as_one_in_time_order():
-    for ts, severity in (("2030-01-01T00:00:01", "info"), ("2030-01-01T00:00:02", "warning"),
-                         ("2030-01-01T00:00:03", "info"), ("2030-01-01T00:00:04", "critical")):
+    for ts, severity in (("2024-01-01T00:00:01", "info"), ("2024-01-01T00:00:02", "warning"),
+                         ("2024-01-01T00:00:03", "info"), ("2024-01-01T00:00:04", "critical")):
         core.append_event({"ts": ts, "severity": severity, "kind": "x"})
     assert [e["ts"][-1] for e in core.read_events()] == ["4", "3", "2", "1"]
     assert [e["ts"][-1] for e in core.read_events(limit=2)] == ["4", "3"]
@@ -238,11 +238,64 @@ def test_the_two_history_files_are_read_as_one_in_time_order():
     assert [e["ts"][-1] for e in core.read_events()] == ["4", "2"]
 
 
+def test_the_last_attempt_is_the_latest_also_in_the_hour_that_comes_twice():
+    rows = [{"time": "2025-10-26T01:50:00.0000000+01:00", "id": 1},
+            {"time": "2025-10-26T01:10:00.0000000+00:00", "id": 2}, {"time": "unreadable", "id": 3}, {}]
+    number, at, words = threat._newest(rows)
+    assert (number, words) == (3, "2025-10-26 01:10:00") and at == threat.event_epoch(rows[1]["time"])
+    assert threat._newest([{"time": "unreadable"}, {}]) == (None, None, "a time that is not known")
+
+
+def history(*rows):
+    """Written one after the other: alerts begin with a capital."""
+    for key, ts in rows:
+        core.append_event({"ts": ts, "key": key, "severity": "critical" if key[0].isupper() else "info", "kind": "x"})
+
+
+def shown(*args):
+    return [e["key"] for e in core.read_events(*args)]
+
+
+def test_the_hour_that_comes_twice_when_summer_time_ends_is_told_apart():
+    history(("a", "2025-10-26T01:50:00+01:00"), ("B", "2025-10-26T01:10:00+00:00"), ("c", "2025-10-26T01:20:00+00:00"),
+            ("D", "2025-10-26T01:15:00.1234567Z"), ("e", "2025-10-26T03:20:00+02:00"))
+    assert shown() == ["e", "c", "D", "B", "a"]                         # the last two at the same moment
+
+
+@pytest.mark.parametrize("wrong", ["2001-01-01T00:00:00+00:00", "2099-01-01T00:00:00+00:00", "yesterday", "", None, 7,
+                                   ["2025-01-01"], "9999-12-31T23:59:59-23:59"])
+def test_an_alert_written_while_the_clock_was_wrong_is_not_hidden(wrong):
+    history(("a", "2025-01-01T00:00:01Z"), ("B", "2025-01-01T00:00:02Z"), ("C", wrong),
+            *((f"note {n}", f"2025-01-02T00:00:{n:02}Z") for n in range(50)))
+    assert shown(3) == ["C", "note 49", "note 48"]                      # nothing says that it is an old one
+    history(("D", "2025-01-02T00:00:48.5Z"))
+    assert shown(4) == ["note 49", "D", "C", "note 48"]                 # as late as it can have been
+    assert [e["key"] for _, e in core.dated_events(500, {"critical"})] == ["D", "C", "B"]
+    moments = [at for at, _ in core.dated_events()]
+    assert moments == sorted(moments, reverse=True) and moments[1] == moments[2]
+
+
+def test_a_clock_that_is_set_right_by_hours_or_less_changes_no_order():
+    """Another system on the same PC can leave the clock some hours ahead, and Windows sets it right after the start."""
+    history(("A", "2025-01-01T17:00:00Z"), ("b", "2025-01-01T12:01:00Z"), ("C", "2025-01-01T12:02:00Z"),
+            ("d", "2025-01-01T18:00:00Z"))
+    assert shown() == ["d", "C", "A", "b"]
+    history(("E", "2025-01-01T18:00:00.1Z"), ("f", "2025-01-01T19:00:00Z"))
+    assert shown() == ["f", "E", "d", "C", "A", "b"]
+
+
+def test_with_a_clock_that_is_wrong_now_the_order_is_that_of_writing(monkeypatch):
+    history(("a", "2025-01-01T00:00:01Z"), ("B", "2025-01-01T00:00:02Z"), ("C", "2001-01-01T00:00:03Z"),
+            ("d", "2001-01-01T00:00:04Z"))
+    monkeypatch.setattr(core.time, "time", lambda: 978_307_205.0)       # 2001
+    assert [k for k in shown() if k.isupper()] == ["C", "B"] and [k for k in shown() if k.islower()] == ["d", "a"]
+
+
 def test_the_history_endpoint_filters_before_it_limits(sentinel):
     client, headers = sentinel
-    core.append_event({"ts": "2030-01-01T00:00:00", "severity": "warning", "kind": "x", "key": "old alert"})
+    core.append_event({"ts": "2024-01-01T00:00:00", "severity": "warning", "kind": "x", "key": "old alert"})
     for n in range(30):
-        core.append_event({"ts": f"2030-01-01T00:01:{n:02d}", "severity": "info", "kind": "x", "key": "n"})
+        core.append_event({"ts": f"2024-01-01T00:01:{n:02d}", "severity": "info", "kind": "x", "key": "n"})
 
     def keys(query):
         return [e["key"] for e in client.get("/api/events" + query, headers=headers).get_json()["events"]]

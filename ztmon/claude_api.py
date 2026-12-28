@@ -32,7 +32,7 @@ import urllib.request
 from collections.abc import Iterator
 from pathlib import Path
 
-from . import core
+from . import again, core, plain
 
 URL = "https://api.anthropic.com/v1/messages"
 API_VERSION = "2026-10-21"
@@ -102,7 +102,6 @@ class _Blob(ctypes.Structure):
 
 
 def _dpapi(name: str, data: bytes) -> bytes:
-    """CryptProtectData or CryptUnprotectData, for this Windows account."""
     windll = getattr(ctypes, "windll", None)
     if windll is None:
         raise ApiError("storing a key needs Windows")
@@ -122,6 +121,15 @@ def _dpapi(name: str, data: bytes) -> bytes:
         free(made.data)
 
 
+def windows_lock(data: bytes) -> bytes:
+    """The same, encrypted by Windows: only this account on this PC gets it back."""
+    return _dpapi("CryptProtectData", data)
+
+
+def windows_unlock(data: bytes) -> bytes:
+    return _dpapi("CryptUnprotectData", data)
+
+
 def save_key(text: str) -> None:
     key = text.strip()
     if key.startswith("sk-ant-admin"):
@@ -132,7 +140,7 @@ def save_key(text: str) -> None:
     path = _key_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_bytes(base64.b64encode(_dpapi("CryptProtectData", key.encode("ascii"))))
+    tmp.write_bytes(base64.b64encode(windows_lock(key.encode("ascii"))))
     core.swap_in(tmp, path)
 
 
@@ -150,7 +158,7 @@ def _key() -> str:
     except OSError:
         raise ApiError(f"no Claude API key is stored yet - {SETUP}") from None
     try:
-        key = _dpapi("CryptUnprotectData", base64.b64decode(stored, validate=True)).decode("ascii")
+        key = windows_unlock(base64.b64decode(stored, validate=True)).decode("ascii")
     except ValueError:
         key = ""
     if not _KEY_SHAPE.fullmatch(key):
@@ -200,7 +208,7 @@ class Ledger:
 
     def _read(self) -> dict:
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
+            data = plain.loads(self.path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             raise ApiError("there is no spending record, so nothing is sent; set "
                            f"the limits again - {SETUP}") from None
@@ -311,7 +319,7 @@ _REFUSED = {
 
 
 def ask(prompt: str, model: str = HAIKU, timeout: float = 180, ledger: Ledger | None = None) -> str:
-    """One question, one answer as text. Never retried: each try could cost money."""
+    """One question, one answer as text. Never sent twice: each time could cost money."""
     if len(prompt.encode("utf-8")) > MAX_PROMPT_BYTES:
         raise ApiError("the summary is too large to send")
     key = _key()
@@ -325,8 +333,8 @@ def ask(prompt: str, model: str = HAIKU, timeout: float = 180, ledger: Ledger | 
         "x-api-key": key, "anthropic-version": API_VERSION, "content-type": "application/json"})
     hour = book.reserve(reserved)
     try:
-        with urllib.request.build_opener(_NoRedirect()).open(req, timeout=timeout) as resp:
-            answer = json.loads(resp.read(MAX_BODY).decode("utf-8"))
+        with again.opener(_NoRedirect()).open(req, timeout=timeout) as resp:
+            answer = plain.loads(resp.read(MAX_BODY).decode("utf-8"))
     except urllib.error.HTTPError as exc:
         code = exc.code
         exc.close()
@@ -334,7 +342,7 @@ def ask(prompt: str, model: str = HAIKU, timeout: float = 180, ledger: Ledger | 
             with contextlib.suppress(ApiError):
                 book.settle(hour, reserved, 0)
         raise ApiError(_REFUSED.get(code, f"the Claude API failed ({code})")) from None
-    except (OSError, ValueError, RecursionError, http.client.HTTPException):
+    except (OSError, ValueError, http.client.HTTPException):
         # `from None`, and no detail: nothing about the request goes into a message
         raise ApiError("the Claude API could not be reached, or did not answer in time") from None
     usage = answer.get("usage") if isinstance(answer, dict) else None

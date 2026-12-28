@@ -1,6 +1,7 @@
 """Remaining edges of the state files."""
 import json
 import os
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -81,7 +82,7 @@ def held(monkeypatch):
             raise PermissionError(13, "held by another program")
         return opened(path, *args, **more)
     monkeypatch.setattr(Path, "open", busy)
-    monkeypatch.setattr(core, "time", SimpleNamespace(sleep=pauses.append))
+    monkeypatch.setattr(core, "time", SimpleNamespace(sleep=pauses.append, time=time.time))
     return left, pauses
 
 

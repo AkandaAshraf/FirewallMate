@@ -28,12 +28,14 @@ ZeroTier to use it.
 *FirewallMate was called ZeroTier Sentinel up to version 1.6.0.
 [Updating from it](#updating-from-zerotier-sentinel) keeps your data.*
 
-It runs entirely on your PC. It goes online for two things only, and both are off
-until you switch them on: the [AI advisor](#optional-ai-advisor), which is told what
-was found and which programs here use the network, with identities stripped first, and the daily
-[threat lists](#threat-lists-renewed-every-day), which are downloaded and compared
-here. Which addresses your PC talks to is never sent for that. With the same yes it
-asks GitHub for the number of the newest version.
+It runs entirely on your PC. It goes online for three things only. One is on from the start:
+once a day it looks on the project's page on GitHub for newer
+[detection patterns](#detection-patterns-updated-without-a-new-version). You can switch that
+off. The other two are off until you switch them on: the [AI advisor](#optional-ai-advisor),
+which is told what was found and which programs here use the network, with identities stripped
+first, and the daily [threat lists](#threat-lists-renewed-every-day), which are downloaded and
+compared here. Which addresses your PC talks to is never sent for the patterns or the lists.
+With the yes to the lists it also asks GitHub for the number of the newest version.
 
 | Dashboard | Port | What it answers |
 |---|---|---|
@@ -99,7 +101,9 @@ holes and teach with it (section 5A).
   firewall but does not say it is on; another VPN connected; an OpenVPN server running on this PC or
   set to start with Windows; a port forwarder set in Windows (`netsh interface portproxy`); Windows not recording
   sign-ins; more sign-in failures than could be read, or so many sign-ins between
-  two checks that some may have been missed
+  two checks that some may have been missed; a ZeroTier address that belongs to another
+  device than before, a ZeroTier device or network that was not here before, and settings of a
+  ZeroTier network that changed (see *Who is on ZeroTier* under [How detection works](#how-detection-works))
 - **info**: a sensitive port that is listening for a ZeroTier network but is firewall-blocked or
   unconfirmed (without ZeroTier see *What can be reached?* on the Firewall card); another security product in charge of the firewall; another VPN installed but not connected; an OpenVPN server
   that is set up but not running; fewer sign-in failures than that from this
@@ -378,7 +382,8 @@ network profile and any enabled inbound Allow rule for that port. Two traps:
 
 - `Get-NetFirewallProfile` reports `NotConfigured` when no policy sets the
   default action, which reads as "unknown" but means block. `netsh` reports
-  the effective policy, so the collector asks it instead.
+  the effective policy, so the collector asks it too, and the registry where
+  `netsh` does not answer in English.
 - A Store app's firewall rule has `Program = Any` and `LocalPort = Any` and
   looks as if it opens the whole machine. It is confined to that app by its
   `Owner`; reading it as unscoped marks every port as exposed.
@@ -403,6 +408,26 @@ missed. Rules that Windows makes for one app from its store, and that name no pr
 out. Of a program outside
 Program Files that has a rule already, a newer version is not told if only the numbers in its folder
 are others.
+
+**Who is on ZeroTier.** Trust goes by address, and whoever manages a ZeroTier network gives out its
+addresses, also somebody who got into that person's account. So FirewallMate keeps which ZeroTier
+device had which address, which devices and networks there were, and what the settings of each
+network were (in `zerotier.json`), and tells you what is different:
+
+- **Another device behind a known address** is a warning. If you trusted that address, trust is on
+  hold: it raises alerts like a stranger until you press **The new device is mine** on the
+  **Trusted** card. It is still never blocked automatically.
+- **A device that was not here before** is a warning with its number, which you can compare with the list of
+  members where you manage the network. The first day only learns: whoever is there then is named once,
+  in a note that asks whether they are all yours.
+- **A network this PC was not on before,** or that it had left, is a warning.
+- **Other settings of a network** are a warning with what they were and what they are: routes,
+  addresses of this PC, DNS servers and domain, who may join, and what this PC lets the network do. If
+  only the name changed, it is a note.
+
+These are warnings and not critical, because a device on which ZeroTier was set up anew looks the same.
+On a network that anybody may join, new devices are only a note. Each is told for a day and then
+counts as known, except behind a trusted address, which waits for you.
 
 Addresses are compared in one canonical form, so `10.0.0.5` and
 `::ffff:10.0.0.5` are the same peer. Whether a source is "on my ZeroTier
@@ -442,7 +467,8 @@ the list before you trust one. A sign-in for which Windows kept no address, over
 example, can have come from any machine, so it is told also for a trusted account: once a day,
 and at once if the caller gives the name of another PC. Trust does not cover a
 Remote Desktop sign-in, nor going back to a session that was only disconnected,
-which Windows records as an unlock from another address. An address that starts with
+which Windows records as an unlock from another address. A ZeroTier address is trusted only
+while the same device has it. An address that starts with
 `fe80:` or `169.254.` is trusted on every network this PC is on, though another
 machine may have the same one elsewhere. The **Trusted** card
 lists where your trusted accounts signed in from. Press **This is mine** for
@@ -690,7 +716,8 @@ is, and it does not say that it is a fraud.
 ### Every connection, with a verdict
 
 The **All connections** card lists what goes in and out of the PC: TCP and
-UDP, IPv4 and IPv6, on every network. Connections are grouped by direction,
+UDP, IPv4 and IPv6, on every network. *Outgoing* means that this PC opened the
+connection, *incoming* that another device did. Connections are grouped by that way, by
 program, kind of network and port, because one browser makes hundreds a
 minute. Each group shows up to two of its addresses and how many more there were, when it was
 last seen, which file the program is and who made it, and a verdict: *safe*, *unusual* or *suspicious*, with a reason
@@ -701,6 +728,29 @@ and who said so.
   are seen too. It needs no driver and changes no setting. Nothing of what was
   sent is read. If the events cannot be had, the card says so and shows the
   connections found on each pass.
+- **Whose connection it is.** Windows names the program only by a number, and gives the number
+  of a program that ended to the next one. So FirewallMate also hears when programs start and
+  end (provider `Microsoft-Windows-Kernel-Process`), and shows the program that had the number
+  at that moment. Where this is not certain, the row says *Name not confirmed*, and the AI is
+  told. Connections noted by 2.1.1 or an earlier version were not checked like this, so their
+  rows say it too until the same program is seen again. An unusual or suspicious row goes on
+  saying for how many connections the name is not confirmed.
+- **What started the program.** A command line shell or a download tool does what it is told, so
+  its own name says little. Each row that is not *safe* therefore names what started the program,
+  what started that, and one step more, with folder and maker, and for `svchost` the Windows
+  service. This is noted at the moment of the connection, because a second later all of them may
+  have ended. A program that started itself again is named once. If a program was started in
+  different ways, the latest three are kept, and the AI is told all of them. Two limits: a
+  program can name another one as what started it, and Windows believes it, so this is a hint and
+  no proof. And *What started it is not known* stands where Windows did not say, for example
+  because the starter had ended before FirewallMate began to listen.
+- **What the program was told to do.** An unusual or suspicious row also shows the command line of
+  the program and of what started it, the latest one known. Windows gives it only while a program
+  runs, so for one that ended at once it is missing. A command line can hold a password. So it is
+  kept in memory only, never written to the disk and never told to an AI. What looks like a
+  password, a key, a long code, an account or the name of this PC is replaced by `***` or by the
+  number of characters. No such rule finds everything: look before you show a picture of the page
+  to somebody.
 - **Who gives the verdict.** A few kinds of traffic Windows makes all day are
   marked *checked by rules*. The rest go to your AI, if you turned one on: up
   to 20 groups at a time, at most 12 times a day. What nobody has judged yet comes first, and of
@@ -723,14 +773,17 @@ and who said so.
 - **What the AI is told:** direction, protocol, port and what that port is usually
   for, the program's file name, the kind of folder it is in, the kind of network
   at the other end, how many different machines (from five up only roughly), how
-  often it was seen, whether it was first seen today, this week or earlier, and
+  often it was seen, whether the program's name is confirmed, whether it was first seen today, this week or earlier, and
   whether it is new for this PC. Of the program's file: whether the signature is good and, only
   then, the signer, product, company and description in it; under Program Files also the folders
   the file is in, by name where only an administrator can have named them, and its Windows
-  service; and whether it is a known remote-control program. Of a
+  service; and whether it is a known remote-control program. Of what started the program, and what
+  started that: the file name, the kind of folder, the signer if the signature is good, the
+  service of a Windows program, and whether it is a known remote-control program. Of a
   file elsewhere the folder is not told, because it can hold your name. No addresses, and so
   no way for it to know that an address is a bad one.
-- **What a verdict does:** a Windows notification tells you about a suspicious one, three at
+- **What a verdict does:** a Windows notification tells you about a suspicious one, with who opened
+  it, what started the program, and whether the program's name is certain, three at
   most for one answer of the AI. It is not among the findings at the top of the page and not in
   the history, so with notifications off you see it only in this card, where the suspicious
   ones come first. It blocks nothing. It is an
@@ -744,13 +797,13 @@ and who said so.
   be and how to check it. The AI is told the same of the group as above, and the summary that goes
   with every question.
 
-Addresses are kept in memory only. The groups, the paths of the programs and the verdicts
-are kept in `flows.json` on your PC.
+Addresses are kept in memory only. The groups, the paths of the programs and of what started them,
+and the verdicts are kept in `flows.json` on your PC.
 
 ### Threat lists, renewed every day
 
 FirewallMate can compare the addresses this PC talks to with public lists of known bad
-ones. The page asks once whether you want that. Until you say yes, nothing is downloaded.
+ones. The page asks once whether you want that. Until you say yes, no list is downloaded.
 
 | List | What is on it | A connection with one |
 |---|---|---|
@@ -789,6 +842,27 @@ ones. The page asks once whether you want that. Until you say yes, nothing is do
 A hit is a reason to look, not proof. Lists have mistakes, and many good websites share an
 address with a bad one. How the download is kept apart from the part with administrator
 rights is in [SECURITY.md](SECURITY.md).
+
+### Detection patterns, updated without a new version
+
+Which tunnels, remote-control programs and intruders' tools FirewallMate knows by name is a
+file of data, apart from the program. The card *Detection patterns* shows its version and
+date. **Update now** fetches a newer one from the project's page on GitHub, and only that:
+the program itself is not touched. The card then says from which version to which it went,
+or that yours is the newest, or that the download failed and why. A daily check does the
+same by itself. It is on unless you switch it off in the card.
+
+- **Signed.** A file counts only if it carries the signature of FirewallMate's maker, and
+  only if it is newer than everything this PC has had. Otherwise the one before stays.
+- **It can only add.** A pattern gives a note or a warning with its reason. It cannot trust,
+  hide or block anything, and no AI blocks because of a pattern alone.
+- **Out of date.** A database is good for about a month. After that it stays in use, and
+  the card says that it is old.
+- **What GitHub sees.** What every website sees: the internet address of your PC and the
+  time. It also sees that FirewallMate is asking. It is told nothing about your PC or its
+  connections. With the daily check off, nothing is asked until you press **Update now**.
+
+How it is checked, and how the keys are kept, is in [docs/patterns.md](docs/patterns.md).
 
 ### Closing the door: `harden.ps1`
 
@@ -1085,7 +1159,7 @@ each of these costs money, up to [your limits](#using-the-claude-api-with-your-o
 Ollama runs on your own PC, so it can be stopped, lack its model or be too slow. If
 you want, choose another AI for that in its row, under **If it cannot answer, use**:
 Claude Code, Antigravity or Codex. **No other AI is chosen unless you do it**, because
-it changes where your data goes. With Ollama alone, nothing leaves your PC. With
+it changes where your data goes. With Ollama alone, no question leaves your PC. With
 another AI chosen, what is asked is sent to that AI's company whenever Ollama
 cannot answer: the same labelled data, also for the reviews, threats and connections
 that are asked about without a click. Claude Code then uses your Claude plan. The
@@ -1247,6 +1321,14 @@ Please report security problems privately: see [SECURITY.md](SECURITY.md).
   that starts with `fe80::` counts as your own network, also over another VPN, unless
   Windows has it as a neighbour on the ZeroTier adapter. A session for which Windows kept
   no address is not reported either.
+- **What it cannot see of a ZeroTier network.** Only devices that this PC exchanged something with are
+  seen, not one that keeps silent, nor one behind another device that passes its traffic on. The rules
+  that a network has for its traffic are not visible here. Somebody who controls the network itself can let
+  a device use the number of another one, and that is not noticed. What was there at the first look
+  counts as right. FirewallMate cannot remove a device from a network: you do that where you manage it.
+  If one that you removed is let in again within 90 days, it is not told as new a second time.
+  These warnings need the ZeroTier service to run, and they were tested with made-up answers of
+  ZeroTier, written after its published source, never on a real ZeroTier network.
 - **A listener that is gone.** Over ZeroTier or a VPN, a connection to a port
   nothing listens on any more is reported only below the temporary ports
   (49152 on most PCs), unless FirewallMate heard it being accepted. Above that it
@@ -1292,7 +1374,9 @@ Please report security problems privately: see [SECURITY.md](SECURITY.md).
   warning, once a day at most for each account, and five or more failed ones are critical. Those as this PC's own machine account
   come from Windows all day and are not reported.
 - **Audit policy.** If Windows is not auditing sign-ins there is nothing to
-  read; this is detected only on English-language Windows.
+  read, and a warning says so. On a Windows in another language this and the
+  second look at the firewall rest on answers without words. That was tested
+  with pretended answers only, never on such a Windows.
 - **Only while you are signed in.** FirewallMate starts when you sign in. A
   PC that is on but signed out is not watched, and on the next start only the
   last 24 hours of sign-ins are read back.
@@ -1408,6 +1492,7 @@ ztmon/respond.py    the AI firewall: modes, limits, and who is never blocked
 ztmon/remote.py     remote-control programs: noticed as they start, closed on a click
 ztmon/etw.py        hears of every TCP and UDP connection from Windows
 ztmon/flows.py      groups the connections and keeps the verdicts on them
+ztmon/calls.py      what the page may show of a program's command line
 ztmon/makers.py     who made a program: its folder, its signature and the names in its file
 ztmon/arrivals.py   who came in between two checks, for the alerts
 ztmon/wfp.py        temporary blocks through the Windows Filtering Platform
@@ -1421,8 +1506,15 @@ ztmon/claude_api.py the Claude API with your own key, and its spending limit
 ztmon/loopback.py   whose program answers at a port of this PC: asked before Ollama is told anything
 fetch_lists.py      downloads the threat lists (separate, unelevated process)
 ztmon/lists.py      checks the threat lists, and what this PC talks to against them
+ztmon/patterns.py   the pattern database: signature, form, version, and what matches it
+ztmon/ed25519.py    checks an Ed25519 signature
+ztmon/patterns.shipped  the pattern database that comes with this version
+patterns/           the pattern database as written and as published (see docs/patterns.md)
 ztmon/redact.py     what the AI advisor is allowed to see
 ztmon/faults.py     writes its own faults down: kind and line, never what they held
+ztmon/again.py      asks Windows again when it had no port for a connection
+ztmon/mesh.py       which devices and networks there are on ZeroTier, and what changed
+ztmon/plain.py      reads JSON so that no odd form of it can stop a page or a check
 ztmon/install.py    what the installer does after copying the files
 ztmon/open.py       what the shortcuts start: opens a dashboard
 ztmon/clean_start.py    runs first in every program: drops variables that could make it load other code

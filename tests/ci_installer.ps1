@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
   The one-file installer for real, on a throwaway machine: over ZeroTier
-  Sentinel 1.5.0 and 1.6.0 and FirewallMate 2.0.0, 2.0.1 and 2.1.0, an update in place, the way back,
+  Sentinel 1.5.0 and 1.6.0 and FirewallMate 2.0.0, 2.0.1, 2.1.0 and 2.1.1, an update in place, the way back,
   and uninstall.
 
 .DESCRIPTION
@@ -443,10 +443,11 @@ Uninstall-New @('/PURGE')
 Check 'the empty folder of the AI helper is gone' (-not (Test-Path $workplace))
 Remove-LocalUser -Name 'fm-ci-other'
 
-# --------------------------- the published FirewallMate 2.0.1 and 2.1.0, updated
+# --------------------------- the published FirewallMate 2.0.1, 2.1.0 and 2.1.1, updated
 $later = [ordered]@{
     '2.0.1' = '6A2940DF4FBD4B2037E604405A46C032E6E528D785D24ED8D26EBE0634F8AB3C'
     '2.1.0' = '94B86BC27805EE7DD95981B65B138486B884401B67DB2181884706F687EF21BD'
+    '2.1.1' = 'ADF1CA1F13188D8175B883681EF3466E8C4E50403F93B7AD106624247D73B011'
 }
 foreach ($version in $later.Keys) {
     Install-Published $version $later[$version]

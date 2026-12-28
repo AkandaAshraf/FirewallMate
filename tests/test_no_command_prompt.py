@@ -35,8 +35,8 @@ print("asked")
 
 def run(code: str, folder: Path) -> subprocess.CompletedProcess:
     env = dict(os.environ, ZTSENTINEL_DATA=str(folder), APPDATA=str(folder))
-    return subprocess.run([sys.executable, "-c", WATCH + code + ASK], capture_output=True, text=True, timeout=60,
-                          env=env, cwd=ROOT)
+    return subprocess.run([sys.executable, "-c", WATCH + code + ASK], capture_output=True, encoding="utf-8",
+                          errors="replace", timeout=60, env=env, cwd=ROOT)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="only Windows is asked this way")

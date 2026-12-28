@@ -51,6 +51,7 @@ WHO = {
         POST    /api/respond                owner
         POST    /api/remote                 owner
         POST    /api/hide                   owner
+        POST    /api/zerotier/mine          owner
         POST    /api/notify                 owner
         POST    /api/check-after            owner
         POST    /api/acknowledge            owner
@@ -71,6 +72,10 @@ WHO = {
         POST    /api/lists/job              lists
         POST    /api/lists/part             lists
         POST    /api/lists/done             lists
+        POST    /api/patterns/daily         owner
+        POST    /api/patterns/now           owner
+        POST    /api/patterns/part          lists
+        POST    /api/patterns/done          lists
         """,
     "Active Sessions": """
         GET     /                           window

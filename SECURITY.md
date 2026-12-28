@@ -99,6 +99,15 @@ treated as narrowing if it cannot include a ZeroTier subnet (anything
 unparseable counts as open). Each check runs on its own: if something it read
 makes one fail, the others go on, and a finding says which one failed.
 
+*Somebody who controls the ZeroTier network* (the account of whoever manages it, or the
+service behind it) can let in a device, give it the address of another one, and change the routes
+and DNS servers this PC takes from the network. Trust by address would follow. So the number of the device
+behind each address is kept, trust stops when it is another one, and new devices, new networks and changed
+settings are told (`ztmon/mesh.py`). That number comes from the network card address that ZeroTier makes
+from it. ZeroTier drops what is sent with another one, unless the network allows that device to be a bridge,
+so somebody who can change the network can also get round this. It is one more chance to notice, not
+a wall: what keeps a stranger out of this PC is still the firewall.
+
 ### 2. A web page open in your browser
 
 *Can do:* make your browser send requests to `127.0.0.1` (cross-site request
@@ -372,7 +381,7 @@ output being trusted.
   in when it cannot answer. Only two can have a stand-in: Ollama (`claude`, `agy` or
   `codex`) and the Claude API (`agy`, `codex` or `ollama`). The dashboard and
   the advisor each refuse every other pair, also one written into `advisor.json`. With
-  Ollama alone nothing leaves the PC, and with a stand-in the same labelled summary
+  Ollama alone no question leaves the PC, and with a stand-in the same labelled summary
   goes to that AI's company whenever Ollama cannot answer. The page says so beside
   the choice and again while the stand-in answers, and names the AI with every
   answer. A Test never uses a stand-in. Whatever stops Ollama, a program running as
@@ -454,7 +463,8 @@ kind of list it was, how many such addresses, and whether one is this PC's route
 server, never the address.
 With the lists of connections, of each program's file: whether its signature is good and only then
 the signer, product, company and description in it, and under Program Files the folders it is in
-and its Windows service (section 7). For a remote-control program: the product's name, whether it
+and its Windows service; and what started the program and what started that, by file name, kind of
+folder and signer (section 7). For a remote-control program: the product's name, whether it
 is installed, whether it has connected to the internet, and whether you said that it is yours.
 The program of another firewall or security product is a program like any other here: if it has
 connections, it can be named by its file name, signer, product, folder and service.
@@ -530,7 +540,8 @@ that plays along.
 ### 7. The list of connections
 
 `ztmon/etw.py` runs one Windows event session, in memory, of at most 2 MB. It
-receives who, where and which port for each TCP and UDP flow, and no content.
+receives who, where and which port for each TCP and UDP flow, and no content; and of each program
+that starts or ends its number, time, path and what started it.
 
 - **A flood.** Packets of a flow already seen are dropped first; past 3,000
   different flows a second of one kind (TCP or UDP, in or out) the rest of that
@@ -562,6 +573,19 @@ receives who, where and which port for each TCP and UDP flow, and no content.
   does not look like an address. The rules that skip the AI apply only to
   programs in the Windows folder, so a copy called `svchost` elsewhere is asked
   about.
+- **Whose connection it is, and what started the program.** Windows gives the number of a program that
+  ended to another one, so the name is that of the program which had the number at the moment of
+  the connection, and the row says where that is not certain. What started a program is noted at
+  the same moment, up to three steps back; the latest three different ways are kept for a group. The
+  names of the starters reach the AI under the same rules as the others. *Residual risk:* a program
+  may name another one as what started the next, and Windows reports what it named. So an ordinary
+  starter is no proof, and no rule here takes it for one.
+- **Command lines.** Of a group that no rule and no AI called safe, the command line of the program
+  and of what started it is read, with no more rights than its path needs, only while it runs and
+  only if the number is certainly its own. `ztmon/calls.py` takes out what looks like a secret or
+  a name before it is kept, and it is kept in memory only: it is in no file and in no question to
+  an AI. The page shows it as text, to whoever is signed in. *Residual risk:* a secret in an
+  unusual form is not recognised and is shown there.
 - **Names inside the file.** Anybody can write "Microsoft" or "this is safe" into
   a file of their own. So the signer, product, company and description reach the AI
   only from a file whose signature Windows finds good, and only as short plain
@@ -578,7 +602,8 @@ receives who, where and which port for each TCP and UDP flow, and no content.
   not asked. *Residual risk:* the question is one that Windows answers but Microsoft does not
   document. If a later Windows no longer answers it, no maker is named for programs outside such folders.
 - **What leaves the PC.** Fixed words, numbers, that file name, those names, and for
-  a program under Program Files the folders it is in and its Windows service. Of any
+  a program under Program Files the folders it is in and its Windows service; the same few
+  words about what started it, with the service if it is one of Windows' own. Of any
   other folder only its kind is told, because a path can hold the name of the account. The
   advisor looks for addresses once more and refuses to send if it finds one.
 - **A wrong verdict.** A verdict is shown and blocks nothing. When the AI newly calls a
@@ -637,7 +662,7 @@ wrong addresses; somebody learns from the download what this PC does.
 *Defence* (`fetch_lists.py`, `ztmon/lists.py`):
 
 - **Off until you say yes.** The page asks once. Without a yes no task is started for it and
-  nothing is downloaded.
+  no list is downloaded.
 - **The part with administrator rights never goes online.** `fetch_lists.py` does the
   download: a process of its own, without administrator rights, that ends when it is done. If
   Windows would run it as administrator, it stops.
@@ -666,6 +691,56 @@ could read `lists.key` and hand over a list of its own, within the same checks: 
 address, or to accuse one. It could also make the page say that there is a newer FirewallMate
 when there is none, so take updates only from the project's page on GitHub. While a hit only warns, that gains it little. Blocking because of a
 list would need a separate account first.
+
+### 10. The pattern database
+
+*Risks:* data from the internet decides what the watch, which runs as administrator, warns
+about; whoever can publish a database, or change it on the way, puts warnings on every PC
+or takes them away; an old database is passed off as the newest; a faulty one stops the watch.
+
+*Defence* (`ztmon/patterns.py`, `ztmon/ed25519.py`, `fetch_lists.py`, [docs/patterns.md](docs/patterns.md)):
+
+- **Signed, and not on GitHub.** Ed25519 over the exact bytes and a fixed line that says what
+  the signature is for, checked before the bytes are read. The public halves of two keys are in
+  the program. The private halves are not in the repository, in no GitHub secret and in no
+  workflow, so the GitHub account alone cannot publish a database.
+- **Two keys, one task each.** The working key signs databases, for one row of versions. The
+  reserve key signs none: it is 24 letters on paper, and all it can say is that another key
+  takes the place of the working key. After that nothing of the old one is taken.
+- **New patterns need a click** in a window that shows them in plain words. Only a fresh date
+  for patterns that did not change by one byte is signed without it, and the tool that signs
+  decides that, from a hash it keeps beside the key.
+- *What is left:* the working key lies on the owner's PC, locked by Windows to their account. A
+  program that runs under that account could use it, and could click. It could then add false
+  warnings and notes on other PCs once it also gets a file published, and nothing more.
+- **No way back.** Epoch and version must be higher than everything this PC has had: the
+  database that came with the program, the kept one, and a number written down apart from it.
+- **An end date inside the signed data.** Past it the entries stay and the page says the
+  database is old, so holding a new one back does not stay unseen.
+- **Data only, in a strict form.** Equal, begins with, contains. An unknown or missing
+  field, a kind or severity it does not know, text that is not plain, a pattern that fits
+  every PC, or a count that is wrong spoils the whole file, and the one before stays.
+- **It only adds notes and warnings.** It trusts, lowers and blocks nothing, is never the
+  reason for a question that can block, and starts no review by an AI. It has limits of its
+  own for findings, notifications and history, and none of them makes a later, different
+  warning silent: what is too much is told together. The program's own findings come first
+  in the notifications, on a full page and in a question. A fault in one entry takes away
+  neither the others nor the program's own rules.
+- **The download has no administrator rights**, one fixed address, https, no redirect, 256 KiB
+  and two minutes at most. What it hands over is checked from the beginning by the dashboard.
+- **What the other side learns.** GitHub sees the internet address of your PC, the time, and
+  "FirewallMate" as the name of the program, without a version. The daily check is on unless you
+  switch it off. Nothing about this PC is sent.
+- **Its words are data.** They reach the page, the history and an AI cleaned, cut and
+  marked as the database's.
+
+*Residual risk:* whoever has a signing key can show false warnings with words of their own
+choosing; a program cannot check what words mean. The program's own rules are not touched. The
+signing tool and its tests are code of the repository, so the owner signs only from a
+checkout whose changes were read. The
+signature code is this project's own and was not reviewed outside. A program running as you
+can hand over a published database again, and can keep the downloader from running, which
+shows as a database that grows old.
 
 ## Not defended against
 
@@ -730,9 +805,9 @@ installer on the release page could replace that file too. The statement is the
 stronger check, and strongest when it also has to name the workflow and the tag:
 
 ```powershell
-gh attestation verify FirewallMate-Setup-2.1.1.exe --repo AkandaAshraf/FirewallMate `
+gh attestation verify FirewallMate-Setup-2.2.0.exe --repo AkandaAshraf/FirewallMate `
   --signer-workflow AkandaAshraf/FirewallMate/.github/workflows/release.yml `
-  --source-ref refs/tags/v2.1.1
+  --source-ref refs/tags/v2.2.0
 ```
 
 **FirewallMate never updates itself.** If you switched the threat lists on, it asks GitHub

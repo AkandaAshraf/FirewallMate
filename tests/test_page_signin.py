@@ -1,5 +1,4 @@
 """What a signed-in window gives away, seen from another program on this PC; what one says that is signed out."""
-import http.client
 import json
 import re
 import threading
@@ -13,7 +12,7 @@ from test_page_clicks import browser_program, served
 from test_pages_say_what_they_know import ROOT
 
 import sessions_app
-from ztmon import web, window
+from ztmon import again, web, window
 
 pytestmark = pytest.mark.integration
 KEY = "k" * 43
@@ -63,7 +62,7 @@ def test_a_program_on_another_port_gets_nothing_it_can_use(tmp_path, monkeypatch
     assert re.search(rf"zts_{port}=[\w-]{{43}}", cookie)                            # this much every port is sent
     got = {name.title(): value for name, value in seen[-1].items()}
     assert not got.get("X-Zts-Page")
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    conn = again.Http("127.0.0.1", port, timeout=10)
     conn.request("GET", "/api/state", headers={"Cookie": cookie})
     assert conn.getresponse().status == 401
     conn.close()

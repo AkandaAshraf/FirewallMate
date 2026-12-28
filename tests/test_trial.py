@@ -37,9 +37,9 @@ def run(tmp_path):
 
         def __init__(self):
             self.usage.cpu = 0.0
-            self.open()
+            self.begin()
 
-        def open(self):
+        def begin(self):
             self.t = measure.Trial(tmp_path / "trial.json", self.usage, clock=lambda: 1000.0, ticks=lambda: self.now)
 
         def on(self, seconds, cpu=0.0, live=True, skipped=0):
@@ -54,7 +54,7 @@ def test_an_alert_counts_once_and_its_mark_is_kept(run):
         run.t.events([event("fail:203.0.113.45", new=new), event("b", "info"), {"key": 5, "severity": "warning"}])
     run.t.mark("fail:203.0.113.45", "false")
     run.on(86400)
-    run.open()
+    run.begin()
     assert run.t.marks_for([event("fail:203.0.113.45"), event("b"), {}]) == {"fail:203.0.113.45": "false"}
     text = measure.report(run.t.data, 8)
     assert "1 in all; 1 marked false, 0 marked right, 0 not judged" in text and "false alarms a day: 1.0" in text
@@ -73,7 +73,7 @@ def test_load_is_measured_over_the_time_it_ran(run):
     run.usage.used *= 3
     run.on(1800, cpu=36, live=False, skipped=7)
     run.now += 99999                        # the time between two runs does not count
-    run.open()
+    run.begin()
     text = measure.report(run.t.data, 8)
     assert "Watched for 1.0 hours" in text and "0.25% of this PC (2.0% of one of its 8" in text
     assert "100 MB on average, 150 MB at most" in text and "live 50% of the time; 7 events" in text
@@ -109,8 +109,8 @@ def test_the_programs_it_starts_are_counted():
     code = ("import subprocess, sys; from ztmon import measure; u = measure.Usage(); a = u.seconds();"
             "subprocess.run([sys.executable, '-c', 'import time\\nwhile time.process_time() < 0.6: pass']);"
             "print(u.complete, u.seconds() - a > 0.5, u.memory() > 1e6)")
-    done = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, timeout=60,
-                          check=True)
+    done = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, encoding="utf-8",
+                          errors="replace", timeout=60, check=True)
     assert done.stdout.split() == ["True", "True", "True"]
 
 
@@ -167,10 +167,11 @@ def starter(monkeypatch, tmp_path):
 
 def test_it_asks_once_and_opens_the_page(starter, tmp_path):
     assert trial.start(tmp_path, 5455) == 0
-    first = (tmp_path / "run").read_text()
+    first = (tmp_path / "run").read_text(encoding="utf-8")
     assert (starter.elevated, starter.opened, starter.ai) == ([5455], [5455], [5455])
     assert trial.start(tmp_path, 5455) == 0             # a second click only opens it
-    assert (starter.elevated, starter.opened) == ([5455], [5455, 5455]) and (tmp_path / "run").read_text() == first
+    assert (starter.elevated, starter.opened) == ([5455], [5455, 5455])
+    assert (tmp_path / "run").read_text(encoding="utf-8") == first
 
 
 def test_a_no_to_windows_changes_nothing(starter, tmp_path, capsys):
@@ -204,7 +205,8 @@ def test_stopping_shows_the_numbers(starter, tmp_path, monkeypatch, capsys, run)
     starter.port[0] = web.OURS
     monkeypatch.setattr(trial.time, "sleep", lambda s: starter.port.__setitem__(0, web.FREE))
     assert trial.stop(tmp_path, 5455) == 0 and (tmp_path / "stop").exists()
-    assert (tmp_path / "run").read_text() == "over" and "Watched for 1.0 hours" in capsys.readouterr().out
+    assert (tmp_path / "run").read_text(encoding="utf-8") == "over"
+    assert "Watched for 1.0 hours" in capsys.readouterr().out
     assert "Watched" in (tmp_path / "report.txt").read_text(encoding="utf-8")
 
 
@@ -221,10 +223,10 @@ def test_the_ai_helper_ends_with_the_trial(monkeypatch, tmp_path):
     def tick(self, now):
         rounds.append(1)
         if len(rounds) == 3:
-            word.write_text("another run")
+            word.write_text("another run", encoding="utf-8")
         return 0.0
     monkeypatch.setattr(advisor.Loop, "tick", tick)
-    word.write_text("this run")
+    word.write_text("this run", encoding="utf-8")
     advisor.run(dict(advisor.DEFAULTS), word)
     assert len(rounds) == 3
     advisor.run(dict(advisor.DEFAULTS), tmp_path / "missing")

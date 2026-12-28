@@ -25,7 +25,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable
 from typing import Any, NamedTuple
 
-from . import core, faults
+from . import core, faults, plain
 from .core import clean_text, norm_ip
 
 HOUR = 3600.0
@@ -153,8 +153,8 @@ def read_drop(text: str) -> tuple[list[str], str, int]:
         if not line.strip():
             continue
         try:
-            row = json.loads(line)
-        except (ValueError, RecursionError):
+            row = plain.loads(line)
+        except ValueError:
             raise ListError("it is not in the form this program knows") from None
         if not isinstance(row, dict):
             raise ListError("it is not in the form this program knows")

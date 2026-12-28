@@ -79,7 +79,8 @@ def test_codex_starts_without_the_owners_settings(started):
     (["codex", "exec", "--sandbox", "read-only", "--skip-git-repo-check", "-"], "codex")])
 def test_a_choice_made_with_an_earlier_version_gets_the_new_limits(monkeypatch, tmp_path, old, preset):
     monkeypatch.setattr(advisor, "CONFIG_PATH", tmp_path / "advisor.json")
-    advisor.CONFIG_PATH.write_text(json.dumps({"enabled": True, "provider": "command", "command": old}))
+    advisor.CONFIG_PATH.write_text(json.dumps({"enabled": True, "provider": "command", "command": old}),
+                                   encoding="utf-8")
     cfg = advisor.load_config()
     assert cfg["command"] == advisor.PRESETS[preset]["command"] and advisor.preset_of(cfg) == preset
     cfg["command"].append("changed")
@@ -89,7 +90,8 @@ def test_a_choice_made_with_an_earlier_version_gets_the_new_limits(monkeypatch, 
 @pytest.mark.parametrize("own", [["claude", "-p", "--tools", "Read"], "claude -p", [["claude"]], None])
 def test_a_command_of_the_owners_own_is_not_rewritten(monkeypatch, tmp_path, own):
     monkeypatch.setattr(advisor, "CONFIG_PATH", tmp_path / "advisor.json")
-    advisor.CONFIG_PATH.write_text(json.dumps({"enabled": True, "provider": "command", "command": own}))
+    advisor.CONFIG_PATH.write_text(json.dumps({"enabled": True, "provider": "command", "command": own}),
+                                   encoding="utf-8")
     assert advisor.load_config()["command"] == own
 
 

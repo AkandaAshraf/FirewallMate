@@ -93,7 +93,7 @@ def repo(tmp_path):
 
     def git(*args, ok=True):
         done = subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@example.com", *args],  # noqa: S607
-                              cwd=here, env=env, capture_output=True, text=True)
+                              cwd=here, env=env, capture_output=True, encoding="utf-8", errors="replace")
         assert (done.returncode == 0) is ok, done.stdout + done.stderr
         return done.stdout + done.stderr
     here.mkdir()
@@ -113,7 +113,7 @@ def repo(tmp_path):
 
 def test_a_key_cannot_be_committed(repo):
     here, git = repo
-    (here / "notes.txt").write_text(FAKE)
+    (here / "notes.txt").write_text(FAKE, encoding="utf-8")
     git("add", "-A")
     said = git("commit", "-m", "oops", ok=False)
     assert "notes.txt:1: an Anthropic key" in said and FAKE not in said
@@ -121,10 +121,10 @@ def test_a_key_cannot_be_committed(repo):
 
 def test_a_key_that_was_committed_and_removed_still_cannot_be_pushed(repo):
     here, git = repo
-    (here / "notes.txt").write_text(FAKE)
+    (here / "notes.txt").write_text(FAKE, encoding="utf-8")
     git("add", "-A")
     git("commit", "--no-verify", "-q", "-m", "one")
-    (here / "notes.txt").write_text("clean")
+    (here / "notes.txt").write_text("clean", encoding="utf-8")
     git("commit", "-aqm", "two")
     said = git("push", "origin", "main", ok=False)
     assert "notes.txt:1: an Anthropic key" in said and FAKE not in said
@@ -132,7 +132,7 @@ def test_a_key_that_was_committed_and_removed_still_cannot_be_pushed(repo):
 
 def test_a_key_in_a_commit_message_cannot_be_pushed(repo):
     here, git = repo
-    (here / "notes.txt").write_text("clean")
+    (here / "notes.txt").write_text("clean", encoding="utf-8")
     git("add", "-A")
     git("commit", "-q", "-m", f"use {FAKE}")
     assert "an Anthropic key" in git("push", "origin", "main", ok=False)
@@ -140,7 +140,7 @@ def test_a_key_in_a_commit_message_cannot_be_pushed(repo):
 
 def test_clean_work_goes_through(repo):
     here, git = repo
-    (here / "notes.txt").write_text("clean")
+    (here / "notes.txt").write_text("clean", encoding="utf-8")
     git("add", "-A")
     git("commit", "-q", "-m", "fine")
     git("push", "-q", "origin", "main")

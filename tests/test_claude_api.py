@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 import advisor
+from ztmon import again
 from ztmon import claude_api as api
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -53,7 +54,7 @@ class Service:
             def log_message(self, *args):
                 pass
 
-        self.http = HTTPServer(("127.0.0.1", 0), Handler)
+        self.http = again.ask(lambda: HTTPServer(("127.0.0.1", 0), Handler))
         self.port = self.http.server_address[1]
         threading.Thread(target=self.http.serve_forever, daemon=True).start()
 
@@ -140,10 +141,11 @@ def test_the_elevated_dashboards_have_nothing_to_do_with_the_key():
 @windows
 def test_the_key_is_not_taken_from_a_pipe_or_the_command_line():
     for args, feed in ((["--set-key"], KEY), (["--set-key", KEY], "")):
-        done = subprocess.run([sys.executable, str(ROOT / "advisor.py"), *args], input=feed, text=True,
-                              capture_output=True, timeout=60, check=False)
+        done = subprocess.run([sys.executable, str(ROOT / "advisor.py"), *args], input=feed, encoding="utf-8",
+                              errors="replace", capture_output=True, timeout=60, check=False)
         assert done.returncode != 0
-    assert KEY not in subprocess.run([sys.executable, str(ROOT / "advisor.py"), "--set-key"], input=KEY, text=True,
+    assert KEY not in subprocess.run([sys.executable, str(ROOT / "advisor.py"), "--set-key"], input=KEY,
+                                     encoding="utf-8", errors="replace",
                                      capture_output=True, timeout=60, check=False).stderr
 
 

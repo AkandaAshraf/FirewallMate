@@ -46,7 +46,7 @@ def test_every_script_parses_without_errors():
         "$out | ConvertTo-Json -Compress -Depth 3")
     env = dict(os.environ, ZTS_FILES=listing)
     proc = subprocess.run([core.POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", script],
-                          capture_output=True, text=True, timeout=120, env=env)
+                          capture_output=True, encoding="utf-8", errors="replace", timeout=120, env=env)
     problems = {name: errs for name, errs in json.loads(proc.stdout).items() if errs}
     assert problems == {}
 
@@ -234,7 +234,7 @@ def test_function_loader_rejects_unknown_names():
     proc = subprocess.run(
         [core.POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
          str(HELPERS / "Import-Functions.ps1"), "-ScriptPath", str(ROOT / "setup.ps1"),
-         "-Names", "No-SuchFunction"], capture_output=True, text=True, timeout=60)
+         "-Names", "No-SuchFunction"], capture_output=True, encoding="utf-8", errors="replace", timeout=60)
     assert proc.returncode != 0 and "not found in setup.ps1" in (proc.stdout + proc.stderr)
 
 
@@ -259,7 +259,8 @@ def module_path_from_powershell_7(tmp_path):
         "RootModule = 'Not.For.This.Edition.dll'; CmdletsToExport = @('Get-Acl') }", encoding="ascii")
     path = f"{module.parent};{os.environ.get('PSModulePath', '')}"
     proc = subprocess.run([core.POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", OWNER_OF_WINDOWS],
-                          capture_output=True, text=True, timeout=120, env=env_with_module_path(path))
+                          capture_output=True, encoding="utf-8", errors="replace", timeout=120,
+                          env=env_with_module_path(path))
     assert proc.returncode != 0 and "could not be loaded" in " ".join(proc.stderr.split()), \
         "the test could not reproduce the broken state it guards against"
     return path

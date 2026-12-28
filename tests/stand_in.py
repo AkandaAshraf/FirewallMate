@@ -9,7 +9,7 @@ import socket
 import threading
 import time
 
-from ztmon import web
+from ztmon import again, web
 
 KEY = "live-server-test-key-" + "q" * 30
 HELPER_KEY = "helper-of-the-test-key-" + "w" * 30
@@ -23,7 +23,7 @@ class Stranger:
         self.respond = respond              # request bytes -> reply bytes (b"" to say nothing)
         self.received: list[bytes] = []
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.sock.bind(("127.0.0.1", 0))
+        again.ask(lambda: self.sock.bind(("127.0.0.1", 0)))
         self.sock.listen(16)
         self.port = self.sock.getsockname()[1]
         self._thread = threading.Thread(target=self._run, daemon=True)

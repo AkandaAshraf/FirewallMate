@@ -189,8 +189,9 @@ def test_no_powershell_and_no_import_that_makes_the_state_folder():
         "python and powershell, except", "").replace("the powershell that reads", "")
     assert set(re.findall(r'_tool\("([^"]+)"', code)) == {"schtasks.exe", "logman.exe", "netsh.exe"}
     ours = r"^[ \t]*(?:from \.|from ztmon|import ztmon).*?(?=  #|$)"
-    assert re.findall(ours, code, re.MULTILINE) == ["from ztmon import clean_start", "from . import window"]
-    assert not re.findall(ours, (ROOT / "ztmon" / "window.py").read_text(encoding="utf-8"), re.MULTILINE)
+    assert re.findall(ours, code, re.MULTILINE) == ["from ztmon import clean_start", "from . import plain, window"]
+    for part in ("plain.py", "window.py"):
+        assert not re.findall(ours, (ROOT / "ztmon" / part).read_text(encoding="utf-8"), re.MULTILINE), part
 
 
 @windows
@@ -220,7 +221,7 @@ def test_it_does_nothing_without_administrator_rights():
     if install.ctypes.windll.shell32.IsUserAnAdmin():
         pytest.skip("running as administrator")
     proc = subprocess.run([sys.executable, "-m", "ztmon.install", "--install"], cwd=ROOT, capture_output=True,
-                          text=True, timeout=60)
+                          encoding="utf-8", errors="replace", timeout=60)
     assert proc.returncode == 1 and "needs administrator rights" in proc.stdout
 
 

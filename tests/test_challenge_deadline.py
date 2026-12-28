@@ -10,7 +10,7 @@ import time
 import pytest
 
 import sentinel_app
-from ztmon import web
+from ztmon import again, web
 
 KEY = "k" * 43
 STARTS = {"in the headers": b"HTTP/1.1 200 OK\r\nX-Slow: ",
@@ -20,7 +20,7 @@ STARTS = {"in the headers": b"HTTP/1.1 200 OK\r\nX-Slow: ",
 @pytest.fixture(params=sorted(STARTS))
 def dripping(request):
     """A listener that sends one more byte every 50 ms for as long as anyone stays."""
-    door = socket.create_server(("127.0.0.1", 0))
+    door = again.ask(lambda: socket.create_server(("127.0.0.1", 0)))
     over = threading.Event()
 
     def drip(conn):
@@ -76,7 +76,7 @@ def test_the_watch_starts_whatever_is_on_the_port(dripping, monkeypatch):
 
 def test_an_endless_answer_is_cut_off(monkeypatch):
     """One that comes fast instead of slowly is not collected without limit."""
-    door = socket.create_server(("127.0.0.1", 0))
+    door = again.ask(lambda: socket.create_server(("127.0.0.1", 0)))
 
     def flood():
         conn, _ = door.accept()
@@ -98,7 +98,7 @@ def test_an_endless_answer_is_cut_off(monkeypatch):
     b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n-1\r\n",
     b"HTTP/1.1 " + b"9" * 4400 + b" OK\r\n\r\n", b"\x00\xff\r\n\r\n", b"\r\n", b""])
 def test_no_answer_from_the_port_ends_the_watch(answer):
-    door = socket.create_server(("127.0.0.1", 0))
+    door = again.ask(lambda: socket.create_server(("127.0.0.1", 0)))
 
     def once():
         conn, _ = door.accept()

@@ -16,6 +16,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
+from test_mesh import there
+
 from conftest import LAN_IP, NWID, PEER, ZT_IP
 from ztmon.remote import Facts
 
@@ -27,6 +29,7 @@ FAR, FAR6 = "203.0.113.9", "2001:db8:77::9"         # on the internet
 NEAR = "192.168.50.77"                              # a machine at home that nobody knows
 ROUTER, NAS, PRINTER, LAPTOP = "192.168.50.1", "192.168.50.5", "192.168.50.6", "192.168.50.7"
 ZT_LAPTOP = "10.10.10.60"                           # on ZeroTier, and nobody said that it is trusted
+OF_PEER, OF_LAPTOP, STRANGER = "2a00000055", "2a00000060", "e4d5c6b7a8"          # the numbers of ZeroTier devices
 VPN_IP, VPN_PEER = "10.66.0.2", "10.66.0.9"
 OUR_LINK, THEIR_LINK = "fe80::20", "fe80::99"
 DOWNLOADS, INSTALLED = "C:\\Users\\someone\\Downloads\\", "C:\\Program Files\\"
@@ -154,6 +157,11 @@ VPN = {"localIps": [VPN_IP], "netAdapters": [
     {"name": "wg-home", "description": "WireGuard Tunnel", "status": "Up", "ifIndex": 31, "ips": [VPN_IP],
      "defaultRoute": False}]}
 
+ZT_HOME = {"nwid": NWID, "name": "home", "status": "OK", "type": "PRIVATE", "bridge": False,
+           "assignedAddresses": [f"{ZT_IP}/24"], "routes": ["10.10.10.0/24", "10.77.0.0/16"],
+           "paths": ["10.10.10.0/24", "10.77.0.0/16 via 10.10.10.60"], "dnsServers": [], "dnsDomain": "",
+           "allowManaged": True, "allowDNS": True, "allowDefault": False, "allowGlobal": False}
+
 # ------------------------------------------------------------- the PC all of it happens on
 # A desktop with ZeroTier. Nothing here is worth a warning (test_recall.py checks that).
 PC: dict[str, Any] = {
@@ -164,7 +172,10 @@ PC: dict[str, Any] = {
     "ztInterfaces": [{"name": "ZeroTier", "ifIndex": 77, "nwid": NWID, "ips": [ZT_IP, THEIR_LINK],
                       "nets": [f"{ZT_IP}/24"], "profile": "Public"}],
     "ztNeighbors": [],
-    "zt": {"ok": True, "networks": [{"nwid": NWID, "routes": ["10.10.10.0/24", "10.77.0.0/16"]}], "peers": []},
+    "zt": {"ok": True, "address": "2a00000001", "networks": [ZT_HOME], "peers": [
+        {"address": "62f865ae71", "role": "PLANET"}, {"address": OF_PEER, "role": "LEAF"},
+        {"address": OF_LAPTOP, "role": "LEAF"}]},
+    "ztCards": there((PEER, OF_PEER), (ZT_LAPTOP, OF_LAPTOP)),
     "netAdapters": [
         {"name": "Ethernet", "description": "Generic Ethernet Adapter", "status": "Up", "ifIndex": 12,
          "ips": [LAN_IP, "2001:db8:50::20", OUR_LINK], "defaultRoute": True},
@@ -584,6 +595,27 @@ CONTROLLED = [
                                                   {PIDS["update"]: (DOWNLOADS + "update.exe", Facts())}))),
 ]
 
+# What only the pattern database knows (patterns/patterns.json): programs that the list in remote.py does
+# not hold, ports that are no service of the program's own list, and folders nothing is installed in.
+PATTERNED = [
+    *(Case(f"pattern-{name}", what, "warning", "pattern", starts(path, facts)) for name, what, path, facts in (
+        ("tunnel-from-downloads", "a tunnel program is started from Downloads", DOWNLOADS + "ngrok.exe", Facts()),
+        ("tunnel-renamed", "a tunnel program under another name, known by its original one",
+         DOWNLOADS + "svc-update.exe", Facts(original="cloudflared.exe")),
+        ("remote-control-by-its-product", "a remote-control program the built-in list does not have, renamed",
+         "C:\\Users\\someone\\AppData\\Roaming\\helper\\host.exe", Facts("NetSupport Remote Control")),
+        ("commands-from-another-pc", "the service through which another computer runs commands here",
+         "C:\\Windows\\PSEXESVC.exe", Facts()),
+        ("program-in-the-recycle-bin", "a program runs from the recycle bin",
+         "C:\\$Recycle.Bin\\S-1-5-21-1\\a.exe", Facts()),
+        ("program-in-perflogs", "a program runs from a folder nothing is installed in", "C:\\PerfLogs\\x.exe",
+         Facts()))),
+    Case("pattern-port-of-an-attack-tool", "a program waits at the usual port of an attack tool", "warning", "pattern",
+         once(tcp=[listen(4444, "update")])),
+    Case("pattern-port-of-remote-control", "a program waits at the port of a remote-control program that the "
+         "built-in list does not have", "warning", "pattern", once(tcp=[listen(4899, "update")])),
+]
+
 GAME = rule("Example Game", program="D:\\Games\\Example\\game.exe")
 OPENED = [
     Case("firewall-off", "the firewall is switched off for a profile", "warning", "firewall:profile-off",
@@ -716,7 +748,49 @@ BLIND = [
         ("firewall", "the state of the firewall", "firewall", "warning"))
 ]
 
-CASES: tuple[Case, ...] = (*REACHED, *TRIED, *SIGNED_IN, *UNUSUAL, *CONTROLLED, *OPENED, *TUNNELS, *LISTED, *BLIND)
+
+# ---------------------------------- somebody got into the account that manages the ZeroTier network
+SWAPPED = {"ztCards": there((PEER, STRANGER), (ZT_LAPTOP, OF_LAPTOP))}
+LET_IN = {"ztCards": there((PEER, OF_PEER), (ZT_LAPTOP, OF_LAPTOP), ("10.10.10.99", STRANGER))}
+
+
+def network(**more) -> dict:
+    return {"zt": {**PC["zt"], "networks": [{**ZT_HOME, **more}]}}
+
+
+NETWORK = [
+    Case("another-device-behind-a-trusted-address", "a stranger's device is given the address of a trusted one",
+         "warning", "zerotier:other-device", (Step(0), Step(LEARNED, SWAPPED)), trusted={"ips": [PEER]}),
+    Case("another-device-behind-a-known-address", "the same for an address that nobody trusts", "warning",
+         "zerotier:other-device", (Step(0), Step(LEARNED, {"ztCards": there((PEER, OF_PEER), (ZT_LAPTOP, STRANGER))}))),
+    Case("remote-desktop-from-a-trusted-address-of-a-stranger", "that device is at Remote Desktop", "critical",
+         "zt-inbound", (Step(0), Step(LEARNED, {**SWAPPED, "tcp": visit(3389, "svchost", PEER, ZT_IP)})),
+         trusted={"ips": [PEER]}),
+    Case("share-opened-from-a-trusted-address-of-a-stranger", "that device has a shared folder open", "critical",
+         "smb-session", (Step(0), Step(LEARNED, {**SWAPPED, "smbSessions": [share(PEER, onZt=True)]})),
+         trusted={"ips": [PEER]}),
+    Case("a-device-is-let-in", "a device that was never here is on the ZeroTier network", "warning",
+         "zerotier:new-device", (Step(0), Step(LEARNED, LET_IN))),
+    Case("a-device-is-let-in-on-the-second-day", "the same soon after the first look", "warning",
+         "zerotier:new-device", (Step(0), Step(DAY + 1, LET_IN))),
+    *(Case(f"network-{name}", what, "warning", "zerotier:settings", (Step(0), Step(LEARNED, network(**more))))
+      for name, what, more in (
+          ("sends-all-traffic-elsewhere", "all traffic of this PC is led over a device of the network",
+           {"routes": [*ZT_HOME["routes"], "0.0.0.0/0"], "paths": [*ZT_HOME["paths"], "0.0.0.0/0 via 10.10.10.99"],
+            "allowDefault": True}),
+          ("leads-one-address-elsewhere", "the traffic to one website is led over a device of the network",
+           {"routes": [*ZT_HOME["routes"], "198.51.100.7/32"],
+            "paths": [*ZT_HOME["paths"], "198.51.100.7/32 via 10.10.10.99"]}),
+          ("names-another-dns-server", "names are asked of a device of the network",
+           {"dnsServers": ["10.10.10.99"], "dnsDomain": "example.test"}),
+          ("lets-anybody-join", "the network is open to all now", {"type": "PUBLIC"}))),
+    Case("joined-to-another-network", "a program here joins this PC to a network of somebody else", "warning",
+         "zerotier:new-network", (Step(0), Step(LEARNED, {"zt": {**PC["zt"], "networks": [
+             ZT_HOME, {**ZT_HOME, "nwid": "fedcba0987654321", "name": "theirs"}]}}))),
+]
+
+CASES: tuple[Case, ...] = (*REACHED, *TRIED, *SIGNED_IN, *UNUSUAL, *CONTROLLED, *PATTERNED, *OPENED, *TUNNELS, *LISTED,
+                           *NETWORK, *BLIND)
 
 # Nothing is said about these today, or a note at most. "claimed": going by README.md or SECURITY.md it would be
 # flagged. "gap": they do not say so, or say that it is not. Whoever closes one takes its line out: the test
@@ -802,6 +876,12 @@ def _ordinary(day: int, minute: int, failed: list[dict], signed_in: list[dict]) 
             now["tcp"] += [listen(25565, "game"), link(LAN_IP, 25565, "203.0.113.71", 50999, "game")]
     if day == 2 and minute == 300:  # one reading that failed is no news
         now["errors"] = {"firewall": "timed out"}
+    if minute == 0:                 # right after the start ZeroTier has not heard from the network yet
+        now |= {"ztCards": [], "zt": {**PC["zt"], "peers": [], "networks": [{
+            "nwid": NWID, "name": "", "status": "REQUESTING_CONFIGURATION", "type": "PRIVATE", "assignedAddresses": [],
+            "routes": [], "paths": [], "dnsServers": [], "dnsDomain": "", "allowManaged": True}]}}
+    if day == 3 and minute >= 600:  # the family's new phone joins
+        now["ztCards"] = there((PEER, OF_PEER), (ZT_LAPTOP, OF_LAPTOP), ("10.10.10.61", "2a00000061"))
     return now
 
 

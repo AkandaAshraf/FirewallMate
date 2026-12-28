@@ -9,15 +9,29 @@ param(
     [Parameter(Mandatory)][string]$Repo,
     [Parameter(Mandatory)][int]$Port,
     [Parameter(Mandatory)][string]$Key,
-    [int]$TimeoutMs = 1500
+    [int]$TimeoutMs = 1500,
+    [int]$NoPort = 0          # so many times Windows has no port when a script knocks
 )
 $ErrorActionPreference = 'Stop'
 $result = [ordered]@{}
+if ($NoPort) {
+    function New-Object {
+        param([Parameter(Position = 0)][string]$TypeName, [Parameter(Position = 1)][object[]]$ArgumentList)
+        if ($TypeName -eq 'Net.Sockets.TcpClient' -and $script:refusals -gt 0) {
+            $script:refusals--
+            # as it comes out of Connect()
+            throw (New-Object -TypeName Management.Automation.MethodInvocationException -ArgumentList 'no port',
+                   ([Net.Sockets.SocketException]10048))
+        }
+        Microsoft.PowerShell.Utility\New-Object @PSBoundParameters
+    }
+}
 foreach ($name in 'launch.ps1', 'restart.ps1') {
-    $names = @('New-Nonce', 'Get-HmacHex', 'Test-Dashboard')
+    $names = @('New-Nonce', 'Get-HmacHex', 'Test-NoPort', 'Test-Dashboard', 'Read-Dashboard')
     if ($name -eq 'launch.ps1') { $names += 'New-Ticket' }
     . (& (Join-Path $PSScriptRoot 'Import-Functions.ps1') -ScriptPath (Join-Path $Repo $name) -Names $names)
     $answers = [ordered]@{}
+    $script:refusals = $NoPort
 
     $answers.state = Test-Dashboard -Port $Port -Key $Key -TimeoutMs $TimeoutMs
     $answers.withoutKey = Test-Dashboard -Port $Port -Key '' -TimeoutMs $TimeoutMs

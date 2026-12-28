@@ -29,10 +29,13 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build_installer
 import build_release
 import local_ci
+
+from ztmon import again
 
 NO_WINDOW = 0x08000000
 PATIENCE = 300          # seconds for the first look at the PC, on a busy one
@@ -63,14 +66,14 @@ def python_in(stage: Path) -> str:
 
 def free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
+        again.ask(lambda: sock.bind(("127.0.0.1", 0)))
         return sock.getsockname()[1]
 
 
 def ask(port: int, path: str, key: str = "") -> tuple[int, str]:
     request = urllib.request.Request(f"http://127.0.0.1:{port}{path}", headers={"X-ZTS-Key": key} if key else {})
     try:
-        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=60) as reply:
+        with again.opener(urllib.request.ProxyHandler({})).open(request, timeout=60) as reply:
             return reply.status, reply.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as err:
         return err.code, err.read().decode("utf-8", "replace")
@@ -84,6 +87,9 @@ class Program:
         self.path, more = PROGRAMS[name]
         self.log = work / f"{name}.txt"
         env = {**os.environ, "ZTSENTINEL_DATA": str(self.state), "APPDATA": str(work / "appdata")}
+        # On a slow PC it would look for new patterns before this is over. Nothing goes online from here.
+        self.state.mkdir(exist_ok=True)
+        (self.state / "settings.json").write_text('{"patternsDaily": false}', encoding="utf-8")
         with self.log.open("wb") as log:
             self.process = subprocess.Popen(
                 [python_in(stage), "-E", "-s", str(stage / name), "--port", str(self.port), *more],
@@ -127,7 +133,8 @@ def try_out(stage: Path, work: Path) -> None:
                 lists = subprocess.run(
                     [python_in(stage), "-E", "-s", str(stage / "fetch_lists.py"), "--port", str(one.port)], cwd=stage,
                     env={**os.environ, "ZTSENTINEL_DATA": str(one.state)}, stdin=subprocess.DEVNULL,
-                    capture_output=True, text=True, timeout=120, check=False, creationflags=NO_WINDOW)
+                    capture_output=True, encoding="utf-8", errors="replace", timeout=120, check=False,
+                    creationflags=NO_WINDOW)
                 check("the part that downloads lists gets in with its own key and is told to do nothing",
                       lists.returncode == 0 and "Nothing is wanted" in lists.stdout)
     finally:
@@ -157,4 +164,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(errors="backslashreplace")       # type: ignore[union-attr]
     main()

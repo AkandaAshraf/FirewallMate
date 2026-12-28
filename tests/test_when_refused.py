@@ -19,7 +19,7 @@ from test_tunnels import config, configs, one
 
 import advisor
 import sentinel_app as app
-from ztmon import block, claude_api, core, install, prove, respond, web
+from ztmon import again, block, claude_api, core, install, prove, respond, web
 from ztmon import open as opener
 
 CLEAR = advisor.clear_left_overs         # the tests run without it, see conftest.py
@@ -259,7 +259,8 @@ def test_git_too_sees_a_project_there_and_learns_no_name_from_it(base, monkeypat
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(own))
 
     def git(*words):
-        return subprocess.run([GIT, *words], cwd=work, capture_output=True, text=True, timeout=60).stdout.strip()
+        return subprocess.run([GIT, *words], cwd=work, capture_output=True, encoding="utf-8", errors="replace",
+                              timeout=60).stdout.strip()
     with advisor._workplace() as work:
         assert os.path.samefile(git("rev-parse", "--show-toplevel"), work)
         assert git("config", "user.name") == git("config", "user.email") == ""
@@ -413,21 +414,21 @@ def test_a_look_that_just_came_back_is_not_reported_as_stuck():
 
 # ------------------------------------------------------------- strangers on the block test's page
 def test_more_callers_than_seats_are_turned_away_and_the_page_goes_on(monkeypatch):
-    door = socket.create_server(("127.0.0.1", 0))
+    door = again.ask(lambda: socket.create_server(("127.0.0.1", 0)))
     proof = prove.Proof(respond.Blocks(), lambda ip: "", lambda held: None)
     monkeypatch.setattr(proof, "_seats", prove.threading.BoundedSemaphore(1))
     proof._name = "abcdefghij"
     prove.threading.Thread(target=proof._listen, args=(door,), daemon=True).start()
     try:
-        first = socket.create_connection(door.getsockname(), 30)        # takes the seat and says nothing
+        first = again.connection(door.getsockname(), 30)        # takes the seat and says nothing
         while proof._seats._value:
             time.sleep(0.01)
-        with socket.create_connection(door.getsockname(), 30) as second:
+        with again.connection(door.getsockname(), 30) as second:
             assert second.recv(10) == b""                               # closed at once
         first.close()
         while not proof._seats._value:
             time.sleep(0.01)
-        with socket.create_connection(door.getsockname(), 30) as third:
+        with again.connection(door.getsockname(), 30) as third:
             third.sendall(b"GET /abcdefghij HTTP/1.1\r\n\r\n")
             assert third.recv(12) == b"HTTP/1.1 200"
         while not proof._seats._value:                                  # the last one gives this seat back, not another
@@ -440,7 +441,7 @@ def test_a_windows_error_in_the_block_test_proves_nothing(monkeypatch):
     results = []
     proof = prove.Proof(respond.Blocks(), lambda ip: "", results.append)
     monkeypatch.setattr(proof, "_test", refuse)
-    proof._run(socket.create_server(("127.0.0.1", 0)))
+    proof._run(again.ask(lambda: socket.create_server(("127.0.0.1", 0))))
     assert results == [] and proof.view()["state"] == "unclear" and "Access is denied" in proof.view()["text"]
 
 

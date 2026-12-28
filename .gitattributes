@@ -5,3 +5,4 @@
 *.png binary
 *.iss text eol=crlf
 LICENSE -text
+patterns/patterns.signed -text

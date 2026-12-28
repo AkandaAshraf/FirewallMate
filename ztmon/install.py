@@ -20,7 +20,6 @@ from ztmon import clean_start  # noqa: F401 - before anything that loads OpenSSL
 import argparse
 import contextlib
 import ctypes
-import json
 import os
 import re
 import shutil
@@ -37,7 +36,7 @@ from xml.sax.saxutils import escape
 
 # Of this program only what imports nothing more of it: ztmon.core makes the state
 # folder as soon as it is loaded, and here that has to be done locked down.
-from . import window
+from . import plain, window
 
 NAME, OLD_NAME = "FirewallMate", "ZeroTierSentinel"
 KEY = "api.key"
@@ -82,7 +81,7 @@ OLD_TASKS = ("ZeroTier Sentinel", "Active Sessions Monitor", "ZeroTier Sentinel 
 
 
 def say(text: str) -> None:
-    # an account's name can have letters that the installer's pipe has no code for
+    # an account's name can have letters that the output has no code for
     code = getattr(sys.stdout, "encoding", None) or "utf-8"
     print(text.encode(code, "replace").decode(code), flush=True)
 
@@ -363,8 +362,8 @@ def _folder(name: str) -> Path:
 
 
 def _tool(*args: str) -> subprocess.CompletedProcess[str]:
-    """One of Windows' own programs, by its full path."""
-    return subprocess.run([str(_folder("System") / args[0]), *args[1:]], capture_output=True, text=True,
+    """One of Windows' own programs, by its full path. They write in the code page of the command prompt."""
+    return subprocess.run([str(_folder("System") / args[0]), *args[1:]], capture_output=True, encoding="oem",
                           errors="replace", timeout=120, stdin=subprocess.DEVNULL, creationflags=0x08000000,
                           check=False)
 
@@ -436,13 +435,6 @@ def copy_old_state(old: Path, new: Path) -> int:
 _ALERT = re.compile(r'\{(?=.*"ts": ?")(?=.*"kind": ?")(?=.*"severity": ?"(critical|warning|info)").*\}')
 
 
-def _is_row(line: str) -> bool:
-    try:
-        return isinstance(json.loads(line), dict)
-    except (ValueError, RecursionError):        # RecursionError: brackets inside brackets, thousands deep
-        return False
-
-
 def copy_history(old: Path, new: Path) -> bool:
     """Only the alerts, as data, from a folder that others could write."""
     copied = False
@@ -454,7 +446,7 @@ def copy_history(old: Path, new: Path) -> bool:
             if target.exists() or is_link(source) or source.stat().st_size > 16 * 2**20:
                 continue
             lines = source.read_text(encoding="utf-8", errors="replace").splitlines()
-            kept = [line for line in lines if _ALERT.fullmatch(line) and _is_row(line)]
+            kept = [line for line in lines if _ALERT.fullmatch(line) and plain.row(line) is not None]
             if kept:
                 target.write_text("\n".join(kept) + "\n", encoding="utf-8", newline="\n")
                 copied = True
@@ -819,11 +811,11 @@ def switched_off(state: Path) -> list[str]:
     names, unread = [], []
     for file, key in (("firewall-off.json", "off"), ("harden-log.json", "disabled")):
         try:
-            for row in json.loads((state / file).read_text(encoding="utf-8-sig"))[key]:
+            for row in plain.loads((state / file).read_text(encoding="utf-8-sig"))[key]:
                 names.append(re.sub(r"[^\x20-\x7e]", "?", str(row.get("displayName") or row.get("name")))[:100])
         except FileNotFoundError:
             pass
-        except (OSError, ValueError, AttributeError, TypeError, LookupError, RecursionError):
+        except (OSError, ValueError, AttributeError, TypeError, LookupError):
             unread.append(file)
     said = [f"The record of firewall rules switched off with FirewallMate ({' and '.join(unread)}) could not be read.",
             "Some may still be off. Look for them in Windows Defender Firewall."] if unread else []
@@ -906,4 +898,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    for output in (sys.stdout, sys.stderr):         # Inno Setup reads UTF-8, whatever the code page of this PC is
+        output.reconfigure(encoding="utf-8", errors="backslashreplace")     # type: ignore[union-attr]
     sys.exit(main())

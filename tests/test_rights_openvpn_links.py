@@ -37,7 +37,7 @@ def read(home):
     env = dict(os.environ, ZTS_LOADER=str(ROOT / "tests" / "ps" / "Import-Functions.ps1"),
                ZTS_COLLECT=str(ROOT / "ztmon" / "collect.ps1"), ZTS_HOME=str(home))
     proc = subprocess.run([SHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
-                          capture_output=True, text=True, timeout=60, env=env)
+                          capture_output=True, encoding="utf-8", errors="replace", timeout=60, env=env)
     assert proc.returncode == 0, proc.stderr
     return json.loads(proc.stdout)
 

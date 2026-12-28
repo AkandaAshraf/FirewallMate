@@ -9,6 +9,7 @@ Run by itself it prints one line:  .venv\\Scripts\\python.exe tests\\test_recall
 """
 import copy
 import functools
+import os
 import shutil
 import tempfile
 import time
@@ -32,10 +33,14 @@ from recall_cases import (
     clean_pc,
 )
 
-from ztmon import arrivals, core, flows, lists, novelty, remote, threat
+from ztmon import arrivals, core, flows, lists, mesh, novelty, patterns, remote, threat
 
 # Neither may get worse. A new case raises the first; whoever makes false alarms fewer lowers the second.
-FLAGGED_AT_LEAST = 286
+FLAGGED_AT_LEAST = 305
+# The pattern database that the watched PC has: the one that comes with the program, or the one that
+# tools/sign_patterns.py is about to sign. None: a PC without any.
+DATABASE = Path(os.environ.get("PATTERNS_UNDER_TEST") or Path(__file__).resolve().parent.parent / "ztmon"
+                / "patterns.shipped")
 # The scanner that puts a page into a shared folder (twice, three alerts each) and the laptop that looks
 # for shares (two). Both are ordinary at home, and nothing in them says that they are not an attack.
 # And the program that signs in to this PC itself (one, however often in a day): Windows writes down the
@@ -44,9 +49,11 @@ FLAGGED_AT_LEAST = 286
 # door looks the same.
 # And once, at the first look, one card for that game's firewall rule (it is not in the Program Files folder),
 # Windows' own rule for wireless displays, and the rule of a tunnel that names a port and no program.
-FALSE_ALARMS_AT_MOST = 11
+# And the family's new phone on ZeroTier (one): nothing says who let it in.
+FALSE_ALARMS_AT_MOST = 12
 
-REPLACED = ("firewall", "ztInterfaces", "remoteDesktopPorts")       # one state, not a list that something is added to
+# one state, not a list that something is added to
+REPLACED = ("firewall", "ztInterfaces", "ztCards", "remoteDesktopPorts")
 NAMES = {pid: name for name, pid in PIDS.items()}
 BY_NAME = {case.name: case for case in CASES}
 
@@ -88,8 +95,10 @@ class Programs:
 class Watched:
     """One PC and the parts that watch it, put together as sentinel_app.py does it."""
 
-    def __init__(self, clock, trusted, listed):
+    def __init__(self, clock, trusted, listed, database=DATABASE):
         self.clock, self.events = clock, []
+        self.patterns = patterns.Patterns(keys=(), clock=clock.time, came_with=database or Path("none"))
+        assert not self.patterns.fault, self.patterns.fault
         core.save_allowlist(trusted)
         self.find = lambda address: (listed[core.norm_ip(address)], "a network") if core.norm_ip(address) in listed \
             else None
@@ -136,23 +145,24 @@ class Watched:
         rows, left_out = self.visitors.recent()
         view = self.tools.view()
         lifelines = [(address, self.find(address)) for address in snap["lifelines"]]
+        known = {pid: row["name"] for row in view["running"] for pid in row["pids"]}
         snap = {**snap, "heard": rows, "heardLeftOut": left_out, "remoteTools": view, "listed": self.hits.recent(),
                 "programs": self.connections.programs(),
                 "listedLifelines": [{"remote": a, "list": on[0], "network": on[1]} for a, on in lifelines if on],
-                "remotePids": {pid: row["name"] for row in view["running"] for pid in row["pids"]}}
+                "patterns": self.patterns.found(self.tools.programs(), snap, (), known), "remotePids": known}
         self.events = self.detector.analyse({**snap, "visits": self.visitors.visits()}) if step.check \
             else self.detector.arrived(snap, self.events)
         return self.events
 
 
-def watch(steps, trusted=None, listed=None) -> list[list[dict]]:
+def watch(steps, trusted=None, listed=None, database=DATABASE) -> list[list[dict]]:
     """The findings after each step, on a PC nobody watched before."""
     clock, folder = Clock(), Path(tempfile.mkdtemp(prefix="recall-"))
     files = {name: folder / getattr(core, name).name for name in ("ALLOWLIST", "EVENTS_LOG", "ALERTS_LOG")}
     try:
         with mock.patch.multiple(core, DATA=folder, **files), mock.patch.object(threat, "time", clock), \
-                mock.patch.object(novelty, "time", clock):
-            pc = Watched(clock, trusted or {}, listed or {})
+                mock.patch.object(novelty, "time", clock), mock.patch.object(mesh, "time", clock):
+            pc = Watched(clock, trusted or {}, listed or {}, database)
             return [pc.look(step) for step in steps]
     finally:
         shutil.rmtree(folder, ignore_errors=True)
@@ -176,11 +186,11 @@ def reported(name: str) -> tuple[bool, bool, str]:
 
 
 @functools.cache
-def false_alarms() -> tuple[tuple[str, str], ...]:
+def false_alarms(database=DATABASE) -> tuple[tuple[str, str], ...]:
     """Every alert on the clean PC: a warning or worse that is new, so that the owner is told."""
     steps = list(clean_pc())
     return tuple((e["severity"], f"day {int(step.at // DAY) + 1}: {e['title']}")
-                 for step, events in zip(steps, watch(steps, CLEAN_TRUSTED, CLEAN_LISTED))
+                 for step, events in zip(steps, watch(steps, CLEAN_TRUSTED, CLEAN_LISTED, database))
                  for e in serious(events) if e.get("new"))
 
 

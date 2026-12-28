@@ -221,4 +221,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(errors="backslashreplace")       # type: ignore[union-attr]
     sys.exit(main())

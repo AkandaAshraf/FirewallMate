@@ -8,6 +8,7 @@
 #>
 param([Parameter(Mandatory)][string]$Script)
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false      # folders, whatever their names
 $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Script, [ref]$null, [ref]$errors)
 if ($errors -and $errors.Count) { throw "$Script does not parse: $($errors[0].Message)" }

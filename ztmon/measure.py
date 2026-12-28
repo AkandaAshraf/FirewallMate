@@ -19,7 +19,7 @@ import time
 from ctypes import wintypes
 from pathlib import Path
 
-from . import core
+from . import core, plain
 
 SAMPLE_EVERY = 30.0
 MAX_ALARMS = 5000
@@ -115,7 +115,7 @@ class Trial:
         self._lock = threading.Lock()
         self.data = _fresh()
         try:
-            saved = json.loads(self.path.read_text(encoding="utf-8"))
+            saved = plain.loads(self.path.read_text(encoding="utf-8"))
             if _usable(saved, self.data):
                 self.data = saved
         except (OSError, ValueError):

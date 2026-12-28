@@ -91,7 +91,12 @@ content: the same files under another commit message need no new run. A newer
 commit of the branch ends the run of the older one, so of several quick commits
 only the last is tested.
 
-It takes about 15 minutes, at low priority, with up to four parts at once and a
+Every test but those of the pages runs a second time, as on another PC: in a
+folder with special letters in its name, in another time zone, and in the other
+order (`tests/another_pc.py`). A test that fails or is left out only there would fail for
+somebody else.
+
+It takes about half an hour, at low priority, with up to four parts at once and a
 new one only while 3 GB of memory are free. A run needs 4 GB of free disk, says so
 if they are not there, and deletes its copy of the commit and what the tests left. The results
 (the last 200) and what was fetched stay in the folder `local-ci` of the git folder. To commit without it, set the

@@ -34,7 +34,7 @@ def purge(tmp_path, locked=True):
                ZTS_SETUP=str(ROOT / "setup.ps1"), ZTS_STATE=str(tmp_path / "FirewallMate"),
                ZTS_OLD_STATE=str(tmp_path / "ZeroTierSentinel"))
     proc = subprocess.run([SHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)],
-                          capture_output=True, text=True, timeout=60, env=env)
+                          capture_output=True, encoding="utf-8", errors="replace", timeout=60, env=env)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     return proc.stdout
 
@@ -135,7 +135,7 @@ function Get-CimInstance {
     env = dict(os.environ, ZTS_LOADER=str(ROOT / "tests" / "ps" / "Import-Functions.ps1"),
                ZTS_SETUP=str(ROOT / "setup.ps1"))
     proc = subprocess.run([core.POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)],
-                          env=env, capture_output=True, text=True, timeout=60, check=False)
+                          env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=60, check=False)
     assert proc.stdout.strip() == "10,11,12", proc.stderr
 
 
@@ -176,7 +176,7 @@ def test_the_zip_setup_waits_for_a_program_that_still_holds_the_old_folder(tmp_p
     env = dict(os.environ, ZTS_LOADER=str(ROOT / "tests" / "ps" / "Import-Functions.ps1"),
                ZTS_SETUP=str(ROOT / "setup.ps1"), ZTS_OLD=str(old), ZTS_ENDS="1" if ends else "")
     proc = subprocess.run([SHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)],
-                          capture_output=True, text=True, timeout=120, env=env)
+                          capture_output=True, encoding="utf-8", errors="replace", timeout=120, env=env)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert ("removed program" in proc.stdout and not old.exists()) is ends
     assert ("NOT removed completely" in proc.stdout) is not ends

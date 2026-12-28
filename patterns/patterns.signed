@@ -1,0 +1,285 @@
+firewallmate-patterns signed 1
+key 7b8a58da2c14957c cd379c51e14592b787370b7e65ea63ad1ed9d7e6fb1ad70f42183ccb92668d32556f54721c067ee8cf8fddf03388670acc6054333569b0a2c73990301de5bd08
+
+{
+ "what": "firewallmate-patterns",
+ "format": 1,
+ "epoch": 0,
+ "version": 2,
+ "made": "2026-12-28",
+ "expires": "2027-01-27",
+ "needs": "2.0.0",
+ "entries": [
+  {
+   "id": "tunnel-ngrok",
+   "kind": "program",
+   "severity": "warning",
+   "name": "ngrok",
+   "text": "A tunnel program: it makes a program on this PC reachable from the internet, past the router and the firewall. Developers use it, and so do intruders. If you did not start it yourself, find out who did, and scan this PC with your antivirus.",
+   "files": [
+    "ngrok"
+   ]
+  },
+  {
+   "id": "tunnel-cloudflared",
+   "kind": "program",
+   "severity": "warning",
+   "name": "cloudflared (Cloudflare Tunnel)",
+   "text": "A tunnel program: it makes services on this PC reachable from the internet, past the router and the firewall. Used for honest work and by intruders alike. If you did not start it yourself, find out who did, and scan this PC with your antivirus.",
+   "files": [
+    "cloudflared"
+   ]
+  },
+  {
+   "id": "tunnel-chisel",
+   "kind": "program",
+   "severity": "warning",
+   "name": "chisel",
+   "text": "A tunnel program that carries any connection inside web traffic. It is named in many reports about break-ins and is rare on a home PC. If you did not start it yourself, find out who did, and scan this PC with your antivirus.",
+   "files": [
+    "chisel"
+   ]
+  },
+  {
+   "id": "tunnel-frp",
+   "kind": "program",
+   "severity": "warning",
+   "name": "frp (fast reverse proxy)",
+   "text": "A reverse proxy: it makes a program on this PC reachable through a server on the internet. It is named in many reports about break-ins. If you did not start it yourself, find out who did, and scan this PC with your antivirus.",
+   "files": [
+    "frpc",
+    "frps"
+   ]
+  },
+  {
+   "id": "tunnel-plink",
+   "kind": "program",
+   "severity": "warning",
+   "name": "Plink (PuTTY command line)",
+   "text": "The command line part of PuTTY. It can open an SSH tunnel through which somebody outside reaches this PC. Administrators use it too, and another program can have the same file name. If you did not start it yourself, find out who did, and scan this PC with your antivirus.",
+   "files": [
+    "plink"
+   ]
+  },
+  {
+   "id": "tunnel-devtunnel",
+   "kind": "program",
+   "severity": "info",
+   "name": "Microsoft dev tunnels",
+   "text": "A tunnel program for developers: it makes a program on this PC reachable from the internet. If you do not develop software, find out who started it.",
+   "files": [
+    "devtunnel"
+   ]
+  },
+  {
+   "id": "tunnel-vscode",
+   "kind": "program",
+   "severity": "info",
+   "name": "Visual Studio Code tunnel",
+   "text": "The part of Visual Studio Code that lets its owner work on this PC from elsewhere, through a tunnel. If you did not switch that on, find out who did.",
+   "files": [
+    "code-tunnel"
+   ]
+  },
+  {
+   "id": "remote-meshagent",
+   "kind": "program",
+   "severity": "warning",
+   "name": "MeshCentral agent",
+   "text": "The agent of MeshCentral, a remote management program: whoever runs the server can see and control this PC. Honest helpers use it, and so do intruders. If you did not start it yourself, find out who did, and scan this PC with your antivirus.",
+   "files": [
+    "meshagent"
+   ],
+   "starts": [
+    "meshagent"
+   ]
+  },
+  {
+   "id": "remote-tacticalrmm",
+   "kind": "program",
+   "severity": "warning",
+   "name": "Tactical RMM agent",
+   "text": "The agent of a remote management program: whoever runs the server can run commands on this PC and control it. If you did not start it yourself, find out who did, and scan this PC with your antivirus.",
+   "files": [
+    "tacticalrmm"
+   ]
+  },
+  {
+   "id": "remote-netsupport",
+   "kind": "program",
+   "severity": "warning",
+   "name": "NetSupport Manager",
+   "text": "A remote control program for classrooms and help desks. Copies of it are sent out by criminals very often, to control the PCs of others. If you did not start it yourself, find out who did, and scan this PC with your antivirus.",
+   "files": [
+    "client32"
+   ],
+   "products": [
+    "netsupport"
+   ]
+  },
+  {
+   "id": "remote-radmin",
+   "kind": "program",
+   "severity": "warning",
+   "name": "Radmin Server",
+   "text": "A remote control program: whoever knows its password can see and control this PC. If you did not start it yourself, find out who did, and scan this PC with your antivirus.",
+   "files": [
+    "rserver3"
+   ],
+   "products": [
+    "radmin server"
+   ]
+  },
+  {
+   "id": "remote-ninjarmm",
+   "kind": "program",
+   "severity": "info",
+   "name": "NinjaOne agent",
+   "text": "The agent of a remote management service that companies use for their PCs: whoever manages it can control this PC. On a private PC, find out who installed it.",
+   "files": [
+    "ninjarmmagent"
+   ]
+  },
+  {
+   "id": "remote-parsec",
+   "kind": "program",
+   "severity": "info",
+   "name": "Parsec",
+   "text": "A program for playing and working on a PC from elsewhere: it can let somebody else see and control this PC. If you do not use it yourself, find out who started it.",
+   "files": [
+    "parsecd"
+   ]
+  },
+  {
+   "id": "remote-litemanager",
+   "kind": "program",
+   "severity": "warning",
+   "name": "LiteManager server",
+   "text": "A remote control program: whoever knows its password can see and control this PC. It is named in reports about break-ins. If you did not start it yourself, find out who did, and scan this PC with your antivirus.",
+   "files": [
+    "romserver"
+   ],
+   "products": [
+    "litemanager"
+   ]
+  },
+  {
+   "id": "tool-psexec-service",
+   "kind": "program",
+   "severity": "warning",
+   "name": "PsExec service",
+   "text": "The service that PsExec starts on a PC to run commands there, from another computer or from this PC itself. Somebody is running commands on this PC with it, or did so a moment ago. If that is not you, treat it as a break-in.",
+   "files": [
+    "psexesvc"
+   ]
+  },
+  {
+   "id": "tool-netcat",
+   "kind": "program",
+   "severity": "warning",
+   "name": "netcat",
+   "text": "A small program that connects any program to the network. Intruders use it to get a command line on a PC from outside; administrators use it for tests. If you did not start it yourself, find out who did, and scan this PC with your antivirus.",
+   "files": [
+    "nc",
+    "ncat",
+    "nc64",
+    "netcat"
+   ]
+  },
+  {
+   "id": "tool-mimikatz",
+   "kind": "program",
+   "severity": "warning",
+   "name": "mimikatz",
+   "text": "A program that reads passwords out of the memory of Windows. On a PC that is not used for security tests it means a break-in: disconnect the PC from the network and change your passwords from another device.",
+   "files": [
+    "mimikatz"
+   ],
+   "products": [
+    "mimikatz"
+   ]
+  },
+  {
+   "id": "tool-rclone",
+   "kind": "program",
+   "severity": "info",
+   "name": "rclone",
+   "text": "A program that copies files to cloud storage. Good for backups; it is also what many extortion gangs use to carry data away. If you did not set it up, find out who did.",
+   "files": [
+    "rclone"
+   ]
+  },
+  {
+   "id": "port-radmin",
+   "kind": "port",
+   "severity": "warning",
+   "name": "Radmin",
+   "ports": [
+    4899
+   ],
+   "text": "The usual port of Radmin, a remote control program. Whoever reaches it and knows the password can control this PC. If you do not use Radmin, find out which program this is."
+  },
+  {
+   "id": "port-metasploit",
+   "kind": "port",
+   "severity": "warning",
+   "name": "usual port of an attack tool",
+   "ports": [
+    4444
+   ],
+   "text": "This port is what the attack tool Metasploit uses when nothing else is set, to wait for or give a command line. Harmless programs use it too. Find out which program this is and whether you know it."
+  },
+  {
+   "id": "port-socks",
+   "kind": "port",
+   "severity": "info",
+   "name": "SOCKS proxy",
+   "ports": [
+    1080
+   ],
+   "text": "The usual port of a SOCKS proxy: other machines can send their connections through this PC, and they then look as if they came from you. If you did not set up a proxy, find out which program this is."
+  },
+  {
+   "id": "port-ssh-second",
+   "kind": "port",
+   "severity": "info",
+   "name": "SSH at its second usual port",
+   "ports": [
+    2222
+   ],
+   "text": "Often used for SSH when it is not to be found at once. SSH gives a command line on this PC to whoever can sign in. If you did not set this up, find out which program this is."
+  },
+  {
+   "id": "folder-recycle-bin",
+   "kind": "path",
+   "severity": "warning",
+   "name": "A program running from the recycle bin",
+   "contains": [
+    "\\$recycle.bin\\"
+   ],
+   "text": "No program is installed in the recycle bin. Programs that hide are put there, because few people look. Scan this PC with your antivirus, and find out what this program is."
+  },
+  {
+   "id": "folder-perflogs",
+   "kind": "path",
+   "severity": "warning",
+   "name": "A program running from PerfLogs",
+   "contains": [
+    "c:\\perflogs\\"
+   ],
+   "text": "Windows keeps measurements in this folder, and no program is installed there. Reports about break-ins name it often as a place where intruders put their tools. Scan this PC with your antivirus."
+  },
+  {
+   "id": "folder-public-media",
+   "kind": "path",
+   "severity": "info",
+   "name": "A program in a public media folder",
+   "contains": [
+    "\\users\\public\\music\\",
+    "\\users\\public\\videos\\",
+    "\\users\\public\\pictures\\"
+   ],
+   "text": "These folders are for music, films and pictures that all accounts share. Every account can write there, so intruders put programs there. If you do not know this program, scan this PC with your antivirus."
+  }
+ ]
+}

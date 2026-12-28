@@ -1,5 +1,7 @@
 [run]
 branch = True
+# the parts of a run are put together in another folder (tools/in_parts.py)
+relative_files = True
 source =
     ztmon
     advisor

@@ -359,11 +359,16 @@ Note: $($names -join ', ') has taken over the firewall. Windows Firewall's rules
 
 function Show-Posture {
   Write-Host "`nCurrent inbound posture:" -ForegroundColor Cyan
-  foreach ($line in (& (Join-Path $sys32 'netsh.exe') advfirewall show allprofiles)) {
-    if ($line -match '^(Domain|Private|Public)\s+Profile|^State\s|^Firewall Policy\s') {
-      Write-Host "  $($line.Trim())"
+  # Not from netsh: it answers in the language of Windows.
+  try {
+    foreach ($p in @(Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction Stop)) {
+      $state = 'on, blocks what no rule lets in'
+      if ([string]$p.AllowInboundRules -eq 'False') { $state = 'on, blocks everything from outside' }
+      if ([string]$p.DefaultInboundAction -eq 'Allow') { $state = 'on, but lets in what no rule blocks' }
+      if ([string]$p.Enabled -ne 'True') { $state = 'OFF' }
+      Write-Host ('  {0,-8} {1}' -f $p.Name, $state)
     }
-  }
+  } catch { Write-Host "  could not be read: $($_.Exception.Message)" -ForegroundColor Yellow }
 }
 
 Show-OtherFirewall

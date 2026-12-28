@@ -80,9 +80,14 @@ def _write(file: Path, line: str) -> None:
 
 
 def begin(program: str, file: Callable[[], Path]) -> None:
-    """From now on the faults of this process go to that file, also those that end it or one of its threads."""
+    """From now on the faults of this process go to that file, also those that end it or one of its threads.
+
+    And none of them ends because it printed a letter that the code page of its output does not have.
+    """
     global _file, _program
     _file, _program = file, program
+    with contextlib.suppress(AttributeError, ValueError):       # there is no output where there is no console
+        sys.stdout.reconfigure(errors="backslashreplace")       # type: ignore[union-attr]
     whole, thread = sys.excepthook, threading.excepthook
 
     def ended(kind, exc, trace) -> None:

@@ -121,7 +121,8 @@ def test_what_could_not_be_saved_is_saved_when_there_is_room_again(monkeypatch):
         disk.setattr(core, "_atomic_write", full)
         rig.r.stop()
     rig.r.consider([], lambda ip: "")
-    assert json.loads(rig.r.path.read_text(encoding="utf-8"))["mode"] == "advise" and "asked" in rig.r.path.read_text()
+    kept = rig.r.path.read_text(encoding="utf-8")
+    assert json.loads(kept)["mode"] == "advise" and "asked" in kept
     rig.r.set_mode("advise", GOOD_LAYER)            # nothing to do, and nothing to complain about
 
 
@@ -131,7 +132,7 @@ def test_a_failed_save_never_leaves_half_a_file(tmp_path, monkeypatch):
     monkeypatch.setattr(os, "fsync", full)
     with pytest.raises(OSError, match="space"):
         core._atomic_write(path, "new")
-    assert path.read_text() == "old" and [p.name for p in tmp_path.iterdir()] == ["x.json"]
+    assert path.read_text(encoding="utf-8") == "old" and [p.name for p in tmp_path.iterdir()] == ["x.json"]
 
 
 # ------------------------------------------------------------- the router is not known

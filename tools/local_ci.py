@@ -11,8 +11,10 @@ tools/build_installer.py refuse to go on without a green one.
 
 A run does what GitHub does (.github/workflows/tests.yml): ruff, mypy, and every
 test with the coverage limit, on each Python of GitHub's list that has the test
-packages here. Then the program as the installer would install it, started with
-its own Python (check_built.py), and whatever you add yourself, see below.
+packages here. Then every test but those of the pages once more, as on another
+PC (tests/another_pc.py): in a folder with special letters, in another time zone,
+in the other order. Then the program as the installer would install it, started
+with its own Python (check_built.py), and whatever you add yourself, see below.
 It tests a copy of what was committed, never the working folder.
 The tests go in parts, several at once, at low priority, and a part starts only
 while enough memory is free. `status` also says what was not run here.
@@ -36,7 +38,7 @@ Settings, all of them environment variables:
   FM_CI_FREE_MB    memory that must be free before a part starts (default 3000)
   FM_CI_DISK_MB    room there must be on the disk before a run (default 4000)
   FM_CI_PAUSE      seconds between two starts, for memory to show (default 8)
-  FM_CI_FOLDER     where the copy goes; a short path, as Windows' limit is 260 (default: the temporary folder)
+  FM_CI_FOLDER     where the copy goes; a short path, as Windows' limit is 260 (default: %LOCALAPPDATA%)
   FM_CI_PYTHON     the Pythons to use, with ; between them (default: looked for)
   FM_CI_ISCC       Inno Setup's ISCC.exe, to make the installer too (default: looked for)
 """
@@ -71,6 +73,9 @@ LIMIT = 60 * 60         # seconds until a part counts as stuck
 KEPT = 200              # results; the oldest go first
 CHECKS = {"ruff": ["-m", "ruff", "check", "."], "mypy": ["-m", "mypy"]}
 BUILT = "tools/check_built.py"      # run if the commit has it
+OTHER_PC = "tests/another_pc.py"    # and the second pass too
+OTHER_FOLDER = "Zo\u00eb \u0141u \u00fc"         # the copy and the temporary folder of that pass are in it
+OTHER_ZONE = "CHA-12:45CHD"        # of the Chatham Islands: Windows wants three letters
 COVERAGE = "from coverage.cmdline import main; raise SystemExit(main(['combine']) or main(['report']))"
 TEST_FILE = re.compile(r"tests/(?:.*/)?(?:test_[^/]*|[^/]*_test)\.py")       # what pytest looks for in tests/
 # These start real programs and take minutes each. The others go in tens, in the order of their
@@ -326,6 +331,13 @@ def _anyway(again: Callable[[str], Any], path: str, _: Any) -> None:
         again(path)
 
 
+def where() -> Path:
+    """Not the temporary folder: when the disk is nearly full Windows clears that one by itself (Storage Sense), and
+    takes the folder of a part that has nothing in it between two tests."""
+    own = os.environ.get("LOCALAPPDATA") if WINDOWS else None
+    return Path(os.environ.get("FM_CI_FOLDER") or own or tempfile.gettempdir())
+
+
 def delete(folder: Path) -> None:
     for _ in range(20):                                     # a program that was just ended lets go a moment later
         shutil.rmtree(folder, onerror=_anyway)
@@ -336,8 +348,9 @@ def delete(folder: Path) -> None:
 
 def remove(folder: Path) -> None:
     if folder.name.startswith("fm-ci-"):
-        with contextlib.suppress(Trouble):                  # twice: also one that git had not finished
-            git("worktree", "remove", "--force", "--force", str(folder / "copy"))
+        for copy in (folder / "copy", folder / OTHER_FOLDER / "copy"):
+            with contextlib.suppress(Trouble):              # twice: also one that git had not finished
+                git("worktree", "remove", "--force", "--force", str(copy))
         delete(folder)
 
 
@@ -349,7 +362,8 @@ def ask_version(python: str) -> str:
             "print('%d.%d' % sys.version_info[:2])")
     try:
         done = subprocess.run([python, "-I", "-c", code], cwd=here().common, env=clean(), stdin=subprocess.DEVNULL,
-                              capture_output=True, text=True, check=False, timeout=120, creationflags=NO_WINDOW)
+                              capture_output=True, encoding="utf-8", errors="replace", check=False, timeout=120,
+                              creationflags=NO_WINDOW)
     except (OSError, subprocess.TimeoutExpired):
         return ""
     return done.stdout.strip() if done.returncode == 0 else ""
@@ -361,8 +375,9 @@ def interpreters() -> list[str]:
         return os.environ["FM_CI_PYTHON"].split(";")
     found = [str(p) for top in (ROOT, here().common.parent) for p in sorted(top.glob(".venv*/Scripts/python.exe"))]
     with contextlib.suppress(OSError):
-        listed = subprocess.run(["py", "-0p"], env=clean(), capture_output=True, text=True, check=False,  # noqa: S607
-                                timeout=60, stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
+        listed = subprocess.run(["py", "-0p"], env=clean(), capture_output=True, encoding="utf-8",  # noqa: S607
+                                errors="replace", check=False, timeout=60, stdin=subprocess.DEVNULL,
+                                creationflags=NO_WINDOW)
         found += re.findall(r"^ -V:\S+ .*?([A-Za-z]:\\.*\.exe)\s*$", listed.stdout, re.MULTILINE)
     return [*found, sys.executable]
 
@@ -428,6 +443,11 @@ def all_parts(names: list[str], found: dict[str, str]) -> list[dict]:
     for version, python in found.items():
         parts += [{"name": f"part {n} on {version}", "command": [python, "-m", "pytest"], "python": version,
                    "files": some} for n, some in enumerate(plan(test_files(names)), 1)]
+    if OTHER_PC in names:
+        version, python = list(found.items())[-1]
+        as_there = [python, "-m", "pytest", "-p", "tests.another_pc"]
+        parts += [{"name": f"part {n} elsewhere on {version}", "command": as_there, "python": version,
+                   "elsewhere": True, "files": some} for n, some in enumerate(plan(test_files(names)), 1)]
     parts += [{"name": f"coverage on {version}", "command": [python, "-c", COVERAGE], "python": version}
               for version, python in found.items()]
     return [{"python": "", "files": [], **part, "exit": None, "ran": {}, "tests": 0, "failed": []} for part in parts]
@@ -447,19 +467,19 @@ def browser() -> str:
     return ""
 
 
-def outcome(report: Path, files: list[str]) -> tuple[dict[str, float], int, list[str], int]:
-    """What pytest wrote at its very end: seconds for each file, the number of tests, those that failed, and
-    how many were left out because there was no browser.
+def outcome(report: Path, files: list[str]) -> tuple[dict[str, float], int, list[str], int, dict[str, str]]:
+    """What pytest wrote at its very end: seconds for each file, the number of tests, those that failed, how
+    many were left out because there was no browser, and the others that were left out, with the reason.
 
     A part that was cut off has no such file, whatever its exit code says.
     """
     modules = {file[:-3].replace("/", "."): file for file in files}
     ran: dict[str, float] = {}
-    tests, failed, unseen = 0, [], 0
+    tests, failed, unseen, left = 0, [], 0, {}
     try:
         cases = list(ElementTree.parse(report).iter("testcase"))        # noqa: S314 - our own pytest wrote it
     except (OSError, ElementTree.ParseError):
-        return {}, 0, [], 0
+        return {}, 0, [], 0, {}
     for case in cases:
         # tests.test_x or tests.test_x.TestClass; a file that was skipped or did not load has only a name
         name = case.get("name", "")
@@ -470,9 +490,13 @@ def outcome(report: Path, files: list[str]) -> tuple[dict[str, float], int, list
         tests += 1
         if case.find("failure") is not None or case.find("error") is not None:
             failed.append(f"{file or where}::{name}")
-        left_out = case.find("skipped")
-        unseen += left_out is not None and NO_BROWSER in left_out.get("message", "")
-    return ran, tests, failed, unseen
+        if (skipped := case.find("skipped")) is not None:
+            reason = skipped.get("message", "")
+            if NO_BROWSER in reason:
+                unseen += 1
+            else:
+                left[f"{file or where}::{name}"] = reason
+    return ran, tests, failed, unseen, left
 
 
 class Going:
@@ -480,6 +504,8 @@ class Going:
 
     def __init__(self, part: dict, python: str, place: Path, logs: Path) -> None:
         self.part, self.began = part, time.monotonic()
+        other = part.get("elsewhere", False)
+        place = place / OTHER_FOLDER if other else place
         name = part["name"].removeprefix("part ").replace(" on ", "-")      # short: Windows' paths are
         name, command = re.sub(r"[^\w.-]+", "-", name), part["command"]
         self.report = place / f"{name}.xml"
@@ -488,13 +514,14 @@ class Going:
             folder.mkdir(exist_ok=True)
         if part["files"]:
             # GitHub's `pytest --cov`, cut in parts: the limit is looked at when all of them are put together
-            command = [*command, "--cov", "--cov-report=", "--cov-fail-under=0", "-q", "--tb=short",
+            command = [*command, *([] if other else ["--cov", "--cov-report=", "--cov-fail-under=0"]),
+                       "-q", "--tb=short",
                        "-o", "tmp_path_retention_policy=failed",        # a copied browser profile for every page test
                        "-p", "no:cacheprovider", f"--basetemp={place / 't' / name}", f"--junitxml={self.report}",
                        *part["files"]]
             data = data.with_name(f".coverage.{name}")
-        env = clean(FM_TEST_BROWSER=browser(), TEMP=str(place / "temp"), TMP=str(place / "temp"),
-                    COVERAGE_FILE=str(data), PATH=path_with(python))
+        env = clean(FM_TEST_BROWSER="none" if other else browser(), TEMP=str(place / "temp"), TMP=str(place / "temp"),
+                    COVERAGE_FILE=str(data), PATH=path_with(python), **({"TZ": OTHER_ZONE} if other else {}))
         self.job = Job()
         with (logs / f"{name}.txt").open("wb") as log:
             self.process = subprocess.Popen(command, cwd=place / "copy", env=env, stdin=subprocess.DEVNULL,
@@ -507,9 +534,9 @@ class Going:
         if code is None and seconds < LIMIT:
             return False
         self.end()
-        ran, tests, failed, unseen = outcome(self.report, self.part["files"])
+        ran, tests, failed, unseen, left = outcome(self.report, self.part["files"])
         self.part.update(exit="stopped after an hour" if code is None else code, seconds=round(seconds, 1),
-                         ran=ran, tests=tests, failed=failed, unseen=unseen)
+                         ran=ran, tests=tests, failed=failed, unseen=unseen, left=left)
         return True
 
     def end(self) -> None:
@@ -566,13 +593,22 @@ def problems(record: dict, names: list[str]) -> list[str]:
            if name not in [p["name"] for p in parts]]
     for part in parts:
         if part["exit"] != 0:
-            why += [f"{name} failed on Python {part['python']}" for name in part["failed"]] or [
+            where = f"{'as on another PC, ' if part.get('elsewhere') else 'on '}Python {part['python']}"
+            why += [f"{name} failed {where}" for name in part["failed"]] or [
                 f"{part['name']} did not run" if part["exit"] is None else f"{part['name']}: {ending(part)}"]
-    if unseen := sum(part.get("unseen", 0) for part in parts):
+    usual, elsewhere = ([p for p in parts if p.get("elsewhere", False) is other] for other in (False, True))
+    if unseen := sum(part.get("unseen", 0) for part in usual):
         why.append(f"{unseen} tests of the pages were left out: {NO_BROWSER}")
     for version in record.get("pythons", []) or ["(none)"]:
-        ran = {file for part in parts if part["python"] == version for file in part["ran"]}
+        ran = {file for part in usual if part["python"] == version for file in part["ran"]}
         why += [f"{file} was not run on Python {version}" for file in files if file not in ran]
+    if OTHER_PC in names:
+        ran = {file for part in elsewhere for file in part["ran"]}
+        why += [f"{file} was not run as on another PC" for file in files if file not in ran]
+        # one that is left out in the usual pass too is not for this PC
+        known = {(part["python"], name) for part in usual for name in part.get("left", {})}
+        why += [f"{name} was left out as on another PC: {reason}" for part in elsewhere
+                for name, reason in part.get("left", {}).items() if (part["python"], name) not in known]
     return why if files else [*why, "there is no test in it"]
 
 
@@ -626,6 +662,8 @@ def describe(name: str) -> str:
         others = [f"Python {v}" for v in versions_on_github(tree) if v not in record["pythons"]]
         if not any("--iscc" in p.get("command", []) for p in record["parts"]):
             others.append("making the installer, for want of Inno Setup")
+        if any(p.get("elsewhere") for p in record["parts"]):
+            lines.append("  all but the pages also as on another PC: other letters, another time zone, the other order")
         lines.append(f"  not run here: {', '.join([*others, *ELSEWHERE])} (GitHub does that)")
     if record:
         lines.append(f"  output of each part: {home() / tree}")
@@ -651,8 +689,10 @@ def test(commit: str, tree: str, branch: str, place: Path) -> None:
     place.mkdir(parents=True)                               # with the rights of its parent, unlike mkdtemp
     room_in(place)
     found = pythons(versions_on_github(tree))
-    git("worktree", "add", "--detach", str(place / "copy"), commit)
-    record.update(pythons=list(found), parts=all_parts(names_in(tree), found))
+    names = names_in(tree)
+    for folder_of in (place, place / OTHER_FOLDER) if OTHER_PC in names else (place,):
+        git("worktree", "add", "--detach", str(folder_of / "copy"), commit)
+    record.update(pythons=list(found), parts=all_parts(names, found))
     note("")
     times = home() / "seconds.json"
     at_the_end = [p for p in record["parts"] if p["name"].startswith("coverage")]
@@ -669,12 +709,13 @@ def test(commit: str, tree: str, branch: str, place: Path) -> None:
     record["finished"] = time.time()
     note("")
     if state(tree)[0] == "green":
-        write(times, {k: v for p in record["parts"] for k, v in ({p["name"]: p["seconds"]} | p["ran"]).items()})
+        write(times, {k: v for p in record["parts"] for k, v in (
+            {p["name"]: p["seconds"]} | ({} if p.get("elsewhere") else p["ran"])).items()})
 
 
 def run(commit: str, branch: str) -> bool:
     tree, asked = tree_of(commit), time.time()
-    place = Path(os.environ.get("FM_CI_FOLDER") or tempfile.gettempdir()) / f"fm-ci-{tree[:8]}-{os.getpid()}"
+    place = where() / f"fm-ci-{tree[:8]}-{os.getpid()}"
     if state(tree)[0] != "green":
         try:
             if not alive(now := result(tree)) or now.get("note") == "starts":        # else a run of it is going on

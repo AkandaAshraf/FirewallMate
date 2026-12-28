@@ -4,6 +4,7 @@ ruff and mypy are stand-ins there: a file ruff.py in the folder is what `python 
 wait for what has to happen and never for a time, so a slow computer only makes them slower.
 """
 import importlib.util
+import json
 import os
 import shutil
 import signal
@@ -20,6 +21,13 @@ pytestmark = pytest.mark.skipif(sys.platform != "win32" or not shutil.which("git
 # does not end what it started. So that one runs with the real one.
 PYTHON = getattr(sys, "_base_executable", sys.executable)
 PASSES = "import prog\n\n\ndef test_it():\n    assert prog.two() == 2\n"
+PAGE = """import os
+import pytest
+
+def test_page():
+    if os.environ["FM_TEST_BROWSER"] == "none":
+        pytest.skip("no browser for the tests")
+"""
 # Says who it is and what it started, then waits until it may go on.
 WAITS = """import pathlib, subprocess, sys, time, os
 
@@ -79,7 +87,8 @@ class Repo:
 
     def git(self, *args, ok=True, **more) -> str:
         done = subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@example.com", *args],  # noqa: S607
-                              cwd=self.here, env={**os.environ, **more}, capture_output=True, text=True)
+                              cwd=self.here, env={**os.environ, **more}, capture_output=True, encoding="utf-8",
+                              errors="replace")
         assert (done.returncode == 0) is ok, done.stdout + done.stderr
         return done.stdout + done.stderr
 
@@ -90,7 +99,7 @@ class Repo:
         return self.git("rev-parse", "HEAD").strip()
 
     def begin(self, *args) -> subprocess.Popen:
-        return subprocess.Popen([PYTHON, "tools/local_ci.py", *args], cwd=self.here, text=True,
+        return subprocess.Popen([PYTHON, "tools/local_ci.py", *args], cwd=self.here, encoding="utf-8", errors="replace",
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
     def ci(self, *args) -> tuple[int, str]:
@@ -109,7 +118,7 @@ class Repo:
     def going(self) -> list[int]:
         """The test that waits and the program it started, as soon as both run."""
         return [int(n) for n in until(lambda: (self.folder / "going").exists()
-                                      and (self.folder / "going").read_text().split())]
+                                      and (self.folder / "going").read_text(encoding="utf-8").split())]
 
 
 @pytest.fixture
@@ -180,8 +189,7 @@ def test_everything_that_is_not_green_says_why(repo):
 
 def test_a_run_without_a_browser_for_the_page_tests_is_not_green(repo):
     """Somebody may not want the tests to start a browser. Then they are left out, and nobody takes that for a pass."""
-    repo.put("tests/test_page_b.py", "import os\nimport pytest\n\n\ndef test_page():\n"
-             "    if os.environ['FM_TEST_BROWSER'] == 'none':\n        pytest.skip('no browser for the tests')\n")
+    repo.put("tests/test_page_b.py", PAGE)
     repo.git("config", "firewallmate.testbrowser", "none")
     repo.commit()
     code, said = repo.ci("run")
@@ -189,6 +197,104 @@ def test_a_run_without_a_browser_for_the_page_tests_is_not_green(repo):
     repo.git("config", "firewallmate.testbrowser", "C:/some/browser.exe")
     code, said = repo.ci("run")
     assert code == 0 and "is green" in said
+
+
+# Writes down where it runs, and in which order.
+LOOKS = """import json, os, pathlib, tempfile, time
+
+def note(name, folder):
+    with pathlib.Path({log!r}).open("a", encoding="utf-8") as log:
+        log.write(json.dumps([name, os.getcwd(), tempfile.gettempdir(), str(folder), time.timezone,
+                              os.environ["FM_TEST_BROWSER"]]) + "\\n")
+
+def test_one(tmp_path):
+    note("one", tmp_path)
+
+def test_two(tmp_path):
+    note("two", tmp_path)
+"""
+
+
+def test_every_test_runs_once_more_as_on_another_pc(repo, monkeypatch):
+    log = repo.folder / "log"
+    monkeypatch.setenv("FM_TEST_BROWSER", "C:/some/browser.exe")
+    monkeypatch.setenv("FM_CI_JOBS", "1")
+    monkeypatch.setenv("TZ", "UTC0")                        # this test is itself run as on another PC
+    repo.put("tests/another_pc.py", (ROOT / "tests" / "another_pc.py").read_text(encoding="utf-8"))
+    repo.put("tests/test_a.py", LOOKS.format(log=str(log)))
+    repo.put("tests/test_page_b.py", PAGE)                  # left out there, and that is no reason
+    commit = repo.commit()
+    code, said = repo.ci("run")
+    assert code == 0 and "6 tests" in said and "as on another PC: other letters, another time zone" in said
+    rows = []
+    for name, *folders, zone, browser in map(json.loads, log.read_text(encoding="utf-8").splitlines()):
+        # the first folder in that of the run: where the copy is, the temporary files, and what the test may write in
+        inside = [Path(f).relative_to(repo.folder / "copies").parts[1] for f in folders]
+        rows.append((name, *inside, zone, browser))
+    folder = "Zo\u00eb \u0141u \u00fc"
+    usual = [(name, "copy", "temp", "t", 0, "C:/some/browser.exe") for name in ("one", "two")]
+    other = [(name, folder, folder, folder, -(12 * 60 + 45) * 60, "none") for name in ("two", "one")]
+    assert rows in (usual + other, other + usual)
+    assert not list((repo.folder / "copies").iterdir()) and "copies" not in repo.git("worktree", "list")
+    # what fails only there is not green, and neither is a pass that lacks a file
+    repo.put("tests/test_a.py", PASSES + "    assert __import__('time').timezone != -45900\n")
+    repo.put("tests/test_c.py", """import time
+import pytest
+
+def test_here():
+    if time.timezone == -45900:
+        pytest.skip("not on this PC")
+
+@pytest.mark.skip(reason="on no PC")
+def test_nowhere():
+    pass
+""")
+    repo.commit()
+    code, said = repo.ci("run")
+    assert code == 1 and "tests/test_a.py::test_it failed as on another PC, Python 3." in said
+    assert "failed on Python" not in said
+    assert "tests/test_c.py::test_here was left out as on another PC: not on this PC" in said
+    assert "test_nowhere" not in said
+    tool = repo.tool()
+    tree = tool.tree_of(commit)
+    record = tool.result(tree)
+    [first] = [p for p in record["parts"] if "tests/test_a.py" in p["ran"] and not p.get("elsewhere")]
+    # the next run puts the longest first, by the times of the pass that leaves nothing out
+    assert tool.read(tool.home() / "seconds.json")["tests/test_a.py"] == first["ran"]["tests/test_a.py"]
+    [part] = [p for p in record["parts"] if "tests/test_a.py" in p["ran"] and p.get("elsewhere")]
+    part["ran"] = {}
+    tool.write(tool.home() / tree / "result.json", record)
+    assert tool.state(tree) == ("red", ["tests/test_a.py was not run as on another PC"])
+
+
+def test_a_program_in_use_is_not_deleted_as_on_windows_server(repo):
+    """Here Windows deletes a program that runs by one of its names. The second pass must not. The program is held
+    here as Windows holds one that runs: others may read and delete it, and not write."""
+    repo.put("tests/another_pc.py", (ROOT / "tests" / "another_pc.py").read_text(encoding="utf-8"))
+    repo.put("tests/test_a.py", """import ctypes, os, pathlib
+import pytest
+
+@pytest.mark.parametrize("delete", [lambda p: os.remove(p), lambda p: p.unlink()])
+def test_it(tmp_path, delete):
+    program = tmp_path / "held.exe"
+    program.write_bytes(b"MZ")
+    kernel = ctypes.WinDLL("kernel32")
+    kernel.CreateFileW.restype = ctypes.c_void_p
+    held = ctypes.c_void_p(kernel.CreateFileW(str(program), 0x80000000, 5, None, 3, 0, None))
+    with pytest.raises(PermissionError):
+        delete(program)
+    assert program.exists()
+    kernel.CloseHandle(held)
+    delete(program)
+    assert not program.exists()
+    with pytest.raises(FileNotFoundError):
+        delete(program)
+""")
+    for as_there, found in ((["-p", "tests.another_pc"], "2 passed"), ([], "2 failed")):
+        done = subprocess.run([sys.executable, "-m", "pytest", "-q", *as_there, "-p", "no:cacheprovider",
+                               f"--basetemp={repo.folder / 't'}"], cwd=repo.here, capture_output=True,
+                              encoding="utf-8", errors="replace", timeout=300, check=False)
+        assert found in done.stdout, done.stdout + done.stderr
 
 
 def test_a_run_that_is_cut_off_is_not_green_and_blocks_nobody(repo):
@@ -220,7 +326,8 @@ def test_a_run_that_is_cut_off_is_not_green_and_blocks_nobody(repo):
 
 
 def test_the_built_program_and_the_owners_own_checks_count(repo, monkeypatch):
-    repo.put("tools/check_built.py", "import sys\nprint(*sys.argv[1:])\n")
+    repo.put("tools/check_built.py", "import sys\nsys.stdout.reconfigure(encoding='utf-8')\n"
+             "print(*sys.argv[1:])\n")
     repo.put("scan.py", "import pathlib\nraise SystemExit('BAD' in pathlib.Path('prog.py').read_text())\n")
     tool = repo.tool()
     commit = repo.commit()
@@ -229,7 +336,8 @@ def test_the_built_program_and_the_owners_own_checks_count(repo, monkeypatch):
     code, said = repo.ci("run")
     logs = tool.home() / tool.tree_of(commit)
     assert code == 0 and "making the installer" not in said and (logs / "extra-my-scan.txt").exists()
-    assert (logs / "tools-check_built.py.txt").read_text().split()[-2:] == ["--iscc", "C:/inno/ISCC.exe"]
+    given = (logs / "tools-check_built.py.txt").read_text(encoding="utf-8").split()
+    assert given[-2:] == ["--iscc", "C:/inno/ISCC.exe"]
     monkeypatch.delenv("FM_CI_ISCC")
     for name in ("ProgramFiles", "ProgramFiles(x86)"):
         monkeypatch.setenv(name, str(repo.folder))
@@ -242,7 +350,7 @@ def test_the_built_program_and_the_owners_own_checks_count(repo, monkeypatch):
     # one that cannot run is not left out quietly
     for text, why in (('{"x": ["no-such-scanner"]}', "no-such-scanner, for the check x, is not on this PC"),
                       ('{"x": "python scan.py"}', "is not of the form"), ("{", "is not of the form")):
-        (tool.home() / "extra.json").write_text(text)
+        (tool.home() / "extra.json").write_text(text, encoding="utf-8")
         code, said = repo.ci("run")
         assert code == 1 and why in said and why in repo.ci("need")[1]
 
@@ -294,6 +402,22 @@ def test_no_run_starts_on_a_disk_that_is_nearly_full(repo, monkeypatch):
     assert repo.ci("run")[0] == 0
 
 
+@pytest.mark.skipif(os.name != "nt", reason="only Windows clears the temporary folder of a PC in use")
+def test_a_run_keeps_nothing_where_windows_clears_up(repo, monkeypatch):
+    tool, local, temporary = repo.tool(), repo.folder / "Local", repo.folder / "Local" / "Temp"
+    for name, value in {"LOCALAPPDATA": local, "TEMP": temporary, "TMP": temporary}.items():
+        monkeypatch.setenv(name, str(value))
+    assert tool.where() == repo.folder / "copies"               # the one that was chosen
+    monkeypatch.delenv("FM_CI_FOLDER")
+    assert tool.where() == local
+    # and a run goes there, with the folders of its tests
+    repo.commit()
+    seen = []
+    monkeypatch.setattr(tool, "test", lambda commit, tree, branch, place: seen.append(place))
+    tool.run(repo.git("rev-parse", "HEAD").strip(), "main")
+    assert [place.parent for place in seen] == [local] and seen[0].name.startswith("fm-ci-")
+
+
 def test_two_runs_at_once_take_turns(repo):
     log = repo.folder / "log"
     log.touch()
@@ -310,7 +434,7 @@ def test_it():
     # neither is the newest of a branch as far as they know, so none makes way for the other
     runs = [repo.begin("run", commit, "--branch", "") for commit in (first, second)]
     assert [run.communicate(timeout=900) and run.returncode for run in runs] == [0, 0]
-    assert log.read_text().split() == ["in", "out"] * 2
+    assert log.read_text(encoding="utf-8").split() == ["in", "out"] * 2
 
 
 def test_a_test_file_that_no_part_holds_is_not_green(repo, monkeypatch):
@@ -346,7 +470,7 @@ def test_a_part_waits_for_memory(repo, monkeypatch):
 def test_the_hook_never_harms_a_commit(repo, monkeypatch):
     def hook():
         done = subprocess.run(["git", "hook", "run", "post-commit"], cwd=repo.here, capture_output=True,  # noqa: S607
-                              text=True)
+                              encoding="utf-8", errors="replace")
         return done.returncode, done.stdout + done.stderr
     repo.commit()
     results = repo.here / ".git" / "local-ci"

@@ -106,7 +106,7 @@ def test_unusable_state_files_are_reported_not_hidden(tmp_path, monkeypatch):
 
 def test_settings_that_cannot_be_read_are_the_usual_ones_and_that_is_said(tmp_path, monkeypatch):
     monkeypatch.setattr(core, "SETTINGS", tmp_path / "settings.json")
-    usual = {"notify": True, "checkAfter": 20, "hidden": {}, "lists": None}
+    usual = {"notify": True, "checkAfter": 20, "hidden": {}, "lists": None, "patternsDaily": True}
     assert core.load_settings() == usual and core.storage_error() is None       # nothing was chosen yet
     core.change_settings(lambda data: data.update(notify=False, checkAfter=60))
     read = Path.read_text

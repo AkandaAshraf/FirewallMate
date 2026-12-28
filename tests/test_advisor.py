@@ -7,6 +7,7 @@ import os
 import re
 import socket
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace
 
@@ -14,7 +15,7 @@ import pytest
 
 import advisor
 import sentinel_app
-from ztmon import core, flows, loopback, redact, respond, web
+from ztmon import again, core, flows, loopback, redact, respond, web
 
 
 # ------------------------------------------------------------------ helpers
@@ -58,7 +59,7 @@ class Stub(BaseHTTPRequestHandler):
 @pytest.fixture
 def server():
     Stub.reply, Stub.status, Stub.seen, Stub.challenges = b"{}", 200, [], []
-    httpd = HTTPServer(("127.0.0.1", 0), Stub)
+    httpd = again.ask(lambda: HTTPServer(("127.0.0.1", 0), Stub))
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     yield httpd.server_address[1]
@@ -323,11 +324,11 @@ def test_ollama_problems_are_explained(server, monkeypatch):
     with monkeypatch.context() as held:
         held.setattr("http.client.HTTPResponse.read", lambda *_: b"[" * 100_000)
         with pytest.raises(advisor.AdvisorError,
-                           match=r"^ollama did not answer: (its answer has another form$|Expecting value: line 1 )"):
+                           match=r"^ollama did not answer: (Too many brackets inside|Expecting value)"):
             advisor.ask(cfg, "p")
     with monkeypatch.context() as held:                     # and here it gives up on every PC
         held.setattr(advisor.json, "loads", gives_up)
-        with pytest.raises(advisor.AdvisorError, match=r"^ollama did not answer: its answer has another form$"):
+        with pytest.raises(advisor.AdvisorError, match=r"^ollama did not answer: Too many brackets inside brackets"):
             advisor.ask(cfg, "p")
     assert len(Stub.seen) == 4                              # each of them was really asked
     with pytest.raises(advisor.AdvisorError, match="did not answer"):
@@ -352,10 +353,10 @@ def test_ollama_is_sent_nothing_while_another_account_has_its_port(server, monke
 @pytest.mark.parametrize("family,address", [(socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")])
 def test_only_a_program_of_this_account_counts_as_ours(monkeypatch, family, address):
     try:
-        door = socket.create_server((address, 0), family=family)
+        door = again.ask(lambda: socket.create_server((address, 0), family=family))
     except OSError:
         pytest.skip("this PC has no IPv6")
-    with door, socket.create_connection(door.getsockname()[:2], 30) as sock:
+    with door, again.connection(door.getsockname()[:2], 30) as sock:
         assert loopback.is_ours(sock)
         listed = loopback.rows(family)
         for seen in ([], [row._replace(pid=4) for row in listed],
@@ -376,7 +377,7 @@ def test_an_endless_reply_of_ollama_is_not_read_to_its_end(server, monkeypatch):
     (b"HTTP/1.1 200 OK\r\nX-Slow: ", b"a", b'\r\n\r\n{"response": "late"}'),
     (b"HTTP/1.1 200 OK\r\n\r\n", b" ", b'{"response": "late"}')])
 def test_a_reply_of_ollama_that_drips_in_is_given_up_in_time(start, drop, end):
-    door, over = socket.create_server(("127.0.0.1", 0)), threading.Event()
+    door, over = again.ask(lambda: socket.create_server(("127.0.0.1", 0))), threading.Event()
 
     def drip():
         caller, _ = door.accept()
@@ -391,6 +392,31 @@ def test_a_reply_of_ollama_that_drips_in_is_given_up_in_time(start, drop, end):
     thread = threading.Thread(target=drip, daemon=True)
     thread.start()
     with door, pytest.raises(advisor.AdvisorError, match="not complete after 1 seconds"):
+        advisor.ask({"provider": "ollama", "url": f"http://127.0.0.1:{door.getsockname()[1]}/api/generate",
+                     "timeout_seconds": 1}, "p")
+    over.set()
+    thread.join(60)
+
+
+@pytest.mark.parametrize("drop", [b" ", b""], ids=["drips", "silent"])
+@pytest.mark.parametrize("start", [b"HTTP/1.1 200 OK\r\nX-Slow: ", b'HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\n{'],
+                         ids=["in the head", "in the answer"])
+def test_a_wait_that_windows_ends_early_is_still_a_reply_that_came_too_late(monkeypatch, start, drop):
+    # Windows ended 114 of 480 waits up to 11 ms before their time, so the clock had not come as far when the reply
+    # was cut off. Here it never does. It is "too late" all the same: after that Ollama is left alone for a while.
+    monkeypatch.setattr(advisor, "time", SimpleNamespace(**{**vars(time), "monotonic": lambda: 0.0}))
+    door, over = again.ask(lambda: socket.create_server(("127.0.0.1", 0))), threading.Event()
+
+    def answer():
+        caller, _ = door.accept()
+        with caller, contextlib.suppress(OSError):          # it hangs up
+            caller.recv(65536)
+            caller.sendall(start)
+            while not over.wait(0.1):
+                caller.sendall(drop)
+    thread = threading.Thread(target=answer, daemon=True)
+    thread.start()
+    with door, pytest.raises(advisor.TimedOut, match="not complete after 1 seconds"):
         advisor.ask({"provider": "ollama", "url": f"http://127.0.0.1:{door.getsockname()[1]}/api/generate",
                      "timeout_seconds": 1}, "p")
     over.set()
@@ -766,7 +792,7 @@ def test_an_ollama_that_is_not_there_or_cut_off_counts_as_no_answer(monkeypatch)
                 got += conn.recv(65536)
             conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n{\"response\": \"half")
     monkeypatch.setattr(advisor, "_run_command", lambda cfg, prompt: "fine")
-    with socket.create_server(("127.0.0.1", 0)) as listener:
+    with again.ask(lambda: socket.create_server(("127.0.0.1", 0))) as listener:
         threading.Thread(target=cut_off, daemon=True).start()
         for port in (listener.getsockname()[1], 1):
             cfg = enabled("ollama", backup="codex", url=f"http://127.0.0.1:{port}/api/generate")
@@ -778,7 +804,7 @@ def test_an_ollama_that_is_not_there_or_cut_off_counts_as_no_answer(monkeypatch)
 def test_an_ollama_that_says_nothing_is_not_asked_again_at_once(monkeypatch):
     """A real wait of a second, for a program that takes the question and stays silent."""
     monkeypatch.setattr(advisor, "_run_command", lambda cfg, prompt: "fine")
-    with socket.create_server(("127.0.0.1", 0)) as silent:
+    with again.ask(lambda: socket.create_server(("127.0.0.1", 0))) as silent:
         cfg = enabled("ollama", backup="agy", timeout_seconds=1, url=f"http://127.0.0.1:{silent.getsockname()[1]}/")
         trouble = advisor.Trouble()
         assert advisor.answer(cfg, "p", trouble=trouble) == ("fine", "agy, for Ollama")

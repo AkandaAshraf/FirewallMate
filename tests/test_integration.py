@@ -27,6 +27,8 @@ from pathlib import Path
 
 import pytest
 
+from ztmon import again
+
 pytestmark = [pytest.mark.integration,
               pytest.mark.skipif(os.name != "nt", reason="the dashboards only run on Windows")]
 
@@ -37,8 +39,15 @@ KEY_HEADER = "X-ZTS-Key"
 
 def free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
+        again.ask(lambda: sock.bind(("127.0.0.1", 0)))
         return sock.getsockname()[1]
+
+
+def surroundings(data: Path, **more: str) -> dict[str, str]:
+    """The environment of a program that a test starts: a state folder of its own, and no way out to the
+    internet. After two minutes the dashboard starts its daily look for new patterns, which leads nowhere here."""
+    ours = {name: value for name, value in os.environ.items() if not name.lower().endswith("_proxy")}
+    return {**ours, "HTTPS_PROXY": "http://127.0.0.1:9", "ZTSENTINEL_DATA": str(data), "PYTHONUNBUFFERED": "1", **more}
 
 
 class Dashboard:
@@ -48,12 +57,12 @@ class Dashboard:
         self.script, self.state_path, self.data = script, state_path, data
         self.port = port or free_port()
         self.base = f"http://127.0.0.1:{self.port}"
-        self.env = dict(os.environ, ZTSENTINEL_DATA=str(data), PYTHONUNBUFFERED="1")
+        self.env = surroundings(data)
         self.proc = subprocess.Popen(
             [sys.executable, str(ROOT / script), "--port", str(self.port), "--interval", "5",
              *(["--no-notify"] if script == "sentinel_app.py" else [])],
             env=self.env, cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, creationflags=NO_WINDOW)
+            encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
         self.key = ""
 
     def wait_until_ready(self, timeout: float = 240.0) -> dict:
@@ -87,7 +96,7 @@ class Dashboard:
             data = body if isinstance(body, bytes) else json.dumps(body).encode()
             send.setdefault("Content-Type", "application/json")
         req = urllib.request.Request(self.base + path, data=data, method=method, headers=send)
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+        opener = again.opener(urllib.request.ProxyHandler({}), _NoRedirect())
         try:
             with opener.open(req, timeout=timeout) as resp:
                 return resp.status, resp.headers, resp.read().decode("utf-8", "replace")
@@ -190,10 +199,32 @@ def test_state_folder_holds_the_key_and_nothing_unexpected(sentinel):
     assert "api.key" in names and names <= {"api.key", "helper.key", "lists.key", "own_addresses.json",
                                                     "events.jsonl", "events.jsonl.1", "allowlist.json",
                                                     "alerts.jsonl",     # only if this PC gives a reason for one
-                                                    "baseline.json", "flows.json",
+                                                    "baseline.json", "flows.json", "zerotier.json",
+                                                    "patterns-state.json",      # once it runs for two minutes
                                                     "powershell-modules.cache"}     # see core.powershell_env
     assert re.fullmatch(r"[A-Za-z0-9_-]{32,}", sentinel.key)
     assert ROOT not in sentinel.data.parents                 # never the checkout's own state folder
+
+
+def test_what_these_tests_start_has_no_way_to_the_internet(tmp_path):
+    """The part that downloads takes the way it is told to take. Here somebody listens there, and hears where it
+    wanted to go. In the other tests nobody does."""
+    env = surroundings(tmp_path)
+    assert [value for name, value in env.items() if name.lower().endswith("_proxy")] == ["http://127.0.0.1:9"]
+    with socket.create_server(("127.0.0.1", 0)) as way:
+        way.settimeout(60)
+        going = subprocess.Popen(
+            [sys.executable, "-c", "import fetch_lists; fetch_lists.fetch('https://firewallmate.test/', 10)"],
+            env={**env, "HTTPS_PROXY": f"http://127.0.0.1:{way.getsockname()[1]}"}, cwd=str(ROOT),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
+        try:
+            caller, _ = way.accept()
+            with caller:
+                caller.settimeout(60)
+                assert caller.recv(4096).startswith(b"CONNECT firewallmate.test:443 ")
+        finally:
+            going.kill()
+            going.wait()
 
 
 # -------------------------------------------------------- access over HTTP
@@ -239,8 +270,7 @@ def test_the_shortcut_flow_swaps_a_ticket_for_a_session_cookie(sentinel):
     assert sentinel.request(f"/?t={web.make_ticket(sentinel.key, sentinel.port, now=time.time() - 300)}")[0] == 401
 
     jar = http.cookiejar.CookieJar()
-    browser = urllib.request.build_opener(urllib.request.ProxyHandler({}),
-                                          urllib.request.HTTPCookieProcessor(jar))
+    browser = again.opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(jar))
     with browser.open(sentinel.sign_in_url(), timeout=30) as opened:
         html = opened.read().decode()
         address, _, value = opened.url.partition("#page=")
@@ -290,7 +320,7 @@ def test_idle_connections_cannot_freeze_the_dashboard(sentinel):
     held = []
     try:
         for n in range(160):
-            sock = socket.create_connection(("127.0.0.1", sentinel.port), timeout=5)
+            sock = again.connection(("127.0.0.1", sentinel.port), timeout=5)
             if n % 4 == 0:
                 sock.sendall(b"GET /api/state HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Slow: ")
             held.append(sock)
@@ -528,8 +558,9 @@ def test_acknowledge_makes_current_findings_report_again(sentinel):
 
 def test_a_second_copy_refuses_to_start(sentinel):
     proc = subprocess.run(
-        [sys.executable, str(ROOT / "sentinel_app.py"), "--port", str(sentinel.port)],
-        env=sentinel.env, cwd=str(ROOT), capture_output=True, text=True, timeout=60, creationflags=NO_WINDOW)
+        [sys.executable, str(ROOT / "sentinel_app.py"), "--port", str(sentinel.port), "--no-notify"],
+        env=sentinel.env, cwd=str(ROOT), capture_output=True, encoding="utf-8", errors="replace", timeout=60,
+        creationflags=NO_WINDOW)
     assert proc.returncode == 0 and "already running" in proc.stdout
     assert sentinel.json("/api/state")[0] == 200                           # the first one is unharmed
 
@@ -613,8 +644,8 @@ def test_the_sessions_dashboard_reports_a_stranger_on_its_port_and_fails(tmp_pat
     try:
         proc = subprocess.run(
             [sys.executable, str(ROOT / "sessions_app.py"), "--port", str(squatter.port)],
-            env=dict(os.environ, ZTSENTINEL_DATA=str(data)), cwd=str(ROOT), capture_output=True, text=True,
-            timeout=60, creationflags=NO_WINDOW)
+            env=dict(os.environ, ZTSENTINEL_DATA=str(data)), cwd=str(ROOT), capture_output=True, encoding="utf-8",
+            errors="replace", timeout=60, creationflags=NO_WINDOW)
         key = (data / "api.key").read_text(encoding="ascii").strip()
     finally:
         squatter.close()
@@ -707,8 +738,8 @@ def _chosen_browser() -> str:
     if said is None:
         with contextlib.suppress(OSError, subprocess.SubprocessError):
             said = subprocess.run([shutil.which("git") or "git", "-C", str(ROOT), "config", "--get",
-                                   "firewallmate.testbrowser"], capture_output=True, text=True, timeout=20,
-                                  check=False).stdout
+                                   "firewallmate.testbrowser"], capture_output=True, encoding="utf-8",
+                                   errors="replace", timeout=20, check=False).stdout
     return (said or "").strip()
 
 
@@ -819,8 +850,8 @@ def test_sentinel_page_renders_live_data_in_a_real_browser(sentinel, tmp_path):
 def test_sentinel_page_shows_the_full_firewall_check(sentinel, tmp_path):
     wait_for_next_pass(sentinel)
     sentinel.json("/api/firewall")          # takes seconds as administrator; the page then gets the kept answer
-    dom, _ = render(sentinel.sign_in_url, tmp_path / "fw")
-    assert 'class="fw-verdict"' in dom
+    dom, log = render(sentinel.sign_in_url, tmp_path / "fw")
+    assert 'class="fw-verdict"' in dom, (text_of(dom, "fw-status"), text_of(dom, "headline"), log[-1500:])
     for question in ("owner", "service", "profiles", "listening"):
         assert f'data-fw-item="{question}"' in dom
 
@@ -926,11 +957,11 @@ def test_a_window_left_open_across_a_restart_says_it_is_signed_out(tmp_path):
     dash.script, dash.state_path, dash.data, dash.key = "staged", "/api/state", data, ""
     dash.port = free_port()
     dash.base = f"http://127.0.0.1:{dash.port}"
-    dash.env = dict(os.environ, ZTSENTINEL_DATA=str(data), PYTHONUNBUFFERED="1")
+    dash.env = surroundings(data)
     dash.proc = subprocess.Popen(
         [sys.executable, "-c", SESSION_GONE, str(dash.port), str(tmp_path / "snap.json")],
-        env=dash.env, cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-        creationflags=NO_WINDOW)
+        env=dash.env, cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8",
+        errors="replace", creationflags=NO_WINDOW)
     try:
         dash.wait_until_ready(timeout=60)
         dom, log = render(dash.sign_in_url, tmp_path / "profile")
@@ -974,11 +1005,11 @@ def test_hostile_vpn_names_are_shown_as_text_and_never_run(tmp_path):
     dash.script, dash.state_path, dash.data, dash.key = "staged", "/api/state", data, ""
     dash.port = free_port()
     dash.base = f"http://127.0.0.1:{dash.port}"
-    dash.env = dict(os.environ, ZTSENTINEL_DATA=str(data), PYTHONUNBUFFERED="1")
+    dash.env = surroundings(data)
     dash.proc = subprocess.Popen(
         [sys.executable, "-c", STAGED_DASHBOARD, str(dash.port), str(tmp_path / "snap.json")],
-        env=dash.env, cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-        creationflags=NO_WINDOW)
+        env=dash.env, cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8",
+        errors="replace", creationflags=NO_WINDOW)
     try:
         state = dash.wait_until_ready(timeout=60)
         dom, log = render(dash.sign_in_url, tmp_path / "profile")

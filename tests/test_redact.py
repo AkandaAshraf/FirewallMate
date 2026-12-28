@@ -88,6 +88,15 @@ def test_the_digest_still_says_something_useful():
     assert history["distinct_days"] == 2 and history["busiest_hours"] == [3]
 
 
+def test_a_zerotier_that_is_switched_off_is_not_told_as_one_that_does_not_answer():
+    def told(**zt):
+        got = redact.build_digest({**STATE, "zt": {"ok": False, **zt}}, HISTORY)[0]["zerotier"]
+        return got["api_ok"], got["installed"], got["switched_off"]
+    assert told() == (False, True, False)                           # then something may go unseen
+    assert told(stopped=True) == (False, True, True) and told(installed=False) == (False, False, False)
+    assert told(ok=True, stopped=False, installed=True) == (True, True, False)
+
+
 def test_the_same_peer_keeps_the_same_label_everywhere():
     _, digest, _ = prompt_text()
     conn = digest["live_zerotier_connections"][0]

@@ -21,7 +21,7 @@ from collections.abc import Callable
 from pathlib import PureWindowsPath
 from typing import Any
 
-from . import core, remote
+from . import core, etw, remote
 from .core import clean_text
 
 VALID, BROKEN, NONE, UNKNOWN = "valid", "not valid", "none in the file", "not known"
@@ -123,11 +123,16 @@ class Makers:
                 if len(self._held) >= KEPT:
                     self._held.clear()
                 self._held[path] = held
-            facts.update(held[1], service=clean_text(", ".join(self._windows.services().get(pid, [])[:3]), 120),
-                         named=self._named(path))
+            facts.update(held[1], service=self._service(path, pid), named=self._named(path))
         except Exception:           # whatever is wrong with one file, the next one and the check have to go on
             facts["signature"] = UNKNOWN
         return facts
+
+    def _service(self, path: str, pid: int) -> str:
+        """The Windows services that run in this program. It can have ended, and its number be another one's by now."""
+        names = self._windows.services().get(pid)
+        now = self._windows.where(pid) if names else None
+        return clean_text(", ".join(names[:3]), 120) if now and etw._long(now[0]).lower() == path.lower() else ""
 
     def _facts(self, path: str, size: int) -> dict[str, str]:
         said = self._windows.facts(path)
@@ -293,6 +298,19 @@ def told(facts: dict[str, str]) -> dict[str, str]:
     if facts["tool"]:
         said["known_remote_control_program"] = facts["tool"]
     return said
+
+
+def told_starter(name: str, folder: str, facts: dict[str, str]) -> str:
+    """A program that started another one, in a few words for an AI. The same goes for it as for `told`."""
+    said = [folder, f"signed by {_words(facts['signer']) or 'somebody'}" if facts["signature"] == VALID
+            else {NONE: "no signature", BROKEN: "signature not valid"}.get(facts["signature"], "maker not known")]
+    if disguised(facts):
+        said.append(HIDDEN)
+    if facts["service"] and folder == "windows":
+        said.append(f"service {_words(facts['service'])}")
+    if facts["tool"]:
+        said.append(f"known remote control program {facts['tool']}")
+    return f"{name} ({', '.join(said)})"
 
 
 def _programs(path: str) -> PureWindowsPath | None:

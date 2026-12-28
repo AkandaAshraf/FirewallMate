@@ -108,8 +108,10 @@ def test_each_program_writes_down_what_ended_it(tmp_path, program):
     """With a port there cannot be, each ends before it looks at anything."""
     (tmp_path / "advisor.json").write_text(json.dumps({"port": "99999x"}), encoding="utf-8")
     (tmp_path / "helper.key").write_text("h" * 43, encoding="utf-8")
-    more = ["--config", str(tmp_path / "advisor.json"), "--preview"] if program == "advisor.py" else ["--port", "99999"]
-    got = subprocess.run([sys.executable, str(ROOT / program), *more], capture_output=True, text=True, timeout=120,
+    more = {"advisor.py": ["--config", str(tmp_path / "advisor.json"), "--preview"],
+            "sentinel_app.py": ["--port", "99999", "--no-notify"]}.get(program, ["--port", "99999"])
+    got = subprocess.run([sys.executable, str(ROOT / program), *more], capture_output=True, encoding="utf-8",
+                         errors="replace", timeout=120,
                          env={**os.environ, "ZTSENTINEL_DATA": str(tmp_path)}, check=False)
     assert got.returncode == 1, got.stderr
     line = (tmp_path / "faults.log").read_text(encoding="utf-8")

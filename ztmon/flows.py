@@ -17,6 +17,15 @@ same name, or a verdict was given without these facts, the AI is asked again;
 until it answers, the page goes on showing the old verdict as an old one. A
 false alarm costs a look, a miss can cost a lot: nothing here makes a verdict
 milder, and what is known to be remote control is never simply "safe".
+
+Windows names the program behind a connection only by its number, and gives the
+number of a program that ended to another one. Where it is not certain that the
+name is right (see etw.Programs), that is counted, shown, and told to the AI.
+
+A shell or a download tool does what it is told, so its own name says little.
+Each group therefore also keeps what started its program, and what started
+that, from the moment of the connection: a second later both may be gone. How
+they were called is kept in memory only (see calls.py).
 """
 from __future__ import annotations
 
@@ -24,17 +33,18 @@ import hashlib
 import ipaddress
 import json
 import math
+import ntpath
 import re
 import secrets
 import threading
 import time
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Callable
 from pathlib import PureWindowsPath
 
-from . import core, makers
+from . import calls, core, makers
 from .core import clean_text, norm_ip, to_itself
-from .etw import Programs, describe
+from .etw import STARTERS, Programs, describe
 from .names import MISPLACED, false_name
 from .threat import SENSITIVE_PORTS, Listeners, dynamic_port_start
 
@@ -63,6 +73,7 @@ KEPT_FOR_NEW = 4
 KEPT_FOR_SERIOUS = 2
 ANSWER_WITHIN = 600.0
 TRIES = 2
+MAX_STARTERS = 3                # different ways in which a program was started, for one group: the latest ones
 MAX_FILES = 4                   # different files of one name in one group; for another one the least worrying goes
 MAX_PROCESSES = 200             # of one path, that wait to be compared with their file
 MAX_PENDING = 16                # and while some were not looked at yet: nobody knows how worrying those are
@@ -82,7 +93,7 @@ _SEARCHES = {1900, 5353, 5355, 137, 138, 3702, 67, 68}
 _NAME = re.compile(r"[A-Za-z0-9._-]{1,32}")
 LIKE_ADDRESS = re.compile(r"\d{1,3}(?:[._-]\d{1,3}){3}|[0-9a-fA-F]{10}|S-1-\d", re.I)
 _KEPT = ("direction", "protocol", "program", "folder", "network", "port", "guessed", "first", "last", "times",
-         "verdict", "files", "crowded")
+         "verdict", "files", "crowded", "unsure", "starters")
 _DIRECTIONS, _PROTOCOLS = ("in", "out"), ("tcp", "udp")
 NETWORKS = ("internet", "local network", "ZeroTier", "Tailscale", "group address")
 
@@ -157,6 +168,8 @@ class Flows:
         self._made: dict[str, tuple[float, dict[str, str], int]] = {}   # path -> when looked at, what, which process
         # path as shown -> path, the processes that run from it: still to be looked at
         self._unread: dict[str, tuple[str, list[int]]] = {}
+        # what started a program, still to be looked at: its group, the row for it, and the process numbers and paths
+        self._begun: deque[tuple[dict, dict, list[tuple[int, str]]]] = deque(maxlen=makers.KEPT)
         self._programs, self._clock = programs or Programs(), clock
         self._tell = tell or (lambda title, text: None)
         self._lock = threading.RLock()
@@ -216,11 +229,16 @@ class Flows:
                      and all(isinstance(v, str) for v in f.values()) and f["signature"] in makers.SIGNATURES
                      ][:MAX_PENDING] if isinstance(row.get("files"), list) else []
             group = {**{k: row.get(k) for k in _KEPT}, "guessed": row.get("guessed") is True, "verdict": said,
-                     "files": files, "crowded": row.get("crowded") is True, "remotes": {}, "tries": 0}
+                     "files": files, "crowded": row.get("crowded") is True, "remotes": {}, "tries": 0,
+                     # up to 2.1.1 nobody checked whether the name was right
+                     "unsure": min(row["unsure"] if _number(row.get("unsure")) else row["times"], row["times"]),
+                     "starters": _starters(row.get("starters"), now)}
             seen = self._groups.get(_ident(group))
             if seen:                                        # read late: some of it has been seen again by now
                 group.update(last=seen["last"], times=group["times"] + seen["times"], remotes=seen["remotes"],
-                             files=seen["files"] or files, crowded=group["crowded"] or seen["crowded"])
+                             unsure=group["unsure"] + seen["unsure"],
+                             files=seen["files"] or files, crowded=group["crowded"] or seen["crowded"],
+                             starters=_newest(group["starters"] + seen["starters"]))
             self._give_up(group)
             self._groups[_ident(group)] = group
         self._recount()
@@ -237,7 +255,8 @@ class Flows:
             try:
                 core._atomic_write(self.path, json.dumps({
                     "started": self.started, "asked": self._asked, "had": self._had,
-                    "groups": [{k: g[k] for k in _KEPT} for g in self._groups.values()]}))
+                    "groups": [{**{k: g[k] for k in _KEPT}, "starters": [_kept_starter(s) for s in g["starters"]]}
+                               for g in self._groups.values()]}))
                 core._storage("cannot write the list of connections", None)
                 self._dirty = False
             except OSError as exc:
@@ -288,6 +307,19 @@ class Flows:
     def _look_at_files(self) -> None:
         """Find out who made the programs seen lately. A few at a time: a large file takes a while."""
         end = time.monotonic() + LOOK_SECONDS
+        self._look_at_their_files(end)
+        self._look_at_starters(end)
+
+    def _look_at_starters(self, end: float) -> None:
+        while self._look and self._begun and time.monotonic() < end:
+            group, starter, line = self._begun.popleft()
+            facts = [self._look(path, pid) for pid, path in line]
+            with self._lock:
+                starter["by"] = facts
+                starter.pop("new", None)
+                group["starters"], self._dirty = _newest(group["starters"]), True
+
+    def _look_at_their_files(self, end: float) -> None:
         while self._look and time.monotonic() < end:
             with self._lock:
                 if not self._unread:
@@ -343,6 +375,36 @@ class Flows:
         files.append(facts or {**dict.fromkeys(makers.FIELDS, ""), "path": shown, "signature": makers.UNKNOWN})
         self._give_up(group, shown)
 
+    def _started_by(self, group: dict, pid: int, now: float) -> None:
+        """Note what started this program, while Windows still says it."""
+        line: list[tuple[int, str]] = getattr(self._programs, "started_by", lambda pid: [])(pid)
+        if not line:
+            return
+        # Many of Windows' services run from one file, and which of them it was makes a difference
+        mark = [(path, number if ntpath.basename(path).lower() == "svchost.exe" else 0) for number, path in line]
+        for row in group["starters"]:
+            if row.get("mark") == mark:
+                row["last"], row["times"] = now, row["times"] + 1
+                if row["line"] != line:
+                    row.update(line=line, calls=[self._call(number) for number, _ in line])
+                return
+        row = {"by": [{**dict.fromkeys(makers.FIELDS, ""), "path": makers.shown(path), "signature": makers.UNKNOWN}
+                      for _, path in line], "last": now, "times": 1, "mark": mark, "new": self._look is not None,
+               "line": line, "calls": [self._call(number) for number, _ in line]}
+        group["starters"] = _newest([*group["starters"], row])
+        if self._look:
+            self._begun.append((group, row, line))
+
+    def _call(self, pid: int) -> str:
+        line = getattr(self._programs, "call", lambda pid: "")(pid)
+        return calls.shown(line) if line else ""
+
+    def _called(self, group: dict, pid: int) -> None:
+        """Note how this program was called, if it still runs. One that ended before leaves what is known of others."""
+        before, call = group.get("called", (0, ""))
+        if before != pid:
+            group["called"] = pid, self._call(pid) or call
+
     def _give_up(self, group: dict, newest: str = "") -> None:
         """Four places for the files of one name. Old versions of an updated program fill them, or files put there for
         that: a new one must not go unseen. The least worrying goes, and none that nobody has looked at yet."""
@@ -378,6 +440,7 @@ class Flows:
             # anybody was listening here. Later on, what it sent has been seen.
             direction = "out"
         program, folder = self._programs(pid)
+        sure = getattr(self._programs, "sure", lambda pid: True)(pid)
         if program == "unknown" and name:
             program = name
         program = clean_text(program, 64)
@@ -397,7 +460,7 @@ class Flows:
             group = {"direction": direction, "protocol": protocol, "program": program,
                      "folder": folder, "network": network, "port": 0 if port >= DYNAMIC else port, "guessed": guessed,
                      "first": now, "last": now, "times": 0, "verdict": None, "files": [], "crowded": False,
-                     "remotes": {}, "tries": 0}
+                     "unsure": 0, "starters": [], "remotes": {}, "tries": 0}
             ident = _ident(group)
             if ident not in self._groups and self._count[_kind(group)] >= MAX_OF_ONE:
                 group["port"] = MANY                        # one more port says nothing
@@ -410,7 +473,11 @@ class Flows:
                 self._count[_kind(group)] += 1
             group = self._groups[ident]
             group["last"], group["times"], self._dirty = now, group["times"] + 1, True
+            group["unsure"] += not sure
             self._made_by(group, pid)
+            if not (by_rule(group) or (group["verdict"] or {}).get("verdict") == "safe"):
+                self._called(group, pid)
+            self._started_by(group, pid, now)
             remotes = group["remotes"]
             remotes.pop(remote, None)
             remotes[remote] = now                           # newest last
@@ -470,8 +537,9 @@ class Flows:
         return now - group["first"] < NEW_SECONDS and group["first"] - self.started > NEW_SECONDS
 
     def _waits(self, group: dict) -> bool:
-        """Its file is about to be looked at: an opinion can wait for that, but not for one new file after another."""
-        if not any(f["path"] in self._unread for f in group["files"]):
+        """Its file, or that of what started it, is about to be looked at: an opinion can wait for that, but not for
+        one new file after another."""
+        if not (any(f["path"] in self._unread for f in group["files"]) or any(s.get("new") for s in group["starters"])):
             group.pop("waits", None)
             return False
         return 0 <= self._clock() - group.setdefault("waits", self._clock()) < WAIT_FOR_FILES
@@ -598,8 +666,7 @@ class Flows:
     def title(self, ident: str) -> str:
         with self._lock:
             group = self._groups.get(ident)
-            return "" if group is None else (f"{group['program']}, {'to' if group['direction'] == 'out' else 'from'} "
-                                             f"the {group['network']}")
+            return "" if group is None else _way(group)
 
     def _told(self, number: int, group: dict, now: float) -> dict:
         """What the AI is told about a group: fixed words, numbers and a program's name."""
@@ -607,7 +674,11 @@ class Flows:
         return {"n": number, "protocol": group["protocol"],
                 "direction": "probably out" if group["guessed"] else group["direction"],
                 "program": told_name(group["program"]),
+                "name_confirmed": "yes" if not group["unsure"] else
+                "no" if group["unsure"] >= group["times"] else "not every time",
                 "made_by": [makers.told(f) for f in group["files"]] or "not known",
+                "started_by": [", started by ".join(map(_told_starter, s["by"])) for s in _latest_first(group)]
+                or "not known",
                 "program_folder": group["folder"], "network": group["network"],
                 "port": "many ports" if group["port"] == MANY else group["port"] or "random high port",
                 "usual_service": service(group["port"]) or "none known",
@@ -645,9 +716,14 @@ class Flows:
                     told.append(group)
             self._dirty = True
         for group in told[:3]:
-            way = "to" if group["direction"] == "out" else "from"
-            self._tell("🔎 A connection looks suspicious", f"{group['program']}, {way} the {group['network']}. "
-                       "The All connections card on the dashboard says why. Nothing was blocked.")
+            text = [f"{_way(group)}."]
+            if group["starters"]:
+                text.append(f"It was started by {_named(_latest_first(group)[0]['by'][0])['name']}.")
+            if group["unsure"]:
+                each = "" if group["unsure"] >= group["times"] else "each time "
+                text.append(f"It is not certain {each}that it was {group['program']}.")
+            self._tell(f"🔎 An {'incoming' if group['direction'] == 'in' else 'outgoing'} connection looks suspicious",
+                       " ".join([*text, "The All connections card on the dashboard says why. Nothing was blocked."]))
         return len(stored)
 
     def failed(self, batch_id) -> None:
@@ -678,7 +754,12 @@ class Flows:
                 else:
                     state = "asking" if ident in asking else "none" if g["tries"] >= TRIES else "waiting"
                     verdict = {"verdict": state, "why": "", "by": "", "at": None}
-                rows.append({"id": ident, **{k: g[k] for k in _KEPT if k not in ("verdict", "files")},
+                rows.append({"id": ident, **{k: g[k] for k in _KEPT if k not in ("verdict", "files", "starters")},
+                             "called": g.get("called", (0, ""))[1],
+                             "starters": [{"last": s["last"], "times": s["times"], "by": [
+                                 {**_named(f), "call": call}
+                                 for f, call in zip(s["by"], s.get("calls") or [""] * STARTERS, strict=False)]}
+                                          for s in _latest_first(g)],
                              "verdict": {k: v for k, v in verdict.items() if k not in ("basis", "since")},
                              "old": not rule and self._outdated(g), "files": [dict(f) for f in g["files"]],
                              "service": service(g["port"]), "new": self._is_new(g, now),
@@ -693,6 +774,52 @@ class Flows:
                     "askLimit": self._ask_limit(self._waiting(now), now)}
 
 
+def _newest(starters: list[dict]) -> list[dict]:
+    """Those that say the same are one, and of the others the latest stay."""
+    found: dict[object, dict] = {}
+    for row in starters:
+        # which service it is belongs to it, and that is not known before it was looked at
+        same = id(row) if row.get("new") else tuple((f["path"].lower(), f["service"]) for f in row["by"])
+        before = found.get(same)
+        if before:
+            row.update(last=max(row["last"], before["last"]), times=row["times"] + before["times"])
+        found[same] = row
+    return sorted(found.values(), key=lambda s: s["last"])[-MAX_STARTERS:]
+
+
+def _latest_first(group: dict) -> list[dict]:
+    return sorted(group["starters"], key=lambda s: -s["last"])
+
+
+def _kept_starter(row: dict) -> dict:
+    return {"last": row["last"], "times": row["times"], "by": [{k: v for k, v in f.items() if v} for f in row["by"]]}
+
+
+def _starters(rows: object, now: float) -> list[dict]:
+    """The same as read from the disk, as far as it is in order."""
+    found = []
+    for row in rows if isinstance(rows, list) else []:
+        by = row.get("by") if isinstance(row, dict) else None
+        if (isinstance(by, list) and 0 < len(by) <= STARTERS and _number(row.get("last")) and row["last"] <= now
+                and _number(row.get("times")) and all(
+                    isinstance(f, dict) and set(f) <= set(makers.FIELDS) and f.get("path")
+                    and all(isinstance(v, str) for v in f.values()) and f.get("signature") in makers.SIGNATURES
+                    for f in by)):
+            found.append({"last": row["last"], "times": row["times"],
+                          "by": [{**dict.fromkeys(makers.FIELDS, ""), **f} for f in by]})
+    return _newest(found)
+
+
+def _named(facts: dict[str, str]) -> dict[str, str]:
+    name, folder = describe(facts["path"])
+    return {**facts, "name": clean_text(name, 64), "folder": folder}
+
+
+def _told_starter(facts: dict[str, str]) -> str:
+    named = _named(facts)
+    return makers.told_starter(told_name(named["name"]), named["folder"], facts)
+
+
 def _together(old: dict, new: dict) -> dict:
     """The new verdict, which also stands for the makers that only the old one knew, or they would be asked about
     again whenever their files come back. The worse of the two counts then: the new one says nothing about those."""
@@ -702,6 +829,19 @@ def _together(old: dict, new: dict) -> dict:
         return new
     kept = old if VERDICTS.index(old["verdict"]) > VERDICTS.index(new["verdict"]) else new
     return {**kept, "basis": sorted(others.union(new["basis"])), "since": since}
+
+
+def _way(group: dict) -> str:
+    """Which program it is and who opened the connection, in words that nobody takes for the other way round."""
+    here = group["direction"] == "out"
+    place = f"the {group['network']}{' network' if group['network'] in ('ZeroTier', 'Tailscale') else ''}"
+    if group["network"] == "group address":
+        way = f"{'this PC' if here else 'another device'} called a group of devices on the network"
+    elif here:
+        way = f"this PC {'most likely ' if group['guessed'] else ''}opened a connection to {place}"
+    else:
+        way = f"another device opened a connection to this PC, from {place}"
+    return f"{group['program']}: {way}"
 
 
 def _exposed(group: dict) -> bool:

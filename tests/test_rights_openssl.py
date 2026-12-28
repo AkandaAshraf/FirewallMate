@@ -22,14 +22,15 @@ ASK = "import _hashlib; print(_hashlib.openssl_sha256(b'').hexdigest()[:8])"
 def planted(tmp_path):
     """An environment whose OPENSSL_CONF changes what OpenSSL does, without a
     library to load: it asks for approved algorithms only, and there are none."""
-    config = tmp_path / "planted.cnf"
+    config = tmp_path / "planted.cnf"                   # by its name alone: OpenSSL cannot open every path
     config.write_text("openssl_conf = init\n[init]\nalg_section = algs\n[algs]\ndefault_properties = fips=yes\n",
                       encoding="ascii")
-    return dict(os.environ, OPENSSL_CONF=str(config))
+    return dict(os.environ, OPENSSL_CONF=config.name)
 
 
-def ask(python, env):
-    return subprocess.run([str(python), "-E", "-s", "-c", ASK], capture_output=True, text=True, timeout=60, env=env)
+def ask(python, env, folder):
+    return subprocess.run([str(python), "-E", "-s", "-c", ASK], capture_output=True, encoding="utf-8",
+                          errors="replace", timeout=60, env=env, cwd=folder)
 
 
 def put_there_by_setup():
@@ -44,14 +45,14 @@ def test_the_installed_python_does_not_let_a_variable_configure_openssl(tmp_path
     made = tmp_path / "venv"
     subprocess.run([sys.executable, "-I", "-m", "venv", "--without-pip", str(made)], check=True, timeout=120)
     python = made / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    if ask(python, planted).returncode == 0:
+    if ask(python, planted, tmp_path).returncode == 0:
         pytest.skip("this Python's OpenSSL does not read OPENSSL_CONF")
     packages = Path(sysconfig.get_path("purelib", "venv", {"base": str(made), "platbase": str(made)}))
     if put := put_there_by_setup():
         source, name, pth, line = put
         shutil.copy(source, packages / name)
         (packages / pth).write_text(line + "\n", encoding="ascii")
-    answer = ask(python, planted)
+    answer = ask(python, planted, tmp_path)
     assert answer.returncode == 0 and answer.stdout.strip() == "e3b0c442", answer.stderr[-300:]
 
 

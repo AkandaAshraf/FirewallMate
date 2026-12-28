@@ -175,9 +175,12 @@ BODIES = {              # what each address would really do; a new address needs
     "/api/remote": {"action": "stop", "tool": "anydesk", "sure": True}, "/api/notify": {"on": False},
     "/api/advisor/choose": {"preset": "ollama"}, "/api/advisor/test": {"preset": "ollama"},
     "/api/ask": {"key": "summary"}, "/api/hide": {"key": "x", "hide": False}, "/api/advice": {},
+    "/api/zerotier/mine": {"ip": demo.PEER_WEB, "nwid": demo.NWID, "device": "a1b2c3d4e5"},
     "/api/test-toast": {}, "/api/acknowledge": {}, "/api/trial/mark": {"key": "x", "mark": "right"},
     "/api/lists/choose": {"on": True, "at": "12:00"}, "/api/lists/now": {}, "/api/lists/job": {},
-    "/api/lists/part": {"run": "x", "list": "drop4", "entries": []}, "/api/lists/done": {"run": "x", "list": "drop4"}}
+    "/api/lists/part": {"run": "x", "list": "drop4", "entries": []}, "/api/lists/done": {"run": "x", "list": "drop4"},
+    "/api/patterns/daily": {"on": False}, "/api/patterns/now": {},
+    "/api/patterns/part": {"run": "x", "text": "x"}, "/api/patterns/done": {"run": "x", "size": 1}}
 
 
 def test_no_other_key_opens_an_address_that_changes_something(start, stage, tmp_path):
@@ -216,16 +219,18 @@ def test_no_other_key_opens_an_address_that_changes_something(start, stage, tmp_
     # the same requests from the page do what they say, so it was the key that stopped them
     page = {"Cookie": cookie, web.PAGE_HEADER: value}
     said = {(m, p): dash.request(p, method=m, headers=page, body=BODIES[p])[0] for m, p in CHANGING}
-    # no trial, no AI helper is running, and the stage downloads nothing, so there is no download to add to
-    not_now = {"/api/trial/mark", "/api/advisor/test", "/api/ask",
-               "/api/lists/now", "/api/lists/part", "/api/lists/done"}
+    # no trial, no AI helper is running, the stage downloads nothing, so there is no download to add to, and no
+    # ZeroTier address has another device than before
+    not_now = {"/api/trial/mark", "/api/advisor/test", "/api/ask", "/api/zerotier/mine",
+               "/api/lists/now", "/api/lists/part", "/api/lists/done",
+               "/api/patterns/now", "/api/patterns/part", "/api/patterns/done"}
     assert {p for (_, p), status in said.items() if status != 200} == not_now, said
     assert {r["did"] for r in dash.did(*ACTS, "fetch")} == {"block", "switch", "services", "end", "fetch"}
     assert any(r["title"].endswith("FirewallMate") for r in dash.did("toast")[toasts:])
     state = dash.state()
     assert (state["response"]["mode"], state["notify"], state["checkAfter"]["seconds"]) == ("advise", False, 5)
     assert state["allowlist"]["ips"] == [KNOCKER] and state["advisor"]["wanted"] == "ollama"
-    assert (state["lists"]["on"], state["lists"]["at"]) == (True, "12:00")
+    assert (state["lists"]["on"], state["lists"]["at"]) == (True, "12:00") and state["patterns"]["daily"] is False
     assert dash.request("/api/lists/job", method="POST", headers=wrong["the list downloader's"], body={})[0] == 200
 
 

@@ -19,7 +19,7 @@
 
   // Only findings that name a real remote party can be allowlisted. Exposure
   // and firewall notes describe this PC's own posture: there is nobody to trust.
-  const TRUSTABLE = new Set(["zt-inbound", "inbound", "failed-logon", "remote-logon", "smb-session", "unusual", "listed"]);
+  const TRUSTABLE = new Set(["zt-inbound", "inbound", "failed-logon", "remote-logon", "smb-session", "unusual", "listed", "zerotier"]);
   // A block stops what comes in. It would do nothing about a program here that calls out.
   const blockable = (e) => e.kind !== "listed" || (e.meta.direction === "in" && !e.meta.lifeline);
   // The chip shown where a Trust button would go. It has to track what the
@@ -42,6 +42,8 @@
                       "unusual": "find out what it is",
                       "remote-tool": "see the top of the page",
                       "listed": "find out what the program is",
+                      "pattern": "find out what it is",
+                      "zerotier": "look at your ZeroTier network",
                       "sentinel-blind": "restart the PC" };
 
   function sideHint(e) {
@@ -347,6 +349,7 @@
   // alert can show "blocked" instead of offering the button a second time.
   let blockedIps = new Set();
   let trustedIps = new Set();
+  let movedIps = new Set();           // addresses on ZeroTier with another device now: trust does not count there
   let blockProblem = "";        // why blocks may do nothing now, or ""
 
   /* ---------- alerts ---------- */
@@ -431,7 +434,9 @@
         </div>
         <div class="alert-side">
           ${TRUSTABLE.has(e.kind) && e.source
-            ? `${trustedIps.has(e.source) ? `<span class="chip c-good">trusted</span>` : `<button class="btn" data-trust="${esc(e.source)}"
+            ? `${trustedIps.has(e.source) ? (movedIps.has(e.source)
+                 ? `<span class="chip c-warn" title="Another ZeroTier device has this address now">trust is on hold</span>`
+                 : `<span class="chip c-good">trusted</span>`) : `<button class="btn" data-trust="${esc(e.source)}"
                  title="${e.kind === "listed" ? "Only if you know whose address this is: it is on a threat list. Once trusted it raises no alert any more, also when it connects to this PC, and the AI firewall never blocks it. " : ""}Undo it in the Trusted card. This opens nothing in the firewall.">${
                  e.kind === "listed" ? "I know this address: stop alerts from" : "Trust: stop alerts from"} ${esc(e.source)}</button>`}
                ${!blockable(e) ? "" : blockedIps.has(e.source)
@@ -444,6 +449,7 @@
           ${e.kind === "inbound-rule" && e.meta && e.meta.name
             ? `<button class="btn" data-fw-find="${esc(e.meta.name)}"
                  data-fw-label="${esc(e.meta.rule || "")}">Switch off this rule…</button>` : ""}
+          ${e.kind === "zerotier" && e.meta.trusted && e.meta.device ? mineButton(e.source, e.meta) : ""}
           ${e.hideable ? `<button class="btn" data-hide="${esc(e.key)}" data-as="${esc(e.hideAs)}"
                  title="It comes back if it happens again. The history keeps it.">This was me, hide it</button>` : ""}
           ${e.key ? askButton(e) : ""}
@@ -456,6 +462,7 @@
       b.addEventListener("click", () => trust("ips", b.dataset.trust)));
     each(host, "[data-block]").forEach((b) =>
       b.addEventListener("click", () => setBlock(b.dataset.block, "block", b.dataset.reason, b)));
+    wireMine(host);
     each(host, "[data-mark]").forEach((b) => b.addEventListener("click", () =>
       respondTo({ key: b.dataset.markKey, mark: b.dataset.mark }, b, "/api/trial/mark")));
     each(host, "[data-hide]").forEach((b) => b.addEventListener("click", () =>
@@ -465,6 +472,13 @@
     each(host, "[data-fw-find]").forEach((b) =>
       b.addEventListener("click", () => fwFind(b.dataset.fwFind, b.dataset.fwLabel)));
   }
+
+  // For a trusted address where another ZeroTier device is now. It says which one, so that a click counts for that one only.
+  const mineButton = (ip, m) => `<button class="btn" data-mine="${esc(ip)}" data-nwid="${esc(m.nwid)}" data-device="${esc(m.device)}"
+    title="Only if you know why the device changed: trust counts for this address again.">The new device is mine</button>`;
+  const wireMine = (host) => each(host, "[data-mine]").forEach((b) => b.addEventListener("click", () =>
+    respondTo({ ip: b.dataset.mine, nwid: b.dataset.nwid, device: b.dataset.device }, b, "/api/zerotier/mine",
+      `Trusted again: ${b.dataset.mine}. Its alerts go at the next look.`)));
 
   // Instead of what stood there, which may have been an all-clear.
   function renderTitles(events) {
@@ -621,7 +635,12 @@
         notice(slow ? "The rules are still being read. The list changes when that is done."
           : "The rules were not read again: FirewallMate did not answer. The list below is the old one.", slow);
       }
-      if (slow) {
+      if (!fwData) {                    // an empty card looks like one without a fault
+        $("fw-status").className = "fw-status" + (slow ? "" : " is-err");
+        $("fw-status").textContent = slow ? "The rules are still being read."
+          : "The rules could not be read yet: FirewallMate did not answer. It is asked again.";
+      }
+      if (slow || !fwData) {
         clearTimeout(fwAgain);
         fwAgain = setTimeout(fwKeep, 3000);
       }
@@ -882,7 +901,7 @@
       b.addEventListener("click", () => trust("vpns", b.dataset.vpn, b.dataset.vpnAction)));
   }
 
-  function renderAllowlist(al, addresses) {
+  function renderAllowlist(al, addresses, moved) {
     const buckets = [["ips", "IP"], ["users", "Account"]];
     const parts = [];
     for (const [k, label] of buckets) {
@@ -896,6 +915,16 @@
               data-untrust-bucket="${esc(k)}" data-untrust-value="${esc(v)}"
               aria-label="Stop trusting ${esc(v)}">✕</button>
           </span>`).join("")}</div>
+      </div>`);
+    }
+    if (moved.length) {
+      parts.push(`<div style="margin-bottom:8px" id="moved-addresses">
+        <div class="eyebrow" style="margin-bottom:5px">Trust on hold</div>
+        <div class="faint" style="margin-bottom:5px">Another ZeroTier device has these addresses now. Compare its number with the
+          list of members where you manage that network.</div>
+        ${moved.map((m) => `<div class="row" style="margin-bottom:4px">
+          <span class="chip c-warn">${esc(m.ip)}: was ${esc(m.before)}, is ${esc(m.device)}</span>
+          ${mineButton(m.ip, m)}</div>`).join("")}
       </div>`);
     }
     if (addresses.length) {
@@ -919,6 +948,7 @@
     each(host, "[data-untrust-value]").forEach((b) =>
       b.addEventListener("click", () =>
         trust(b.dataset.untrustBucket, b.dataset.untrustValue, "remove")));
+    wireMine(host);
     each(host, "[data-own]").forEach((b) =>
       b.addEventListener("click", () => trust("own", b.dataset.own, b.dataset.ownAction)));
   }
@@ -1085,7 +1115,7 @@
              ["codex", "Codex (sends to OpenAI)"]],
   };
   // Stands beside the list, so that it is read before anything is chosen there.
-  const OLLAMA_NOTE = `With "no other AI", nothing leaves this PC. If you choose one here, what is asked is sent to its maker
+  const OLLAMA_NOTE = `With "no other AI", no question leaves this PC. If you choose one here, what is asked is sent to its maker
     whenever Ollama cannot answer, also for the reviews, threats and connections that are asked about without a click.
     Claude Code uses your Claude plan.`;
   const aiPicked = {};              // chosen in a list and not in use yet: kept while the rows are drawn again
@@ -1210,26 +1240,30 @@
       return;
     }
     const since = Date.now() - 7 * 86400000;
-    const cut = lists.map((l) => (l.length >= PAST_ROWS && new Date(l[l.length - 1].ts) > since ? new Date(l[l.length - 1].ts) : null));
-    const rows = lists.flat().sort((a, b) => new Date(b.ts) - new Date(a.ts));
+    // One whose time cannot be right is listed at the latest moment it can be from: a wrong clock must not hide an alert.
+    const odd = (e) => { const d = new Date(e.ts); return isNaN(d) || d < since || d > Date.now() + 60000; };
+    const when = (e) => (odd(e) ? new Date(e.moment * 1000) : new Date(e.ts));
+    const cut = lists.map((l) => (l.length >= PAST_ROWS && when(l[l.length - 1]) > since ? when(l[l.length - 1]) : null));
+    const rows = lists.flat().sort((a, b) => when(b) - when(a));
     const days = new Map();                 // newest first, as they come
     for (const e of rows) {
-      const d = new Date(e.ts);
-      if (isNaN(d) || d < since) continue;
+      const d = when(e);
+      if (d < since) continue;
       const day = d.toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "long" });
       if (!days.has(day)) days.set(day, new Map());
       const seen = days.get(day), id = `${e.severity}|${e.title}|${e.mistaken}`;
       if (seen.has(id)) seen.get(id).times += 1;
       else seen.set(id, { e, at: d, times: 1 });
     }
-    const all = rows.filter((e) => new Date(e.ts) >= since).length;
+    const all = rows.filter((e) => when(e) >= since).length;
     $("past-count").textContent = `${all}${cut.some(Boolean) ? "+" : ""} entries`;
     host.innerHTML = ["Alerts", "Notes"].map((what, i) => (cut[i] ? `<div class="ai-help warn">${what} from before
       ${esc(fmtWhen(cut[i]))} are not listed here: there are too many.</div>` : "")).join("") + ([...days].map(([day, seen]) => `<div class="past-day"><h3>${esc(day)}</h3>${[...seen.values()].map((r) =>
-      `<div class="past-row"><span>${esc(r.at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }))}</span>
+      `<div class="past-row"><span>${odd(r.e) ? "?" : esc(r.at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }))}</span>
         <span><span class="chip ${SEV_CHIP[r.e.severity] || ""}">${esc(r.e.severity)}</span></span>
         <span>${esc(r.e.title)}${r.times > 1 ? ` <span class="faint">and ${r.times - 1} more that day</span>` : ""}${
-          r.e.mistaken ? `<div class="faint">${esc(r.e.mistaken)}</div>` : ""}</span></div>`).join("")}</div>`).join("")
+          r.e.mistaken ? `<div class="faint">${esc(r.e.mistaken)}</div>` : ""}${
+          odd(r.e) ? `<div class="faint">When exactly is not known: its time cannot be right. It was on this day or before.</div>` : ""}</span></div>`).join("")}</div>`).join("")
       || `<div class="empty">Nothing was found in the last 7 days.</div>`);
   }
 
@@ -1343,6 +1377,33 @@
       <div class="faint cx-path">${esc(f.path)}</div>`;
   }
 
+  // Windows gives the number of a program that ended to another one, so a name can be the wrong one.
+  function cxName(g) {
+    const worry = ["unusual", "suspicious"].includes(g.verdict.verdict);
+    if (!g.unsure) return "";
+    if (g.unsure >= g.times) return `<div class="${worry ? "cx-bad" : "faint"}">Name not confirmed: this may have been another program.</div>`;
+    return worry
+      ? `<div class="faint">Name not confirmed for ${esc(g.unsure)} of ${esc(g.times)}: those may have been another program.</div>` : "";
+  }
+
+  // What started the program, and what started that. A shell does what it is told, so this says more than its own name.
+  function cxStarted(g) {
+    if (g.verdict.verdict === "safe" || (g.program === "System" && !g.files.length)) return "";     // nothing starts Windows itself
+    const who = (f) => `${f.name} (${[f.folder, f.signature === "valid" ? `signed by ${f.signer || "somebody"}`
+      : f.signature === "not valid" ? "signature not valid" : f.signature === "none in the file" ? "no signature" : "maker not known",
+    f.service ? `service ${f.service}` : "", f.tool ? `remote control: ${f.tool}` : ""].filter(Boolean).join(", ")})`;
+    const calls = [[g.program, g.called], ...(g.starters[0] ? g.starters[0].by.map((f) => [f.name, f.call]) : [])]
+      .filter(([, call]) => call);
+    // What the program was told to do. Only where somebody has to look: it is long, and seldom of use elsewhere.
+    const about = "The latest one known. It is told to no AI and gone when FirewallMate ends. "
+      + "*** stands for what looks like a name, a password or a key.";
+    const lines = !["unusual", "suspicious"].includes(g.verdict.verdict) ? "" : calls.map(([name, call]) =>
+      `<div class="faint cx-call" title="${esc(about)}">Command line of ${esc(name)}: <code>${esc(call)}</code></div>`).join("");
+    return lines + g.starters.map((s) => `<div class="faint cx-by" title="${esc(s.by.map((f) => f.path).join("\n"))}">Started by ${
+      esc(s.by.map(who).join(", started by "))}${g.starters.length > 1 ? `; ${esc(cxAgo(s.last))}` : ""}</div>`).join("")
+      + (g.starters.length ? "" : `<div class="faint cx-by">What started it is not known.</div>`);
+  }
+
   // Somebody has selected text in the table, to copy it. That holds the table still, but not
   // for long: a selection that was forgotten must not keep a new verdict from being seen.
   const CX_SELECTED_MS = 60000;
@@ -1377,7 +1438,8 @@
     const rows = d.groups.filter((g) => (which === "all" || g.direction === which
         || (which === "new" && g.new) || (which === "look" && ["unusual", "suspicious"].includes(g.verdict.verdict)))
       && (!words || [g.program, g.folder, g.network, g.service, g.protocol, g.port, ...g.remotes,
-        ...g.files.flatMap((f) => [f.path, f.signer, f.product, f.company, f.service])].join(" ").toLowerCase().includes(words)));
+        ...g.starters.flatMap((s) => s.by),
+        ...g.files].flatMap((f) => f && f.path ? [f.name, f.path, f.signer, f.product, f.company, f.service] : f).join(" ").toLowerCase().includes(words)));
     $("cx-count").textContent = `${Math.min(rows.length, CX_ROWS)} of ${d.groups.length} groups`;
     if (leaveRows) return;
     draw($("cx-rows"), rows.slice(0, CX_ROWS).map((g) => {
@@ -1385,10 +1447,11 @@
       const by = v.by === "rules" ? "checked by rules" : v.by ? `Opinion of ${v.by}, ${cxAgo(v.at)}. It can be wrong.` : "";
       const ask = { key: `connections:${g.id}` };
       return `<tr>
-        <td><span class="chip ${g.direction === "in" ? "c-warn" : "c-net"}">${g.direction === "in" ? "in" : g.guessed ? "out?" : "out"}</span>
-          ${g.guessed ? `<div class="faint">looked like an answer; its start was not seen</div>` : ""}</td>
+        <td><span class="chip ${g.direction === "in" ? "c-warn" : "c-net"}">${g.direction === "in" ? "incoming" : g.guessed ? "outgoing?" : "outgoing"}</span>
+          <div class="faint">${g.guessed ? "looked like an answer; its start was not seen"
+            : g.direction === "in" ? "another device opened it" : "this PC opened it"}</div></td>
         <td class="cx-prog">${esc(g.program)}${g.new ? ` <span class="chip c-info">new</span>` : ""}<div class="faint">${esc(g.folder)}</div>
-          ${g.files.map(cxFile).join("")}</td>
+          ${cxName(g)}${g.files.map(cxFile).join("")}${cxStarted(g)}</td>
         <td>${esc(g.network)}<div class="faint ip">${g.remotes.slice(0, 2).map(esc).join(", ")}${g.remoteCount > 2 ? ` and ${g.remoteCount - 2}${g.remoteCount >= 50 ? "+" : ""} more` : ""}</div></td>
         <td>${esc(g.protocol.toUpperCase())} ${esc(g.port === -1 ? "many ports" : g.port || "random")}<div class="faint">${g.service ? `usually ${esc(g.service)}` : ""}</div></td>
         <td>${esc(cxAgo(g.last))}<div class="faint">${esc(g.times)} seen</div></td>
@@ -1646,11 +1709,11 @@
         ${esc(version)}. ${out(RELEASES, "See what is new")}</span></div>` : ""));
     each($("lists-ask"), "[data-lists]").forEach((b) => b.addEventListener("click", () =>
       respondTo({ on: b.dataset.lists === "yes" }, b, "/api/lists/choose", b.dataset.lists === "yes"
-        ? "On. The first download starts within a few minutes." : "Off. Nothing is downloaded.")));
+        ? "On. The first download starts within a few minutes." : "Off. No list is downloaded.")));
 
     const used = l.groups.filter((g) => g.inUse).length;
     $("lists-count").textContent = l.on ? `${l.groups.reduce((n, g) => n + (g.inUse ? g.entries : 0), 0)} in use` : "off";
-    $("lists-state").textContent = !l.on ? "off: nothing is downloaded or compared"
+    $("lists-state").textContent = !l.on ? "off: no list is downloaded or compared"
       : l.running ? "downloading…" : used === l.groups.length ? "on" : used ? "on, but one list is missing" : "on, no list yet";
     $("lists-state").className = `chip ${l.on && used === l.groups.length ? "c-good" : l.on && !l.running ? "c-warn" : ""}`;
     const hours = [...Array(24).keys()].map((h) => `${String(h).padStart(2, "0")}:00`);
@@ -1675,6 +1738,51 @@
       <td>${!l.on ? "not used" : g.inUse ? "in use" : g.age === null ? "none yet" : "too old, not used"}${
         g.problem && l.on ? `<br><span class="dim">Last download: ${esc(g.problem)}${g.inUse ? ". The one before stays in use" : ""}.</span>` : ""}</td>
     </tr>`).join(""));
+  }
+
+  /* ---------- detection patterns ---------- */
+  let patternsDaily = true;
+
+  function renderPatterns(p) {
+    $("patterns-card").hidden = !p;
+    if (!p) return;
+    patternsDaily = p.daily;
+    const have = p.version ? `Version ${p.version} of ${p.made}` : "No pattern database";
+    say("patterns-count", p.version ? `${p.entries} patterns` : "none");
+    say("patterns-state", p.running ? "looking for a newer one…" : !p.version ? "none"
+      : p.kind === "program" && p.setUp ? "needs a newer FirewallMate"
+      : p.expired ? `out of date since ${p.expires}` : !p.setUp ? "as it came with the program"
+      : p.fault || p.gone ? "the downloaded one is not in use"
+      : p.kind && p.kind !== "same" && p.kind !== "updated" ? "last check failed" : "up to date as far as known");
+    $("patterns-state").className = `chip ${p.running ? "" : p.expired || p.failingDays || p.fault || p.gone
+      || (p.setUp && p.kind && p.kind !== "same" && p.kind !== "updated") ? "c-warn" : p.version ? "c-good" : ""}`;
+    $("patterns-now").hidden = !p.setUp;
+    $("patterns-daily").hidden = !p.setUp;
+    $("patterns-now").disabled = p.running || p.wait > 0;
+    $("patterns-now").title = p.wait > 0 ? `The last check was a moment ago: ${p.wait} seconds left` : "";
+    say("patterns-daily", p.daily ? "Daily check: on" : "Daily check: off");
+    $("patterns-daily").setAttribute("aria-pressed", String(Boolean(p.daily)));
+    const checked = p.checked ? `Last check ${agoSeconds(p.checked)}: ` : "";
+    say("patterns-result", !p.setUp
+      ? `${have}. Pattern updates are not set up in this version of FirewallMate: the patterns come with the program and are renewed with it. Nothing is downloaded.`
+      : p.running ? `${have}. Looking for a newer one…`
+      : p.kind === "program" ? `${checked}a newer database is there, but ${p.problem}. Update FirewallMate to get it. ${have} stays in use.`
+      : p.problem ? `${checked}the update failed: ${p.problem}. ${have} stays in use.`
+      : p.result ? `${checked}${p.result}`
+      : `${have}. ${p.daily ? "No check has been made yet: the first one comes a few minutes after the start." : "No check has been made yet."}`);
+    say("patterns-help", [
+      p.version ? `In use: version ${p.version}, made ${p.made}, good until ${p.expires}, ${
+        p.downloaded ? "downloaded" : "as it came with the program"}.` : "",
+      p.expired && p.setUp ? `It is past that date. Its patterns stay in use. ${p.kind === "program" ? "The newer one needs a newer FirewallMate."
+        : !p.daily ? "The daily check is off, so no newer one was looked for: press Update now."
+        : p.problem ? "The last check failed. If that goes on, somebody may be keeping updates from this PC: press Update now."
+        : p.kind ? "The last check found no newer one: none was published yet, or somebody keeps it from this PC."
+        : "A newer one is looked for soon."}` : "",
+      p.failingDays ? `No check got through for ${p.failingDays} days.` : "",
+      p.gone ? `This PC has had version ${p.remembered}, and that file is missing or damaged. Nothing older than it is taken.` : "",
+      p.fault ? `${p.fault[0].toUpperCase()}${p.fault.slice(1)}.` : "",
+      p.setUp && !p.daily ? "The daily check is off: a newer database comes only when you press Update now." : "",
+      p.setUp && p.daily ? "A newer one is looked for once a day." : ""].filter(Boolean).join(" "));
   }
 
   /* ---------- main loop ---------- */
@@ -1757,6 +1865,7 @@
     part("the top of the page", () => renderHead(state));
     part("Check again after", () => renderCheckAfter(state.checkAfter));
     part("Threat lists", () => renderLists(state.lists, state.version));
+    part("Detection patterns", () => renderPatterns(state.patterns));
     $("foot-version").textContent = `FirewallMate ${state.version || ""}`;
     $("btn-notify").textContent = state.notify ? "Notifications: on" : "Notifications: off";
     $("btn-notify").setAttribute("aria-pressed", String(Boolean(state.notify)));
@@ -1768,6 +1877,7 @@
     part("answers of the AI", () => { aiQuestions = new Map((state.questions || []).map((q) => [q.key, q])); });
     part("the trial", () => renderTrial(state.trial));
     trustedIps = new Set((state.allowlist || {}).ips || []);
+    movedIps = new Set((state.ztMoved || []).map((m) => m.ip));
     part("Blocked", () => renderBlocked(state.blocked || [], state.blockedKnown));
     part("remote-control programs", () => { if (state.remote) renderTools(state.remote); });
     part("what was found", () => renderAlerts(state.events, state.ok, state.stale || (state.unchecked || []).length > 0,
@@ -1780,7 +1890,7 @@
     part("ZeroTier networks", () => renderNets(state.zt.networks, unmade.zerotier));
     part("ZeroTier devices", () => renderPeers(state.zt.peers, state.zt, unmade.zerotier));
     part("VPNs on this PC", () => renderVpns(state.vpns || [], state.allowlist || {}, unmade.vpns));
-    part("Trusted", () => renderAllowlist(state.allowlist, state.accountAddresses || []));
+    part("Trusted", () => renderAllowlist(state.allowlist, state.accountAddresses || [], (state.ztMoved || []).filter((m) => m.held)));
     part("AI second opinion", () => renderAdvice(state.advice, state.advisor));
     part("AI firewall", () => renderResponse(state.response));
     loadConnections();
@@ -1826,7 +1936,14 @@
     respondTo({}, e.currentTarget, "/api/lists/now", "The download has started."));
   $("lists-toggle").addEventListener("click", (e) =>
     respondTo({ on: !listsOn }, e.currentTarget, "/api/lists/choose", listsOn
-      ? "Off. Nothing is downloaded or compared any more." : "On. The first download starts within a few minutes."));
+      ? "Off. No list is downloaded or compared any more." : "On. The first download starts within a few minutes."));
+
+  $("patterns-now").addEventListener("click", (e) =>
+    respondTo({}, e.currentTarget, "/api/patterns/now", "Looking for newer detection patterns."));
+  $("patterns-daily").addEventListener("click", (e) =>
+    respondTo({ on: !patternsDaily }, e.currentTarget, "/api/patterns/daily", patternsDaily
+      ? "Off. A newer pattern database comes only when you press Update now."
+      : "On. A newer pattern database is looked for once a day."));
 
   $("check-after").addEventListener("change", (e) =>
     respondTo({ seconds: Number(e.currentTarget.value) }, e.currentTarget, "/api/check-after",

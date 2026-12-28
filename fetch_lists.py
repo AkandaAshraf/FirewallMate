@@ -30,12 +30,13 @@ import urllib.error
 import urllib.request
 from collections.abc import Iterator
 
-from ztmon import lists, web
+from ztmon import again, lists, patterns, plain, web
 from ztmon.open import elevated
 
 SECONDS = 60.0                  # for what is in one file, however slowly it is sent
 QUIET_SECONDS = 20.0            # for one step of it
 WHOLE_SECONDS = 600.0           # for everything: the dashboard waits no longer than that either
+PATTERN_SECONDS = 120.0         # for the pattern database from the first step to the last, whatever the server does
 AGENT = "FirewallMate"          # no version and nothing about this PC
 
 
@@ -65,8 +66,7 @@ def fetch(url: str, limit: int, clock=time.monotonic) -> str:
         raise ValueError("only https addresses are asked")
     until = clock() + SECONDS
     request = urllib.request.Request(url, headers={"User-Agent": AGENT, "Accept": "*/*"})  # noqa: S310 - https, above
-    opener = urllib.request.build_opener(
-        _NoRedirect(), urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+    opener = again.opener(_NoRedirect(), context=ssl.create_default_context())
     try:
         with opener.open(request, timeout=QUIET_SECONDS) as reply:
             if reply.status != 200:
@@ -108,8 +108,8 @@ def fetch(url: str, limit: int, clock=time.monotonic) -> str:
 def newest_release(text: str) -> str:
     """The number of the newest release, out of GitHub's answer. Nothing else in it is used."""
     try:
-        tag = json.loads(text)["tag_name"]
-    except (ValueError, KeyError, TypeError, RecursionError):
+        tag = plain.loads(text)["tag_name"]
+    except (ValueError, KeyError, TypeError):
         raise FetchError("form") from None
     if not isinstance(tag, str) or not lists.newer(tag.removeprefix("v"), "0.0.0"):
         raise FetchError("form")
@@ -134,17 +134,17 @@ class Dashboard:
         request = urllib.request.Request(
             f"http://127.0.0.1:{self.port}{path}", data=json.dumps(payload).encode("utf-8"), method="POST",
             headers={web.HEADER: self._key, "Content-Type": "application/json"})
-        opener = urllib.request.build_opener(_NoRedirect(), urllib.request.ProxyHandler({}))
+        opener = again.opener(_NoRedirect(), urllib.request.ProxyHandler({}))
         try:
             with opener.open(request, timeout=30) as reply:
-                answer = json.loads(reply.read(web.REPLY_LIMIT).decode("utf-8"))
+                answer = plain.loads(reply.read(web.REPLY_LIMIT).decode("utf-8"))
         except urllib.error.HTTPError as exc:
             code = exc.code
             exc.close()
             if code == 409:
                 raise lists.ListError("the dashboard did not take it") from None
             raise NoDashboard(f"the dashboard answered {code}") from None
-        except (OSError, ValueError, RecursionError, http.client.HTTPException):
+        except (OSError, ValueError, http.client.HTTPException):
             raise NoDashboard("the dashboard did not answer") from None
         return answer if isinstance(answer, dict) else {}
 
@@ -176,6 +176,45 @@ def bring(dashboard: Dashboard, run: str, ident: str, get=fetch) -> None:
         dashboard.tell("/api/lists/done", {**whose, "count": len(entries), "made": made, "note": note})
     except lists.ListError:
         print(f"{ident}: the dashboard did not take it, and says why", file=sys.stderr)
+
+
+def within(seconds: float, get, url: str, limit: int) -> str:
+    """What `get` brings, if it brings it within `seconds` in all: also a server that never answers,
+    or answers one step at a time, is left after that."""
+    found: list = []
+
+    def run() -> None:
+        try:
+            found.append(get(url, limit))
+        except BaseException as exc:    # handed to the one who waits
+            found.append(exc)
+    thread = threading.Thread(target=run, name="patterns", daemon=True)
+    thread.start()
+    thread.join(seconds)
+    if not found:
+        raise FetchError("slow")
+    if isinstance(found[0], BaseException):
+        raise found[0]
+    return found[0]
+
+
+def bring_patterns(dashboard: Dashboard, run: str, get=fetch, seconds: float = PATTERN_SECONDS) -> None:
+    """Fetch the signed pattern database and hand it over as it came. Nothing of it is read here: the
+    dashboard checks the signature, and what this side thinks of the file counts for nothing."""
+    try:
+        try:
+            text = within(seconds, get, patterns.URL, patterns.MAX_BYTES)
+            if not text.isascii():
+                raise FetchError("form")
+        except FetchError as exc:
+            print(f"patterns: {exc}", file=sys.stderr)
+            dashboard.tell("/api/patterns/done", {"run": run, "error": exc.reason})
+            return
+        for start in range(0, len(text), patterns.PART_CHARS):
+            dashboard.tell("/api/patterns/part", {"run": run, "text": text[start:start + patterns.PART_CHARS]})
+        dashboard.tell("/api/patterns/done", {"run": run, "size": len(text)})
+    except (lists.ListError, NoDashboard):          # whatever it answers: the lists are still brought
+        print("patterns: the dashboard did not take it, and says why", file=sys.stderr)
 
 
 def in_parts(entries: list[str]) -> Iterator[list[str]]:
@@ -217,13 +256,22 @@ def main(get=fetch) -> int:
     try:
         dashboard = Dashboard(args.port)
         job = dashboard.tell("/api/lists/job", {})
-        run, wanted = job.get("run"), job.get("fetch")
-        if not isinstance(run, str) or not isinstance(wanted, list):
+        run, wanted, database = job.get("run"), job.get("fetch"), job.get("patterns")
+        if isinstance(database, str):       # first: it is small, and the lists can take long
+            bring_patterns(dashboard, database, get)
+        if isinstance(run, str) and isinstance(wanted, list):
+            for ident in wanted:
+                if isinstance(ident, str) and (ident in lists.SOURCES or ident == "release"):
+                    bring(dashboard, run, ident, get)
+        elif not isinstance(database, str):
             print("Nothing is wanted now.")
             return 0
-        for ident in wanted:
-            if isinstance(ident, str) and (ident in lists.SOURCES or ident == "release"):
-                bring(dashboard, run, ident, get)
+        # Asked once more when the work is done, for the patterns only: an Update now that was pressed
+        # while this ran would otherwise wait for a start that Windows does not make twice. The lists
+        # are asked of their owners once in a start, whatever the dashboard says.
+        later = dashboard.tell("/api/lists/job", {}).get("patterns")
+        if isinstance(later, str) and later != database:
+            bring_patterns(dashboard, later, get)
     except (NoDashboard, lists.ListError) as exc:
         print(f"lists: {exc}", file=sys.stderr)
         return 1

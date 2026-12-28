@@ -31,7 +31,7 @@ import advisor
 import fetch_lists
 import sentinel_app as app
 from conftest import HELPER_KEY, LISTS_KEY, SENTINEL_KEY
-from ztmon import core, lists, respond, web
+from ztmon import again, core, lists, respond, web
 from ztmon.lists import BETWEEN, SOURCES, ListError
 
 URL = SOURCES["drop4"].url
@@ -72,7 +72,7 @@ class Web:
         self.received: list[bytearray] = []
         self.over = threading.Event()
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.sock.bind(("127.0.0.1", 0))
+        again.ask(lambda: self.sock.bind(("127.0.0.1", 0)))
         self.sock.listen(16)
         self.port = self.sock.getsockname()[1]
         threading.Thread(target=self._run, daemon=True).start()
@@ -139,7 +139,7 @@ def online(monkeypatch):
 
     def connect(self):
         assert self.port == 443, self.port
-        self.sock = socket.create_connection(("127.0.0.1", there[self.host].port), self.timeout)
+        self.sock = again.connection(("127.0.0.1", there[self.host].port), self.timeout)
 
     def put(host, answer=b"", **more) -> Web:
         there[host] = Web(answer, **more)
@@ -549,8 +549,8 @@ def test_whatever_the_job_names_only_the_fixed_addresses_are_asked(monkeypatch, 
     monkeypatch.setattr(sys, "argv", ["fetch_lists.py"])
     assert fetch_lists.main(get) == 0
     assert asked == [(URL, 2**20), (lists.RELEASE_URL, 2**20)]
-    assert said[1:] == [("/api/lists/done", {"run": "r" * 32, "list": ident, "error": "offline"})
-                        for ident in ("drop4", "release")]
+    assert said[1:] == [*(("/api/lists/done", {"run": "r" * 32, "list": ident, "error": "offline"})
+                          for ident in ("drop4", "release")), ("/api/lists/job", {})]   # once more: the patterns
 
 
 def test_as_administrator_it_asks_nobody(pc, monkeypatch):
@@ -559,7 +559,8 @@ def test_as_administrator_it_asks_nobody(pc, monkeypatch):
     monkeypatch.setattr(fetch_lists, "elevated", lambda: True)
     monkeypatch.setattr(sys, "argv", ["fetch_lists.py"])
     assert pc.held.begin() and fetch_lists.main(lambda url, limit: pytest.fail("it went for a file")) == 0
-    assert [payload.get("error") for _, payload in through.said[1:]] == ["administrator"] * 4
+    assert [payload.get("error") for _, payload in through.said[1:-1]] == ["administrator"] * 4
+    assert through.said[-1] == ("/api/lists/job", {})               # asked once more, for the patterns only
     assert "never runs like that" in pc.state()["lists"]["groups"][0]["problem"]
 
 
@@ -706,10 +707,11 @@ def test_a_dashboard_without_that_key_knows_no_lists():
 # ------------------------------------------------- a program that stole lists.key
 ROUTES = sorted({(method, rule.rule) for rule in app.app.url_map.iter_rules() if rule.endpoint != "static"
                  for method in rule.methods - {"HEAD", "OPTIONS"}} - {("GET", "/hello"), ("GET", "/logout")})
-OPEN = {("POST", "/api/lists/job"), ("POST", "/api/lists/part"), ("POST", "/api/lists/done")}
+OPEN = {("POST", "/api/lists/job"), ("POST", "/api/lists/part"), ("POST", "/api/lists/done"),
+        ("POST", "/api/patterns/part"), ("POST", "/api/patterns/done")}     # the pattern database comes the same way
 
 
-def test_the_key_for_lists_opens_these_three_things():
+def test_the_key_for_lists_opens_these_things_and_no_others():
     assert web.LISTS_ROUTES == OPEN and set(ROUTES) >= OPEN and not OPEN & web.HELPER_ROUTES
     assert {("POST", "/api/lists/choose"), ("POST", "/api/lists/now"), ("POST", "/api/respond"), ("POST", "/api/block"),
             ("POST", "/api/allowlist"), ("GET", "/api/state"), ("GET", "/api/events")} <= set(ROUTES) - OPEN
@@ -814,7 +816,8 @@ def test_brackets_too_deep_to_read_are_refused_on_every_python(pc, monkeypatch):
 
 def test_an_answer_too_deep_to_read_is_no_answer_on_every_python(servers, key, monkeypatch):
     dashboard = fetch_lists.Dashboard(servers(holder(page("[["))).port)
-    monkeypatch.setattr(fetch_lists, "json", SimpleNamespace(dumps=json.dumps, loads=too_deep))
+    monkeypatch.setattr(fetch_lists.plain, "json",
+                        SimpleNamespace(JSONDecodeError=json.JSONDecodeError, loads=too_deep))
     with pytest.raises(fetch_lists.NoDashboard):
         dashboard.tell("/api/lists/job", {})
 

@@ -27,7 +27,7 @@ import threading
 import time
 from collections.abc import Callable
 
-from . import vpn
+from . import again, vpn
 from .core import clean_text, norm_ip
 from .wfp import WfpError
 
@@ -125,7 +125,7 @@ class Proof:
             if self._busy:
                 raise ValueError("the test is already running")
             try:
-                door = socket.create_server((address, 0), backlog=16)
+                door = again.ask(lambda: socket.create_server((address, 0), backlog=16))
             except OSError:
                 raise ValueError("the test page could not be opened on that address") from None
             self._busy, self._over, self._device = True, False, ""

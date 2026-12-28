@@ -80,15 +80,35 @@ function Get-HmacHex {
     } finally { $mac.Dispose() }
 }
 
+# Windows says no to one request for a port now and then, although thousands are free (ztmon/again.py).
+function Test-NoPort {
+    param($Problem)
+    for ($why = $Problem.Exception; $why; $why = $why.InnerException) {
+        if ($why -is [Net.Sockets.SocketException] -and (10048, 10055) -contains $why.ErrorCode) { return $true }
+    }
+    return $false
+}
+
 # What is listening on the port: 'free' (nothing), 'ours' (a dashboard that
 # proved it holds the key) or 'stranger' (anything else). Only a random number
 # is sent - no key, no ticket, no cookie - so asking a stranger costs nothing.
 function Test-Dashboard {
     param([int]$Port, [string]$Key, [int]$TimeoutMs = 4000)
+    for ($try = 1; $try -le 5; $try++) {
+        $found = Read-Dashboard -Port $Port -Key $Key -TimeoutMs $TimeoutMs
+        if ($found -ne 'again') { return $found }
+        Start-Sleep -Milliseconds (50 * $try)
+    }
+    return 'stranger'
+}
+
+# One try of it. Also 'again': Windows had no port for the question.
+function Read-Dashboard {
+    param([int]$Port, [string]$Key, [int]$TimeoutMs)
     try {
         $probe = New-Object Net.Sockets.TcpClient
         try { $probe.Connect('127.0.0.1', $Port) } finally { $probe.Close() }
-    } catch { return 'free' }
+    } catch { if (Test-NoPort $_) { return 'again' }; return 'free' }
     if (-not $Key) { return 'stranger' }      # without the key nothing can be proved
     $nonce = New-Nonce
     $answer = ''
@@ -120,7 +140,7 @@ function Test-Dashboard {
             }
             $answer = [Text.Encoding]::ASCII.GetString($buffer, 0, $count).Trim()
         } finally { $resp.Close() }
-    } catch { return 'stranger' }
+    } catch { if (Test-NoPort $_) { return 'again' }; return 'stranger' }
     if ($answer -ceq (Get-HmacHex -Key $Key -Message "zts-hello|$Port|$nonce")) { return 'ours' }
     return 'stranger'
 }

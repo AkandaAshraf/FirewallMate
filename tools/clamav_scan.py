@@ -14,6 +14,7 @@ import argparse
 import hashlib
 import re
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -33,7 +34,7 @@ class ScanError(Exception):
 
 
 def clamscan(*args: str, feed: str = "") -> subprocess.CompletedProcess:
-    return subprocess.run(["clamscan", *args], input=feed, capture_output=True, text=True,  # noqa: S607
+    return subprocess.run(["clamscan", *args], input=feed, capture_output=True, encoding="utf-8",  # noqa: S607
                           errors="replace", check=False)
 
 
@@ -111,4 +112,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(errors="backslashreplace")       # type: ignore[union-attr]
     main()

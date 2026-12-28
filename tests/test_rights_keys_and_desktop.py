@@ -28,7 +28,8 @@ def test_a_socket_opens_whatever_the_variable_says_windows_is(tmp_path):
     planted = dict(os.environ, SYSTEMROOT=str(tmp_path / "planted"), WINDIR=str(tmp_path / "planted"))
 
     def run(code):
-        return subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60, env=planted)
+        return subprocess.run([sys.executable, "-c", code], capture_output=True, encoding="utf-8", errors="replace",
+                              timeout=60, env=planted)
     if run(SOCKET).returncode == 0:
         pytest.skip("this Windows does not look for its socket library by the variable")
     clean = f"import runpy; runpy.run_path({str(ROOT / 'ztmon' / 'clean_start.py')!r}); import os; "

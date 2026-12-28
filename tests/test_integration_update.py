@@ -1,4 +1,4 @@
-"""End to end, second part: what a user of 2.0.0 or 2.1.0 finds after the update, and
+"""End to end, second part: what a user of 2.0.0, 2.1.0 or 2.1.1 finds after the update, and
 what is left of it when files are damaged, held by another program, or the
 program is ended in the middle.
 
@@ -29,12 +29,15 @@ pytestmark = [pytest.mark.integration,
               pytest.mark.skipif(os.name != "nt", reason="the dashboards only run on Windows")]
 
 CHANGES = ("block", "unblock", "switch", "services", "end")
+ADDED = {"mistaken", "moment"}
 
 
 def history_of(dash) -> list[dict]:
-    """Its history as it is in the files. What the page adds to a line, whether it was a false alarm, is left out."""
+    """Its history as it is in the files. What the page adds to a line, its moment and whether it was a false alarm,
+    is left out."""
     rows = dash.json("/api/events?limit=500")[1]["events"]
-    return [{k: v for k, v in row.items() if k != "mistaken"} for row in rows]
+    assert all(row.keys() >= ADDED for row in rows)
+    return [{k: v for k, v in row.items() if k not in ADDED} for row in rows]
 
 
 # ------------------------------------------------------------- after the update

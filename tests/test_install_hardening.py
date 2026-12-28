@@ -70,17 +70,17 @@ def test_python_started_the_way_the_tasks_start_it_does_not_run_planted_code(tmp
     script.parent.mkdir()
     (script.parent / "beside.py").write_text("VALUE = 'beside the script'\n", encoding="utf-8")
     script.write_text("import sys\nimport beside\nprint(beside.VALUE)\nprint(sys.argv[1:])\n"
-                      "print([p for p in sys.path if 'planted' in p])\n", encoding="utf-8")
+                      "print(ascii([p for p in sys.path if 'planted' in p]))\n", encoding="utf-8")
 
     # as an ordinary start would: the planted module runs before the program does
     proc = subprocess.run([sys.executable, str(script), "--port", "5055"],
-                          capture_output=True, text=True, timeout=60, env=env)
+                          capture_output=True, encoding="utf-8", errors="replace", timeout=60, env=env)
     assert proc.returncode == 0 and marker.exists(), "the test could not reproduce what it guards against"
     marker.unlink()
 
     # as the scheduled task does
     proc = subprocess.run([sys.executable, *python_flags(), str(script), "--port", "5055"],
-                          capture_output=True, text=True, timeout=60, env=env)
+                          capture_output=True, encoding="utf-8", errors="replace", timeout=60, env=env)
     assert proc.returncode == 0, proc.stderr
     # modules beside the script are still found, and the arguments still arrive
     assert proc.stdout.splitlines() == ["beside the script", "['--port', '5055']", "[]"]
@@ -90,7 +90,8 @@ def test_python_started_the_way_the_tasks_start_it_does_not_run_planted_code(tmp
 def test_the_real_dashboard_imports_with_those_flags(tmp_path):
     env, marker = planted_startup_module(tmp_path)
     proc = subprocess.run([sys.executable, *python_flags(), str(ROOT / "sentinel_app.py"), "--help"],
-                          capture_output=True, text=True, timeout=120, env=env, cwd=str(tmp_path))
+                          capture_output=True, encoding="utf-8", errors="replace", timeout=120, env=env,
+                          cwd=str(tmp_path))
     assert proc.returncode == 0 and "--port" in proc.stdout, proc.stderr
     assert not marker.exists()
 
@@ -192,14 +193,14 @@ def planted_module(tmp_path):
     (module / "NetSecurity.psm1").write_text(
         f"Set-Content -LiteralPath '{marker}' -Value 'ran'\n"
         "function Get-NetFirewallRule { 'PLANTED' }\n"
-        "function Get-NetFirewallProfile { 'PLANTED' }\n", encoding="ascii")
+        "function Get-NetFirewallProfile { 'PLANTED' }\n", encoding="utf-8-sig")     # a folder's name is in it
     # Replace the variable, never add a second spelling: Python holds names in
     # capitals on Windows, and powershell_env() has taken every spelling out.
     env = dict(core.powershell_env(), PSModulePath=f"{module.parent};{os.environ.get('PSModulePath', '')}")
     proc = subprocess.run(
         [core.POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
          "Get-NetFirewallRule | Select-Object -First 1"],
-        capture_output=True, text=True, timeout=120, env=env)
+        capture_output=True, encoding="utf-8", errors="replace", timeout=120, env=env)
     assert "PLANTED" in proc.stdout and marker.exists(), "the test could not reproduce what it guards against"
     marker.unlink()
     return env, marker

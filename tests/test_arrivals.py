@@ -633,3 +633,9 @@ def test_an_ai_is_told_what_kind_of_visit_it_was_and_no_more(heard, snap):
     assert scan["ports_reached_in_ten_minutes"] == 10 and scan["may_have_ended"] and "udp_packet_only" not in scan
     assert packet["udp_packet_only"] and "ports_reached_in_ten_minutes" not in packet
     assert PEER not in str(rows) and FAR not in str(rows)
+
+
+def test_the_dashboard_asks_the_programs_that_its_own_events_tell_of():
+    """Else each name would be that of whoever has the number by the time the event is heard."""
+    assert app.listener._programs is app.programs is app.connections._programs
+    assert app.visitors._program is app.programs and app.hits._program is app.programs

@@ -108,7 +108,7 @@ def test_a_plain_pass_carries_the_new_keys_in_their_types(snapshot):
     assert set(capped) == {"failed", "succeeded", "cap"} and capped["cap"] == 50
     assert isinstance(capped["failed"], bool) and isinstance(capped["succeeded"], bool)
     for key in ("firewallAllowPrograms", "firewallAllowOther", "firewallUnclassified",
-                "firewallOwnedProfiles", "ztNeighbors"):
+                "firewallOwnedProfiles", "ztNeighbors", "ztCards"):
         assert isinstance(snapshot[key], list), key
 
 
@@ -132,10 +132,12 @@ def test_listeners_name_the_program_that_owns_them(snapshot):
 @pytest.mark.integration
 def test_zerotier_neighbours_are_link_local_and_only_listed_with_zerotier(snapshot):
     if not snapshot["ztInterfaces"]:
-        assert snapshot["ztNeighbors"] == [] and "ztNeighbors" not in snapshot["errors"]
+        assert snapshot["ztNeighbors"] == snapshot["ztCards"] == [] and "ztNeighbors" not in snapshot["errors"]
     for row in snapshot["ztNeighbors"]:
         assert set(row) == {"ip", "nwid"}
         assert ipaddress.ip_address(row["ip"]).is_link_local and "%" not in row["ip"]
+    for row in snapshot["ztCards"]:
+        assert set(row) == {"ip", "nwid", "mac"} and ipaddress.ip_address(row["ip"]) and "%" not in row["ip"]
 
 
 @windows

@@ -114,15 +114,15 @@ def main() -> int:
     if not args.distro:
         ap.error("--distro is needed")
     wsl = ["wsl.exe", "-d", args.distro, "--"]
-    route = subprocess.run([*wsl, "ip", "-4", "route", "get", "1.1.1.1"], capture_output=True, text=True,
-                           timeout=60, check=True).stdout.split()
+    route = subprocess.run([*wsl, "ip", "-4", "route", "get", "1.1.1.1"], capture_output=True, encoding="utf-8",
+                           errors="replace", timeout=60, check=True).stdout.split()
     here, there = route[route.index("via") + 1], route[route.index("src") + 1]
     port = serve(here)              # the virtual network's address: nobody else can reach it
     code = base64.b64encode(KNOCK.encode()).decode()
     rounds = 80 if args.block else 6
     knock = subprocess.Popen(
         [*wsl, "python3", "-uc", f"import base64;exec(base64.b64decode('{code}'))", here, str(port), str(rounds)],
-        stdout=subprocess.PIPE, text=True)
+        stdout=subprocess.PIPE, encoding="utf-8", errors="replace")
     rows: list[tuple[float, bool, bool, bool]] = []
 
     def read() -> None:

@@ -17,7 +17,7 @@ from test_evasion import ago, logon
 import advisor
 import sentinel_app
 from conftest import PEER
-from ztmon import claude_api, core, install, threat
+from ztmon import again, claude_api, core, install, threat
 
 ROOT = Path(__file__).resolve().parent.parent
 BAD, ROUTER = "203.0.113.45", "192.168.50.1"
@@ -86,7 +86,7 @@ def test_what_ollama_answers_is_read_with_care(monkeypatch, real_ollama, answer,
 
         def log_message(self, *args):
             pass
-    server = HTTPServer(("127.0.0.1", 0), Ollama)
+    server = again.ask(lambda: HTTPServer(("127.0.0.1", 0), Ollama))
     threading.Thread(target=server.handle_request, daemon=True).start()
     monkeypatch.setitem(advisor.PRESETS["ollama"], "url", f"http://127.0.0.1:{server.server_port}/api/generate")
     assert advisor._ollama_models() == models
@@ -441,7 +441,8 @@ def test_a_choice_that_cannot_be_saved_is_not_claimed(web, signed_in, monkeypatc
 @pytest.mark.parametrize("text", ["", "[]", '{"notify": "no", "hidden": 5}', '{"hidden": {"a": 1}}'])
 def test_a_damaged_settings_file_hides_nothing_and_notifies(text):
     core.SETTINGS.write_text(text, encoding="utf-8")
-    assert core.load_settings() == {"notify": True, "checkAfter": 20, "hidden": {}, "lists": None}
+    assert core.load_settings() == {"notify": True, "checkAfter": 20, "hidden": {}, "lists": None,
+                                    "patternsDaily": True}
 
 
 @pytest.mark.skipif(threat.sys.platform != "win32", reason="Windows notifications")

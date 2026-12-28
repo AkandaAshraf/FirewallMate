@@ -6,7 +6,7 @@ import socket
 import pytest
 from flask import Flask, jsonify
 
-from ztmon import core, web
+from ztmon import again, core, web
 
 PORT = 5997
 HOST = f"127.0.0.1:{PORT}"
@@ -35,7 +35,7 @@ def client():
 
 def test_a_listener_that_says_nothing_is_a_stranger_and_a_closed_port_is_free():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
-        listener.bind(("127.0.0.1", 0))
+        again.ask(lambda: listener.bind(("127.0.0.1", 0)))
         listener.listen(1)
         port = listener.getsockname()[1]
         # it accepts the connection and never answers: not proof of anything

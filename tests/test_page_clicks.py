@@ -12,10 +12,11 @@ import pytest
 import test_integration as e2e
 from flask import Flask, Response, jsonify, render_template, request
 from real_mouse import Browser
+from test_mesh import card
 from test_pages_say_what_they_know import ROOT
 
 import sentinel_app
-from ztmon import core, web
+from ztmon import core, threat, web
 
 pytestmark = pytest.mark.integration
 BAD, WORSE, ROUTER = "203.0.113.45", "203.0.113.46", "192.168.50.1"
@@ -268,6 +269,26 @@ def test_an_address_of_a_trusted_account_is_claimed_and_given_back(line, snap):
     page.click('[data-own-action="remove"]')
     page.until("!!document.querySelector('[data-own-action=\"add\"]')")
     assert core.load_allowlist()["own"] == []
+
+
+def test_trust_on_hold_is_shown_as_that_and_given_to_the_new_device_by_a_click(line, snap, monkeypatch):
+    known, new, network, ip = "89e92ceee5", "a1b2c3d4e5", "1234567890abcdef", "10.10.10.55"
+    detector = threat.Detector(notify=False)
+    monkeypatch.setattr(sentinel_app, "detector", detector)
+    core.save_allowlist({"ips": [ip]})
+    for device in (known, new):
+        detector.mesh.addresses.setdefault(f"{network}|{ip}", {"device": known, "seen": time.time()})
+        snap["ztCards"] = [{"ip": ip, "nwid": network, "mac": card(device, network)}]
+        monkeypatch.setattr(sentinel_app, "_latest_events", detector.analyse(snap))
+    page = line.page
+    page.until("document.querySelectorAll('[data-mine]').length === 2")         # beside the finding, and under Trusted
+    text = page.value("document.body.innerText").lower()
+    assert "trust is on hold" in text and f"was {known}, is {new}" in text
+    assert page.value("!!document.querySelector('.alert [data-trust]')") is False       # not to be trusted by accident
+    page.click("#moved-addresses [data-mine]")
+    page.until("!document.getElementById('moved-addresses')")
+    assert line.posts[-1] == ("zerotier/mine", {"ip": ip, "nwid": network, "device": new})
+    assert detector.mesh.addresses[f"{network}|{ip}"]["device"] == new
 
 
 def test_a_vpn_that_is_gone_can_be_taken_off_the_expected_list(line):

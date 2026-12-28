@@ -9,6 +9,7 @@ import time
 import pytest
 
 import sentinel_app
+import sessions_app
 from conftest import LAN_IP, PEER, ZT_IP
 from ztmon import core, novelty, threat
 from ztmon.threat import Detector
@@ -92,6 +93,18 @@ def test_trusting_one_address_does_not_repeat_the_other_alerts(sentinel, snap):
     body = {"action": "add", "bucket": "ips", "value": NEIGHBOUR}
     assert client.post("/api/allowlist", json=body, headers=headers).status_code == 200
     assert [e["key"] for e in sentinel_app.detector.analyse(copy.deepcopy(snap)) if e.get("new")] == []
+
+
+@pytest.mark.parametrize("turn", ["one", "the other"])
+def test_a_test_knows_nothing_of_the_one_before(sentinel, turn):
+    """Each of the two leaves something behind, so the later one fails if it is still there, in either order."""
+    detector, sessions = sentinel_app.detector, sessions_app
+    assert not detector.mesh.devices and not detector._came_in and sentinel_app._health_event is None
+    assert sessions._asked_at == float("-inf") and sessions.poller.interval is sessions._rest
+    detector.mesh.devices["89e92ceee5"] = {"first": 0.0, "seen": 1.0, "nwid": "", "ip": ""}
+    detector._came_in.add((NEIGHBOUR, 445))
+    sentinel_app._health_event = {"key": turn}
+    sessions._asked_at, sessions.poller.interval = 1.0, 5.0
 
 
 # ------------------------------------------------------------- silence

@@ -23,6 +23,7 @@ import json
 import subprocess
 import threading
 
+from . import plain
 from .core import norm_ip, run_powershell
 
 # Every rule this app creates carries this prefix, so listing and removal can
@@ -140,7 +141,7 @@ def list_blocks() -> list[dict]:
     if proc.returncode != 0:
         raise BlockError(_fail(proc))
     try:
-        data = json.loads((proc.stdout or "").strip())
+        data = plain.loads((proc.stdout or "").strip())
     except json.JSONDecodeError:
         raise BlockError("Windows gave no usable list of firewall rules") from None
     if isinstance(data, dict):

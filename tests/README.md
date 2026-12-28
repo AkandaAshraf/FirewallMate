@@ -13,7 +13,9 @@
 
 No test needs administrator rights. Every test uses a throwaway state folder,
 so nothing here reads or writes a real alert history, trusted list or access
-key. No test raises a notification or contacts a language model. Run as
+key. No test raises a notification or contacts a language model: `nothing_real.py` refuses a
+notification, a scheduled task, a browser window or a message box on the PC that runs the tests,
+and the test that tried fails. Run as
 administrator, two more tests each make one firewall rule of their own (named
 `ZTSentinelTest-...`) and remove it again, and a third blocks an address that
 belongs to nobody (192.0.2.7) for a moment.
@@ -39,15 +41,22 @@ belongs to nobody (192.0.2.7) for a moment.
 | `test_fwcheck_windows.py` | Windows | who could replace a rule's program, on real files with real permissions, links and a file held to stall the check; the collector's answer for made-up products; one elevated test with a rule of its own |
 | `test_recall.py`, `recall_cases.py` | unit, on a clock of its own | how much is noticed: a fixed set of attack cases, each through the real detector on a PC nobody watched before, with the least it must be reported as; a list of those known to be missed, with the reason; and how many false alarms five days of an ordinary PC give, with a number that must not grow. See below |
 | `test_novelty.py` | unit | what is learned as normal and what is pointed out: new addresses, ports, hours and listeners (worse from a folder open to all), slow scans, returning failures; damaged or full state files |
-| `test_etw.py` | unit | connection events byte by byte: IPv4 and IPv6, TCP and UDP, both directions; floods, damaged events, and an event session that cannot start |
-| `test_makers.py` | unit + Windows | who made a program: a signed, a changed and an unsigned file as Windows sees them, what the AI is told of a file and what never, a verdict given without these facts kept until the new one is there, remote control and a changed file never simply safe, a question about one group |
+| `test_etw.py` | unit | connection events byte by byte: IPv4 and IPv6, TCP and UDP, both directions; floods, damaged events, and an event session that cannot start; the events of programs that start and end, in every form this Windows describes, and a program number that is given away again and again: the name is always that of the program of then; what started a program, and what started that, also when all of them have ended |
+| `test_makers.py` | unit + Windows | who made a program: a signed, a changed and an unsigned file as Windows sees them, what the AI is told of a file and what never, a verdict given without these facts kept until the new one is there, remote control and a changed file never simply safe, a question about one group; what started a program: kept with its maker, told to the AI in fixed words, damaged rows left out |
 | `test_address_spellings.py` | unit | one machine in every way its address is written, with zones, brackets and an IPv4 address inside an IPv6 one: told of, trusted, never blocked and blocked alike; and where the networks of the lists begin and end |
 | `test_malformed.py` | unit + Windows | connection events of any length with anything in them, rows of the wrong type beside good ones, and floods: nothing stops, nothing is hidden, and every store keeps to its limit |
 | `test_hostile_facts.py`, `test_hostile_answers.py` | unit + Windows | what programs, callers and a turned AI can try: names that speak to the AI, files that pass for others, too much text to send, and the worst each answer can do in each mode |
 | `test_flows.py` | unit | grouping, limits, what is kept on disk, what the AI is told and how its verdicts are read, and the way from a connection to a verdict on the page |
+| `test_calls.py` | unit | what the page may show of a command line: passwords, keys, names and long codes are taken out in the ways programs take them, and what explains a program stays |
+| `test_mesh.py`, `test_mesh_news.py` | unit + real PowerShell | what changes on ZeroTier: another device behind an address, new devices and networks, other settings; with made-up answers of ZeroTier, never a real network |
+| `test_nothing_real.py`, `nothing_real.py` | unit + child process | the guard of the tests themselves: none reaches a real notification, scheduled task, browser window or message box; a test that forgot to replace one fails |
 | `test_check_private.py` | unit | the check that keeps keys, private files and personal details out of commits and pushes, with a real git repository |
-| `test_local_ci.py` | Windows, real git repositories | the tests that run by themselves after a commit (`tools/local_ci.py`): what is green and what never is (cut off, a file left out, changes not committed), a newer commit, two runs at once, little memory, and the hooks |
+| `test_local_ci.py` | Windows, real git repositories | the tests that run by themselves after a commit (`tools/local_ci.py`): what is green and what never is (cut off, a file left out, changes not committed), a newer commit, two runs at once, little memory, and the hooks; that all tests run once more as on another PC (`another_pc.py`) |
+| `test_letters.py` | unit + Windows | names with any letter in them: every text that is read or written says in which code, no program stops at a letter its output does not have, and what Windows' own programs say is read in their code page |
+| `test_in_parts.py` | unit | the tests in two parts on GitHub (`tools/in_parts.py`): each file is in one part, and a part, a file or coverage that is missing afterwards is said |
 | `test_check_built.py` | unit, integration | the check of the built program (`tools/check_built.py`) notices a file that was left out, and is not run as administrator |
+| `test_audit_setting.py` | unit + Windows | whether Windows records sign-ins, on a Windows that does not speak English; elevated, every setting of the real one is compared with auditpol |
+| `test_plain.py` | unit | JSON made to break its reader: brackets inside brackets, numbers no browser knows. No line hides the others in the history, and no part of the program reads JSON in another way |
 | `test_prove.py` | unit + real connections to this PC | the block test with a pretend device: holds, leaks, a device that went to sleep or did not come back, strangers, stopping it half-way. No filter is made |
 | `test_trial.py` | unit | the trial run: false alarms, load and memory are counted right, no address in the report, Windows Firewall left alone, one question from Windows, starting and stopping |
 | `test_reliability.py` | unit | faults that show only over time: repeated or silenced alerts, a clock set back, a look at the PC that never ends, a rule scan that fails, a flood that hides a slow scan |
@@ -85,6 +94,14 @@ belongs to nobody (192.0.2.7) for a moment.
 | `test_lists_hostile.py` | unit, with made-up servers on this PC only | what a hostile list, server or a stolen key for the lists can try: redirects, endless and cut answers, a server that cannot prove who it is, false entries, words for the page, weighing in on a question that can block |
 | `test_lists_dashboard.py` | unit | the question and the answer, the third key and what it opens, a whole download from a pretend server, the finding |
 | `test_page_lists.py` | browser | the question, the card and its buttons |
+| `test_page_patterns.py` | browser | the card Detection patterns: no key and no button, Update now and what it says after, a refused file and a failed download, the daily check |
+| `test_ed25519.py` | unit | the signature check: the vectors of RFC 8032, and every forged or malformed signature and key it must refuse |
+| `test_ed25519_openssl.py` | unit | the same arithmetic against the OpenSSL that Python brings along, in both directions, and that nothing is taken which OpenSSL refuses |
+| `test_patterns.py` | unit, on a clock the test moves, keys made for the test | the pattern database: the form and everything that spoils it, signature before reading, one purpose for each key, the switch to a new key, no older version after a restart or a lost file, the end date, the largest file, a fault in one entry, what matches and what never does |
+| `test_patterns_dashboard.py` | unit | the card's requests and who may make them, a whole update from a pretend download, what a hostile hand-over tries, the finding and its limits, what an AI is told, no part in blocking |
+| `test_patterns_database.py` | unit | the database in `patterns/`: it is the one that comes with the program, every entry has a reason, and the clean PC of the tests gets no alarm from it |
+| `test_sign_patterns.py` | unit, in a folder of the test, with Windows' own lock | `tools/sign_patterns.py`: no key inside the repository, the locked key file, the copy and its passphrase, no secret ever printed, the reserve key that only puts a new key in, new patterns only after a click and what the window says, a fresh date only for patterns that did not change by a byte, the numbers, the log, the steps of docs/patterns.md word for word |
+| `test_owner_window.py` | windows off the screen, only on Windows | `tools/owner_window.py`: a yes only after the end was in view, every other way out is a no, a secret is shown once and asked for again |
 | `test_check_after.py` | unit, on a clock the test moves | the pause after each check: only the offered values, a damaged setting is 20 seconds, it counts at once, two checks never overlap, the page shows what was measured, and nothing is counted in checks that should be counted in time |
 | `test_unnoticed.py` | unit | places that could be broken on purpose without any test failing, see below: whose case a click closes, which limits outlast a restart, when a failed change counts as failed, what is held back from an AI |
 | `test_rules_for_a_service.py` | unit + PowerShell on made-up rules | a rule for one Windows service is not open to everybody, on the page, in the check and in `harden.ps1`; what `harden.ps1` closes its undo puts back; services that cannot be read change nothing; Windows' own Core Networking rules are never chosen; short paths are compared in full |
@@ -105,10 +122,10 @@ belongs to nobody (192.0.2.7) for a moment.
 | `test_demo.py` | unit | the demo server (`demo.py`): its invented data raises the findings it is meant to show, uses only reserved addresses, and its stand-ins keep the dashboards away from the machine |
 | `test_install_steps.py` | unit, some on Windows only | what the installer's own Python does: folder rights, scheduled tasks, taking over from ZeroTier Sentinel, an interrupted copy, removal. Nothing on the machine is changed |
 | `test_installer.py` | unit | what goes into the one-file installer, its fixed downloads, that it is built only from what was tested, that it starts nothing but its own Python, and the program behind the shortcuts |
-| `ci_installer.ps1` | a throwaway machine only | the built installer for real: over 1.5.0, 1.6.0, 2.0.0, 2.0.1 and 2.1.0, an update, the way back, removal, planted files |
+| `ci_installer.ps1` | a throwaway machine only | the built installer for real: over 1.5.0, 1.6.0, 2.0.0, 2.0.1, 2.1.0 and 2.1.1, an update, the way back, removal, planted files |
 | `test_powershell.py` | Windows | every script parses; the installer's permission code on a real folder; the real collector's output |
 | `test_integration.py` | Windows, end to end | both dashboards started as real processes, reached over real HTTP, rendered in a real browser |
-| `test_integration_update.py` | Windows, end to end | FirewallMate as a started process on a folder as 2.0.0 or 2.1.0 left it: nothing is lost, nothing is switched on. State files that are damaged, empty or held by another program; the pause between checks; ended in the middle of a write or of a check |
+| `test_integration_update.py` | Windows, end to end | FirewallMate as a started process on a folder as 2.0.0, 2.1.0 or 2.1.1 left it: nothing is lost, nothing is switched on. State files that are damaged, empty or held by another program; the pause between checks; ended in the middle of a write or of a check |
 | `test_integration_actions.py` | Windows, end to end | a block from the finding to the firewall, the history and the page; what Windows refuses; every address that changes something with every wrong key; what an AI is sent, bad answers and the spending limit, with a stand-in for the Claude API; alerts between two checks; remote-control programs |
 
 The tests marked `integration` start real processes: the dashboards on spare
@@ -125,8 +142,8 @@ In `test_integration_update.py` and `test_integration_actions.py` the program is
 real one, but Windows is not: `staged_app.py` starts it with stand-ins for PowerShell,
 the filters, the running programs and the connection events, and refuses anything that
 gets past them. The program itself has no switch for this. So they show what
-FirewallMate asks Windows to do, not that Windows does it. `state_2_0_0.json` and
-`state_2_1_0.json` are what those versions themselves wrote, by `make_state.py`, on invented
+FirewallMate asks Windows to do, not that Windows does it. `state_2_0_0.json`,
+`state_2_1_0.json` and `state_2_1_1.json` are what those versions themselves wrote, by `make_state.py`, on invented
 data. Each release adds its own.
 
 ## How much is noticed

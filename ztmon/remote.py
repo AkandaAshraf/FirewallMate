@@ -531,6 +531,7 @@ class RemoteTools:
         self._seen: dict[int, str] = {}
         self._rows: dict[tuple[str, str], dict] = {}
         self._by_pid: dict[int, tuple[str, str]] = {}
+        self._all: dict[int, tuple[str, Facts]] = {}        # every program that runs: its file, what that says
         self._facts: dict[tuple, Facts] = {}
         self._unread: dict[int, int] = {}
         self._first = True
@@ -622,7 +623,7 @@ class RemoteTools:
         """Take in what was found out about one program. True if that is something new to tell."""
         news = False
         with self._lock:
-            self._seen[pid] = name
+            self._seen[pid], self._all[pid] = name, (path or name, facts)
             tries = self._unread.pop(pid, 0)
             if failed or (path and facts == Facts() and tries < 3):
                 self._unread[pid] = tries + (not failed)    # perhaps still being checked by an antivirus: again
@@ -660,7 +661,10 @@ class RemoteTools:
                     del self._seen[pid]
                     self._unread.pop(pid, None)
                     self._early.discard(pid)
+                    self._all.pop(pid, None)
                     news = self._leave(pid) or news
+                for pid in [p for p in self._all if p not in running]:
+                    del self._all[pid]
             for pid, name in running.items():
                 if (pid in self._seen and pid not in self._unread) or pid <= 4 or pid == os.getpid():
                     continue
@@ -703,8 +707,10 @@ class RemoteTools:
     def _end(self, ident: str) -> tuple[int, int]:
         """Close every copy of one tool: (how many, how many would not)."""
         pids, ended = self._closable(ident), []
-        if pids and self._wanted(ident):
-            self._windows.stop_services(set(pids))
+        # by now a number can be that of another program, and its service has done nothing
+        still = {pid for pid, program in pids.items() if self._windows.where(pid) == program}
+        if still and self._wanted(ident):
+            self._windows.stop_services(still)
         for pid, (path, started) in pids.items():
             if self._wanted(ident) and self._windows.end(pid, path, started):
                 ended.append(pid)
@@ -723,6 +729,11 @@ class RemoteTools:
             row = self._rows.get(key)
             if row:
                 row["out"] = self._clock()
+
+    def programs(self) -> list[tuple[int, str, Facts]]:
+        """Everything that runs, as the last look found it: (number, file, what the file says). For patterns.py."""
+        with self._lock:
+            return [(pid, path, facts) for pid, (path, facts) in self._all.items()]
 
     def tool_of(self, pid) -> str | None:
         key = self._by_pid.get(pid) if isinstance(pid, int) else None

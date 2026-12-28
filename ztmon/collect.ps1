@@ -126,18 +126,26 @@ foreach ($i in $ztInterfaces) { foreach ($ip in $i.ips) { $nwidByIp[[string]$ip]
 # A peer that signs in over IPv6 link-local shows up as fe80::..., an address
 # every adapter has and no subnet test can place. The neighbour table of the
 # ZeroTier adapter can: an fe80 address seen there is a ZeroTier peer.
+# And the card address there says which ZeroTier device has an address (mesh.py).
 $ztNeighbors = NewList
+$ztCards = NewList
+function Read-ZtNeighbours($rows, $networks, $linkLocal, $cards) {
+  foreach ($n in $rows) {
+    $i = [int]$n.ifIndex
+    if (-not $networks.ContainsKey($i)) { continue }
+    $ip = ([string]$n.IPAddress -split '%')[0]
+    $state = [string]$n.State
+    if ($state -eq 'Unreachable' -or $state -eq 'Incomplete') { continue }
+    if ($ip -like 'fe80:*') { $linkLocal.Add([ordered]@{ ip = $ip; nwid = $networks[$i] }) }
+    $card = [string]$n.LinkLayerAddress
+    if (-not $card) { continue }
+    if ($cards.Count -ge 5000) { throw 'more than 5000 neighbours on ZeroTier, so not all were looked at' }
+    $cards.Add([ordered]@{ ip = $ip; nwid = $networks[$i]; mac = $card })
+  }
+}
 if ($ztInterfaces.Count -gt 0) {
   try {
-    foreach ($n in @(Get-NetNeighbor -AddressFamily IPv6 -EA Stop)) {
-      $i = [int]$n.ifIndex
-      if (-not $nwidByIf.ContainsKey($i)) { continue }
-      $ip = ([string]$n.IPAddress -split '%')[0]
-      if ($ip -notlike 'fe80:*') { continue }
-      $state = [string]$n.State
-      if ($state -eq 'Unreachable' -or $state -eq 'Incomplete') { continue }
-      $ztNeighbors.Add([ordered]@{ ip = $ip; nwid = $nwidByIf[$i] })
-    }
+    Read-ZtNeighbours @(Get-NetNeighbor -EA Stop) $nwidByIf $ztNeighbors $ztCards
   } catch { Note 'ztNeighbors' $_.Exception.Message }
 }
 
@@ -624,6 +632,22 @@ if (@($wireguardTunnels | Where-Object { $_.status -eq 'Running' }).Count -gt 0)
 # The token gives control of ZeroTier, whose service runs as SYSTEM. While that
 # service is stopped any account on this PC can listen on its port, so the
 # token is sent only if the port is held by the service itself.
+# What ZeroTier says of one network. An older ZeroTier leaves some of it out: then it is null here, not "none".
+function Get-ZtNetworkRow($n) {
+  $dns = $n.dns
+  $servers = $null
+  if ($null -ne $dns) { $servers = AsArray $dns.servers }
+  return [ordered]@{
+    nwid = $n.id; name = $n.name; status = $n.status; type = $n.type
+    assignedAddresses = AsArray $n.assignedAddresses
+    routes = AsArray ($n.routes | ForEach-Object { $_.target })
+    paths = AsArray ($n.routes | ForEach-Object { if ($_.via) { "$($_.target) via $($_.via)" } else { [string]$_.target } })
+    dnsServers = $servers; dnsDomain = $dns.domain
+    allowDefault = $n.allowDefault; allowGlobal = $n.allowGlobal; bridge = $n.bridge
+    allowManaged = $n.allowManaged; allowDNS = $n.allowDNS
+  }
+}
+
 function Test-ZeroTierListens([int]$port) {
   $service = Get-CimInstance Win32_Service -Filter "Name='ZeroTierOneService'" -EA Stop
   if (-not $service -or [int]$service.ProcessId -le 0) { return $false }
@@ -666,12 +690,7 @@ try {
 
   $nets = NewList
   foreach ($n in AsArray (Invoke-RestMethod -Uri "$base/network" -Headers $hdr -MaximumRedirection 0 -TimeoutSec 5 -EA Stop)) {
-    $nets.Add([ordered]@{
-      nwid = $n.id; name = $n.name; status = $n.status; type = $n.type
-      assignedAddresses = AsArray $n.assignedAddresses
-      routes = AsArray ($n.routes | ForEach-Object { $_.target })
-      allowDefault = $n.allowDefault; allowGlobal = $n.allowGlobal; bridge = $n.bridge
-    })
+    $nets.Add((Get-ZtNetworkRow $n))
   }
   $zt.networks = AsArray $nets
 
@@ -1069,6 +1088,32 @@ try {
     }
   } catch { Note 'netshFirewall' $_.Exception.Message }
 
+  # netsh answers in the language of Windows, and only English is understood
+  # above. The registry holds the same without words: what a policy sets counts
+  # before what this PC itself has.
+  $policies = 'HKLM:\SOFTWARE\Policies\Microsoft\WindowsFirewall'
+  $own = 'HKLM:\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy'
+  foreach ($name in 'Domain', 'Private', 'Public') {
+    if ($netshState.ContainsKey($name) -and $netshPolicy.ContainsKey($name)) { continue }
+    try {
+      $places = @("$policies\${name}Profile")
+      if ($name -ne 'Domain') { $places += "$policies\StandardProfile" }      # from the time of two profiles
+      $places += $(if ($name -eq 'Private') { "$own\StandardProfile" } else { "$own\${name}Profile" })
+      $state = $null; $inbound = $null
+      foreach ($place in $places) {
+        if (-not (Test-Path -LiteralPath $place)) { continue }
+        $kept = Get-ItemProperty -LiteralPath $place -EA Stop
+        if ($null -eq $state) { $state = $kept.EnableFirewall }
+        if ($null -eq $inbound) { $inbound = $kept.DefaultInboundAction }
+      }
+      if ($null -eq $state) { throw "neither netsh nor the registry says whether the firewall is on for $name" }
+      if (-not $netshState.ContainsKey($name)) { $netshState[$name] = $(if ($state -eq 0) { 'OFF' } else { 'ON' }) }
+      if (-not $netshPolicy.ContainsKey($name)) {        # Windows blocks where nothing is set
+        $netshPolicy[$name] = $(if ($null -ne $inbound -and $inbound -eq 0) { 'AllowInbound' } else { 'BlockInbound' })
+      }
+    } catch { Note 'netshFirewall' $_.Exception.Message }
+  }
+
   $profileRows = @()
   $fromActiveStore = $true
   try { $profileRows = @(Get-NetFirewallProfile -PolicyStore ActiveStore -EA Stop) }
@@ -1432,7 +1477,7 @@ if ($IncludeFirewallRules) {
   # Is Windows recording sign-ins at all? If not, "no failed sign-ins" means
   # nothing. auditpol needs elevation. The subcategory is asked for by its
   # GUID; the answer's wording is English-only, and anything else is reported
-  # as unknown rather than guessed.
+  # as unknown rather than guessed. core.py then asks Windows itself.
   if ($elevated) {
     try {
       $rows = @(& $auditpolExe /get /subcategory:'{0CCE9215-69AE-11D9-BED3-505054503030}' /r |
@@ -1467,6 +1512,7 @@ $payload = [ordered]@{
   zt = $zt
   ztInterfaces = AsArray $ztInterfaces
   ztNeighbors = AsArray $ztNeighbors
+  ztCards = AsArray $ztCards
   tcp = AsArray $tcp
   tcpTotal = [int]$tcpTotal
   tcpFlood = [bool]$tcpFlood

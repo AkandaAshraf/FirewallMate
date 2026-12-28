@@ -42,7 +42,7 @@ import threading
 import time
 from pathlib import PureWindowsPath
 
-from . import core
+from . import core, plain
 from .core import clean_text, run_powershell
 
 # Windows' "Core Networking" group, named by its resource id so that a
@@ -385,7 +385,7 @@ def load_record() -> list[dict]:
     """
     for last in (False, False, True):
         try:
-            data = json.loads(_record_path().read_text(encoding="utf-8"))
+            data = plain.loads(_record_path().read_text(encoding="utf-8"))
             break
         except FileNotFoundError:
             return []
@@ -557,7 +557,7 @@ def _read_rules(names: list[str]) -> list[dict]:
     if proc.returncode != 0:
         raise FirewallError(_fail(proc, "reading the firewall rules"))
     try:
-        data = json.loads((proc.stdout or "").strip() or "[]")
+        data = plain.loads((proc.stdout or "").strip() or "[]")
     except json.JSONDecodeError:
         raise FirewallError("the firewall rules could not be read") from None
     if isinstance(data, dict):

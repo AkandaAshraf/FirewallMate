@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from ztmon import core
+from ztmon import again, core
 
 ROOT = Path(__file__).resolve().parent.parent
 COLLECT = (ROOT / "ztmon" / "collect.ps1").read_text(encoding="ascii")
@@ -56,7 +56,7 @@ def pretend_service(heard, sends_on=None):
         def log_message(self, *args):
             pass
 
-    server = http.server.HTTPServer(("127.0.0.1", 0), Listener)
+    server = again.ask(lambda: http.server.HTTPServer(("127.0.0.1", 0), Listener))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         yield server.server_port
@@ -84,7 +84,7 @@ def collect(tmp_path, port, service, listeners):
     script = tmp_path / "section.ps1"
     script.write_text(stand_ins + section + "\n\"ok=$($zt.ok)\"\n", encoding="ascii")
     proc = subprocess.run([SHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)],
-                          capture_output=True, text=True, timeout=60,
+                          capture_output=True, encoding="utf-8", errors="replace", timeout=60,
                           env=dict(os.environ, ProgramData=str(tmp_path), LOCALAPPDATA=str(tmp_path)))
     assert proc.returncode == 0, proc.stdout + proc.stderr
     return proc.stdout

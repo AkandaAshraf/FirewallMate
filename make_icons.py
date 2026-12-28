@@ -6,6 +6,7 @@ Sessions  - stacked steel bars, one per live session.
 from __future__ import annotations
 
 import struct
+import sys
 import zlib
 from pathlib import Path
 
@@ -148,6 +149,7 @@ def build(name: str, renderer) -> Path:
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(errors="backslashreplace")       # type: ignore[union-attr]
     for nm, fn in (("sentinel", render_sentinel), ("sessions", render_sessions)):
         p = build(nm, fn)
         print(f"{p}  {p.stat().st_size:,} bytes")

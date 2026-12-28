@@ -551,6 +551,23 @@ def test_thousands_of_notes_do_not_push_an_alert_out_of_the_week(line):
     assert page.text("#past-count").lower() == "2001+ entries"
 
 
+def test_an_alert_written_while_the_clock_was_wrong_is_listed_and_an_old_one_is_not(line):
+    now = datetime.now().astimezone()
+    for title, ts in (("Long ago", now - timedelta(days=30)), ("Clock behind", now - timedelta(days=9000)),
+                      ("Clock ahead", now + timedelta(days=9000)), ("Right again", now - timedelta(days=2))):
+        core.append_event({"ts": ts.isoformat(), "kind": "x", "severity": "critical", "key": title, "title": title})
+    core.append_event({"ts": "?", "kind": "x", "severity": "info", "key": "n", "title": "A note without a time"})
+    line.page.click("#past > summary")
+    line.page.until("document.getElementById('past-rows').textContent.includes('Right again')")
+    rows = [" ".join(row.split()) for row in line.page.value(
+        "[...document.querySelectorAll('#past-rows .past-row')].map((e) => e.innerText)")]
+    said = "When exactly is not known: its time cannot be right. It was on this day or before."
+    assert [row[:1] == "?" for row in rows] == [True, False, True, True] == [said in row for row in rows]
+    for row, title in zip(rows, ("without a time", "Right again", "Clock ahead", "Clock behind"), strict=True):
+        assert title in row
+    assert line.page.text("#past-count").lower() == "4 entries"
+
+
 def test_an_old_alarm_that_was_most_likely_false_says_so(line):
     row = {"ts": datetime.now().astimezone().isoformat(), "kind": "unusual", "severity": "warning",
            "key": "unusual:slow-scan:8.8.4.4", "source": "8.8.4.4", "meta": {"problem": "slow-scan"},
@@ -610,6 +627,9 @@ def test_connections_are_filtered_and_searched(line):
     rows = "document.querySelectorAll('#cx-rows tr td:nth-child(6)').length"
     page.until(f"{rows} === 2")
     assert "usually web (encrypted)" in page.text("#cx-rows")             # from the port number, so not as a fact
+    ways = page.value("[...document.querySelectorAll('#cx-rows tr td:first-child')].map((e) => e.textContent)")
+    assert sorted(" ".join(way.split()) for way in ways) == [
+        "incoming another device opened it", "outgoing this PC opened it"]
     fill(page, "#cx-which", "in")
     page.until(f"{rows} === 1")
     assert "8080" in page.text("#cx-rows")
@@ -727,6 +747,51 @@ def test_the_connections_card_says_what_is_missing_and_what_is_a_guess(line, mon
     flow.unlisted, flow.unlisted_at = 3, time.time()
     page.until("document.getElementById('cx-live').textContent === 'list full: something was left out'")
     assert "3 did not fit in this list, the last one just now." in page.text("#cx-help")
+
+
+def test_the_row_says_when_the_name_may_be_that_of_another_program(line, monkeypatch):
+    flow, cell = sentinel_app.connections, "document.getElementById('cx-rows').textContent"
+
+    class Programs:
+        certain = False
+
+        def __call__(self, pid):
+            return "System" if pid == 4 else "curl", "windows"
+
+        def sure(self, pid):
+            return self.certain
+
+        def started_by(self, pid):
+            line = [(3, "C:\\Program Files\\Git\\bash.exe"), (4, "C:\\Users\\casey\\<img src=x>.exe")]
+            return line if pid == 8 else []
+
+        def call(self, pid):
+            return {7: "curl <img src=y> --password hunter2", 3: "bash -c <b>x</b>"}.get(pid, "")
+    programs = Programs()
+    monkeypatch.setattr(flow, "_programs", programs)
+    flow.add("udp", "out", 7, "192.168.50.20", 50001, "203.0.113.80", 443)
+    line.page.until(f"{cell}.includes('Name not confirmed: this may have been another program.')")
+    assert "What started it is not known." in line.page.text("#cx-rows")
+    assert "Command line" not in line.page.text("#cx-rows")             # nobody has said that it needs a look
+    assert line.page.value("document.querySelectorAll('#cx-rows .cx-bad').length") == 0
+    (group,) = flow._groups.values()
+    group["verdict"] = {"verdict": "suspicious", "why": "Odd.", "by": "Claude", "at": time.time(), "basis": []}
+    line.page.until("document.querySelectorAll('#cx-rows .cx-bad').length === 1")
+    programs.certain = True
+    flow.add("udp", "out", 8, "192.168.50.20", 50002, "203.0.113.80", 443)
+    line.page.until(f"{cell}.includes('Name not confirmed for 1 of 2: those may have been another program.')")
+    assert ("Started by bash (program files, maker not known), started by <img src=x> (user-writable folder, "
+            "maker not known)") in line.page.text("#cx-rows")
+    assert "Command line of curl: curl <img src=y> --password ***" in line.page.text("#cx-rows")
+    assert "Command line of bash: bash -c <b>x</b>" in line.page.text("#cx-rows")
+    assert line.page.value("document.querySelectorAll('#cx-rows img, #cx-rows code b').length") == 0
+    group["verdict"]["verdict"] = "safe"
+    line.page.until(f"{cell}.includes('safe') && !{cell}.includes('not confirmed') && !{cell}.includes('Started by')")
+    flow.add("tcp", "in", 4, "192.168.50.20", 445, "203.0.113.80", 50003)
+    line.page.until(f"{cell}.includes('System')")
+    assert "What started it" not in line.page.text("#cx-rows")          # nothing starts Windows itself
+    fill(line.page, "#cx-search", "casey")                              # found by what started it
+    line.page.until(f"{cell}.includes('curl') && !{cell}.includes('System')")
 
 
 def test_no_ai_is_a_choice(line):

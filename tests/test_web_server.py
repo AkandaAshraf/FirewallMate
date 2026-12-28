@@ -18,7 +18,7 @@ from flask import Flask, jsonify
 from stand_in import HELPER_KEY, IMPOSTORS, KEY, Stranger, assert_nothing_secret_reached, http, nonce_of
 
 import advisor
-from ztmon import web
+from ztmon import again, web
 
 
 @pytest.fixture
@@ -105,7 +105,7 @@ def test_the_advisor_follows_nobody_to_another_address(stranger, key_on_disk, st
 
 def test_the_advisor_says_so_when_nothing_is_listening(key_on_disk):
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
+        again.ask(lambda: sock.bind(("127.0.0.1", 0)))
         port = sock.getsockname()[1]
     with pytest.raises(advisor.AdvisorError, match="nothing is listening"):
         advisor._api(port, "/api/state")
@@ -140,7 +140,7 @@ class Live:
 
     def request(self, path, headers=None, timeout=10):
         req = urllib.request.Request(self.base + path, headers=headers or {})
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+        opener = again.opener(urllib.request.ProxyHandler({}), _NoRedirect())
         try:
             with opener.open(req, timeout=timeout) as resp:
                 return resp.status, resp.headers, resp.read().decode()
@@ -216,7 +216,7 @@ def test_the_usual_server_socket_really_can_be_joined():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as first, \
             socket.socket(socket.AF_INET, socket.SOCK_STREAM) as second:
         first.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        first.bind(("127.0.0.1", 0))
+        again.ask(lambda: first.bind(("127.0.0.1", 0)))
         first.listen(1)
         second.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         second.bind(("127.0.0.1", first.getsockname()[1]))
@@ -228,7 +228,7 @@ def test_idle_connections_do_not_stop_a_signed_in_request(live):
     held = []
     try:
         for n in range(150):
-            sock = socket.create_connection(("127.0.0.1", live.port), timeout=5)
+            sock = again.connection(("127.0.0.1", live.port), timeout=5)
             if n % 3 == 0:
                 sock.sendall(b"GET /api/state HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Slow: ")
             held.append(sock)

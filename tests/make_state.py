@@ -1,4 +1,4 @@
-"""How tests/state_2_0_0.json and state_2_1_0.json were made: the state folder as that version leaves it.
+"""How tests/state_2_0_0.json and those after it were made: the state folder as that version leaves it.
 
     git archive v2.1.0 | tar -x -C SOMEWHERE
     python tests/make_state.py SOMEWHERE 2.1.0

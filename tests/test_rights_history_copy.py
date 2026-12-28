@@ -25,7 +25,7 @@ def copy_history(source, target):
     env = dict(os.environ, ZTS_LOADER=str(ROOT / "tests" / "ps" / "Import-Functions.ps1"),
                ZTS_SETUP=str(ROOT / "setup.ps1"), ZTS_FROM=str(source), ZTS_TO=str(target))
     proc = subprocess.run([SHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
-                          capture_output=True, text=True, timeout=60, env=env)
+                          capture_output=True, encoding="utf-8", errors="replace", timeout=60, env=env)
     assert proc.returncode == 0, proc.stderr
     return proc.stdout.strip() == "True"
 
