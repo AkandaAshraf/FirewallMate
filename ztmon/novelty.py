@@ -109,6 +109,11 @@ def _numbers(value, low: int, high: int) -> list[int]:
         if isinstance(value, list) else []
 
 
+def _sure(event: dict) -> dict:
+    """The same finding, of a visitor who surely came in. A new one: the page and the history may hold the old one."""
+    return {**event, "meta": {k: v for k, v in event["meta"].items() if k != "mayBeOurs"}}
+
+
 class Baseline:
     """What has been seen before on this PC, kept from one start to the next.
     With `later`, whoever calls look() saves it, once the alerts of that pass are out."""
@@ -123,6 +128,7 @@ class Baseline:
         self.placed = False                         # whether it was learned with the places (2.1.0 and older had none)
         self.failures: dict[str, list[int]] = {}    # address -> days it failed to sign in
         self._touched: dict[str, dict[int, float]] = {}     # address -> port -> when (this run only)
+        self._unsure: dict[str, set[int]] = {}      # of those ports, where a program here may have called out from
         self._shown: dict[str, tuple[float, dict]] = {}
         # kind -> its warnings without a place there -> until when, and from whom
         self._more: dict[str, dict[str, tuple[float, str | None]]] = {}
@@ -252,7 +258,8 @@ class Baseline:
              failed_last: Mapping[str, int | float | None] | None = None) -> list[dict]:
         """Learn from one pass and return the findings to show.
 
-        `inbound` is [{"remote", "port", "via", "proc"}], `failed` the remote
+        `inbound` is [{"remote", "port", "via", "proc"}], with "mayBeOurs" where a program here may have
+        opened the connection itself: what is told of it then says so too. `failed` the remote
         addresses with failed sign-ins now, `skip` the addresses never judged
         (this PC's own, and the trusted ones). `failed_at` has the days those
         sign-ins happened, because the list reaches back into yesterday; an
@@ -286,6 +293,7 @@ class Baseline:
         for row in visits:
             if row["remote"] not in skip:
                 self._visit(now, day, hour, row, row["remote"] in failed, dynamic_start)
+        self._surely_came({(row["remote"], row["port"]) for row in (*inbound, *visits) if not row.get("mayBeOurs")})
         self._told_of(now, [told for row in listeners
                             if (told := self._listener(day, now, quiet, row, dynamic_start, control))])
         if listeners and self.readable and not self.placed:
@@ -312,8 +320,20 @@ class Baseline:
                               "are seldom chance.", "meta": {"problem": problem, "more": len(names)}})
         return found
 
+    def _surely_came(self, places: set[tuple[str, int]]) -> None:
+        """At these (address, port) somebody surely came in: nothing told of them is in doubt any more."""
+        for name, (until, event) in self._shown.items():
+            if (event["source"], event["meta"].get("port")) in places:
+                self._shown[name] = until, _sure(event)
+
     def _peer(self, now, day, hour, quiet, ip, port, row, failing, control, dynamic_start) -> None:
-        self._touched.setdefault(ip, {})[port] = now
+        touched, unsure = self._touched.setdefault(ip, {}), self._unsure.setdefault(ip, set())
+        ours: dict = {"mayBeOurs": True} if row.get("mayBeOurs") else {}
+        if not ours:
+            unsure.discard(port)
+        elif port not in touched:
+            unsure.add(port)
+        touched[port] = now
         self._stayed[ip] = True
         self._tried(now, ip, row["via"])
         known = self.peers.get(ip)
@@ -325,32 +345,35 @@ class Baseline:
             if not quiet:
                 self._show(now, "new-peer", ip, note, f"First connection ever from {ip}",
                            f"{ip} connected to port {port} on this PC (process: {row['proc']}). It has not "
-                           "connected here before.", port=port, via=row["via"], proc=row["proc"])
+                           "connected here before.", port=port, via=row["via"], proc=row["proc"], **ours)
         elif not quiet:
             if port not in known["ports"] and not (program and program in known["programs"]):
                 self._show(now, "new-port", ip, note, f"{ip} is using port {port} for the first time",
                            f"{ip} has connected to this PC before, but never to port {port} "
-                           f"(process: {row['proc']}).", port=port, via=row["via"], proc=row["proc"])
+                           f"(process: {row['proc']}).", port=port, via=row["via"], proc=row["proc"], **ours)
             near = {(h + d) % 24 for h in known["hours"] for d in (-1, 0, 1)}
             if len(known["days"]) >= HOURS_NEED_DAYS and hour not in near:
                 self._show(now, "odd-hour", ip, "info", f"{ip} connected at an unusual hour",
                            f"{ip} has been here on {len(known['days'])} different days, never around "
-                           f"{hour:02d}:00.", port=port, via=row["via"], proc=row["proc"], hour=hour)
+                           f"{hour:02d}:00.", port=port, via=row["via"], proc=row["proc"], hour=hour, **ours)
         self._learn(now, day, hour, ip, port, program, failing)
 
     def _tried(self, now: float, ip: str, via: str) -> None:
         """Say so when this address was at many ports within a day."""
         touched, known = self._touched[ip], self.peers.get(ip, {"ports": [], "programs": []})
+        unsure = self._unsure.setdefault(ip, set())
         for old in [p for p, at in touched.items() if now - at > SCAN_WINDOW]:
             del touched[old]
+            unsure.discard(old)
         if len(touched) < SCAN_PORTS:
             return
         usual = {p for program, p in self._high.get(ip, {}).items() if program in known["programs"]}
+        ours: dict = {"mayBeOurs": True} if len(touched) - len(unsure) < SCAN_PORTS else {}
         if not set(touched) <= {*known["ports"], *usual}:
             self._show(now, "slow-scan", ip, "warning", f"{ip} is trying one port after another",
                        f"{ip} has reached {len(touched)} different ports on this PC within a day. That is how "
                        "somebody looks for a way in without being noticed.", newest=max(touched.values()),
-                       ports=len(touched), via=via)
+                       ports=len(touched), via=via, **ours)
             if now - self.scanners.get(ip, float("-inf")) > SCAN_AGAIN:
                 self.scanners[ip], self._dirty = now, True
                 self._unlearn(ip, {p for p, at in self._fresh.pop(ip, {}).items() if now - at <= SCAN_WINDOW})
@@ -370,7 +393,9 @@ class Baseline:
         touched, at = self._touched.setdefault(ip, {}), min(row["at"], now)
         before = touched.get(port, float("-inf"))
         touched[port] = max(at, before)
-        if at - before > SCAN_WINDOW:               # told when it tries one more, not at each visit
+        unsure = self._unsure.setdefault(ip, set())
+        if at - before > SCAN_WINDOW or port in unsure:     # told when it tries one more, not at each visit
+            unsure.discard(port)
             self._tried(now, ip, row["via"])
         if len(touched) >= SCAN_PORTS:
             programs = {p: name for name, p in high.items()}
@@ -461,6 +486,8 @@ class Baseline:
         newest = now if newest is None else newest
         if name in self._shown:
             until, event = self._shown[name]
+            if not meta.get("mayBeOurs"):
+                event = _sure(event)
             self._shown[name] = (max(until, now + SHOWN_SECONDS),
                                  {**event, "meta": {**event["meta"], "newest": newest}})
             return
@@ -513,7 +540,7 @@ class Baseline:
             self._forget(ip)
 
     def _forget(self, ip: str) -> None:
-        for held in (self._touched, self._fresh, self._high, self._stayed):
+        for held in (self._touched, self._unsure, self._fresh, self._high, self._stayed):
             held.pop(ip, None)
 
 
@@ -524,7 +551,8 @@ def inbound_rows(connections: list[dict]) -> list[dict]:
         port, ip = c.get("lport"), norm_ip(c.get("remote"))
         if isinstance(port, int) and not isinstance(port, bool) and 0 < port <= 65535 and ip:
             out.append({"remote": ip, "port": port, "via": c.get("via") or "other",
-                        "proc": clean_text(c.get("proc") or "?", 48), **({"at": c["at"]} if "at" in c else {})})
+                        "proc": clean_text(c.get("proc") or "?", 48), **({"at": c["at"]} if "at" in c else {}),
+                        **({"mayBeOurs": True} if c.get("mayBeOurs") is True else {})})
     return out
 
 

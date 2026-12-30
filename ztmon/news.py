@@ -10,6 +10,8 @@ NEWS: dict[str, tuple[str, ...]] = {
     "2.3.1": (
         "In a network that Windows has as a public one, such as in a cafe, the other devices count as strangers: you "
         "are told when one opens a session here without an account, and sooner when several guess passwords.",
+        "When this PC may have opened a connection itself, the AI firewall on Automatic asks you first, now also after "
+        "the first days. 2.3.0 stopped doing so then.",
         "A firewall rule that lets in a very large part of the internet counts as open, also when it has a limit.",
         "Several trusted devices with a mistyped password each are one warning a day that says so, and no longer "
         "\"guessing from many sources\".",

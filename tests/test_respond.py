@@ -3,6 +3,7 @@
 No test here adds a filter: PretendBlocks (pretend_blocks.py) stands in for wfp.py.
 """
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,7 @@ from pretend_blocks import PretendBlocks
 
 import advisor
 from ztmon import core, fwcheck, respond
+from ztmon.threat import Detector
 
 BAD, MINE, ROUTER, FRIEND = "203.0.113.45", "192.168.50.20", "192.168.50.1", "192.168.50.77"
 GOOD_LAYER, NO_LAYER = (True, "Example Security is on."), (False, "Nothing is known.")
@@ -226,6 +228,60 @@ def test_two_findings_with_that_doubt_stay_a_question(rig):
     rig.r.consider([opened(mayBeOurs=True)], allowed)
     other = {**opened(mayBeOurs=True), "key": f"conn:{BAD}:4445"}
     assert rig.decide("block_day", other)["state"] == "suggested" and rig.blocks.held == {}
+
+
+HERE, THERE = "10.10.10.201", "10.10.10.55"                 # this PC and another device on ZeroTier, as in conftest.py
+KNOWN = {
+    "new-peer": None,
+    "new-port": {"days": 1, "ports": [80], "hours": range(24)},
+    "odd-hour": {"days": 9, "ports": [4444], "hours": [12]},        # twelve hours from now
+}
+
+
+def after_the_first_days(note) -> Detector:
+    detector = Detector(notify=False)
+    detector.baseline.started = time.time() - 30 * 86400
+    known, today, hour = KNOWN[note], int(time.time() // 86400), time.localtime().tm_hour
+    if known:
+        detector.baseline.peers[THERE] = {
+            "days": [today - n for n in range(1, known["days"] + 1)], "ports": list(known["ports"]),
+            "hours": [(hour + n) % 24 for n in known["hours"]], "programs": []}
+    return detector
+
+
+def about_it(detector, snap, note) -> list[dict]:
+    found = [e for e in detector.analyse(snap) if e["source"] == THERE and e["kind"] in respond.KINDS]
+    assert {"zt-inbound", "unusual"} <= {e["kind"] for e in found}
+    assert note in {e["meta"].get("problem") for e in found}
+    return found
+
+
+@pytest.mark.parametrize("note", KNOWN)
+@pytest.mark.parametrize("proc,state", [("sync-tool", "suggested"), ("powershell", "blocked")])
+def test_the_note_that_comes_with_a_connection_does_not_end_the_doubt_about_it(rig, snap, note, proc, state):
+    """One connection is a warning and, after the first days, also a note: that its visitor or port is new. That
+    note said nothing of the doubt, and so Automatic blocked without asking."""
+    rig.auto()
+    detector = after_the_first_days(note)
+    snap["tcp"] = [{"state": "Established", "local": HERE, "lport": 4444, "remote": THERE, "rport": 51515,
+                    "proc": proc, "onZt": True, "pid": 7}]
+    found = about_it(detector, snap, note)
+    assert {e["meta"].get("mayBeOurs", False) for e in found} == {state == "suggested"}     # every one of them says so
+    rig.r.consider(found, allowed)
+    case = rig.r.next_case()
+    rig.r.taken(case["id"])
+    done = rig.r.decide(case["id"], "block_day", "because", "claude", allowed, "")
+    assert done["state"] == state and rig.blocks.held == ({} if state == "suggested" else {THERE: 86400})
+    if state == "blocked":
+        return
+    rig.r.consider(about_it(detector, snap, note), allowed)                 # the next pass: nobody knows more
+    assert rig.r.next_case() is None and rig.blocks.held == {}
+    snap["heard"] = [{**snap["tcp"][0], "heard": True, "protocol": "tcp", "folder": "program files", "at": time.time()}]
+    rig.r.consider(about_it(detector, snap, note), allowed)                 # Windows saw it come in: asked again
+    case = rig.r.next_case()
+    rig.r.taken(case["id"])
+    done = rig.r.decide(case["id"], "block_day", "because", "claude", allowed, "")
+    assert done["state"] == "blocked" and rig.blocks.held == {THERE: 86400}
 
 
 # ------------------------------------------------------------------- the AI misbehaves

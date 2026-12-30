@@ -2912,7 +2912,8 @@ class Detector:
                 continue
             how, visit = classify_connection(c, listening, classes, start), "at" in c
             if (visit or how["direction"] == "inbound") and how["via"] in ("zt", "vpn", "lan"):
-                (visits if visit else rows).append({**c, "via": how["via"]})
+                (visits if visit else rows).append({
+                    **c, "via": how["via"], "mayBeOurs": not visit and self._may_be_ours(how, c)})
         failed: dict[str, set[int]] = {}
         refused: dict[str, list[dict]] = {}
         for r in snap.get("failedLogons") or []:
@@ -2965,6 +2966,15 @@ class Detector:
                         + "If you do not know this one, end it and scan this PC with your antivirus."),
                 meta={"problem": "false-name", "proc": proc, "looksLike": real, "place": folder,
                       **({"loose": True} if folder == "user-writable folder" else {})})
+
+    def _may_be_ours(self, how: dict, c: dict) -> bool:
+        """Whether a program here may have opened this connection itself. Every finding that comes from it says so
+        for the AI firewall, which then asks the owner: see Responder.consider.
+
+        Nothing listens at its port, Windows did not see it come in, and no shell holds it. `how` is
+        what classify_connection said, and _connections has to be first: it knows who came in."""
+        return (how["unlistened"] and (norm_ip(c.get("remote")), c.get("lport")) not in self._came_in
+                and clean_text(c.get("proc") or "?", 48).lower() not in _SHELLS)
 
     # 1. Inbound connections ------------------------------------------------
     def _connections(self, out: list[dict], ctx: _Context, only_heard: bool = False) -> None:
@@ -3095,9 +3105,7 @@ class Detector:
                 "title": title, "detail": detail, "source": remote,
                 "meta": {"port": lport, "service": svc, "proc": proc, "via": via,
                          "nwid": c.get("ztNwid"), "local": local, "unlistened": how["unlistened"],
-                         # said for the AI firewall, which then asks the owner: see Responder.consider
-                         **({"mayBeOurs": True} if how["unlistened"] and not taken and proc.lower() not in _SHELLS
-                            else {}),
+                         **({"mayBeOurs": True} if self._may_be_ours(how, c) else {}),
                          **({"either": True} if how["either"] else {}),
                          **({"heard": True} if heard else {}), **({"protocol": "udp"} if udp else {})}}
         lately = [e for e in found.values() if e["meta"].get("heard")]

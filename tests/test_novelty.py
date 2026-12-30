@@ -84,6 +84,73 @@ def test_a_slow_scan_counts_even_while_learning(pc):
     assert found == {"slow-scan"}
 
 
+def came(ip, port, **more):
+    return {"remote": ip, "port": port, "via": "zt", "proc": "demo.exe", **more}
+
+
+def seen(pc, *rows, visits=()):
+    """The findings of one pass: each kind, and whether it says that this PC may have opened the connection."""
+    return {e["meta"]["problem"]: e["meta"].get("mayBeOurs", False)
+            for e in pc.base.look(list(rows), [], set(), {MINE}, CONTROL, 49152, visits=list(visits))}
+
+
+def started_again(pc):
+    """The same clock, and a program that was just started."""
+    pc.base = novelty.Baseline()
+    return pc
+
+
+@pytest.mark.parametrize("ours", [True, False])
+def test_what_is_told_of_a_visitor_says_whether_this_pc_may_have_called_it(settled, ours):
+    mark = {"mayBeOurs": True} if ours else {}
+    assert seen(settled, came(OTHER, 4444, **mark)) == {"new-peer": ours}
+    settled.now += novelty.SHOWN_SECONDS + 1
+    assert seen(settled, came(PEER, 4444, **mark)) == {"new-port": ours}
+    for _ in range(novelty.HOURS_NEED_DAYS):
+        settled.now += DAY
+        settled.look((PEER, 8080))
+    settled.now += 7 * 3600
+    assert seen(settled, came(PEER, 8080, **mark)) == {"odd-hour": ours}
+
+
+@pytest.mark.parametrize("word", ["seen by the pass", "between two passes"])
+def test_that_doubt_ends_when_somebody_surely_came_in_there(settled, word):
+    before, = settled.base.look([came(OTHER, 4444, mayBeOurs=True)], [], set(), {MINE}, CONTROL, 49152)
+    assert seen(settled) == {"new-peer": True}                          # the connection is gone, the doubt is not
+    assert seen(settled, came(OTHER, 4445, mayBeOurs=True), came(PEER, 8080)) == {"new-peer": True, "new-port": True}
+    sure = came(OTHER, 4444, at=settled.now)
+    now = seen(settled, sure) if word == "seen by the pass" else seen(settled, visits=[sure])
+    assert now == {"new-peer": False, "new-port": True}                 # of the other port nothing is known
+    assert seen(settled, came(OTHER, 4444, mayBeOurs=True))["new-peer"] is False
+    assert before["meta"]["mayBeOurs"] is True                          # what was told before is not changed afterwards
+
+
+def test_a_scan_is_in_doubt_until_enough_ports_were_surely_reached(pc):
+    ports = [1000 + n for n in range(novelty.SCAN_PORTS)]
+    doubtful = [came(OTHER, port, mayBeOurs=True) for port in ports]
+    assert seen(pc, *doubtful) == {"slow-scan": True}
+    assert seen(pc, *(came(OTHER, port) for port in ports[1:])) == {"slow-scan": True}
+    assert seen(pc, *doubtful) == {"slow-scan": True}                   # what is sure of four of them stays sure
+    assert seen(pc, visits=[came(OTHER, ports[0], at=pc.now)]) == {"slow-scan": False}
+    # and one more port in doubt changes nothing: whoever scans could always add one
+    sure = [came("203.0.113.10", port) for port in ports]
+    assert seen(started_again(pc), came("203.0.113.10", 2000, mayBeOurs=True), *sure) == {"slow-scan": False}
+
+
+def test_a_sure_port_of_yesterday_does_not_count_for_a_scan_of_today(pc):
+    ports = [1000 + n for n in range(novelty.SCAN_PORTS)]
+    seen(pc, came(OTHER, 999))
+    pc.now += DAY + 1
+    assert seen(pc, *(came(OTHER, port, mayBeOurs=True) for port in ports)) == {"slow-scan": True}
+    pc.now += DAY + 1                                                   # and a doubtful one of yesterday does no harm
+    assert seen(pc, *(came(OTHER, 100 + port) for port in ports))["slow-scan"] is False
+
+
+def test_only_a_plain_yes_marks_a_connection():
+    rows = [{"lport": 4444, "remote": PEER, "mayBeOurs": said} for said in (True, False, "yes", None)]
+    assert [row.get("mayBeOurs") for row in novelty.inbound_rows(rows)] == [True, None, None, None]
+
+
 def test_ports_far_apart_in_time_are_no_scan(pc):
     for n in range(novelty.SCAN_PORTS):
         assert pc.problems((OTHER, 1000 + n)) == set() or pc.base.learning is False

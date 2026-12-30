@@ -656,6 +656,9 @@ told instead.
 
 A suggested block waits one hour for your click. After that nothing is blocked, and as a rule
 the AI is not asked about the same finding again for a day, unless it gets worse.
+A program can also call out from the port it listens on, as some that share files with strangers
+do. If Windows did not tell who opened such a connection, it counts as a visitor, and Automatic
+does not ask first.
 
 Whatever the mode, the AI or your click says, it refuses to block this PC, a
 trusted address, an address you confirmed for a trusted account, and your
