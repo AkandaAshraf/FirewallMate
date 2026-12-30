@@ -589,10 +589,11 @@ foreach ($version in $later.Keys) {
     & icacls (Join-Path $new.Program 'sentinel_app.py') /grant '*S-1-5-32-545:(M)' /Q | Out-Null
     $code = Invoke-Installer @()
     Check "the update from $version exits 0" ($code -eq 0)
-    Check 'no file of the program has permissions of its own' (-not @(Get-ChildItem $new.Program -Recurse -File | Where-Object {
-        @((Get-Acl -LiteralPath $_.FullName).Access | Where-Object { -not $_.IsInherited }).Count }).Count)
     foreach ($name in $atSignIn) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
     Stop-Ours
+    # not while it runs: Python then writes files beside the program, under names that are gone a moment later
+    Check 'no file of the program has permissions of its own' (-not @(Get-ChildItem $new.Program -Recurse -File | Where-Object {
+        @((Get-Acl -LiteralPath $_.FullName).Access | Where-Object { -not $_.IsInherited }).Count }).Count)
     foreach ($name in 'api.key', 'allowlist.json', 'firewall-off.json', 'respond.json', 'settings.json') {
         Check "$name is as it was in $version" ((Get-FileHash (Join-Path $new.State $name)).Hash -eq $before[$name])
     }

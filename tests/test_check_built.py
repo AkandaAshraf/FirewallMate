@@ -37,6 +37,16 @@ def test_a_file_that_was_left_out_shows(tool, monkeypatch, tmp_path):
     assert "FAILED: sentinel_app.py" in str(failed.value) and "flows" in str(failed.value)
 
 
+def test_a_file_that_a_package_lists_and_nobody_installs_shows(tool, tmp_path):
+    info = tmp_path / "python" / "Lib" / "site-packages" / "thing-1.0.dist-info"
+    info.mkdir(parents=True)
+    (info / "RECORD").write_text('thing-1.0.dist-info/RECORD,,\n"thing/a, b.py",sha256=ab,1\n', encoding="utf-8")
+    assert tool.not_there(tmp_path) == ["thing/a, b.py"]
+    (info.parent / "thing").mkdir()
+    (info.parent / "thing" / "a, b.py").touch()
+    assert tool.not_there(tmp_path) == []
+
+
 def test_the_packages_are_fetched_once_and_only_a_whole_download_counts(tool, monkeypatch, tmp_path):
     asked = []
 

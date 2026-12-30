@@ -50,6 +50,29 @@ def staged(builder, monkeypatch, tmp_path):
     return builder.stage(tmp_path / "stage", tmp_path)
 
 
+def test_two_builds_of_one_commit_have_the_same_contents(builder, monkeypatch, tmp_path):
+    """pip puts the time into the starters it makes, and their checksum into the list of a package's files."""
+    made = []
+
+    def pip(what, *more):
+        site = Path(more[more.index("--target") + 1])
+        made.append(site)
+        (site / "bin").mkdir(parents=True)
+        (site / "bin" / "thing.exe").write_bytes(b"made at %d" % len(made))
+        (site / "thing").mkdir()
+        (site / "thing" / "bin.py").write_bytes(b"x")
+        (site / "thing-1.0.dist-info").mkdir()
+        (site / "thing-1.0.dist-info" / "RECORD").write_bytes(
+            b"../../bin/thing.exe,sha256=%d,9\nthing/bin.py,sha256=ab,1\r\nthing-1.0.dist-info/RECORD,," % len(made))
+    monkeypatch.setattr(builder, "pip", pip)
+    for name in ("one", "two"):
+        builder.add_packages(tmp_path / name)
+    one, two = ({path.relative_to(site).as_posix(): path.read_bytes() for path in site.rglob("*") if path.is_file()}
+                for site in made)
+    assert one == two == {"thing/bin.py": b"x", "thing-1.0.dist-info/RECORD":
+                          b"thing/bin.py,sha256=ab,1\r\nthing-1.0.dist-info/RECORD,,"}
+
+
 def test_the_installed_python_looks_only_in_the_program_folder(staged):
     lines = (staged / "python" / "python314._pth").read_text(encoding="ascii").splitlines()
     assert lines == ["python314.zip", ".", "Lib\\site-packages", ".."]       # and nothing else

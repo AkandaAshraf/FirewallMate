@@ -15,6 +15,7 @@ them in --downloads.
 from __future__ import annotations
 
 import argparse
+import csv
 import ctypes
 import hashlib
 import json
@@ -58,6 +59,13 @@ def packages(downloads: Path) -> Path:
         build_installer.pip("download", "--index-url", build_installer.PYPI, "--dest", str(new))
         new.rename(folder)      # only now, so that half of them never pass for all
     return folder
+
+
+def not_there(stage: Path) -> list[str]:
+    """What a package lists as a file of its own and the installer would not install."""
+    site = stage / "python" / "Lib" / "site-packages"
+    return [row[0] for record in sorted(site.glob("*.dist-info/RECORD"))
+            for row in csv.reader(record.read_text(encoding="utf-8").splitlines()) if not (site / row[0]).is_file()]
 
 
 def python_in(stage: Path) -> str:
@@ -155,6 +163,8 @@ def main() -> None:
         licence = args.iscc.parent / "license.txt" if args.iscc else None
         stage = build_installer.stage(work / "stage", args.downloads, licence, packages(args.downloads))
         check("the files for the installer are put together", True)
+        missing = not_there(stage)
+        check(" ".join(["every file that a package lists is there", *missing[:5]]), not missing)
         if args.iscc:
             made = build_installer.compile_setup(args.iscc.resolve(), stage, work / "out")
             check("Inno Setup makes the installer", made.stat().st_size > 5_000_000)

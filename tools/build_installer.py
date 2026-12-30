@@ -85,6 +85,11 @@ def add_packages(site: Path, wheels: Path | None = None) -> None:
     pip("install", "--no-compile", "--target", str(site),
         *(["--no-index", "--find-links", str(wheels)] if wheels else ["--index-url", PYPI]))
     shutil.rmtree(site / "bin", ignore_errors=True)          # command-line starters, not used
+    # Nor in each package's list of its files. pip puts the time into a starter, so with its checksum there no two
+    # builds of one commit had the same contents.
+    for record in site.glob("*.dist-info/RECORD"):
+        rows = record.read_bytes().splitlines(keepends=True)
+        record.write_bytes(b"".join(row for row in rows if not row.startswith(b"../../bin/")))
 
 
 def add_licences(stage: Path, inno: Path | None) -> None:
