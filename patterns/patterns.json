@@ -2,9 +2,9 @@
  "what": "firewallmate-patterns",
  "format": 1,
  "epoch": 0,
- "version": 2,
- "made": "2026-12-28",
- "expires": "2027-01-27",
+ "version": 3,
+ "made": "2026-12-30",
+ "expires": "2027-01-29",
  "needs": "2.0.0",
  "entries": [
   {
@@ -32,7 +32,7 @@
    "kind": "program",
    "severity": "warning",
    "name": "chisel",
-   "text": "A tunnel program that carries any connection inside web traffic. It is named in many reports about break-ins and is rare on a home PC. If you did not start it yourself, find out who did, and scan this PC with your antivirus.",
+   "text": "A program with the name of chisel runs. One chisel is a tunnel that intruders use too, another is a tool for Solidity developers. Look in its Properties who made it, and which folder it runs from. If you did not start it yourself, find out who did, and scan this PC with your antivirus.",
    "files": [
     "chisel"
    ]
@@ -106,7 +106,7 @@
    "kind": "program",
    "severity": "warning",
    "name": "NetSupport Manager",
-   "text": "A remote control program for classrooms and help desks. Copies of it are sent out by criminals very often, to control the PCs of others. If you did not start it yourself, find out who did, and scan this PC with your antivirus.",
+   "text": "This looks like NetSupport Manager, a remote control program that criminals misuse too. Another program can be called client32 as well: look in its Properties who made it, and which folder it runs from. If it is NetSupport and you did not set it up, scan this PC with your antivirus.",
    "files": [
     "client32"
    ],
@@ -175,7 +175,7 @@
    "kind": "program",
    "severity": "warning",
    "name": "netcat",
-   "text": "A small program that connects any program to the network. Intruders use it to get a command line on a PC from outside; administrators use it for tests. If you did not start it yourself, find out who did, and scan this PC with your antivirus.",
+   "text": "A program with a name of netcat runs. Netcat joins a program to the network, and intruders use it to get a command line from afar. Another program can be called nc too: look in its Properties who made it, and which folder it runs from. If nobody here started it, scan this PC with your antivirus.",
    "files": [
     "nc",
     "ncat",
@@ -277,6 +277,66 @@
     "\\users\\public\\pictures\\"
    ],
    "text": "These folders are for music, films and pictures that all accounts share. Every account can write there, so intruders put programs there. If you do not know this program, scan this PC with your antivirus."
+  },
+  {
+   "id": "remote-fleetdeck",
+   "kind": "program",
+   "severity": "warning",
+   "name": "FleetDeck agent",
+   "text": "A program with the name of FleetDeck runs. FleetDeck lets whoever set it up use a PC from afar. Honest companies use it, and a known group of intruders has used it too. If you or your company did not install it, find out who did, and scan this PC with your antivirus.",
+   "starts": [
+    "fleetdeck"
+   ]
+  },
+  {
+   "id": "remote-nezha",
+   "kind": "program",
+   "severity": "warning",
+   "name": "Nezha agent",
+   "text": "A program with the name of the Nezha agent runs. That is part of a free monitoring tool: whoever set it up can run commands on the PC from afar. A ransomware group has used it too. If you did not set it up yourself, find out who did, and scan this PC with your antivirus.",
+   "files": [
+    "nezha-agent"
+   ]
+  },
+  {
+   "id": "tool-adfind",
+   "kind": "program",
+   "severity": "warning",
+   "name": "AdFind",
+   "text": "A program with the name of AdFind runs. AdFind lists the accounts and computers of a company network. Administrators use it, and intruders have used it to look around. On a home PC it has no place. If you did not start it yourself, find out who did, and scan this PC with your antivirus.",
+   "files": [
+    "adfind"
+   ]
+  },
+  {
+   "id": "tool-lazagne",
+   "kind": "program",
+   "severity": "warning",
+   "name": "LaZagne",
+   "text": "A program with the name of LaZagne runs. LaZagne collects the passwords saved on a PC. Testers use it, and so do thieves. If you did not start it yourself, scan this PC with your antivirus, and change your important passwords from another device.",
+   "files": [
+    "lazagne"
+   ]
+  },
+  {
+   "id": "tool-rubeus",
+   "kind": "program",
+   "severity": "warning",
+   "name": "Rubeus",
+   "text": "A program with the name of Rubeus runs. Rubeus takes and misuses the sign-in tickets of a company network. Testers use it, and so do intruders. On a home PC it has no place. If you did not start it yourself, find out who did, and scan this PC with your antivirus.",
+   "files": [
+    "rubeus"
+   ]
+  },
+  {
+   "id": "tool-sharphound",
+   "kind": "program",
+   "severity": "warning",
+   "name": "SharpHound",
+   "text": "A program with the name of SharpHound runs. SharpHound collects who may do what in a company network, to find a way to the most powerful account. Testers use it, and so do intruders. If you did not start it yourself, find out who did, and scan this PC with your antivirus.",
+   "files": [
+    "sharphound"
+   ]
   }
  ]
 }
