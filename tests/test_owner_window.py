@@ -188,18 +188,14 @@ def test_without_a_desktop_it_says_so(monkeypatch):
 
 
 def test_a_file_that_cannot_be_read_for_a_moment_does_not_keep_the_window_away(monkeypatch):
+    """Not with a real window: a computer of GitHub refused that once more by itself, and the count was wrong."""
     import tkinter
-    real, tries = tkinter.Tk, []
+    tries = []
 
     def twice_not():
         tries.append(1)
         if len(tries) < 3:
             raise tkinter.TclError("Can't find a usable init.tcl")
-        return real()
-    monkeypatch.setattr(tkinter, "Tk", twice_not)
+        return "a window"
     monkeypatch.setattr(window, "PAUSES", (0, 0, 0))
-
-    def person(w):
-        spin(w)
-        w.parts["sign"].invoke()
-    assert window.approve("t", "w", ["one line"], person, look_first=0) is True and len(tries) == 3
+    assert window._opened(SimpleNamespace(Tk=twice_not, TclError=tkinter.TclError)) == "a window" and len(tries) == 3

@@ -211,7 +211,8 @@ def test_an_update_leaves_the_version_before_whole_until_all_of_the_new_one_is_t
     parts = dict(re.findall(r"^\[(\w+)\]\n(.*?)(?=^\[|\Z)", SCRIPT, re.MULTILINE | re.DOTALL))
     rows = {name: [line for line in text.splitlines() if line and not line.startswith(";")]
             for name, text in parts.items()}
-    assert rows["InstallDelete"] == [r'Type: filesandordirs; Name: "{app}\new"']
+    # what one leaves that was cut off: Inno Setup keeps the new uninstaller under such a name until the end
+    assert rows["InstallDelete"] == [r'Type: filesandordirs; Name: "{app}\new"', r'Type: files; Name: "{app}\is-*.tmp"']
     *_, everything, last, notice = rows["Files"]
     assert len(rows["Files"]) == 3 and "dontcopy" in notice
     assert everything.startswith(r'Source: "{#Stage}\*"; DestDir: "{app}\new"; ') and "AfterInstall" not in everything
@@ -228,6 +229,12 @@ def test_an_update_leaves_the_version_before_whole_until_all_of_the_new_one_is_t
     assert "for I := Done - 1 downto 0 do begin" in back
     assert back.index("App + 'new\\' + Parts[I]) and Whole;") < back.index(
         "Whole := MoveSoon(App + 'old\\' + Parts[I], App + Parts[I]) and Whole;")
+    # and nothing of the copying stays, whether it worked or not
+    worked, not_worked = placing[placing.index("finally\n    Parts.Free"):].split("end else begin")
+    assert worked.index("if Placed then begin") < worked.index("DelTree(App + 'old', True, True, True);")
+    assert worked.count("App + ") == 2 and "RemoveDir(App + 'new');" in worked
+    assert not_worked.count("App + ") == 2 and "DelTree(App + 'new', True, True, True);" in not_worked
+    assert "RemoveDir(App + 'old');" in not_worked      # never with what is in it: that could not be put back
     again = code[code.index("procedure StartAgain;"):code.index("procedure DeinitializeSetup;")]
     assert again.count("Exec(") == 2 and "if Stopped and not Placed then begin" in again
     assert "'/Run /TN \"\\FirewallMate\"'" in again and "'/Run /TN \"\\FirewallMate Advisor\"'" in again

@@ -155,6 +155,10 @@ function Invoke-Installer([string[]]$more) {
     }
     if (Test-Path $marker) { Get-Content $marker | ForEach-Object { Write-Host "    ! $_" } }
     Check 'nothing planted was loaded' (-not (Test-Path $marker))
+    $left = @(if (Test-Path $new.Program) {
+        Get-ChildItem -LiteralPath $new.Program -Force | Where-Object { $_.Name -match '^(new|old|is-\w+\.tmp)$' } | ForEach-Object { $_.Name } })
+    $left | ForEach-Object { Write-Host "    | $_" }
+    Check 'nothing of the copying is left' (-not $left.Count)
     return $run.ExitCode
 }
 
@@ -467,11 +471,19 @@ function Get-Program {
     # every file of the program, but not what the running program writes beside itself
     return (Get-ChildItem -LiteralPath $new.Program -Recurse -File | Where-Object {
         $_.FullName -notlike "$($new.Program)\new\*" -and $_.FullName -notmatch '\\__pycache__\\|\\unins\d+\.' } | Sort-Object FullName |
-        ForEach-Object { "$($_.FullName) $((Get-FileHash -LiteralPath $_.FullName).Hash)" }) -join "`n"
+        ForEach-Object { "$($_.FullName) $((Get-FileHash -LiteralPath $_.FullName).Hash)" })
+}
+function Test-Whole($what, $was, $beside = '^$') {
+    # Says which files are not as they were. $beside: the names that may lie there now and did not before.
+    $differ = @(Compare-Object $was @(Get-Program) -CaseSensitive)
+    $differ | Select-Object -First 20 | ForEach-Object { Write-Host "    | $($_.SideIndicator) $($_.InputObject)" }
+    $other = @($differ | Where-Object {
+        $_.SideIndicator -ne '=>' -or (Split-Path ($_.InputObject -replace ' [0-9A-F]{64}$') -Leaf) -notmatch $beside })
+    Check $what ($was.Count -gt 100 -and -not $other.Count)
 }
 function Test-BrokenUpdates {
     # A power cut or a full disk in the middle of an update left tasks that start a program that is gone.
-    $was = Get-Program
+    $was = @(Get-Program)
     Check 'Windows lists 2.2.0' ((Get-Listed) -eq '2.2.0')
     Write-Host '== an update that is cut off while it copies'
     $run = Start-Process $exe -PassThru -WorkingDirectory $downloads -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
@@ -481,7 +493,9 @@ function Test-BrokenUpdates {
     Get-Process | Where-Object { $_.Name -like 'FirewallMate-Setup*' } | Stop-Process -Force
     Start-Sleep 2
     Check 'it was cut off half-way' ((Test-Path "$($new.Program)\new\*") -and -not (Test-Path "$($new.Program)\old"))
-    Check 'the version before is whole' ((Get-Program) -ceq $was)
+    # the uninstaller of the new one lies beside it, as Inno Setup keeps it until all the rest is done
+    Test-Whole 'the version before is whole' $was '^is-\w+\.tmp$'
+    Set-Content -Encoding ascii "$($new.Program)\is-0CI0CI0CI0.tmp" 'one is there in any case'
     Test-Running "$($new.Program)\python\python.exe" $new.Program $new.State
 
     Write-Host '== an update that finds a file of the version before in use'
@@ -489,12 +503,13 @@ function Test-BrokenUpdates {
     $held = [IO.File]::Open("$($new.Program)\static\sentinel.ico", 'Open', 'Read', 'None')
     try { $code = Invoke-Installer @() } finally { $held.Close() }
     Check 'it does not say that it worked' ($code -eq 1)
-    Check 'the version before is whole again' ((Get-Program) -ceq $was)
-    Check 'nothing of the new one is left' (-not (Test-Path "$($new.Program)\new") -and -not (Test-Path "$($new.Program)\old"))
+    Test-Whole 'the version before is whole again' $was
     Check "Windows still lists the version that is there, $(Get-Listed)" ((Get-Listed) -eq '2.2.0')
     if ($script:tasksRun) {
         for ($i = 0; $i -lt 40 -and -not @(Get-Ours).Count; $i++) { Start-Sleep -Milliseconds 500 }
         Check 'the version before was started again' (@(Get-Ours).Count -gt 0)
+        for ($i = 0; $i -lt 40 -and (Get-LastRun 'FirewallMate Advisor') -le $helperRan; $i++) { Start-Sleep -Milliseconds 500 }
+        Write-Host "    | its last start was $helperRan, and is $(Get-LastRun 'FirewallMate Advisor') now; asked $($i + 1) time(s), until $(Get-Date)"
         Check 'and its AI helper too' ((Get-LastRun 'FirewallMate Advisor') -gt $helperRan)
     }
     foreach ($name in $atSignIn) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
@@ -567,7 +582,6 @@ foreach ($version in $later.Keys) {
     & icacls (Join-Path $new.Program 'sentinel_app.py') /grant '*S-1-5-32-545:(M)' /Q | Out-Null
     $code = Invoke-Installer @()
     Check "the update from $version exits 0" ($code -eq 0)
-    Check 'nothing of the copying is left' (-not (Test-Path "$($new.Program)\new") -and -not (Test-Path "$($new.Program)\old"))
     Check 'no file of the program has permissions of its own' (-not @(Get-ChildItem $new.Program -Recurse -File | Where-Object {
         @((Get-Acl -LiteralPath $_.FullName).Access | Where-Object { -not $_.IsInherited }).Count }).Count)
     foreach ($name in $atSignIn) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }

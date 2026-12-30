@@ -152,7 +152,7 @@ def test_our_dashboard_is_not_taken_for_a_port_where_nobody_listens(listener, re
     there = listener(proves(KEY))
     asked = refuse("connect", 1, code)
     assert web.challenge(there.port, KEY) == web.OURS
-    assert len(asked) == 2
+    assert len(asked) >= 2                              # more often if this Windows had no port itself
 
 
 def test_a_port_where_nobody_listens_is_still_free(at_once):
@@ -262,14 +262,14 @@ def test_a_listener_asks_again_for_room_but_not_for_a_port_that_is_taken(refuse,
         port = sock.getsockname()[1]
     asked = refuse("bind", 1, errno.ENOBUFS)
     web.listen_socket(port).close()
-    assert len(asked) == 2
+    assert len(asked) >= 2                              # more often if this Windows has no room itself
     asked = refuse("bind", 1, errno.EADDRINUSE)
     with pytest.raises(OSError) as got:
         web.listen_socket(port)
     assert got.value.errno == errno.EADDRINUSE and len(asked) == 1
     asked = refuse("bind", 1, errno.EADDRINUSE)         # any port will do: then another one is asked for
     web.listen_socket(0).close()
-    assert len(asked) == 2
+    assert len(asked) >= 2
 
 
 def test_the_page_of_the_block_test_opens_although_windows_had_no_port_at_first(monkeypatch):

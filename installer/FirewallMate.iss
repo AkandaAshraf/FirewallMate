@@ -47,8 +47,10 @@ SolidCompression=yes
 Name: advisor; Description: "Also start the optional AI helper at sign-in (it asks no AI until you choose one on the dashboard)"; Flags: unchecked
 
 [InstallDelete]
-; what an update left that was cut off
+; what an update left that was cut off: a part of the new version, and its uninstaller, which Inno Setup keeps
+; under such a name until all the rest is done
 Type: filesandordirs; Name: "{app}\new"
+Type: files; Name: "{app}\is-*.tmp"
 
 [Files]
 ; Beside the version that is there, which stays whole until all of the new one is on the disk: an update that is
@@ -176,9 +178,11 @@ begin
   finally
     Parts.Free;
   end;
-  if Placed then
-    DelTree(App + 'old', True, True, True)
-  else begin
+  if Placed then begin
+    DelTree(App + 'old', True, True, True);
+    // empty now, each part of it was moved
+    RemoveDir(App + 'new');
+  end else begin
     DelTree(App + 'new', True, True, True);
     // only if it is empty: what could not be put back is not deleted
     RemoveDir(App + 'old');
