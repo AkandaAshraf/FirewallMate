@@ -232,6 +232,17 @@ def test_rule_scoped_to_a_block_containing_zerotier_still_warns(snap, analyse):
         assert has(Detector(notify=False).analyse(snap), "warning", "inbound allowed"), spec
 
 
+def test_a_rule_for_a_large_part_of_the_internet_still_warns_and_says_whom_it_lets_in(snap, analyse):
+    snap["firewallWideAllows"] = wide(remoteAddresses=["45.0.0.0/8"])
+    event = next(e for e in analyse(snap) if e["kind"] == "inbound-rule")
+    assert event["severity"] == "warning"
+    assert ("It lets in what comes from 45.0.0.0/8, which is a large range of addresses on the internet."
+            in event["detail"])
+    snap["firewallWideAllows"] = wide()
+    event = next(e for e in Detector(notify=False).analyse(snap) if e["kind"] == "inbound-rule")
+    assert event["severity"] == "warning" and "It lets in what comes" not in event["detail"]
+
+
 def test_unparseable_scope_is_treated_as_open(snap, analyse):
     snap["firewallWideAllows"] = wide(remoteAddresses=["???"])
     assert has(analyse(snap), "warning", "inbound allowed without a request")

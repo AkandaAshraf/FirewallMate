@@ -82,6 +82,23 @@ try {
 # exposure decisions off the firewall's vocabulary.
 $catToProfile = @{ 'Public' = 'Public'; 'Private' = 'Private'; 'DomainAuthenticated' = 'Domain' }
 
+# What Windows calls the network behind each card, and so behind each own
+# address. In a public one the neighbours are strangers. Windows does not say it
+# of every card (not of a virtual switch), and then it is left out.
+$profileByIf = @{}
+try {
+  foreach ($p in @(Get-NetConnectionProfile -EA Stop)) {
+    $cat = [string]$p.NetworkCategory
+    if ($cat) {
+      $prof = $catToProfile[$cat]
+      if (-not $prof) { $prof = $cat }
+      $profileByIf[[int]$p.InterfaceIndex] = $prof
+    }
+  }
+} catch { Note 'netKinds' $_.Exception.Message }
+$netKinds = @($allAddrs | Where-Object { $profileByIf[[int]$_.InterfaceIndex] } | ForEach-Object {
+    [ordered]@{ ip = ($_.IPAddress -split '%')[0]; profile = $profileByIf[[int]$_.InterfaceIndex] } })
+
 $ztInterfaces = NewList
 $nwidByIf = @{}
 try {
@@ -102,18 +119,10 @@ try {
         $nets.Add(('{0}/{1}' -f $bare, [int]$addr.PrefixLength))
       }
     } catch { }
-    $prof = $null
-    try {
-      $cat = [string](Get-NetConnectionProfile -InterfaceIndex $a.ifIndex -EA Stop).NetworkCategory
-      if ($cat) {
-        $prof = $catToProfile[$cat]
-        if (-not $prof) { $prof = $cat }
-      }
-    } catch { }
     $nwidByIf[[int]$a.ifIndex] = $nwid
     $ztInterfaces.Add([ordered]@{
       name = $a.Name; ifIndex = [int]$a.ifIndex; nwid = $nwid
-      ips = AsArray $ips; nets = AsArray $nets; profile = $prof; status = [string]$a.Status
+      ips = AsArray $ips; nets = AsArray $nets; profile = $profileByIf[[int]$a.ifIndex]; status = [string]$a.Status
     })
   }
 } catch { Note 'ztInterfaces' $_.Exception.Message }
@@ -1509,6 +1518,7 @@ $payload = [ordered]@{
   errors = $errors
   localIps = AsArray $localIps
   localNets = AsArray $localNets
+  netKinds = AsArray $netKinds
   zt = $zt
   ztInterfaces = AsArray $ztInterfaces
   ztNeighbors = AsArray $ztNeighbors

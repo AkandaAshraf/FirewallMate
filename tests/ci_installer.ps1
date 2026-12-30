@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
   The one-file installer for real, on a throwaway machine: over ZeroTier
-  Sentinel 1.5.0 and 1.6.0 and FirewallMate 2.0.0, 2.0.1, 2.1.0, 2.1.1 and 2.2.0, an update in place, one that is
+  Sentinel 1.5.0 and 1.6.0 and FirewallMate 2.0.0, 2.0.1, 2.1.0, 2.1.1, 2.2.0 and 2.3.0, an update in place, one that is
   cut off, one that finds a file in use, the way back, and uninstall.
 
 .DESCRIPTION
@@ -470,13 +470,15 @@ Uninstall-New @('/PURGE')
 Check 'the empty folder of the AI helper is gone' (-not (Test-Path $workplace))
 Remove-LocalUser -Name 'fm-ci-other'
 
-# --------------------------- the published FirewallMate 2.0.1, 2.1.0, 2.1.1 and 2.2.0, updated
+# --------------------------- the published FirewallMate 2.0.1, 2.1.0, 2.1.1, 2.2.0 and 2.3.0, updated
 $later = [ordered]@{
     '2.0.1' = '6A2940DF4FBD4B2037E604405A46C032E6E528D785D24ED8D26EBE0634F8AB3C'
     '2.1.0' = '94B86BC27805EE7DD95981B65B138486B884401B67DB2181884706F687EF21BD'
     '2.1.1' = 'ADF1CA1F13188D8175B883681EF3466E8C4E50403F93B7AD106624247D73B011'
     '2.2.0' = '695921B6BF740254E416265D8DEAFC3F068A836C584820D60318E2DC435E2DA7'
+    '2.3.0' = 'A86132C352801095DE22116A2E2D385AD0CCBC3AFB7DFCE675CF58C0E5D9FB77'
 }
+$whole = '2.2.0', '2.3.0'      # these with the AI helper, with blocks, and with updates that break: 2.3.0 gave its blocks a mark
 function Get-Program {
     # every file of the program, but not what the running program writes beside itself
     return (Get-ChildItem -LiteralPath $new.Program -Recurse -File | Where-Object {
@@ -491,10 +493,10 @@ function Test-Whole($what, $was, $beside = '^$') {
         $_.SideIndicator -ne '=>' -or (Split-Path ($_.InputObject -replace ' [0-9A-F]{64}$') -Leaf) -notmatch $beside })
     Check $what ($was.Count -gt 100 -and -not $other.Count)
 }
-function Test-BrokenUpdates {
+function Test-BrokenUpdates($version) {
     # A power cut or a full disk in the middle of an update left tasks that start a program that is gone.
     $was = @(Get-Program)
-    Check 'Windows lists 2.2.0' ((Get-Listed) -eq '2.2.0')
+    Check "Windows lists $version" ((Get-Listed) -eq $version)
     Write-Host '== an update that is cut off while it copies'
     $run = Start-Process $exe -PassThru -WorkingDirectory $downloads -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
     $deadline = (Get-Date).AddMinutes(2)
@@ -514,7 +516,7 @@ function Test-BrokenUpdates {
     try { $code = Invoke-Installer @() } finally { $held.Close() }
     Check 'it does not say that it worked' ($code -eq 1)
     Test-Whole 'the version before is whole again' $was
-    Check "Windows still lists the version that is there, $(Get-Listed)" ((Get-Listed) -eq '2.2.0')
+    Check "Windows still lists the version that is there, $(Get-Listed)" ((Get-Listed) -eq $version)
     if ($script:tasksRun) {
         Test-Started 'the version before was started again' 'sentinel_app.py' $began
         Test-Started 'and its AI helper too' 'advisor.py' $began
@@ -531,14 +533,14 @@ function Invoke-Blocks($code) {
     Write-Host "    | $said"
     return ($said | ConvertFrom-Json)
 }
-function Add-OldBlocks {
-    Write-Host '== block rules as 2.2.0 made them, and two that are not its own any more'
+function Add-OldBlocks($version) {
+    Write-Host "== block rules as $version makes them, and two that are not its own"
     $said = Invoke-Blocks "print(json.dumps([block.block(ip, 'ci')['ip'] for ip in ('203.0.113.61', '2001:db8::61')]))"
-    Check '2.2.0 made two' (@($said).Count -eq 2)
+    Check "$version made two" (@($said).Count -eq 2)
     New-NetFirewallRule -Name 'fm-ci-theirs-62' -DisplayName 'FirewallMate Block 203.0.113.62' -Direction Inbound -Action Block -RemoteAddress 203.0.113.62 | Out-Null
     New-NetFirewallRule -DisplayName 'FirewallMate Block 203.0.113.63' -Direction Inbound -Action Allow -RemoteAddress 203.0.113.63 | Out-Null
 }
-function Test-OldBlocks {
+function Test-OldBlocks($version) {
     Write-Host '== what the new version makes of them'
     $said = Invoke-Blocks @'
 def on(): return sorted(row['ip'] for row in block.list_blocks() if row['enabled'])
@@ -552,7 +554,7 @@ block.block('203.0.113.64', 'ci'); block.block('203.0.113.64', 'ci')
 print(json.dumps({'before': before, 'gone': gone, 'after': after, 'new': on(), 'lifted': lift('203.0.113.64')}))
 '@
     Check 'it lists those that block, and not the one that lets in' ((@($said.before) -join ' ') -eq '2001:db8::61 203.0.113.61 203.0.113.62')
-    Check 'it lifts both of 2.2.0' ($said.gone[0] -eq $true -and $said.gone[1] -eq $true)
+    Check "it lifts both of $version" ($said.gone[0] -eq $true -and $said.gone[1] -eq $true)
     Check 'it says that the other two stay' ($said.gone[2] -match 'stays, because' -and $said.gone[3] -match 'stays, because')
     Check 'only the one that somebody else made still blocks' ((@($said.after) -join ' ') -eq '203.0.113.62')
     Check 'it makes one of its own, once, and lifts it' ((@($said.new) -join ' ') -eq '203.0.113.62 203.0.113.64' -and $said.lifted -eq $true)
@@ -580,11 +582,11 @@ function Test-LooseFile {
     Stop-Ours
 }
 foreach ($version in $later.Keys) {
-    $last = $version -eq '2.2.0'
-    Install-Published $version $later[$version] $(if ($last) { '/TASKS=advisor' })
+    $all = $version -in $whole
+    Install-Published $version $later[$version] $(if ($all) { '/TASKS=advisor' })
     foreach ($name in $values.Keys) { [IO.File]::WriteAllText((Join-Path $new.State $name), $values[$name] + "`n") }
     $before = Get-Hashes $new.State
-    if ($last) { Add-OldBlocks; Test-BrokenUpdates }
+    if ($all) { Add-OldBlocks $version; Test-BrokenUpdates $version }
     # a permission that somebody once gave one file must not survive
     & icacls (Join-Path $new.Program 'sentinel_app.py') /grant '*S-1-5-32-545:(M)' /Q | Out-Null
     $code = Invoke-Installer @()
@@ -600,11 +602,12 @@ foreach ($version in $later.Keys) {
     Check "the history of $version is still there" ((Get-Content (Join-Path $new.State 'alerts.jsonl') -Raw) -match 'ci-200-alert')
     Check 'the program is the new one' ((Get-Content $versionFile) -contains $mine)
     Check 'the task for the threat lists is there' (Test-Task 'FirewallMate Lists')
-    Check 'who had the AI helper has it, and nobody else' ((Test-Task 'FirewallMate Advisor') -eq $last)
+    Check 'who had the AI helper has it, and nobody else' ((Test-Task 'FirewallMate Advisor') -eq $all)
     Check "Windows lists the new version, $(Get-Listed)" ($mine -eq "__version__ = `"$(Get-Listed)`"")
     Test-Running "$($new.Program)\python\python.exe" $new.Program $new.State
     Check 'nothing planted was loaded by the updated dashboard' (-not (Test-Path $marker))
-    if ($last) { Test-OldBlocks; Test-LooseFile }
+    if ($all) { Test-OldBlocks $version }
+    if ($version -eq $whole[-1]) { Test-LooseFile }
     Uninstall-New @('/PURGE')
 }
 

@@ -161,10 +161,10 @@ def test_a_damaged_file_is_not_a_crash_nor_a_lie(pc, text):
 def test_a_file_that_cannot_be_written_does_not_stop_the_watch(pc, monkeypatch):
     def full(path, text):
         raise OSError(28, "No space left")
-    monkeypatch.setattr(core, "_atomic_write", full)
-    assert pc.look((PEER, 8080)) == []
-    assert "what is normal here" in core.storage_error()
-    monkeypatch.undo()
+    with monkeypatch.context() as today:
+        today.setattr(core, "_atomic_write", full)
+        assert pc.look((PEER, 8080)) == []
+        assert "what is normal here" in core.storage_error()
     core._storage("cannot write what is normal here", None)
 
 

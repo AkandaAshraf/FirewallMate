@@ -679,17 +679,14 @@ def test_the_record_failing_to_save_never_blocks_a_switch_or_a_read(rules, monke
 
     def broken(path, text):
         raise OSError("read-only")
-    monkeypatch.setattr(core, "_atomic_write", broken)
-    fw._cache["at"] = 0.0
-    assert [o["name"] for o in fw.snapshot()["off"]] == ["Demo-In"]   # still right
-    fw.switch_on("Demo-In")                                           # still switched
+    with monkeypatch.context() as today:
+        today.setattr(core, "_atomic_write", broken)
+        fw._cache["at"] = 0.0
+        assert [o["name"] for o in fw.snapshot()["off"]] == ["Demo-In"]   # still right
+        fw.switch_on("Demo-In")                                           # still switched
     assert ("Demo-In", True) in rules.switched
     rules.fail = "changing a firewall rule failed"
     rules.add(rule("Three-In", "Three"))
-    monkeypatch.undo()
-    monkeypatch.setattr(fw, "_read_rules", rules.read)
-    monkeypatch.setattr(fw, "_switch_rule", rules.switch)
-    monkeypatch.setattr(fw, "_read_limits", lambda name: "sha256:" + "0" * 64)
     calls = []
 
     def first_ok(path, text):
@@ -698,12 +695,12 @@ def test_the_record_failing_to_save_never_blocks_a_switch_or_a_read(rules, monke
             raise OSError("read-only")
         return real_write(path, text)
     real_write = core._atomic_write
-    monkeypatch.setattr(core, "_atomic_write", first_ok)
-    with pytest.raises(fw.FirewallError, match="failed"):
-        fw.switch_off("Three-In")
+    with monkeypatch.context() as today:
+        today.setattr(core, "_atomic_write", first_ok)
+        with pytest.raises(fw.FirewallError, match="failed"):
+            fw.switch_off("Three-In")
+    assert len(calls) == 2
     # the rule is still on; the next read drops the stale entry
-    monkeypatch.undo()
-    monkeypatch.setattr(fw, "_read_rules", rules.read)
     fw._cache["at"] = 0.0
     assert "Three-In" not in [o["name"] for o in fw.snapshot()["off"]]
 

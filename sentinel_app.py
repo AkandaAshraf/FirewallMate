@@ -298,7 +298,15 @@ def _patterns_wanted() -> bool:
 
 
 pattern_set = patterns.Patterns(_patterns_wanted)
-pattern_hits = lists.Hits(lambda address: pattern_set.find(address), programs)   # noqa: PLW0108 - the set of then
+
+
+def _new_pattern_hits(who: Callable[[int], tuple[str, str]]) -> lists.Hits:
+    """For the addresses that patterns name. It asks whichever set is there then."""
+    return lists.Hits(lambda address: pattern_set.find(address), who,       # noqa: PLW0108
+                      note=lambda ident: pattern_set.only_a_note(ident))    # noqa: PLW0108
+
+
+pattern_hits = _new_pattern_hits(programs)
 
 
 def _patterns_view() -> dict | None:
@@ -465,12 +473,12 @@ def _look(snap: dict) -> None:
         # findings (the page marks them stale) instead of an all-clear that
         # one slow or blocked collector run would otherwise produce.
         return
-    def compare() -> None:
+    def compare(met: lists.Hits) -> None:
         listening, temporary = detector.listeners(snap), threat.dynamic_port_start(snap)
-        hits.snapshot(snap, lambda row: listening.take(row, temporary))
-        pattern_hits.snapshot(snap, lambda row: listening.take(row, temporary))
+        met.snapshot(snap, lambda row: listening.take(row, temporary))
     _apart("visitors (at once)", lambda: visitors.learn(snap))
-    _apart("threat lists (open connections)", compare)
+    _apart("threat lists (open connections)", lambda: compare(hits))
+    _apart("detection patterns (open connections)", lambda: compare(pattern_hits))
     _latest_events = detector.analyse({**_with_news(snap, whole=True), "visits": visitors.visits()})
     if detector.said_expired:           # only when the notification really went out
         detector.said_expired = False
@@ -1902,7 +1910,7 @@ def api_test_toast():
 @app.route("/api/acknowledge", methods=["POST"])
 def api_acknowledge():
     """Clear dedup state so currently-shown alerts can re-fire if they persist."""
-    detector.seen.clear()
+    detector.forget_all()
     return jsonify({"ok": True})
 
 

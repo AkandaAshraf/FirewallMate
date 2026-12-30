@@ -96,7 +96,7 @@ form (IPv4-mapped IPv6 and zone suffixes are normalised), ZeroTier membership
 is decided from the adapter's real prefix length, account names ending in `$`
 are not blanket-ignored, and a firewall rule's `RemoteAddress` scope is only
 treated as narrowing if it cannot include a ZeroTier subnet (anything
-unparseable counts as open). Each check runs on its own: if something it read
+unparseable counts as open) and lets in no more than 65,536 addresses on the internet. Each check runs on its own: if something it read
 makes one fail, the others go on, and a finding says which one failed.
 
 *Somebody who controls the ZeroTier network* (the account of whoever manages it, or the
@@ -806,9 +806,9 @@ installer on the release page could replace that file too. The statement is the
 stronger check, and strongest when it also has to name the workflow and the tag:
 
 ```powershell
-gh attestation verify FirewallMate-Setup-2.3.0.exe --repo AkandaAshraf/FirewallMate `
+gh attestation verify FirewallMate-Setup-2.3.1.exe --repo AkandaAshraf/FirewallMate `
   --signer-workflow AkandaAshraf/FirewallMate/.github/workflows/release.yml `
-  --source-ref refs/tags/v2.3.0
+  --source-ref refs/tags/v2.3.1
 ```
 
 **FirewallMate never updates itself.** If you switched the threat lists on, it asks GitHub

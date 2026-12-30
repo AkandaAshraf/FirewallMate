@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import time
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -670,7 +671,7 @@ def test_the_real_structure_has_room_for_the_counters():
 
 # ------------------------------------------------- what the collector sends
 def collected(start, end, output, fakes):
-    script = (fakes + between(COLLECTOR, "function Note(", "$elevated = ") + between(COLLECTOR, start, end)
+    script = (fakes + between(COLLECTOR, "$errors = ", "$elevated = ") + between(COLLECTOR, start, end)
               + "ConvertTo-Json -Depth 5 -Compress -InputObject ([ordered]@{ ok = $true; errors = $errors; "
               + output + " })")
     return core.normalise_snapshot(run(script, {}))
@@ -686,6 +687,38 @@ def test_only_addresses_this_pc_really_has_are_its_own():
                      "localNets = AsArray $localNets", f"function Get-NetIPAddress {{ {rows} }}\n")
     assert snap["localIps"] == [MINE, "fe80::20"] and snap["localNets"] == [f"{MINE}/24", "fe80::20/64"]
     assert not snap["errors"]
+
+
+CARDS = """
+$allAddrs = @([pscustomobject]@{ IPAddress = '192.168.50.20'; InterfaceIndex = [uint32]11 },
+  [pscustomobject]@{ IPAddress = 'fe80::20%11'; InterfaceIndex = [uint32]11 },
+  [pscustomobject]@{ IPAddress = '10.0.5.5'; InterfaceIndex = [uint32]12 },
+  [pscustomobject]@{ IPAddress = '172.20.0.1'; InterfaceIndex = [uint32]13 },
+  [pscustomobject]@{ IPAddress = '10.10.10.20'; InterfaceIndex = [uint32]77 })
+function Get-NetAdapter { [pscustomobject]@{ InterfaceDescription = 'ZeroTier Virtual Port'; ifIndex = 77
+  Name = 'ZeroTier One [8056c2e21c000001]'; Status = 'Up' } }
+function Get-NetIPAddress { [pscustomobject]@{ IPAddress = '10.10.10.20'; PrefixLength = 24 } }
+"""
+PROFILES = """
+function Get-NetConnectionProfile {
+  foreach ($p in @(11, 'Public'), @(12, 'DomainAuthenticated'), @(77, 'Private')) {
+    [pscustomobject]@{ InterfaceIndex = [uint32]$p[0]; NetworkCategory = $p[1] } } }
+"""
+
+
+@windows_only
+@pytest.mark.parametrize("profiles, kinds, over_zerotier, unread", [
+    (PROFILES, {MINE: "Public", "fe80::20": "Public", "10.0.5.5": "Domain", "10.10.10.20": "Private"}, "Private", {}),
+    ("function Get-NetConnectionProfile { throw 'the service is off' }", {}, None, {"netKinds": "the service is off"}),
+    ("function Get-NetConnectionProfile { }", {}, None, {})])
+def test_the_collector_says_what_windows_calls_the_network_of_each_address(profiles, kinds, over_zerotier, unread):
+    """What Windows does not call anything, such as a virtual switch, is left out."""
+    snap = collected("$catToProfile = @{", "# Lookups by key", "netKinds = AsArray $netKinds; "
+                     "ztInterfaces = AsArray $ztInterfaces", CARDS + profiles)
+    assert {row["ip"]: row["profile"] for row in snap["netKinds"]} == kinds
+    (card,) = snap["ztInterfaces"]
+    assert (card["nwid"], card["nets"], card["profile"]) == ("8056c2e21c000001", ["10.10.10.20/24"], over_zerotier)
+    assert snap["errors"] == unread
 
 
 @windows_only
@@ -857,6 +890,231 @@ def test_what_this_pc_did_under_an_earlier_address_is_still_its_own(snap):
     found = moved(snap, away, *[then] * 6, *[then + 3600] * 5)
     assert sorted((e["severity"], e["meta"]["origin"], e["meta"]["count"]) for e in found) == [
         ("critical", "remote", 5), ("info", "self", 6)]
+
+
+# ------------------------------------------------- where this PC was when somebody came in
+def been(snap, detector, place, *times, errors=(), now_at=MINE):
+    """A look from `place` ("Public", "Private" or none). Returns at which of these times a stranger opened a session
+    without an account, as the program tells it. Everybody and everywhere has the same addresses."""
+    rows = [{"id": n, "srcIp": MINE[:-2] + str(100 + n), "user": "ANONYMOUS LOGON", "logonType": "3", "nameless": True,
+             "time": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(at))} for n, at in enumerate(times)]
+    snap.update(localIps=[now_at, "127.0.0.1"], localNets=[f"{now_at}/24"], netLogons=rows, failedLogons=[],
+                netKinds=[{"ip": now_at, "profile": place}] if place else [], errors=dict.fromkeys(errors, "not read"))
+    told = {e["source"]: e for e in detector.analyse(snap) if e["kind"] == "remote-logon"}
+    assert all("a neighbour in a network that Windows has as a public one," in e["detail"] for e in told.values())
+    return [times[int(source.rsplit(".", 1)[1]) - 100] for source in told]
+
+
+@pytest.fixture
+def days(monkeypatch):
+    """The program's clock, with which the days of a test pass."""
+    held = SimpleNamespace(now=float(int(time.time())))
+    monkeypatch.setattr(threat.time, "time", lambda: held.now)
+    # what is found is written down with the time it has by then: a check takes a while
+    monkeypatch.setattr(threat, "_now", lambda: datetime.fromtimestamp(held.now + 2, timezone.utc).isoformat())
+    return held
+
+
+@pytest.mark.parametrize("off", [False, True])
+@pytest.mark.parametrize("in_the_cafe", [MINE, MINE[:-2] + "33"])
+def test_who_came_in_at_home_is_no_stranger_in_the_cafe_and_the_other_way_round(snap, days, off, in_the_cafe):
+    pc = threat.Detector(notify=False)
+    evening = days.now
+    assert been(snap, pc, "Private", evening - 60) == []
+    days.now += 10 * 3600
+    if off:
+        pc = threat.Detector(notify=False)
+    before_the_look = days.now - 5
+    assert been(snap, pc, "Public", evening - 60, before_the_look, now_at=in_the_cafe) == [before_the_look]
+    days.now += 3600
+    assert been(snap, pc, "Public", evening - 60, before_the_look, days.now, now_at=in_the_cafe) == [
+        before_the_look, days.now]
+    left = days.now
+    days.now += 3600                                         # and home again
+    if off:
+        pc = threat.Detector(notify=False)
+    assert been(snap, pc, "Private", evening - 60, before_the_look, left, days.now - 5) == [before_the_look, left]
+
+
+@pytest.mark.parametrize("hours, told", [((-5, -3, -1), 0), ((2, 4, 6), 1)])
+def test_mistyped_passwords_at_home_are_not_slow_guessing_in_the_cafe(snap, days, hours, told):
+    """One failure each from three neighbours is enough in a public network and not at home, by where it was then."""
+    pc = threat.Detector(notify=False)
+    been(snap, pc, "Private")
+    left = days.now
+    days.now += 9 * 3600
+    been(snap, pc, "Public")
+    snap.update(netLogons=[], failedLogons=[
+        {"id": 90 + n, "srcIp": MINE[:-2] + str(150 + n), "user": "owner", "logonType": "3", "workstation": "OTHER",
+         "time": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(left + 3600 * hour))}
+        for n, hour in enumerate(hours)])
+    assert len([e for e in pc.analyse(snap) if e["key"] == "fail:many"]) == told
+
+
+def test_the_neighbours_of_a_public_network_are_no_neighbours_once_this_pc_has_left_it(snap, days):
+    pc = threat.Detector(notify=False)
+    been(snap, pc, "Public")
+    days.now += 3600
+    been(snap, pc, "Private", now_at="10.9.9.20")
+    days.now += 60
+    row = {"id": 1, "srcIp": FRIEND, "user": "ANONYMOUS LOGON", "logonType": "3", "nameless": True}
+    for at, door in ((days.now, "from another network"), (days.now - 5000, "a neighbour in a network")):
+        snap["netLogons"] = [dict(row, time=time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(at)))]
+        [event] = [e for e in pc.analyse(snap) if e["kind"] == "remote-logon"]
+        assert door in event["detail"]
+    # nor is one with an address of the internet near, after a public network that gives such addresses out
+    pc.own_before.moves = [(0.0, frozenset({"198.51.100.20"})), (days.now - 60, frozenset())]
+    assert pc._context(snap).near("198.51.100.77") is False
+    assert pc._context(dict(snap, localIps=["198.51.100.20"])).near("198.51.100.77") is True
+
+
+def next_door(snap, detector, days, place, own, *hosts):
+    """These neighbours open a session without an account just now, as they do all day. Returns who is told as new."""
+    snap.update(localIps=[*own, "127.0.0.1"], localNets=[f"{ip}/24" for ip in own], failedLogons=[], errors={},
+                netKinds=[{"ip": ip, "profile": place} for ip in own], netLogons=[
+                    {"id": int(days.now) + n, "srcIp": MINE[:-2] + str(host), "user": "ANONYMOUS LOGON",
+                     "logonType": "3", "nameless": True,
+                     "time": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(days.now))}
+                    for n, host in enumerate(hosts)])
+    return [int(e["source"].rsplit(".", 1)[1]) for e in detector.analyse(snap)
+            if e["kind"] == "remote-logon" and e.get("new")]
+
+
+@pytest.mark.parametrize("restarts", [False, True])
+def test_a_home_that_windows_has_as_public_hears_of_each_pc_once_a_day(snap, days, restarts):
+    pc, told = threat.Detector(notify=False), []
+    for hour in range(49):
+        told += [(hour, host) for host in next_door(snap, pc, days, "Public", [MINE], 101, 102, 103)]
+        if restarts and hour % 5 == 4:
+            pc = threat.Detector(notify=False)
+        days.now += 3600
+    # after a restart the day counts from when the check wrote it down, two seconds later than it looked
+    assert told == [(hour, host) for hour in ((0, 25) if restarts else (0, 24, 48)) for host in (101, 102, 103)]
+
+
+@pytest.mark.parametrize("restarts", [False, True])
+def test_in_the_next_public_network_somebody_else_has_that_address(snap, days, restarts):
+    pc, cafe = threat.Detector(notify=False), MINE[:-2] + "33"
+    told = []
+    for place in ([MINE], [MINE], [cafe], [cafe], [MINE], [MINE, "10.0.5.5"], [MINE]):
+        told.append(next_door(snap, pc, days, "Public", place, 101))
+        if restarts:
+            pc = threat.Detector(notify=False)
+        days.now += 3600
+    assert told == [[101], [], [101], [], [101], [], []]        # a second card in another network changes nothing
+
+
+def test_the_day_begins_anew_with_the_telling_in_another_network(snap, days):
+    pc, cafe, told = threat.Detector(notify=False), MINE[:-2] + "33", []
+    for hours, own in ((0, MINE), (20, cafe), (5, cafe), (18, cafe), (2, cafe)):
+        days.now += hours * 3600
+        told.append(next_door(snap, pc, days, "Public", [own], 101))
+    assert told == [[101], [101], [], [], [101]]
+
+
+def test_a_log_that_lost_its_newest_part_tells_nothing_twice(snap, days):
+    pc, cafe = threat.Detector(notify=False), MINE[:-2] + "33"
+    assert next_door(snap, pc, days, "Public", [MINE], 101) == [101]
+    earlier = snap["netLogons"]
+    days.now += 3600
+    assert next_door(snap, pc, days, "Public", [cafe], 101) == [101]
+    for _ in range(3):
+        days.now += 60
+        snap["netLogons"] = earlier
+        assert [e for e in pc.analyse(snap) if e["kind"] == "remote-logon" and e.get("new")] == []
+
+
+def test_whoever_asks_to_be_reminded_is_reminded_also_after_a_restart(snap, days, monkeypatch):
+    def in_use(*more):
+        raise OSError("in use")
+    assert next_door(snap, threat.Detector(notify=False), days, "Public", [MINE], 101, 102) == [101, 102]
+    for ask, told in ((lambda pc: None, []), (lambda pc: pc.forget(MINE[:-2] + "101"), [101]),
+                      (lambda pc: pc.forget_all(), [101, 102])):
+        days.now += 60
+        pc = threat.Detector(notify=False)
+        ask(pc)
+        assert next_door(snap, pc, days, "Public", [MINE], 101, 102) == told
+    days.now += 60
+    monkeypatch.setattr(core, "read_events", in_use)
+    assert next_door(snap, threat.Detector(notify=False), days, "Public", [MINE], 101, 102) == [101, 102]
+
+
+@pytest.mark.parametrize("change, quiet", [
+    ({}, True), ({"unverified": True}, False), ({"ts": None}, False), ({"ts": "2999-01-01T00:00:00+00:00"}, False),
+    ({"meta": None}, False), ({"meta": {"nameless": True}}, False), ({"meta": {"newestAt": 5.0}}, False),
+    ({"severity": "info"}, False)])
+def test_only_what_the_history_surely_says_keeps_a_neighbour_quiet(snap, days, change, quiet):
+    next_door(snap, threat.Detector(notify=False), days, "Public", [MINE], 101)
+    [line] = [e for e in core.read_events() if e["kind"] == "remote-logon"]
+    core.ALERTS_LOG.write_text(json.dumps({**line, **change}) + "\n", encoding="utf-8")
+    days.now += 60
+    assert next_door(snap, threat.Detector(notify=False), days, "Public", [MINE], 101) == ([] if quiet else [101])
+
+
+def test_the_warning_says_first_what_to_do_in_a_cafe_and_at_home(snap, days):
+    next_door(snap, pc := threat.Detector(notify=False), days, "Public", [MINE], 101)
+    [event] = [e for e in pc.analyse(snap) if e["kind"] == "remote-logon"]
+    first = event["detail"][:400]                               # what a notification holds
+    assert first.index("In a cafe") < first.index("block this address") < first.index("At home")
+    assert "most likely another device of yours" in first and "Block it only if none of yours has it" in first
+    assert "do not know this address, block it" not in event["detail"]
+    assert "In a private one you are not, but there Windows also lets more through" in event["detail"]
+
+
+def test_a_network_that_is_gone_for_a_moment_or_was_not_read_is_no_move(snap, days):
+    pc = threat.Detector(notify=False)
+    been(snap, pc, "Private")
+    arrived = days.now = days.now + 60
+    been(snap, pc, "Public")
+    for place, errors in ((None, ()), ("Private", ["netKinds"]), ("Private", ["localIps"]), ("Public", ())):
+        days.now += 60
+        been(snap, pc, place, errors=errors)
+    assert len(pc.own_before.moves) == 2
+    assert been(snap, pc, "Public", arrived - 61, arrived, days.now) == [arrived, days.now]
+
+
+def test_the_first_look_takes_the_whole_log_for_that_of_a_public_network(snap, days):
+    """Nobody knows where this PC was before, and one too many is better than one too few."""
+    hours_ago = days.now - 5 * 3600
+    (core.DATA / "own_addresses.json").write_text(json.dumps({MINE: days.now - 60}), encoding="utf-8")      # by 2.3.0
+    assert been(snap, threat.Detector(notify=False), "Public", hours_ago) == [hours_ago]
+
+
+@pytest.mark.parametrize("damage", [
+    None, 5, [], {}, {"looked": 1.0}, {"looked": "x", "moves": []}, {"looked": 1.0, "moves": [[1.0]]},
+    {"looked": 1.0, "moves": [["x", []]]}, {"looked": 1.0, "moves": [[5.0, []]]},
+    {"looked": 9e12, "moves": [[0.0, []]]}, {"looked": 1.0, "moves": [[1.0, 7]]}])
+def test_a_damaged_note_of_where_this_pc_was_makes_strangers_of_all(snap, days, damage):
+    (core.DATA / "own_addresses.json").write_text(json.dumps({"public": damage}), encoding="utf-8")
+    pc = threat.Detector(notify=False)
+    assert been(snap, pc, "Public", days.now - 3600) == [days.now - 3600]
+    assert pc.own_before.moves == [(0.0, {MINE})]
+
+
+def test_a_clock_put_back_makes_strangers_of_all(snap, days):
+    pc = threat.Detector(notify=False)
+    been(snap, pc, "Private")
+    days.now -= 5 * 3600
+    assert been(snap, pc, "Public", days.now - 3600) == [days.now - 3600]
+
+
+def test_where_this_pc_was_is_kept_for_two_days_and_written_only_now_and_then(snap, days, monkeypatch):
+    written, write = [], core._atomic_write
+    monkeypatch.setattr(core, "_atomic_write", lambda path, text: (
+        written.append(json.loads(text)) if path.name == "own_addresses.json" else None, write(path, text)))
+    pc = threat.Detector(notify=False)
+    for _ in range(30):
+        been(snap, pc, "Private")
+        days.now += 60
+    assert 2 < len(written) <= 5
+    for hour in range(120):
+        been(snap, pc, ("Public", "Private")[hour % 2])
+        days.now += 3600
+    assert 45 <= len(pc.own_before.moves) <= 50
+    assert written[-1]["public"]["moves"] == [[at, sorted(ips)] for at, ips in pc.own_before.moves]
+    monkeypatch.setattr(threat.OwnBefore, "MOVES", 10)
+    been(snap, pc, "Public")
+    assert len(pc.own_before.moves) == 10 and pc.own_before.public_at(None) == {MINE}
 
 
 @pytest.mark.parametrize("kept", [3600.0, -3 * DAY, "yesterday", True])

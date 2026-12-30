@@ -9,6 +9,7 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -107,6 +108,25 @@ def clean_state():
 
 
 @pytest.fixture(autouse=True)
+def nothing_goes_on_behind_a_test(monkeypatch):     # so it ends before what the test replaced is put back
+    """The timers and watchers of the program that a test started end with it. Otherwise one that rings after two
+    minutes writes into the folder of a later test, with the real parts of the program instead of the pretend ones."""
+    before = set(threading.enumerate())
+
+    def left():
+        return [one for one in threading.enumerate() if one not in before
+                and (isinstance(one, threading.Timer) or type(one).__module__.startswith("ztmon."))]
+    yield
+    for _ in range(12):                 # a timer that rings just now can begin the next one
+        for one in (here := left()):
+            (one.cancel if isinstance(one, threading.Timer) else one.stop)()
+        for one in here:
+            one.join(5)
+    if here := left():
+        pytest.fail(f"This test left something running that does not end: {', '.join(one.name for one in here)}")
+
+
+@pytest.fixture(autouse=True)
 def nothing_real_happened():
     yield
     if tried := nothing_real.told():
@@ -202,8 +222,7 @@ def sentinel(monkeypatch):
     monkeypatch.setattr(sentinel_app, "_lists_choice_read", False)
     monkeypatch.setattr(sentinel_app, "_patterns_daily", None)
     monkeypatch.setattr(sentinel_app, "pattern_set", sentinel_app.patterns.Patterns(sentinel_app._patterns_wanted))
-    monkeypatch.setattr(sentinel_app, "pattern_hits", sentinel_app.lists.Hits(
-        lambda address: sentinel_app.pattern_set.find(address),      # noqa: PLW0108 - whichever set is there then
+    monkeypatch.setattr(sentinel_app, "pattern_hits", sentinel_app._new_pattern_hits(
         lambda pid: ("unknown", "unknown")))
     monkeypatch.setattr(sentinel_app, "_patterns_last", {})
 

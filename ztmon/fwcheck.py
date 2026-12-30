@@ -514,7 +514,8 @@ _CHECKS = {
     "firewallActiveProfiles": "the firewall", "lifelines": "the router and DNS servers",
     "portProxies": "port forwarders", "dynamicPorts": "temporary ports", "auditPolicy": "whether sign-ins are recorded",
     "vpnConnections": "other VPNs", "netAdapters": "network adapters", "netRoutes": "network routes",
-    "localIps": "this PC's addresses", "runningServices": "Windows services", "wgShow": "WireGuard",
+    "localIps": "this PC's addresses", "netKinds": "which networks are public ones",
+    "runningServices": "Windows services", "wgShow": "WireGuard",
     "wireguardTunnels": "WireGuard", "openvpnConfigs": "OpenVPN", "openvpnProcesses": "OpenVPN",
     "elevated": "its own rights", "detector": "what was found",
 }

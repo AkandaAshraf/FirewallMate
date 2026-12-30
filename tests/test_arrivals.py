@@ -556,14 +556,19 @@ def test_a_fault_in_one_part_takes_nothing_from_the_others_and_is_said(sentinel,
 
 
 @pytest.mark.parametrize("name, method, who", [
-    ("hits", "snapshot", "threat lists (open connections)"), ("visitors", "learn", "visitors (at once)")])
+    ("hits", "snapshot", "threat lists (open connections)"),
+    ("pattern_hits", "snapshot", "detection patterns (open connections)"),
+    ("visitors", "learn", "visitors (at once)")])
 def test_a_fault_before_the_rules_does_not_stop_the_check(sentinel, snap, monkeypatch, name, method, who):
     client, headers = sentinel
+    looked = []
+    for other in ("hits", "pattern_hits"):
+        monkeypatch.setattr(getattr(app, other), "snapshot", lambda *_, other=other: looked.append(other))
     monkeypatch.setattr(getattr(app, name), method, lambda *_: {}["text from outside"])
     judged = []
     monkeypatch.setattr(app.detector, "analyse", lambda seen: judged.append(seen) or [])
     app._on_snapshot(snap)
-    assert len(judged) == 1
+    assert len(judged) == 1 and set(looked) == {"hits", "pattern_hits"} - {name}
     errors = client.get("/api/state", headers=headers).get_json()["errors"]
     assert "failed 1 time since the start, first with KeyError at" in errors[who] and "outside" not in errors[who]
 

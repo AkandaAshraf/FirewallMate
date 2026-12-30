@@ -156,6 +156,7 @@ def at(minutes, **now) -> tuple[Step, ...]:
 VPN = {"localIps": [VPN_IP], "netAdapters": [
     {"name": "wg-home", "description": "WireGuard Tunnel", "status": "Up", "ifIndex": 31, "ips": [VPN_IP],
      "defaultRoute": False}]}
+CAFE = {"netKinds": [{"ip": ip, "profile": "Public"} for ip in (LAN_IP, "2001:db8:50::20", OUR_LINK)]}
 
 ZT_HOME = {"nwid": NWID, "name": "home", "status": "OK", "type": "PRIVATE", "bridge": False,
            "assignedAddresses": [f"{ZT_IP}/24"], "routes": ["10.10.10.0/24", "10.77.0.0/16"],
@@ -168,6 +169,7 @@ PC: dict[str, Any] = {
     "ok": True, "elevated": True, "host": "TESTPC", "errors": {},
     "localIps": [LAN_IP, "2001:db8:50::20", OUR_LINK, ZT_IP, "127.0.0.1", "::1"],
     "localNets": [f"{LAN_IP}/24", f"{ZT_IP}/24"],
+    "netKinds": [{"ip": ip, "profile": "Private"} for ip in (LAN_IP, "2001:db8:50::20", OUR_LINK)],
     "lifelines": [ROUTER], "routers": [ROUTER], "lifelinesRead": True,
     "ztInterfaces": [{"name": "ZeroTier", "ifIndex": 77, "nwid": NWID, "ips": [ZT_IP, THEIR_LINK],
                       "nets": [f"{ZT_IP}/24"], "profile": "Public"}],
@@ -371,6 +373,9 @@ TRIED = [
     Case("guessing-slowly-over-addresses-at-home", "a machine at home takes a new address every two hours", "critical",
          "failed-logon", at(range(0, 1440, 120), failedLogons=[
              sign_in(120 * n - 1, f"192.168.50.{n + 100}", "admin") for n in range(12)])),
+    Case("guessing-slowly-over-addresses-in-a-cafe", "a neighbour in a public network tries under three addresses",
+         "critical", "failed-logon", at(range(0, 361, 120), failedLogons=[
+             sign_in(120 * n - 1, f"192.168.50.{n + 100}", "admin") for n in range(3)], **CAFE)),
 ]
 
 SIGNED_IN = [
@@ -448,7 +453,7 @@ SIGNED_IN = [
     *(Case(f"nameless-session-{name}", "somebody opened a session as ANONYMOUS LOGON, without a password", "warning",
            "remote-logon", once(netLogons=[sign_in(-1, there, "ANONYMOUS LOGON")], **more))
       for name, there, more in (("over-zerotier", PEER, {}), ("over-a-vpn", VPN_PEER, VPN),
-                                ("from-the-internet", FAR, {}))),
+                                ("from-the-internet", FAR, {}), ("in-a-cafe", NEAR, CAFE))),
     Case("success-without-an-address-under-our-name", "Windows kept no address, and the caller gave this PC's own name",
          "warning", "remote-logon", once(netLogons=[sign_in(-1, "-", workstation="TESTPC")])),
     Case("success-without-an-address-or-a-name", "Windows kept no address, and the caller gave no name", "warning",
@@ -636,6 +641,8 @@ OPENED = [
          "inbound-rule", once(firewallWideAllows=[rule("Helper", remoteAddresses=["10.10.10.0/24"])])),
     Case("rule-for-everything-in-two-halves", "the same, limited to two halves of the internet", "warning",
          "inbound-rule", once(firewallWideAllows=[rule("Helper", remoteAddresses=["0.0.0.0/1", "128.0.0.0/1"])])),
+    Case("rule-for-everything-in-a-large-range", "the same, limited to 16 million addresses of the internet", "warning",
+         "inbound-rule", once(firewallWideAllows=[rule("Helper", remoteAddresses=["45.0.0.0/8"])])),
     Case("remote-desktop-open-over-zerotier", "a rule lets every peer reach Remote Desktop", "warning", "exposure",
          once(tcp=[listen(3389, "svchost")], firewallAllowPorts=[rule("Remote Desktop", lo=3389, hi=3389)])),
     Case("moved-remote-desktop-open-over-zerotier", "the same after it was moved to port 3390", "warning", "exposure",

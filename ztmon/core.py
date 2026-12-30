@@ -530,7 +530,7 @@ _ROW_LISTS = ("ztInterfaces", "tcp", "udp", "failedLogons", "netLogons",
               "firewallAllowPorts", "firewallWideAllows", "firewallAllowPrograms",
               "firewallAllowOther", "firewallUnclassified",
               "netAdapters", "vpnConnections", "runningServices",
-              "ztNeighbors", "ztCards", "tcpRemoteCounts", "portProxies",
+              "ztNeighbors", "ztCards", "netKinds", "tcpRemoteCounts", "portProxies",
               "firewallUdpAllowPorts", "firewallUdpAllowPrograms", "firewallUdpAllowOther",
               "openvpnConfigs", "openvpnProcesses", "wireguardTunnels")
 _FIREWALL_RULE_LISTS = ("firewallAllowPorts", "firewallWideAllows", "firewallAllowPrograms",

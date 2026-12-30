@@ -100,6 +100,8 @@ ORDINARY = frozenset(re.findall(r"\S+", """
     vpn wait watch watchdog watcher web wifi win window windows worker wrapper x x32 x64 x86 amd64 arm64 i386 win32
     win64 64 32 windows64"""))
 LEAST_LETTERS = 4                   # of a file name that is compared whole
+# The versions that are in use up to 2.3.0 do not look at all addresses of a program that meets many of them.
+NOT_YET = {"address": "no address goes out before the versions that people have can count more than 20 of one program"}
 _OPEN = re.compile(r"\b(?:with (?:the|a) name of|looks like)\b", re.I)     # a text that does not take a name for proof
 
 
@@ -369,6 +371,9 @@ def doubts(row: Any, database: patterns.Database, common: frozenset[str], here: 
         found.append("none of its sources is on the list of those whose licence was read")
     if entry.severity == "warning" and not reported:
         found.append("a warning needs a source that says who misuses it: without one it is a note")
+
+    if entry.kind in NOT_YET:
+        found.append(NOT_YET[entry.kind])
 
     others = [e for e in database.entries if e.id != entry.id]
     # What is public already is on users' PCs: a change of its text is no new name.

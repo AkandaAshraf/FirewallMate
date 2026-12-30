@@ -14,6 +14,7 @@ import time
 from collections import Counter
 from collections.abc import Callable
 from datetime import datetime, timezone
+from itertools import pairwise
 from typing import Any
 
 from . import core, etw, faults, lists, mesh, novelty, patterns, plain, vpn
@@ -457,22 +458,45 @@ def remote_scope(rule: dict, snap: dict) -> tuple[bool, str]:
     not the exposure of one admitting anybody. Returns (is_restricted, phrase).
     A restriction only counts as narrowing if the permitted addresses are not
     reachable through ZeroTier - a rule scoped to the ZeroTier subnet itself
-    restricts nothing that matters here.
+    restricts nothing that matters here - and if they are not the addresses of
+    very many strangers.
     """
+    kind, shown = _scope_kind(rule, snap)
+    if kind == "any":
+        return False, "from any address"
+    if kind == "only":
+        return True, f"only from {shown}"
+    return False, f"from {shown}, which " + {
+        "most": "is most of the internet", "zerotier": "includes your ZeroTier subnet",
+        "internet": "is anybody on the internet", "around": "is every device on the network this PC is on",
+        "unclear": "FirewallMate cannot look up, so it counts as anybody",
+        "many": "is a large range of addresses on the internet"}[kind]
+
+
+def _scope_kind(rule: dict, snap: dict) -> tuple[str, str]:
+    """What the addresses of a rule come to, in one word, and the first of them for the page."""
     addrs = [str(a).strip() for a in (rule.get("remoteAddresses") or []) if str(a).strip()]
     meaningful = [a for a in addrs if a.lower() not in ("any", "*", "")]
     if not meaningful:
-        return False, "from any address"
-
+        return "any", ""
     zt_nets = [net for net, _ in zt_networks(snap.get("ztInterfaces") or [])]
     shown = ", ".join(clean_text(a, 48) for a in meaningful[:3]) + (
         "…" if len(meaningful) > 3 else "")
     if _mostly_everyone(meaningful):
-        return False, f"from {shown}, which is most of the internet"
-    for a in meaningful:
-        if _covers_zerotier(a, zt_nets):
-            return False, f"from {shown}, which includes your ZeroTier subnet"
-    return True, f"only from {shown}"
+        return "most", shown
+    wide = set()
+    for a in (a for a in meaningful if _covers_zerotier(a, zt_nets)):
+        around = a.lower().startswith("localsubnet")
+        try:
+            named = bool(address_blocks(a))
+        except ValueError:
+            named = False
+        wide.add("zerotier" if named or (around and zt_nets) else "around" if around
+                 else "internet" if a.lower() == "internet" else "unclear")
+    for kind in ("zerotier", "internet", "unclear", "around"):
+        if kind in wide:
+            return kind, shown
+    return "many" if _many_strangers(meaningful) else "only", shown
 
 
 # Firewall address keywords that name a handful of infrastructure hosts. Every
@@ -504,6 +528,12 @@ def _mostly_everyone(specs: list[str]) -> bool:
     A quarter of IPv4, or as much of IPv6 as is in public use (2000::/3).
     However it is cut up, such a list is "anyone", not a restriction.
     """
+    size = {v: sum(n.num_addresses for n in nets) for v, nets in _collapsed(specs).items()}
+    return size[4] >= 1 << 30 or size[6] >= 1 << 125
+
+
+def _collapsed(specs: list[str]) -> dict[int, list]:
+    """The networks these entries name, by IP version, none of them twice."""
     found: dict[int, list] = {4: [], 6: []}
     for spec in specs:
         try:
@@ -511,9 +541,26 @@ def _mostly_everyone(specs: list[str]) -> bool:
                 found[block.version].append(block)
         except ValueError:
             continue
-    size = {v: sum(n.num_addresses for n in ipaddress.collapse_addresses(nets))
-            for v, nets in found.items()}
-    return size[4] >= 1 << 30 or size[6] >= 1 << 125
+    return {v: list(ipaddress.collapse_addresses(nets)) for v, nets in found.items()}
+
+
+# Where nobody on the internet calls from. 100.64.0.0/10 is what Tailscale gives its devices.
+_NOT_THE_INTERNET = {4: (*_LOCAL_V4, *(ipaddress.ip_network(n) for n in ("100.64.0.0/10", "224.0.0.0/3"))),
+                     6: (*_LOCAL_V6, ipaddress.ip_network("ff00::/8"))}
+# As many as a large company has, or the customers of one small provider: 65536 addresses,
+# and for IPv6 65536 connections, of which each has a /48 of its own.
+_STRANGERS = {4: 1 << 16, 6: 1 << 96}
+
+
+def _many_strangers(specs: list[str]) -> bool:
+    """Do these entries together let in more of the internet than somebody can know?"""
+    for version, nets in _collapsed(specs).items():
+        size = sum(n.num_addresses for n in nets) - sum(        # two networks overlap only as a whole
+            min(n.num_addresses, other.num_addresses)
+            for n in nets for other in _NOT_THE_INTERNET[version] if n.overlaps(other))
+        if size > _STRANGERS[version]:
+            return True
+    return False
 
 
 def _covers_zerotier(spec: str, zt_nets: list) -> bool:
@@ -725,9 +772,10 @@ def _door(rule: dict, snap: dict, control: frozenset[int] | set[int], every: boo
     elif opens != "program" and not service and proc.lower() in _FOR_OTHERS:
         serious, note = True, f"{named} does what other programs and files hand it, so any of them is let in. "
     # An address limit counts by the addresses it names. ZeroTier's own networks are known only while it runs, so
-    # whether they are among them says something about now, and not about the rule.
+    # whether they are among them says something about now, and not about the rule. How many strangers are too many
+    # is no part of it either: that has changed once, and a rule known from before is not a new one.
     limit = "r" + _short(",".join(sorted({str(a).strip().lower() for a in rule.get("remoteAddresses") or []})))[:8] \
-        if remote_scope(rule, {})[0] else ""
+        if _scope_kind(rule, {})[0] in ("only", "many") else ""
     return {"mark": (_short(own), public, home, limit), "what": what, "opens": opens, "serious": serious, "note": note,
             "loose": folder == "user-writable folder" and opens == "program",
             "where": (", also on public networks" if public else " on home and work networks" if home else
@@ -1156,7 +1204,8 @@ def _sign_in_place(logon: dict, ctx: _Context) -> str | None:
         return "tunnel" if _through_a_tunnel(logon, ltype, ctx) else None
     if _nameless(logon):
         # Windows does that by itself with every neighbour whose shared folders it looks for
-        return clean_text(src, 64) if _is_address(src) and not ctx.from_here(logon) and not ctx.at_home(src) else None
+        return (clean_text(src, 64) if _is_address(src) and not ctx.from_here(logon)
+                and not ctx.at_home(src, event_epoch(logon.get("time"))) else None)
     if upper == "SYSTEM":
         return None             # a built-in identity, from anywhere
     if src and src != "-":
@@ -1297,21 +1346,30 @@ class KnownSources:
 
 
 class OwnBefore:
-    """The addresses this PC had, each with the newest sign-in event it caused under it.
+    """The addresses this PC had, each with the newest sign-in event it caused under it, and which of them were in a
+    public network when.
 
     The Security log is read a day back and names the address this PC had then.
     Once it has another one, its own attempts at its own services would look
     like another machine's. This is kept in a file because a laptop is usually
     off on the way. What is newer than that event is not taken for this PC's:
     another machine may have the address by now.
+
+    A neighbour in a public network is a stranger, one at home is not, and both may have the same
+    address. So what the log says of last night at home is not judged by the cafe of this morning.
     """
 
     KEPT = 2 * 86400.0          # longer than the log is read back
+    MOVES = 500                 # a card that goes on and off all day
+    SAVE_EVERY = 600.0          # when it looked last, for the next start. An early time only makes more of strangers
 
     def __init__(self) -> None:
         self.path = core.DATA / "own_addresses.json"
         self.until: dict[str, float] = {}
-        self._written: dict[str, float] | None = None
+        self.moves: list[tuple[float, frozenset[str]]] = []     # from when on, own addresses in a public network
+        self._looked = 0.0
+        self._saved = 0.0
+        self._written: tuple | None = None
         self._readable = False
 
     def look(self, snap: dict, mine: set[str]) -> dict[str, float]:
@@ -1322,20 +1380,53 @@ class OwnBefore:
             for ip, at in (found or {}).items():
                 if isinstance(at, float):
                     self.until[ip] = max(at, self.until.get(ip, at))
+            if self._readable and not self.moves:
+                self._moves_read((found or {}).get("public"), now)
         # A time from the future, left by a wrong clock, would count for as long
         self.until = {ip: at for ip, at in self.until.items() if 0 <= now - at < self.KEPT}
         for row in [*(snap.get("failedLogons") or []), *(snap.get("netLogons") or []), *_sessions(snap)]:
             ip, when = norm_ip(row.get("srcIp")), event_epoch(row.get("time"))
             if when is not None and ip in mine and ip not in _LOOPBACK:
                 self.until[ip] = max(min(when, now), self.until.get(ip, 0.0))
+        if not {"localIps", "netKinds"} & set(snap.get("errors") or {}):        # not read is no move
+            kinds = {norm_ip(row.get("ip")): row.get("profile") for row in snap.get("netKinds") or []}
+            self._where(frozenset(ip for ip in mine if kinds.get(ip) == "Public") if kinds else None, now)
         return self.until
 
+    def _moves_read(self, kept: Any, now: float) -> None:
+        """What the file says of the public networks. If it says nothing that can be used, nothing is known."""
+        try:
+            moves = [(float(at), frozenset(map(str, ips))) for at, ips in kept["moves"]]
+            looked = float(kept["looked"])
+        except (TypeError, KeyError, ValueError):
+            return
+        if all(a <= b for a, b in pairwise([*(at for at, _ in moves), looked, now])):   # not from a wrong clock
+            self.moves, self._looked = moves, looked
+
+    def _where(self, public: frozenset[str] | None, now: float) -> None:
+        """This PC has these addresses in public networks: since the look before, as nobody knows it better, and at
+        the first look since ever. None while it is in no network that Windows knows, where nobody comes in."""
+        if self._looked > now:                  # the clock was put back
+            self.moves = []
+        if public is not None and (not self.moves or self.moves[-1][1] != public):
+            self.moves.append((self._looked if self.moves else 0.0, public))
+        while len(self.moves) > 1 and (len(self.moves) > self.MOVES or now - self.moves[1][0] >= self.KEPT):
+            del self.moves[0]                   # the next one began too long ago for this one to matter
+        self._looked = now
+
+    def public_at(self, when: float | None) -> frozenset[str]:
+        """This PC's own addresses in a public network at that time, or now. A move began after the look before it."""
+        then = [ips for at, ips in self.moves if when is None or at < when]
+        return then[-1] if then else frozenset()
+
     def save(self) -> None:
-        if self._readable and self.until != self._written:
+        state = (dict(self.until), list(self.moves))
+        if self._readable and (state != self._written or not 0 <= time.time() - self._saved < self.SAVE_EVERY):
             try:
-                core._atomic_write(self.path, json.dumps(self.until))
+                public = {"looked": self._looked, "moves": [[at, sorted(ips)] for at, ips in self.moves]}
+                core._atomic_write(self.path, json.dumps({**self.until, "public": public}))
                 core._storage("cannot write the addresses this PC had", None)
-                self._written = dict(self.until)
+                self._written, self._saved = state, time.time()
             except OSError as exc:
                 core._storage("cannot write the addresses this PC had", exc)
 
@@ -1363,7 +1454,7 @@ class _Context:
     """What every rule needs to know about one snapshot."""
 
     def __init__(self, snap: dict, last_sources: dict[str, list[str]] | None = None,
-                 last_allow: dict | None = None):
+                 last_allow: dict | None = None, public: OwnBefore | None = None):
         self.snap = snap
         allow = read_allowlist()
         self.allow = allow or last_allow or {}
@@ -1376,7 +1467,8 @@ class _Context:
         self.zt_ips = _own_ips(self.ifaces)          # ZeroTier addresses only
         self.mine = _local_ips(snap)                 # every address this host owns
         self.was_mine: dict[str, float] = {}         # and those it had before (see OwnBefore)
-        self._nets: list[tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, bool]] | None = None
+        self.public = public or OwnBefore()          # which of them were in a public network when
+        self._nets: list[tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, bool, str]] | None = None
         self.host = clean_text(snap.get("host") or "", 64).upper()
         self.machine_account = self.host + "$"
         self._desktop = desktop_ports(snap)
@@ -1453,7 +1545,8 @@ class _Context:
             return True
         if self._nets is None:
             self._nets = self._networks()
-        return any(ipaddress.ip_address(ip) in net for net, _ in self._nets)
+        mine = {*self.mine, *self.was_mine}
+        return any(ipaddress.ip_address(ip) in net for net, _, own in self._nets if own in mine)
 
     def own_words(self, ip: str) -> str:
         return "is this PC's own address" if ip in self.mine else "was this PC's own address then"
@@ -1469,38 +1562,63 @@ class _Context:
         """The ZeroTier network `ip` arrives over, if it is a ZeroTier peer."""
         return self._zt_neighbours.get(ip) or _is_zt_subnet(ip, self._zt_scope)
 
-    def _networks(self) -> list[tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, bool]]:
-        """The networks this PC is on, or was on lately, each with whether it is one of a VPN."""
+    def _networks(self) -> list[tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, bool, str]]:
+        """The networks this PC is on, or was on lately, each with whether it is one of a VPN, and with the address
+        that this PC has or had there."""
         classes, sizes = vpn.interface_classes(self.snap), {}
         for text in self.snap.get("localNets") or []:
             with contextlib.suppress(ValueError):
                 own = ipaddress.ip_interface(text)
                 sizes[str(own.ip)] = own.network.prefixlen
         nets = []
-        for ip in (*self.mine, *self.was_mine):
+        for ip in {*self.mine, *self.was_mine, *(ip for _, ips in self.public.moves for ip in ips)}:
             # An IPv6 address is often given out alone (/128), and its neighbours are in the same /64
             size = min(sizes.get(ip, 64), 64) if ":" in ip else sizes.get(ip, 24)
             with contextlib.suppress(ValueError):
                 nets.append((ipaddress.ip_network(f"{ip}/{size}", strict=False),
-                             classes.get(ip, {}).get("class") in ("zt", "vpn")))
+                             classes.get(ip, {}).get("class") in ("zt", "vpn"), ip))
         return nets
 
-    def at_home(self, ip: str) -> bool:
-        """Whether `ip` is a neighbour on the network this PC is in: not a peer on ZeroTier or
-        another VPN, not on the internet, and not somewhere this PC cannot place."""
+    def next_door(self, ip: str, when: float | None = None) -> str:
+        """"home" or "public" for a neighbour on a network this PC is in, or was in at that time. In one that Windows
+        has as public, as in a cafe, the neighbours are strangers. "" for a peer on ZeroTier or another VPN, for
+        the internet, and for an address this PC cannot place."""
         try:
             addr = ipaddress.ip_address(ip)
         except ValueError:
-            return False
+            return ""
         if self.zt_network(ip):
-            return False
-        if addr.is_link_local or addr.is_loopback:
-            return True
+            return ""
+        if addr.is_loopback:
+            return "home"
         if self._nets is None:
             self._nets = self._networks()
-        # the smallest one counts; between two of a size, the VPN
-        around = [(net.prefixlen, over_vpn) for net, over_vpn in self._nets if addr in net]
-        return bool(around) and not max(around)[1]
+        public = self.public.public_at(when)
+        if addr.is_link_local:      # it does not say which card it came in by, so any other network may be the one
+            mine = {own for _, over_vpn, own in self._nets if not over_vpn}
+            other = any(row.get("profile") != "Public" and norm_ip(row.get("ip")) in mine
+                        for row in self.snap.get("netKinds") or [])
+            return "public" if mine & public and not other else "home"
+        # The smallest one counts; between two of a size, the VPN, and then the public one. A public one that this
+        # PC has left has no neighbours any more.
+        around = [(net.prefixlen, over_vpn, own in public) for net, over_vpn, own in self._nets
+                  if addr in net and (own in self.mine or own in self.was_mine or own in public)]
+        if not around or max(around)[1]:
+            return ""
+        return "public" if max(around)[2] else "home"
+
+    def among_strangers_as(self, ip: str, when: float) -> set[str]:
+        """The addresses that this PC had at that time in the public networks to which `ip` belongs. In another network
+        it nearly always has another one. IPv6 is left out: there it has a new one every day, and nobody has `ip`
+        in two networks."""
+        if self._nets is None:
+            self._nets = self._networks()
+        there, public = ipaddress.ip_address(ip), self.public.public_at(when)
+        return {own for net, _, own in self._nets if ":" not in own and own in public and there in net}
+
+    def at_home(self, ip: str, when: float | None = None) -> bool:
+        """Whether `ip` is, or was at that time, a neighbour whom this PC need not take for a stranger."""
+        return self.next_door(ip, when) == "home"
 
 
 # What is said when another device is behind an address on ZeroTier than before.
@@ -1659,6 +1777,7 @@ class Detector:
         self._worst: dict[str, int] = {}        # and the highest rank it was reported with
         # finding key -> [newest event seen, when it happened, when last alerted, rank]
         self._marks: dict[str, list] = {}
+        self._before: dict[str, list] | None = None     # the same of sessions without an account told before this start
         self._given: dict[str, set[str]] = {}   # finding key -> the names of machines given at the last pass
         self._guessing = ""                     # how guessing from many sources was last told: "hour" or "day"
         self._fresh: list[dict] = []
@@ -1760,8 +1879,16 @@ class Detector:
         whole = re.compile(rf"(?<![\w.-]){text}(?![\w.-])")
         if ":" in value:        # after the address: a port or an account, and for a sign-in its type
             whole = re.compile(rf"(?:^logon:(?:.*\W)?{text}(?::[^:]*){{0,2}}$)|(?:^|\W){text}(?::[^:]*)?$")
-        for key in [k for k in list(self.seen) if whole.search(k.lower())]:
-            self.seen.pop(key, None)
+        if self._before is None:
+            self._before = self._told_before()
+        for held in (self.seen, self._before):
+            for key in [k for k in list(held) if whole.search(k.lower())]:
+                held.pop(key, None)
+
+    def forget_all(self) -> None:
+        """Whatever is there may alert again."""
+        self._before = {}
+        self.seen.clear()
 
     def _forget_stale(self) -> None:
         # A clock that was set back would leave times from the future here, and
@@ -2225,7 +2352,7 @@ class Detector:
                                   "hang up.")
 
     def _context(self, snap: dict) -> _Context:
-        ctx = _Context(snap, self._sources, self._allow)
+        ctx = _Context(snap, self._sources, self._allow, self.own_before)
         ctx.not_the_same(self.mesh.moved())
         return ctx
 
@@ -2638,6 +2765,10 @@ class Detector:
             elif problem:
                 why = (f"The last check for a newer one failed: {problem}. If that goes on, somebody may be keeping "
                        "updates from this PC. Press Update now in the card Detection patterns on this page.")
+            elif age.get("kind") == "updated":
+                why = ("The last check brought a newer one, and that is out of date too. Either none was published "
+                       "since, or somebody hands an old one to this PC. Press Update now in the card Detection "
+                       "patterns on this page.")
             else:
                 why = ("The last check found no newer one. Either none was published yet, or somebody keeps it from "
                        "this PC. Press Update now in the card Detection patterns on this page.")
@@ -3146,6 +3277,7 @@ class Detector:
         relayed = {ip for ip, rows in own.items() if self._relayed(ip, rows, ctx)}
         guessing: list[dict] = []        # recent failures that crossed the network
         guessers: set[tuple[str, str]] = set()
+        typos: set[tuple[str, str]] = set()     # of those, trusted addresses with a few failures each
         # and those of the last day, by source, without the trusted ones
         slowly: dict[tuple[str, str], list[dict]] = {}
         for (origin, src), found in buckets.items():
@@ -3269,6 +3401,7 @@ class Detector:
                 if recent:
                     guessers.add((origin, src))
                 if trusted and len(recent) < 5:
+                    typos.add((origin, src))
                     continue        # the odd mistyped password from a trusted address
                 # brute-force heuristic: many failures, or any failure over ZeroTier
                 if n >= 5 or zt_nwid:
@@ -3312,32 +3445,44 @@ class Detector:
         # (an IPv6 host has billions of addresses to rotate through). A single
         # source is left to its own finding above. Whoever waits an hour between two
         # addresses is counted over a day, and that is told once a day.
+        # Several trusted addresses with a few failures each are told too, as a warning and once
+        # a day. One stranger among them, or strangers that guess slowly meanwhile, count as ever.
         burst = len(guessers) >= 2 and (len(guessers) >= 3 or len(guessing) >= 10)
-        away = sum(1 for origin, src in slowly if origin == "remote" and not ctx.at_home(src))
-        if burst or len(slowly) >= self.SLOW_SOURCES or away >= self.SLOW_SOURCES_AWAY:
+        away = sum(1 for (origin, src), rows in slowly.items()
+                   if origin == "remote" and not all(ctx.at_home(src, event_epoch(r.get("time"))) for r in rows))
+        slow = len(slowly) >= self.SLOW_SOURCES or away >= self.SLOW_SOURCES_AWAY
+        all_trusted = burst and not slow and guessers <= typos
+        if slow and guessers <= typos:
+            burst = False
+        if burst or slow:
+            severity = "warning" if all_trusted else "critical"
             sources, within = len(guessers), "hour"
             if not burst:
                 guessing, sources, within = [r for rows in slowly.values() for r in rows], len(slowly), "day"
             users = sorted({clean_text(i.get("user") or "", 64) for i in guessing} - {"", "-"})
             _, _, latest = _newest(guessing)
             known = "fail:many" in self.seen
-            again = self._episode("fail:many", guessing, "critical", quiet=False, daily=not burst)
+            again = self._episode("fail:many", guessing, severity, quiet=False, daily=not burst or all_trusted)
             if known and burst and self._guessing == "day":     # told as a slow one: that it is fast now is news
                 again, self._marks["fail:many"][2] = True, time.time()
             if again or not known:
                 self._guessing = within
+            tried = f", trying {', '.join(users[:4])}{'…' if len(users) > 4 else ''}" if users else ""
             self._emit(
                 out,
                 key="fail:many",
-                severity="critical",
+                severity=severity,
                 kind="failed-logon",
-                title=(f"Sign-in guessing from many sources: {len(guessing)} failures "
+                title=(f"Failed sign-ins from {sources} trusted addresses in the last hour" if all_trusted else
+                       f"Sign-in guessing from many sources: {len(guessing)} failures "
                        f"from {sources} sources in the last {within}"),
-                detail=(f"{len(guessing)} network sign-ins failed in the last {within} from "
-                        f"{sources} different sources"
-                        + (f", trying {', '.join(users[:4])}{'…' if len(users) > 4 else ''}"
-                           if users else "")
-                        + ". Spreading guesses over many addresses"
+                detail=(f"{len(guessing)} network sign-ins failed in the last hour from {sources} addresses, all of "
+                        f"them on your trusted list{tried}. If you have just changed a password, devices still using "
+                        "the old one look like this. If you have not, somebody may be trying passwords from those "
+                        f"devices: look at them. Latest: {latest}" if all_trusted else
+                        f"{len(guessing)} network sign-ins failed in the last {within} from "
+                        f"{sources} different sources{tried}"
+                        ". Spreading guesses over many addresses"
                         + ("" if burst else ", with a long pause after each,") + " keeps each one looking "
                           "harmless. If you have just changed a password, devices still using "
                           f"the old one look like this too. Latest: {latest}"),
@@ -3508,34 +3653,85 @@ class Detector:
             )
 
     def _a_nameless_session(self, out: list[dict], ctx: _Context, where: str, rows: list[dict]) -> None:
-        """Somebody from outside the home network opened a session without an account.
+        """Somebody from outside the home network, or a neighbour in a public one, opened a session without an account.
 
         No account was taken over, so it is a warning over ZeroTier too. The
         connection itself is judged by the rule about connections.
         """
         n, zt_nwid = len(rows), ctx.zt_network(where)
-        _, _, when = _newest(rows)
-        door = (f"over ZeroTier ({zt_nwid})" if zt_nwid else "from the internet" if _beyond_lan(where, ctx.mine)
-                else "from another network, such as a VPN")
-        key = f"logon:{where}:nameless:3"
+        _, at, when = _newest(rows)
+        times = f" ({n} times; this is the latest)" if n > 1 else ""
+        key, elsewhere = f"logon:{where}:nameless:3", False
+        if ctx.next_door(where, at) == "public":
+            # What to do comes first, because Windows cuts a notification off
+            elsewhere = self._told_elsewhere(key, where, ctx, at)
+            detail = ("In a cafe, a hotel or another place with strangers: block this address, and take the block back "
+                      "when you leave. At home it is most likely another device of yours: a Windows PC does this by "
+                      "itself when it looks for shared folders. Your router usually shows which device has which "
+                      "address. Block it only if none of yours has it. What happened: a neighbour in a network that "
+                      f"Windows has as a public one, {where}, opened a session at {when}{times} without naming an "
+                      "account (Windows calls it ANONYMOUS LOGON). Nobody signed in with an account of yours, but "
+                      "somebody who looks for a way in often starts with such a session. If this is your home, you are "
+                      "told of it because Windows has your home network as a public one. In a private one you are not, "
+                      "but there Windows also lets more through from every device in the network.")
+        else:
+            door = (f"over ZeroTier ({zt_nwid})" if zt_nwid else "from the internet" if _beyond_lan(where, ctx.mine)
+                    else "from another network, such as a VPN")
+            detail = (f"{where} opened a network session {door} without naming an account (Windows calls it "
+                      f"ANONYMOUS LOGON), at {when}{times}. "
+                      "Nobody signed in with an account of yours. Such a session can ask this PC for "
+                      "some lists, such as its shared folders, and somebody who looks for a way in often "
+                      "starts with one. A Windows PC also opens one by itself when it looks for shared "
+                      "folders, so on your own network it is not reported, unless Windows has that as a "
+                      "public one. If you do not know this address, block it.")
         self._emit(
             out,
             key=key,
             severity="warning",
             kind="remote-logon",
             title=f"{where} opened a session without a name or password",
-            detail=(f"{where} opened a network session {door} without naming an account (Windows calls it "
-                    f"ANONYMOUS LOGON), at {when}{f' ({n} times; this is the latest)' if n > 1 else ''}. "
-                    "Nobody signed in with an account of yours. Such a session can ask this PC for "
-                    "some lists, such as its shared folders, and somebody who looks for a way in often "
-                    "starts with one. A Windows PC also opens one by itself when it looks for shared "
-                    "folders, so on your own network it is not reported. If you do not know this "
-                    "address, block it."),
+            detail=detail,
             source=where,
             meta={"user": "", "logonType": LOGON_TYPE_NAMES["3"], "ztNwid": zt_nwid, "count": n,
-                  "newest": _last(rows), "tunnel": False, "trustedAccount": False, "nameless": True},
-            again=self._episode(key, rows, "warning", quiet=True, daily=True),
+                  "newest": _last(rows), "newestAt": at, "tunnel": False, "trustedAccount": False, "nameless": True},
+            again=self._episode(key, rows, "warning", quiet=True, daily=True) or elsewhere,
         )
+
+    def _told_elsewhere(self, key: str, where: str, ctx: _Context, at: float | None) -> bool:
+        """Whether this neighbour in a public network was last told of while this PC was in another one.
+
+        At home it is another PC of the owner's, every day, so it is told once a day also when this PC was started
+        again meanwhile. In the next cafe somebody else has the address, and that is news.
+        """
+        if self._before is None:
+            self._before = self._told_before()
+        before = self._before.get(key)
+        if before and key not in self.seen:
+            self._told_already(key, "warning")
+            self._marks[key] = before
+        mark = self._marks.get(key) if key in self.seen else None
+        if mark is None or at is None or at <= mark[1]:
+            return False
+        if ctx.among_strangers_as(where, mark[1]) == ctx.among_strangers_as(where, at):
+            return False
+        mark[2] = time.time()
+        return True
+
+    def _told_before(self) -> dict[str, list]:
+        """The sessions without an account that the history says were told in the last day, as in self._marks."""
+        try:
+            rows = core.read_events(500, {"warning"})
+        except (OSError, ValueError):
+            return {}
+        told: dict[str, list] = {}
+        now = time.time()
+        for row in rows:                    # the newest first. What others may have written keeps nobody quiet.
+            key, meta, at = str(row.get("key")), row.get("meta"), event_epoch(row.get("ts"))
+            if (isinstance(meta, dict) and meta.get("nameless") is True and isinstance(meta.get("newestAt"), float)
+                    and not row.get("unverified") and at is not None and 0 <= now - at < self.DAILY):
+                told.setdefault(key, [_record_id({"id": meta.get("newest")}), meta["newestAt"], at,
+                                      SEVERITY_RANK["warning"]])
+        return told
 
     # 4. SMB sessions (someone mounted your shares) ---------------------------
     def _file_shares(self, out: list[dict], ctx: _Context) -> None:
@@ -3695,6 +3891,8 @@ class Detector:
                     "accept the traffic" + ("" if r.get("service", "") is not None else
                                             " (whether it is for one Windows service only "
                                             "could not be read)"))
+            if not restricted and who != "from any address":
+                scope += f". It lets in what comes {who}"
             reach = ("scoped" if restricted else "account" if owner and r.get("forApp") is False
                      else "owned" if owner else "service" if service else "open")
             advice = ("Switch it off in the Firewall card if nothing here needs it. "

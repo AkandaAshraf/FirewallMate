@@ -279,6 +279,42 @@ def test_once_a_day_and_sooner_after_a_failure(ready, handed_over, monkeypatch):
     assert held.due()
 
 
+def test_a_newer_file_that_is_out_of_date_already_is_used_and_called_that(ready, handed_over, snap):
+    _, _, clock = ready
+    held, late = app.pattern_set, day(NOW - 86400)
+    assert handed_over(text_of(signed(database(made=day(NOW - 20 * 86400), expires=late)))) == 0
+    shown = view(ready)
+    assert shown["version"] == 2 and shown["expired"] and shown["kind"] == "updated" and shown["daily"]
+    assert shown["result"].endswith(f"It was good until {late}, so it is out of date already.")
+    event = next(e for e in Detector(notify=False).analyse({**snap, "patterns": held.found([], {})})
+                 if e["key"] == "pattern:expired")
+    assert "brought a newer one, and that is out of date too" in event["detail"]
+    clock.now += patterns.AGAIN - 1
+    assert not held.due()
+    clock.now += 1
+    assert held.due()                       # and not only after a day
+    assert handed_over(text_of(signed(database(made=day(NOW - 20 * 86400), expires=late)))) == 0
+    assert view(ready)["kind"] == "same"
+    clock.now += patterns.AGAIN
+    assert held.due()                       # so it is as long as nothing newer is there
+    assert handed_over(text_of(signed(database(3)))) == 0
+    assert not view(ready)["expired"] and "out of date" not in view(ready)["result"]
+    clock.now += patterns.AGAIN
+    assert not held.due()
+
+
+def test_what_needs_a_newer_program_is_asked_for_once_a_day_also_when_the_old_one_is_out_of_date(ready, handed_over):
+    _, _, clock = ready
+    clock.now += 60 * 86400
+    assert handed_over(text_of(signed(database(made=day(clock.now), expires=day(clock.now + 30 * 86400),
+                                               needs="99.0.0")))) == 0
+    assert view(ready)["kind"] == "program" and view(ready)["expired"]
+    clock.now += patterns.EVERY - 1
+    assert not app.pattern_set.due()
+    clock.now += 1
+    assert app.pattern_set.due()
+
+
 def test_one_start_brings_the_lists_and_the_patterns(ready, monkeypatch):
     client, headers, _ = ready
     started = []
@@ -806,6 +842,41 @@ def test_a_check_that_a_restart_cut_off_does_not_count_as_done(ready, handed_ove
     assert not seen["running"] and not app.pattern_set.due()        # tried a minute ago: again in two hours
     clock.now += patterns.AGAIN
     assert app.pattern_set.due()
+
+
+def of_addresses(version: int = 2, **networks) -> dict:
+    """A database whose entries name one network each; the id says how bad it is."""
+    return database(version, entries=[
+        {"id": ident.replace("_", "-"), "kind": "address", "severity": ident.split("_")[0], "name": "Example network",
+         "text": TEXT, "networks": [network]} for ident, network in networks.items()])
+
+
+def test_a_program_that_meets_many_addresses_of_the_patterns_hides_none_of_the_others(ready, snap, monkeypatch):
+    app.pattern_set.take(signed(of_addresses(info_one="20.9.9.0/24", warning_two="20.8.8.0/24")))
+    many, room = 2 * lists.HITS_EACH, lists.HITS_EACH
+    for n in range(1, many + 1):                                            # by the events, as they come
+        app._heard("tcp", "out", 7, "192.168.50.20", 50000 + n, f"20.9.9.{n}", 443)
+    assert app._failed_at_once == {} and len(app.pattern_hits.recent()) == room
+    row = {"state": "Established", "local": "192.168.50.20", "lport": 51000, "rport": 443, "pid": 7, "proc": "thing"}
+    snap["tcp"] = [*({**row, "remote": f"20.9.9.{n}", "lport": 51000 + n} for n in range(1, many + 1)),
+                   {**row, "remote": "20.8.8.8"}]                           # the one that matters comes last
+    app._look(snap)
+    assert app._failed_at_once == {}
+    told = [e for e in app._latest_events if e["kind"] == "pattern"]
+    assert "20.8.8.8" in {e["source"] for e in told if e["severity"] == "warning"}
+    assert "are not shown" in next(e["title"] for e in told if e["key"] == "pattern:more")
+
+
+def test_an_address_that_a_newer_database_has_under_another_name_is_still_told(ready):
+    app.pattern_set.take(signed(of_addresses(info_one="20.9.9.0/24")))
+    app._heard("tcp", "out", 7, "192.168.50.20", 50000, "20.9.9.7", 443)
+    row, = app.pattern_set.found([], {}, app.pattern_hits.recent())["rows"]
+    assert row["id"] == "info-one" and row["severity"] == "info"
+    app.pattern_set.take(signed(of_addresses(3, warning_other="20.9.9.0/25")))
+    row, = app.pattern_set.found([], {}, app.pattern_hits.recent())["rows"]
+    assert row["id"] == "warning-other" and row["severity"] == "warning" and row["network"] == "20.9.9.0/25"
+    app.pattern_set.take(signed(database(4, entries=[])))
+    assert app.pattern_hits.recent() == [] and app.pattern_set.only_a_note("warning-other")
 
 
 def test_only_the_regular_check_compares_the_database(ready, monkeypatch):

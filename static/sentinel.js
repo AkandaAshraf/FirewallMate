@@ -1782,13 +1782,14 @@
       p.expired && p.setUp ? `It is past that date. Its patterns stay in use. ${p.kind === "program" ? "The newer one needs a newer FirewallMate."
         : !p.daily ? "The daily check is off, so no newer one was looked for: press Update now."
         : p.problem ? "The last check failed. If that goes on, somebody may be keeping updates from this PC: press Update now."
+        : p.kind === "updated" ? "The last check brought a newer one, and that is out of date too: none was published since, or somebody hands an old one to this PC."
         : p.kind ? "The last check found no newer one: none was published yet, or somebody keeps it from this PC."
         : "A newer one is looked for soon."}` : "",
       p.failingDays ? `No check got through for ${p.failingDays} days.` : "",
       p.gone ? `This PC has had version ${p.remembered}, and that file is missing or damaged. Nothing older than it is taken.` : "",
       p.fault ? `${p.fault[0].toUpperCase()}${p.fault.slice(1)}.` : "",
       p.setUp && !p.daily ? "The daily check is off: a newer database comes only when you press Update now." : "",
-      p.setUp && p.daily ? "A newer one is looked for once a day." : ""].filter(Boolean).join(" "));
+      p.setUp && p.daily ? `A newer one is looked for ${p.expired && p.kind !== "program" ? "every two hours" : "once a day"}.` : ""].filter(Boolean).join(" "));
   }
 
   /* ---------- main loop ---------- */

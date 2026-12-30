@@ -30,7 +30,8 @@ ZeroTier to use it.
 
 It runs entirely on your PC. It goes online for three things only. One is on from the start:
 once a day it looks on the project's page on GitHub for newer
-[detection patterns](#detection-patterns-updated-without-a-new-version). You can switch that
+[detection patterns](#detection-patterns-updated-without-a-new-version), and every two hours after
+a check that failed or while those it has are out of date. You can switch that
 off. The other two are off until you switch them on: the [AI advisor](#optional-ai-advisor),
 which is told what was found and which programs here use the network, with identities stripped
 first, and the daily [threat lists](#threat-lists-renewed-every-day), which are downloaded and
@@ -378,11 +379,11 @@ network.
 
 **Ours vs someone else's.** The collector reports every address this PC owns,
 and any sign-in event whose source is one of them, or was at that time, is filed as
-self-originated (addresses it had lately are kept in `own_addresses.json`). Windows
-reaches its own file-sharing endpoint through the LAN address whenever
-something enumerates the network, and a refused attempt lands in the Security
-log looking exactly like a remote sign-in failure. It is the PC talking to
-itself.
+self-originated (addresses it had lately are kept in `own_addresses.json`, with
+when they were in a public network). Windows reaches its own file-sharing
+endpoint through the LAN address whenever something enumerates the network, and
+a refused attempt lands in the Security log looking exactly like a remote
+sign-in failure. It is the PC talking to itself.
 
 **Listening vs reachable.** A listening port is not an exposure: the firewall
 decides. Each listener is checked against the effective inbound policy of its
@@ -469,7 +470,7 @@ report as it is. A fault that goes on is written the 1st, the 10th and the 100th
 128 KB the file becomes `faults.log.1` and a new one begins.
 
 **Trust has limits.** It opens nothing in the firewall. A trusted address still warns if it produces a burst of
-failed sign-ins, and a trusted account is quiet only from the addresses it was
+failed sign-ins, and so do three or more that fail within the same hour, and a trusted account is quiet only from the addresses it was
 signed in from in the 24 hours before you trusted it, and those reported since: look at
 the list before you trust one. A sign-in for which Windows kept no address, over SSH for
 example, can have come from any machine, so it is told also for a trusted account: once a day,
@@ -884,7 +885,8 @@ FirewallMate reports those rules where they apply to the **Public** profile
 (where ZeroTier adapters sit unless you made that network *Private* in Windows), graded by
 how narrowly each is scoped:
 
-- limited by `RemoteAddress` to hosts outside your ZeroTier subnet: `info`
+- limited by `RemoteAddress` to hosts outside your ZeroTier subnet, and to no more than 65,536
+  addresses on the internet (for IPv6 a /32): `info`
 - ICMP only (a peer can ping you, nothing more): `info`
 - confined to one app or one Windows service: `info`
 - open to any address, for every program or for every program of one user: `warning`
@@ -1328,10 +1330,13 @@ Please report security problems privately: see [SECURITY.md](SECURITY.md).
   a warning says so. Remote Desktop sign-ins are read separately, and so are the newest
   400 sessions without an account.
 - **Sessions without an account** (`ANONYMOUS LOGON`) are not reported from your own network,
-  because Windows PCs open them there all day when they look for shared folders. An address
-  that starts with `fe80::` counts as your own network, also over another VPN, unless
-  Windows has it as a neighbour on the ZeroTier adapter. A session for which Windows kept
-  no address is not reported either.
+  because Windows PCs open them there all day when they look for shared folders. A neighbour in a
+  network that Windows has as a public one, such as in a cafe, counts as a stranger: such a session
+  is reported, and slow guessing from several addresses is told at 3 of them instead of 8. At home that
+  can be another PC of yours, and the warning says how to tell. An address
+  that starts with `fe80::` counts as your own network, also over another VPN, unless Windows has it
+  as a neighbour on the ZeroTier adapter, or has every network that this PC is in as a public one.
+  A session for which Windows kept no address is not reported either.
 - **What it cannot see of a ZeroTier network.** Only devices that this PC exchanged something with are
   seen, not one that keeps silent, nor one behind another device that passes its traffic on. The rules
   that a network has for its traffic are not visible here. Somebody who controls the network itself can let

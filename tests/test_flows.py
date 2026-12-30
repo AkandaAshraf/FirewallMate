@@ -183,11 +183,11 @@ def test_it_is_written_now_and_then(rig, snap):
 def test_a_disk_that_cannot_be_written_is_reported(rig, monkeypatch):
     def full(*args):
         raise OSError("disk full")
-    monkeypatch.setattr(core, "_atomic_write", full)
-    out(rig)
-    rig.save(always=True)
-    assert "list of connections" in core.storage_error()
-    monkeypatch.undo()
+    with monkeypatch.context() as today:
+        today.setattr(core, "_atomic_write", full)
+        out(rig)
+        rig.save(always=True)
+        assert "list of connections" in core.storage_error()
     rig.save(always=True)
     assert core.storage_error() is None
 

@@ -61,6 +61,16 @@ def test_posture_is_read_on_audit_passes_only():
         assert COLLECTOR.index(probe) > guard, probe
 
 
+def test_every_list_that_a_rule_reads_is_sent_and_arrives_as_a_list():
+    """PowerShell makes one row of a list of one. And a list that is not sent looks like one with nothing in it."""
+    output = COLLECTOR[COLLECTOR.index("$payload = [ordered]@{"):]
+    sent = set(re.findall(r"^  (\w+) = AsArray ", output, re.M))
+    sent |= set(re.findall(r"\$payload\['(\w+)'\] = AsArray", output))
+    assert len(sent) > 30 and set(core._ROW_LISTS) <= sent
+    arrived = core.normalise_snapshot({key: {"ip": "192.0.2.1"} for key in sent})
+    assert [key for key in sorted(sent) if not isinstance(arrived[key], list)] == []
+
+
 # ------------------------------------------------------- the real collector
 @pytest.fixture(scope="module")
 def snapshot():
@@ -104,6 +114,8 @@ def test_a_plain_pass_carries_the_new_keys_in_their_types(snapshot):
         assert snapshot["tcpRemoteCounts"] == []             # counted only when rows were left out
     for row in snapshot["tcpRemoteCounts"]:
         assert set(row) == {"remote", "count"} and whole(row["count"])
+    for row in snapshot["netKinds"]:                        # none where Windows does not say it
+        assert set(row) == {"ip", "profile"} and row["ip"] in snapshot["localIps"] and row["profile"]
     capped = snapshot["logonEventsCapped"]
     assert set(capped) == {"failed", "succeeded", "cap"} and capped["cap"] == 50
     assert isinstance(capped["failed"], bool) and isinstance(capped["succeeded"], bool)

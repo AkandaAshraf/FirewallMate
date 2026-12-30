@@ -165,6 +165,16 @@ def test_a_rule_that_is_made_wider_is_new_and_one_made_narrower_is_not(pc):
     assert pc.look([home]) == [] and pc.look([some]) == []
 
 
+def test_a_rule_for_a_large_range_is_as_open_as_one_for_anybody_and_was_known_before(pc, monkeypatch):
+    program = DOWNLOADS + "update.exe"
+    large = rule(program=program, remoteAddresses=["45.0.0.0/8"])
+    with monkeypatch.context() as as_before:                        # as 2.3.0 counted
+        as_before.setattr(threat, "_STRANGERS", {4: 1 << 30, 6: 1 << 125})
+        assert pc.look([large]) == []
+    events = pc.look([large])
+    assert [e["key"] for e in events] == ["fwrule:there"] and events[0]["severity"] == "warning"     # and not as new
+
+
 def test_a_rule_for_other_addresses_is_told_and_what_it_says_is_true(pc):
     program = DOWNLOADS + "update.exe"
     some, other = (rule(program=program, remoteAddresses=[a]) for a in ("203.0.113.9", "198.51.100.7"))

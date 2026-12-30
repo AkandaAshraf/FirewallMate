@@ -1,4 +1,4 @@
-"""End to end, second part: what a user of 2.0.0, 2.1.0 or 2.1.1 finds after the update, and
+"""End to end, second part: what a user of 2.0.0, 2.1.0, 2.1.1 or 2.3.0 finds after the update, and
 what is left of it when files are damaged, held by another program, or the
 program is ended in the middle.
 

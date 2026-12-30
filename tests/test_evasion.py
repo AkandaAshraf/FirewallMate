@@ -813,6 +813,55 @@ def test_a_session_without_an_account_on_the_own_network_is_routine(snap, analys
     assert not kinds(Detector(notify=False).analyse(snap), "remote-logon")
 
 
+def in_networks(snap, **profiles):
+    """The PC of these tests at home (`lan`), with a second card in another network and one on a VPN."""
+    own = {"lan": [LAN_IP, "2001:db8:50::20", "fe80::20"], "second": ["10.0.5.5"], "vpn": ["10.66.0.2"], "zt": [ZT_IP]}
+    snap["localIps"] = [*(ip for ips in own.values() for ip in ips), "172.20.0.1", "127.0.0.1"]
+    snap["localNets"] = [f"{LAN_IP}/24", "10.0.5.5/16", "10.66.0.2/24", f"{ZT_IP}/24", "172.20.0.1/20"]
+    snap["netAdapters"] = [dict(VPN, ips=["10.66.0.2"])]
+    snap["netKinds"] = [{"ip": ip, "profile": kind} for name, kind in profiles.items() for ip in own[name]]
+
+
+NEXT_DOOR = ("192.168.50.77", "2001:db8:50::77", "fe80::dddd")
+
+
+@pytest.mark.parametrize("profiles, strangers", [
+    ({"lan": "Public"}, NEXT_DOOR),
+    ({"lan": "Public", "second": "Public"}, (*NEXT_DOOR, "10.0.77.7")),
+    ({"lan": "Public", "vpn": "Private", "zt": "Private"}, NEXT_DOOR),      # what a VPN is called says nothing here
+    ({"lan": "Public", "second": "Private"}, NEXT_DOOR[:2]),                # fe80:: may be of either
+    ({"lan": "Public", "second": "Domain"}, NEXT_DOOR[:2]),
+    ({"lan": "Private", "second": "Public"}, ("10.0.77.7",)),
+    ({"lan": "Private", "vpn": "Public", "zt": "Public"}, ()),
+    ({"lan": "Domain"}, ()), ({"lan": "Something new"}, ()), ({}, ())])
+def test_neighbours_in_a_public_network_are_strangers(snap, analyse, profiles, strangers):
+    in_networks(snap, **profiles)
+    everybody = (*NEXT_DOOR, "10.0.77.7", "172.20.9.9", "::1", LAN_IP)
+    snap["netLogons"] = [without_account(src) for src in everybody]
+    told = {e["source"]: e for e in kinds(analyse(snap), "remote-logon")}
+    assert set(told) == set(strangers)
+    for event in told.values():
+        assert event["severity"] == "warning"
+        assert f"network that Windows has as a public one, {event['source']}, opened a session" in event["detail"]
+
+
+def test_of_two_networks_with_the_same_addresses_the_public_one_counts(snap, analyse):
+    snap["localIps"] = [LAN_IP, "192.168.50.21"]
+    snap["localNets"] = [f"{LAN_IP}/24", "192.168.50.21/24"]
+    snap["netKinds"] = [{"ip": LAN_IP, "profile": "Private"}, {"ip": "192.168.50.21", "profile": "Public"}]
+    snap["netLogons"] = [without_account("192.168.50.77")]
+    assert kinds(analyse(snap), "remote-logon")
+
+
+@pytest.mark.parametrize("kind, enough", [("Public", 3), ("Private", 8)])
+def test_slow_guessing_in_a_public_network_is_told_as_early_as_from_outside(snap, analyse, kind, enough):
+    in_networks(snap, lan=kind)
+    for count in (enough - 1, enough):
+        snap["failedLogons"] = [failure(f"192.168.50.{n + 70}", time=ago(150 * n + 1)) for n in range(count)]
+        many = [e for e in kinds(analyse(snap), "failed-logon") if e["meta"]["origin"] == "aggregate"]
+        assert [e["severity"] for e in many] == ["critical"] * (count == enough)
+
+
 def test_the_collector_says_which_session_had_no_account_whatever_it_is_called(snap, analyse):
     snap["netLogons"] = [logon(PEER, user="ANONYMOUS-ANMELDUNG", nameless=True)]
     [event] = kinds(analyse(snap), "remote-logon")
@@ -863,12 +912,56 @@ def test_trust_does_not_silence_a_burst_of_failures(snap, analyse):
     assert not kinds(analyse(snap), "failed-logon")
 
 
-def test_trusted_addresses_still_count_towards_guessing_from_many_sources(snap, analyse):
-    sources = ["192.168.50.71", "192.168.50.72", "192.168.50.73"]
-    core.save_allowlist({"ips": sources, "users": []})
-    snap["failedLogons"] = [failure(src) for src in sources]
-    events = kinds(analyse(snap), "failed-logon")
-    assert [e["meta"]["origin"] for e in events] == ["aggregate"] and events[0]["severity"] == "critical"
+TRUSTED = ["192.168.50.71", "192.168.50.72", "192.168.50.73"]
+
+
+def test_trusted_addresses_that_fail_together_are_told_as_what_they_are(snap):
+    core.save_allowlist({"ips": TRUSTED, "users": []})
+    detector = Detector(notify=False)
+
+    def many():
+        events = kinds(detector.analyse(snap), "failed-logon")
+        assert [e["meta"]["origin"] for e in events if e["severity"] != "info"] == ["aggregate"]
+        return next(e for e in events if e["severity"] != "info")
+    snap["failedLogons"] = [failure(src, id=n) for n, src in enumerate(TRUSTED, 1)]
+    event = many()                                          # told, but not as an intruder
+    assert event["severity"] == "warning" and event.get("new")
+    assert event["title"] == "Failed sign-ins from 3 trusted addresses in the last hour"
+    assert "changed a password" in event["detail"] and "guessing" not in event["title"] + event["detail"]
+    assert not many().get("new")
+    snap["failedLogons"].append(failure("203.0.113.66", id=9))      # one stranger among them: at once, and as ever
+    event = many()
+    assert event["severity"] == "critical" and event.get("new")
+    assert event["title"] == "Sign-in guessing from many sources: 4 failures from 4 sources in the last hour"
+
+
+def test_devices_that_go_on_with_an_old_password_are_told_once_a_day(snap, monkeypatch):
+    core.save_allowlist({"ips": TRUSTED, "users": []})
+    start, told, detector = datetime.now().timestamp(), [], Detector(notify=False)
+    for hours in range(26):
+        now = start + hours * 3600
+        monkeypatch.setattr(threat.time, "time", lambda now=now: now)
+        at = [datetime.fromtimestamp(now - back).astimezone().isoformat() for back in (0, 1200, 2400)]
+        snap["failedLogons"] = [failure(src, id=3 * hours + n, time=when) for n, (src, when) in enumerate(
+            zip(TRUSTED, at, strict=True))]
+        told += [hours for e in kinds(detector.analyse(snap), "failed-logon")
+                 if e.get("new") and e["meta"]["origin"] == "aggregate"]
+    assert told == [0, 24]
+
+
+def test_two_trusted_addresses_and_one_stranger_are_guessing_from_many_sources(snap, analyse):
+    core.save_allowlist({"ips": TRUSTED[:2], "users": []})
+    snap["failedLogons"] = [failure(src) for src in TRUSTED]
+    assert {e["severity"] for e in kinds(analyse(snap), "failed-logon")
+            if e["meta"]["origin"] == "aggregate"} == {"critical"}
+
+
+def test_trusted_addresses_that_fail_do_not_hide_strangers_who_guess_slowly(snap, analyse):
+    core.save_allowlist({"ips": TRUSTED, "users": []})
+    snap["failedLogons"] = [failure(src) for src in TRUSTED] + [
+        failure(f"203.0.113.{n}", time=ago(120 * n)) for n in range(1, 5)]
+    event = next(e for e in kinds(analyse(snap), "failed-logon") if e["meta"]["origin"] == "aggregate")
+    assert event["severity"] == "critical" and event["meta"]["within"] == "day" and event["meta"]["sources"] == 4
 
 
 def test_a_workstation_name_that_looks_like_a_trusted_address_is_not_trusted(snap, analyse):

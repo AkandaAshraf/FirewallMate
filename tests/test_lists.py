@@ -494,6 +494,54 @@ def test_a_list_that_accuses_what_everybody_uses_is_not_believed(owner, clock, n
     assert (held.find("20.5.8.77") is not None) is believed
 
 
+def test_a_pc_that_meets_many_listed_addresses_keeps_its_lists(owner, clock):
+    """They are on the list in use, so they say nothing against the next copy of it, also when that is late."""
+    lately: list[str] = []
+    held = fresh(owner, clock, talked_to=lambda: lately)
+    whole(held)
+    lately += [f"20.{n}.8.1" for n in range(60)] + ["50.1.1.1"]
+    for days in (1, 13, 20):                                # the last one comes after the copy in use has expired
+        clock.now += days * DAY
+        held.begin()
+        assert "drop4" in held.job()["fetch"]
+        fetch(held, "drop4")
+        assert held.find("20.5.8.77") == ("drop4", "20.5.8.0/24")
+        held.give_up("the rest is not needed here")
+
+
+def test_what_another_list_names_already_says_nothing_against_a_list(owner, clock):
+    lately = [f"20.{n}.8.1" for n in range(60)]
+    held = fresh(owner, clock, talked_to=list)
+    whole(held)
+    held._talked_to = lambda: lately
+    clock.now += DAY
+    held.begin()
+    held.job()
+    fetch(held, "hosts", [f"{a}/32" for a in lately] + GOOD["hosts"][60:])
+    assert "hosts" not in held._refused and "20.5.8.1/32" in map(str, held._parts["hosts"]["nets"])
+
+
+@pytest.mark.parametrize("others, believed", [(62, False), (63, True)])
+def test_a_new_copy_may_not_accuse_what_everybody_uses_either(owner, clock, others, believed):
+    """The addresses named before count on neither side: many of them do not make room for a wrong copy."""
+    before = [f"20.{n}.8.1" for n in range(60)]
+    accused = [f"70.1.{n}.1" for n in range(21)]
+    held = fresh(owner, clock, talked_to=list)
+    whole(held)
+    held._talked_to = lambda: before + accused + [f"50.1.{n}.1" for n in range(others)]
+    clock.now += DAY
+    held.begin()
+    held.job()
+    worse = [*GOOD["drop4"], "70.1.0.0/16"]
+    if believed:
+        fetch(held, "drop4", worse)
+    else:
+        with pytest.raises(ListError, match=r"names 21 of the 83 addresses .* that no list named before"):
+            fetch(held, "drop4", worse)
+    assert (held.find("70.1.5.1") is not None) is believed
+    assert held.find("20.5.8.77")                           # either way there is a list in use
+
+
 # --------------------------------------------------------------- on the disk
 def test_the_lists_are_there_after_a_restart_and_checked_again(held, owner, clock):
     whole(held)
@@ -527,13 +575,13 @@ def test_a_file_with_nonsense_in_it_is_no_list(owner, clock, data):
 def test_a_file_that_cannot_be_read_is_not_written_over(owner, clock, monkeypatch):
     whole(fresh(owner, clock))
     before = (core.DATA / "lists.json").read_bytes()
-    monkeypatch.setattr(core, "read_kept", lambda path, what: (None, False))
-    held = fresh(owner, clock)
-    clock.now += 2 * DAY
-    assert held.due() is False and held.readable is False
-    held._save()
-    assert (core.DATA / "lists.json").read_bytes() == before
-    monkeypatch.undo()
+    with monkeypatch.context() as today:
+        today.setattr(core, "read_kept", lambda path, what: (None, False))
+        held = fresh(owner, clock)
+        clock.now += 2 * DAY
+        assert held.due() is False and held.readable is False
+        held._save()
+        assert (core.DATA / "lists.json").read_bytes() == before
     assert held.due() is True and held.find("20.5.8.77")            # as soon as it can be read
 
 
@@ -708,6 +756,44 @@ def test_a_warning_takes_the_place_of_a_note_when_there_is_no_room(hits, clock, 
         hits.add("tcp", "in", 1, 8080, f"20.6.{n}.1", 40000)
     left = {r["remote"] for r in hits.recent()}
     assert {"20.5.8.77", "30.0.22.3"} <= left and not any(a.startswith("30.0.") and a != "30.0.22.3" for a in left)
+
+
+def test_what_another_list_names_by_now_goes_by_that_one(hits, clock, monkeypatch):
+    listed = {"30.0.7.3": ("hosts", "a host"), "30.0.7.4": ("hosts", "a host")}
+    monkeypatch.setattr(hits, "_find", listed.get)
+    for address in listed:
+        hits.add("tcp", "out", 1, 50000, address, 443)
+    listed["30.0.7.3"] = ("drop4", "a network")                     # the next day's list calls it worse
+    assert {r["remote"]: (r["list"], r["network"]) for r in hits.recent()} == {
+        "30.0.7.3": ("drop4", "a network"), "30.0.7.4": ("hosts", "a host")}
+    listed |= {f"30.0.8.{n}": ("hosts", "a host") for n in range(lists.HITS_EACH)}
+    listed["30.0.7.4"] = ("drop4", "a network")
+    clock.now += 1
+    for address in listed:                                          # met again: so it is no note that makes room
+        hits.add("tcp", "out", 1, 50000, address, 443)
+        clock.now += 1
+    listed["20.5.8.77"] = ("drop4", "a network")
+    hits.add("tcp", "out", 1, 50000, "20.5.8.77", 443)
+    assert {"30.0.7.3", "30.0.7.4", "20.5.8.77"} <= {r["remote"] for r in hits.recent()}
+
+
+def test_a_name_that_no_list_has_takes_nobodys_place_and_breaks_nothing(clock):
+    hits = lists.Hits(lambda address: ("something else", "a network"), lambda pid: ("browser", "program folder"), clock)
+    for n in range(lists.HITS_EACH + 5):
+        hits.add("tcp", "out", 1, 50000, f"20.9.9.{n}", 443)
+    assert {r["remote"] for r in hits.recent()} == {f"20.9.9.{n}" for n in range(lists.HITS_EACH)}
+
+
+@pytest.mark.parametrize("direction", ["in", "out"])
+def test_whoever_names_the_addresses_says_what_is_only_a_note(clock, direction):
+    named = {f"20.9.{n}.1": ("quiet" if n < lists.HITS_EACH else "loud", "a network") for n in range(60)}
+    hits = lists.Hits(named.get, lambda pid: ("browser", "program folder"), clock, note=lambda name: name == "quiet")
+    for address in named:                   # more than there is room for, and names no list has
+        clock.now += 1
+        hits.add("tcp", direction, 1, 3389, address, 3389)
+    rows = hits.recent()
+    assert len(rows) == lists.HITS_EACH and {r["list"] for r in rows} == {"loud"}
+    assert rows[0]["more"] == 60 - lists.HITS_EACH
 
 
 def test_the_memory_of_udp_does_not_grow_for_ever(hits):

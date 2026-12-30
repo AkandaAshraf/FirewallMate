@@ -120,3 +120,16 @@ def test_a_database_that_needs_a_newer_firewallmate_says_update_the_program(line
     page.until("document.getElementById('patterns-state').textContent.toLowerCase() === 'needs a newer firewallmate'")
     said = page.text("#patterns-result")
     assert "Update FirewallMate to get it" in said and "the update failed" not in said and "Version 1 of" in said
+
+
+def test_a_newer_file_that_is_out_of_date_already_is_called_that(line, started):
+    page = line.page
+    assert "looked for once a day" in page.text("#patterns-help")
+    page.click("#patterns-now")
+    says(page, "Looking for newer detection patterns.")
+    hand_over(signed(database(3, made=day(NOW - 20 * 86400), expires=day(NOW - 86400))))
+    page.until("document.getElementById('patterns-result').textContent.includes('so it is out of date already')")
+    said = page.text("#patterns-help")
+    assert "The last check brought a newer one, and that is out of date too" in said
+    assert "found no newer one" not in said
+    assert "looked for every two hours" in said and "once a day" not in said

@@ -57,6 +57,11 @@ def test_an_entry_without_good_sources_is_doubted(sources, said):
     assert said in doubts({**row(), "sources": sources})
 
 
+def test_no_address_goes_out_yet():
+    address = next(entry for entry in database()["entries"] if entry["kind"] == "address")
+    assert "no address goes out" in doubts({**row(), "entry": {**address, "id": "another-example"}})
+
+
 def test_a_site_that_only_looks_like_a_listed_one_is_not_listed():
     for url in ("https://www.cisa.gov.example.com/a", "https://attack.mitre.org.example/x", "https://lolrmm.io.example/",
                 "https://github.com/magicsword-io/LOLRMM-copy", "https://example.com/www.cisa.gov/"):

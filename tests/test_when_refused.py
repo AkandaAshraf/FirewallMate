@@ -101,7 +101,7 @@ def test_a_file_held_for_a_moment_is_written_all_the_same(book, monkeypatch, tmp
         assert write() and len(waits) == 2
     finally:
         held.close()
-    assert not list(path.parent.glob("*.tmp"))
+    assert not list(path.parent.glob(f"{path.name}*.tmp"))
 
 
 @windows

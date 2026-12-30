@@ -729,10 +729,10 @@ def test_many_files_and_a_slow_one_do_not_hold_up_the_check(rig, monkeypatch):
         out(rig, pid=200 + n)
     assert len(rows(rig)[0]["files"]) == flows.MAX_PENDING
     moments = iter(range(0, 1000, 2))
-    monkeypatch.setattr(flows.time, "monotonic", lambda: next(moments))
-    look(rig)
+    with monkeypatch.context() as slow:
+        slow.setattr(flows.time, "monotonic", lambda: next(moments))
+        look(rig)
     assert len(rig.pc.looked) == 1                      # LOOK_SECONDS are over after the first
-    monkeypatch.undo()
 
 
 # --------------------------------------------------------------------- Ask AI

@@ -7,6 +7,16 @@ page says it in a few words; the whole notes are on GitHub with each release.
 from __future__ import annotations
 
 NEWS: dict[str, tuple[str, ...]] = {
+    "2.3.1": (
+        "In a network that Windows has as a public one, such as in a cafe, the other devices count as strangers: you "
+        "are told when one opens a session here without an account, and sooner when several guess passwords.",
+        "A firewall rule that lets in a very large part of the internet counts as open, also when it has a limit.",
+        "Several trusted devices with a mistyped password each are one warning a day that says so, and no longer "
+        "\"guessing from many sources\".",
+        "A PC with a program that meets many addresses of the threat lists keeps its lists up to date.",
+        "If a renewed file of detection patterns is out of date already, the page says so, and FirewallMate looks "
+        "again after two hours.",
+    ),
     "2.3.0": (
         "An update that is cut off or fails leaves the version before whole, and FirewallMate goes on watching or says "
         "that it does not.",

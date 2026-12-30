@@ -75,7 +75,7 @@ PART_CHARS = 8000               # of the file in one message; web.MAX_BODY limit
 DAY = 86400.0
 AHEAD = 2 * DAY                 # a file from further on than this is dated wrong, or this PC's clock is
 EVERY = DAY                     # between two checks
-AGAIN = 2 * 3600.0              # after one that failed
+AGAIN = 2 * 3600.0              # after one that failed, and while the database in use is out of date
 BY_HAND = 60.0                  # between two that the owner asked for
 RUN_SECONDS = 300.0             # a download that has not ended by then has failed
 FAILING_DAYS = 7                # no check got through for so long: the page and a note say so
@@ -723,7 +723,9 @@ class Patterns:
             return (f"Updated from version {before.version} of {before.made_on or 'no date'} to version "
                     f"{found.version} of {found.made_on}." + (
                         " The key that signs the patterns was replaced: what the one before signs is refused from "
-                        "now on." if found.epoch > before.epoch else ""))
+                        "now on." if found.epoch > before.epoch else "") + (
+                        f" It was good until {found.expires_on}, so it is out of date already."
+                        if self._out_of_date(now) else ""))
 
     # ----------------------------------------------------------------- when
     def _no_future(self, now: float) -> None:
@@ -740,8 +742,12 @@ class Patterns:
             if not self._keys or self._run or not self._known() or not self._daily():
                 return False
             tried = self._seen.get("tried")
-            pause = EVERY if self._seen.get("kind") in ("same", "updated", "program") else AGAIN
-            return tried is None or now - tried >= pause
+            kind = self._seen.get("kind")
+            good = kind == "program" or (kind in ("same", "updated") and not self._out_of_date(now))
+            return tried is None or now - tried >= (EVERY if good else AGAIN)
+
+    def _out_of_date(self, now: float) -> bool:
+        return bool(self._keys) and 0 < self.database.expires <= now
 
     def _known(self) -> bool:
         """Could what this PC has had be read? If another program held it at the start, it is tried again."""
@@ -865,7 +871,7 @@ class Patterns:
         with self._lock:
             now, base = self._clock(), self.database
             self._no_future(now)
-            expired = bool(self._keys) and base.expires > 0 and now >= base.expires
+            expired = self._out_of_date(now)
             since = self._seen.get("since")
             failing = int((now - since) // DAY) if self._keys and self._daily() and since is not None else 0
             daily = self._daily()
@@ -892,6 +898,11 @@ class Patterns:
     def entry(self, ident: Any) -> Entry | None:
         return next((e for e in self.database.entries if e.id == ident), None)
 
+    def only_a_note(self, ident: Any) -> bool:
+        """Is a match of this entry only a note? So is one of an entry that is gone. For lists.Hits."""
+        entry = self.entry(ident)
+        return entry is None or entry.severity != "warning"
+
     def found(self, programs: Iterable[tuple[int, str, Any]], snap: dict, met: Iterable[dict] = (),
               own: Iterable[int] = ()) -> dict:
         """What the database names on this PC now.
@@ -899,11 +910,13 @@ class Patterns:
         `programs`: (number, file, what the file says) of what runs; `met`: the connections that
         lists.Hits kept for `find`; `own`: the programs that the program's own list of remote-control
         tools knows, which are left to it. One entry that cannot be compared takes nothing from the
-        others. No more than ROWS come back, and ROWS_EACH of one entry: the rest is counted.
+        others. No more than ROWS come back, and ROWS_EACH of one entry: the rest is counted, with what
+        lists.Hits had no place for.
         """
         database, own = self.database, frozenset(own)
         rows: list[dict] = []
         many: dict[str, int] = {}
+        no_place: dict[tuple, int] = {}
         faulty: set[str] = set()
 
         def add(entry: Entry, **row) -> None:
@@ -940,10 +953,12 @@ class Patterns:
                 if found is not None and found.kind == "address":
                     add(found, remote=row["remote"], direction=row["direction"], port=row["port"],
                         proc=row["proc"], network=row["network"], last=row["last"])
+                    no_place[row["direction"], row["proc"]] = row.get("more", 0)
         except Exception as exc:
             faulty.add(f"addresses: {faults.note(exc)}")
         rows.sort(key=lambda r: r["severity"] != "warning")
-        return {"rows": rows[:ROWS], "leftOut": sum(many.values()) - min(len(rows), ROWS),
+        return {"rows": rows[:ROWS],
+                "leftOut": sum(many.values()) - min(len(rows), ROWS) + sum(no_place.values()),
                 "version": database.version, "age": self.age(), "faulty": sorted(faulty)[:5]}
 
     # ------------------------------------------------------------ for the page

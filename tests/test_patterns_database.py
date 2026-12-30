@@ -5,6 +5,7 @@ A database that is signed is taken by every PC, so what is wrong with it must sh
 the program's own reader, and it goes through the real detector on the clean PC of test_recall.py,
 where it may not raise one alarm more than no database does."""
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,9 @@ from recall_cases import CASES
 
 from ztmon import patterns, remote, threat
 from ztmon.remote import Facts
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
+import pattern_round
 
 ROOT = Path(__file__).resolve().parent.parent
 UNDER_TEST = os.environ.get("PATTERNS_UNDER_TEST")
@@ -45,6 +49,10 @@ def test_what_is_published_carries_our_signature_and_holds_the_same_patterns():
     here = patterns.read(FILE.read_bytes())
     assert signed.entries == here.entries and (signed.epoch, signed.needs) == (here.epoch, here.needs)
     assert signed.version >= here.version               # a fresh date alone changes only the signed file
+
+
+def test_no_entry_is_of_a_kind_that_the_versions_in_use_do_not_handle_well(database):
+    assert [entry.id for entry in database.entries if entry.kind in pattern_round.NOT_YET] == []
 
 
 def test_no_entry_names_a_program_that_many_people_have(database):

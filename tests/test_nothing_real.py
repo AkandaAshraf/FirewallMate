@@ -32,6 +32,37 @@ def test_only_asking_whether_one_would_be_shown_is_no_notification():
     assert nothing_real.told() == []
 
 
+def test_what_a_test_leaves_running_ends_with_it(tmp_path):
+    done = run(tmp_path, """
+import threading
+import time
+from ztmon import arrivals, flows, lists
+rung = []
+
+def running():
+    return [t for t in threading.enumerate() if t.name == "arrivals" or isinstance(t, (lists.Keeper, threading.Timer))]
+
+def test_that_starts_three_and_stops_none(monkeypatch):
+    monkeypatch.setattr(lists.Keeper, "FIRST", 0.5)
+    lists.Keeper(lambda: rung.append("keeper")).start()
+    arrivals.Watcher(arrivals.Arrivals(lambda pid: ("", "")), lambda: rung.append("watcher")).start()
+    threading.Timer(0.5, rung.append, ["timer"]).start()
+    assert len(running()) == 3
+
+def test_after_it():
+    assert running() == []
+    time.sleep(0.7)
+    assert rung == []
+
+def test_that_starts_one_that_does_not_end(monkeypatch):
+    monkeypatch.setattr(threading.Thread, "join", lambda self, timeout=None: None)
+    monkeypatch.setattr(lists.Keeper, "stop", lambda self: None)
+    lists.Keeper(lambda: None).start()
+""")
+    assert done.returncode == 1 and "3 passed, 1 error" in done.stdout, done.stdout + done.stderr
+    assert "left something running that does not end: threat-lists" in done.stdout
+
+
 @pytest.mark.parametrize("command, refused", [
     (["schtasks.exe", "/Run", "/TN", "\\FirewallMate"], True),
     (["schtasks.exe", "/Query"], False),
@@ -61,12 +92,17 @@ def test_that_did_nothing_wrong():
 """
 
 
-def test_a_test_that_forgot_to_replace_it_fails(tmp_path):
-    """The whole way, as in a run: the test itself is content, and the run is red all the same."""
-    (tmp_path / "test_forgotten.py").write_text(FORGOTTEN, encoding="utf-8")
+def run(folder, text):
+    """A run of its own with these tests in it."""
+    (folder / "test_forgotten.py").write_text(text, encoding="utf-8")
     code = f"import sys; sys.path[:0] = [{str(TESTS)!r}, {str(TESTS.parent)!r}]; import pytest; " \
            "sys.exit(pytest.main(['-q', '-p', 'conftest', '-p', 'no:cacheprovider', 'test_forgotten.py']))"
-    done = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, capture_output=True, encoding="utf-8",
+    return subprocess.run([sys.executable, "-c", code], cwd=folder, capture_output=True, encoding="utf-8",
                           errors="replace", timeout=120, check=False)
+
+
+def test_a_test_that_forgot_to_replace_it_fails(tmp_path):
+    """The whole way, as in a run: the test itself is content, and the run is red all the same."""
+    done = run(tmp_path, FORGOTTEN)
     assert done.returncode == 1 and "2 passed, 1 error" in done.stdout, done.stdout + done.stderr
     assert "This test would have shown a real notification" in done.stdout

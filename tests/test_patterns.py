@@ -784,6 +784,16 @@ def test_what_is_found_on_a_pc(held):
     assert not held.found([], {"tcp": [listens(4567, "127.0.0.1"), listens(4567, "::1")]})["rows"]
 
 
+def test_addresses_for_which_there_was_no_place_are_counted(held):
+    held.take(signed(database()))
+    met = [{"list": "address-example", "remote": f"20.9.9.{n}", "direction": way, "port": 443, "proc": proc,
+            "network": "20.9.9.0/24", "last": NOW, "more": more} for n, (way, proc, more) in enumerate(
+        [("out", "thing", 7), ("out", "thing", 7), ("in", "thing", 2), ("out", "other", 0)])]
+    found = held.found([], {}, met)
+    assert len(found["rows"]) == patterns.ROWS_EACH
+    assert found["leftOut"] == 4 - patterns.ROWS_EACH + 9           # the 7 and the 2, each once
+
+
 def test_what_the_programs_own_list_knows_is_left_to_it(held):
     held.take(signed(database()))
     programs = [(11, RUNS + "extunnel.exe", Facts()), (12, RUNS + "extunnel.exe", Facts())]

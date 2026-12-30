@@ -1,6 +1,6 @@
 """For the integration tests in front of a pretend Windows: the dashboard as a
 process (Staged; the pretend Windows is staged_app.py), and state folders as
-2.0.0, 2.1.0 and 2.1.1 left them."""
+2.0.0, 2.1.0, 2.1.1 and 2.3.0 left them."""
 import contextlib
 import json
 import re
@@ -15,7 +15,7 @@ from test_integration import NO_WINDOW, ROOT, Dashboard, free_port, surroundings
 
 HERE = Path(__file__).resolve().parent
 LEFT = {version: json.loads((HERE / f"state_{version.replace('.', '_')}.json").read_text(encoding="utf-8"))["files"]
-        for version in ("2.0.0", "2.1.0", "2.1.1")}
+        for version in ("2.0.0", "2.1.0", "2.1.1", "2.3.0")}
 OLD = LEFT["2.0.0"]
 FOR_THE_AI = ("advisor.json", "claude-spend.json")
 KEY = "k" * 43                      # an access key as 2.0.0 would have made it, and plainly no real one

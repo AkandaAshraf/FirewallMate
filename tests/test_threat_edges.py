@@ -165,6 +165,35 @@ def test_remote_scope_wording(snap):
     assert not wide and "includes your ZeroTier subnet" in text
 
 
+@pytest.mark.parametrize("joined", [True, False])
+@pytest.mark.parametrize(("spec", "said", "with_zerotier"), [
+    ("LocalSubnet", "is every device on the network this PC is on", "includes your ZeroTier subnet"),
+    ("LocalSubnet6", "is every device on the network this PC is on", "includes your ZeroTier subnet"),
+    ("Internet", "is anybody on the internet", None), ("Intranet", "FirewallMate cannot look up", None),
+    ("???", "FirewallMate cannot look up", None), ("0.0.0.0/1", "is most of the internet", None),
+    ("45.0.0.0/8", "is a large range of addresses on the internet", None)])
+def test_only_a_pc_with_zerotier_hears_of_it_in_the_words_on_a_limit(snap, spec, said, with_zerotier, joined):
+    if not joined:
+        snap["ztInterfaces"] = []
+    restricted, text = threat.remote_scope({"remoteAddresses": [spec]}, snap)
+    assert not restricted and text == f"from {spec}, which " + text.split("which ", 1)[1]
+    assert ((with_zerotier if joined else None) or said) in text
+    assert ("ZeroTier" in text) is bool(joined and with_zerotier)
+
+
+@pytest.mark.parametrize(("specs", "restricted"), [
+    (["45.0.0.0/8"], False), (["0.0.0.0/3"], False), (["45.0.0.0-45.255.255.255"], False), (["2a00::/16"], False),
+    (["45.7.0.0/16"], True), (["45.7.0.0/16", "45.8.0.1"], False),              # 65536 are the most, however cut up
+    ([f"45.{n}.0.0/17" for n in range(2)], True), ([f"45.{n}.0.0/17" for n in range(3)], False),
+    (["45.7.0.0/16", "45.7.8.0/24"], True),                                     # and none counts twice
+    (["2a00:1:0::/48", "203.0.113.7"], True), (["2a00:1::/32"], True), (["2a00:1::/32", "2a00:2::/128"], False),
+    (["172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16"], True),     # nobody on the internet
+    (["fc00::/7", "fe80::/10"], True), (["224.0.0.0/4"], True), (["172.0.0.0/8"], False), (["100.0.0.0/8"], False),
+    (["192.168.0.0/15"], True), (["192.168.0.0/14"], False)])       # half of the first is a home network
+def test_a_limit_to_very_many_strangers_is_none(snap, specs, restricted):
+    assert threat.remote_scope({"remoteAddresses": specs}, snap)[0] is restricted
+
+
 # -------------------------------------------------------- firewall verdicts
 def test_allow_rule_lookup_tolerates_bad_rows(snap):
     snap["firewallAllowPorts"] = [

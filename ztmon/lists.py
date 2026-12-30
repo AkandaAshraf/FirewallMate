@@ -539,13 +539,18 @@ class Lists:
         self._jumped.pop(ident, None)
 
     def _believable(self, ident: str, nets: list[IPNetwork]) -> None:
-        """No list is right that names a good part of what this PC talks to every day."""
-        lately = set(self._talked_to())
+        """No list is right that names a good part of what this PC talks to every day.
+
+        What the lists here name already says nothing against a new copy. Counted, a PC with a program that meets
+        many listed addresses would lose its lists after two weeks, just when it needs them.
+        """
+        known = _Table({i: part["nets"] for i, part in self._parts.items()})
+        lately = {a for a in self._talked_to() if not known.find(a)}
         table = _Table({ident: nets})
         named = [a for a in lately if table.find(a)]
         if len(named) > ACCUSED and len(named) > ACCUSED_PART * len(lately):
-            raise ListError(f"it names {len(named)} of the {len(lately)} addresses this PC talked to lately, so it "
-                            "cannot be right")
+            raise ListError(f"it names {len(named)} of the {len(lately)} addresses this PC talked to lately"
+                            f"{' that no list named before' if self._parts else ''}, so it cannot be right")
 
     def failed(self, run: Any, ident: Any, reason: Any) -> None:
         """fetch_lists.py could not get it. `reason` is one of REASONS."""
@@ -642,13 +647,17 @@ class Hits:
     What comes in and what goes out have places of their own, and so has each
     program: whoever knocks from many listed addresses must not be able to
     push out the one connection from here that matters.
+
+    `find` names what an address is on: one of SOURCES, or, with `note`, whatever
+    the caller calls it. `note` says of such a name whether meeting it is only a note.
     """
 
     def __init__(self, find: Callable[[str], tuple[str, str] | None],
-                 program: Callable[[int], tuple[str, str]], clock=time.time):
+                 program: Callable[[int], tuple[str, str]], clock=time.time,
+                 note: Callable[[str], bool] | None = None):
         from .threat import CONTROL_PORTS  # here, because threat.py imports this file
         self._control = CONTROL_PORTS
-        self._find, self._program, self._clock = find, program, clock
+        self._find, self._program, self._clock, self._note = find, program, clock, note
         self._lock = threading.Lock()
         # (direction, program) -> {address: row}, and how many more there were
         self._rows: dict[tuple[str, str], dict[str, dict]] = {}
@@ -685,6 +694,7 @@ class Hits:
             if held and remote in held:
                 row = held[remote]
                 row["last"], row["others"] = now, row["others"] or port != row["port"]
+                row["list"], row["network"] = listed        # a renewed list may name it otherwise by now
                 before, now_at = row["port"] in self._control, port in self._control
                 if direction == "out" or now_at or not before:
                     row["port"] = port      # what it does later must not cover up that it was at a remote-control port
@@ -713,7 +723,10 @@ class Hits:
 
     def _is_a_note(self, direction: str, source: str, port: int) -> bool:
         """Is a meeting only a note? threat.Detector says it the same way."""
-        return SOURCES[source].group == "hosts" and not (direction == "in" and port in self._control)
+        if self._note is not None:
+            return self._note(source)
+        return (source in SOURCES and SOURCES[source].group == "hosts"
+                and not (direction == "in" and port in self._control))
 
     def snapshot(self, snap: dict, came_in: Callable[[dict], bool]) -> None:
         """The TCP connections open right now: all there is where the events cannot be had.
@@ -737,11 +750,14 @@ class Hits:
 
     def recent(self) -> list[dict]:
         """What met a list in the last day, newest first. What a renewed list no longer names is left out,
-        and everything while the lists are switched off. `more`: how many of this program did not fit."""
+        and everything while the lists are switched off. What it names otherwise now, such as by another
+        list or pattern, goes by that. `more`: how many of this program did not fit."""
         with self._lock:
             self._tidy(self._clock())
             rows = [{**r, "more": self._more[key]} for key, held in self._rows.items() for r in held.values()]
-        return sorted((r for r in rows if self._find(r["remote"])), key=lambda r: -r["last"])
+        by_now = [(r, self._find(r["remote"])) for r in rows]
+        return sorted(({**r, "list": listed[0], "network": listed[1]} for r, listed in by_now if listed),
+                      key=lambda r: -r["last"])
 
     @property
     def left_out(self) -> int:

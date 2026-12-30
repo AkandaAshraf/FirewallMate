@@ -128,7 +128,8 @@ from the commit of the last signing to now. If something is there that nobody ca
 not sign.
 
 1. Edit `patterns/patterns.json`, or let the [daily round](#the-daily-round) do it. Every entry needs a reason that a stranger can follow. It
-   holds nothing private: no address, name or path of a real PC.
+   holds nothing private: no address, name or path of a real PC. For now no entry of the kind `address` goes out:
+   the versions in use do not count enough of them for one program.
 2. `python tools/sign_patterns.py check`
 3. `python tools/sign_patterns.py sign C:\keys\patterns.key`. It sets the dates, checks the file
    as the program will, runs `tests/test_patterns_database.py` on it (among them the clean PC

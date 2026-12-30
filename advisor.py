@@ -76,7 +76,6 @@ MAX_OLLAMA_BYTES = 8_000_000   # its reply also holds a long list of numbers tha
 POLL_SECONDS = 3.0             # how often to check the dashboard for questions
 RETRY_SECONDS = 15.0           # while the dashboard does not answer
 HEARTBEAT_SECONDS = 10.0       # check in this often while the AI is thinking
-_NO_WINDOW = 0x08000000 if os.name == "nt" else 0   # Windows: no console window per call
 
 # How each known tool takes a prompt. "{prompt}" marks where it goes on the
 # command line; with no marker the prompt is piped to standard input.

@@ -98,10 +98,10 @@ def test_an_older_history_that_cannot_be_read_does_not_hide_the_newer(monkeypatc
         if path.name.endswith(".1"):
             raise PermissionError(13, "in use")
         return tail(path, limit)
-    monkeypatch.setattr(core, "_tail", held)
-    assert [e["title"] for e in core.read_events()] == ["newer"]
-    assert "cannot read the alert history" in core.storage_error()
-    monkeypatch.undo()
+    with monkeypatch.context() as today:
+        today.setattr(core, "_tail", held)
+        assert [e["title"] for e in core.read_events()] == ["newer"]
+        assert "cannot read the alert history" in core.storage_error()
     core.read_events()
 
 
