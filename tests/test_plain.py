@@ -165,4 +165,4 @@ def test_an_update_leaves_such_lines_behind(tmp_path):
         encoding="utf-8")
     assert install.copy_history(old, new)
     kept = (new / "alerts.jsonl").read_text(encoding="utf-8").splitlines()
-    assert [json.loads(line) for line in kept] == [GOOD, GOOD]
+    assert [json.loads(line) for line in kept] == [{**GOOD, "unverified": True}] * 2

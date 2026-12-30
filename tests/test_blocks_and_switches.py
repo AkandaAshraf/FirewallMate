@@ -233,6 +233,10 @@ def page(sentinel, snap, monkeypatch):
             return client.post("/api/allowlist", json={"action": "add", "bucket": bucket, "value": value},
                                headers=headers).get_json()
 
+        def post(self, path, **body):
+            got = client.post(path, json=body, headers=headers)
+            assert got.status_code == 200, got.get_json()
+
         def state(self):
             return client.get("/api/state", headers=headers).get_json()
     p = Page()
@@ -300,6 +304,31 @@ def test_in_another_network_the_new_router_is_let_go_with_what_it_was_blocked_fo
     assert page.blocks.held == {}
     [row] = [e for e in core.read_events() if e["severity"] == "warning"]
     assert "blocked for: 9 failed sign-ins" in row["detail"] and "hostile machine" in row["detail"]
+
+
+@pytest.mark.parametrize("by", ["the owner", "the AI"])
+def test_a_block_is_measured_by_the_routers_it_was_judged_by(page, snap, monkeypatch, by):
+    """The network changes, and the block is made before the next look at the blocks. The machine that is blocked
+    then calls itself a router beside the one that was there all the time: it does not free itself."""
+    snap.update(lifelines=["192.168.50.1"], routers=["192.168.50.1"])
+    app._on_snapshot(snap)
+    hostile = "2001:db8:8::66"
+    app.responder.consider([{"key": "x", "severity": "critical", "kind": "failed-logon", "source": hostile,
+                             "title": "9 failed sign-ins", "meta": {"count": 9}}], lambda ip: "")
+    case = app.responder.next_case()
+    snap.update(lifelines=["192.168.8.1"], routers=["192.168.8.1"])             # the look that is judged by
+    monkeypatch.setattr(app.responder, "mode", "auto" if by == "the AI" else "ask")
+    monkeypatch.setattr(app.responder, "auto_problem", lambda first: "")
+    page.post("/api/advisor/decision", state="asking", id=case["id"])
+    page.post("/api/advisor/decision", state="decided", id=case["id"], choice="block_hour", reason="x",
+              provider="claude")
+    if by == "the owner":
+        assert page.blocks.held == {}
+        page.post("/api/respond", action="approve", id=case["id"])
+    assert set(page.blocks.held) == {hostile}
+    snap.update(lifelines=["192.168.8.1", hostile], routers=["192.168.8.1", hostile])
+    app._on_snapshot(snap)
+    assert set(page.blocks.held) == {hostile} and "acts as this PC's router" in page.state()["response"]["blockProblem"]
 
 
 def test_a_block_made_before_any_router_was_known_is_lifted(page, snap):

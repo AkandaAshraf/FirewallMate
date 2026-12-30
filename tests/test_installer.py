@@ -116,7 +116,9 @@ def test_setup_starts_python_with_a_clean_environment():
     steps = SCRIPT[SCRIPT.index("function Steps("):SCRIPT.index("procedure InitializeWizard")]
     assert steps.index("SetEnvironmentVariable('__PYVENV_LAUNCHER__', 0)") < steps.index("ExecAndCaptureOutput(")
     code = SCRIPT[SCRIPT.index("[Code]"):]
-    assert len(re.findall(r"\b(?:Exec\w*|ShellExec\w*)\(", code)) == 1
+    # The only other program that is started: Windows' own, for the task of an update that did not come about.
+    started = re.findall(r"\b(?:Exec\w*|ShellExec\w*)\(([^,]*),", code)
+    assert started == [r"ExpandConstant('{app}\python\python.exe')"] + [r"ExpandConstant('{sys}\schtasks.exe')"] * 2
 
 
 def test_the_program_and_every_licence_are_there(staged):
@@ -192,7 +194,8 @@ def test_the_script_starts_only_the_installed_python():
     code = "\n".join(line for line in SCRIPT.splitlines() if not line.lstrip().startswith((";", "//")))
     assert "powershell" not in code.lower() and "cmd.exe" not in code.lower()
     started = re.findall(r'(?<!Icon)Filename: "([^"]+)"', code) + re.findall(r"ExpandConstant\('([^']+\.exe)'\)", code)
-    assert set(started) <= {r"{app}\python\pythonw.exe", r"{app}\python\python.exe", r"{app}\licenses"}
+    windows_own = r"{sys}\schtasks.exe"                    # starts the version before again, if the update failed
+    assert set(started) <= {r"{app}\python\pythonw.exe", r"{app}\python\python.exe", r"{app}\licenses", windows_own}
     assert "PrivilegesRequired=admin" in code and "DisableDirPage=yes" in code
     assert "AllowCancelDuringInstall=no" in code
     # what install.py prints when it refuses; a Python that cannot start prints nothing
@@ -200,6 +203,56 @@ def test_the_script_starts_only_the_installed_python():
     assert 'say(f"stopped: {exc}")' in (ROOT / "ztmon" / "install.py").read_text(encoding="utf-8")
     # only the notice is unpacked to the temporary folder
     assert re.findall(r"Source: \"([^\"]+)\"; Flags: dontcopy", code) == ["notice.txt"]
+
+
+def test_an_update_leaves_the_version_before_whole_until_all_of_the_new_one_is_there(staged):
+    """An update that was cut off left tasks that point to a program that is gone, and nobody was told.
+    What the installer really does then is tried in tests/ci_installer.ps1."""
+    parts = dict(re.findall(r"^\[(\w+)\]\n(.*?)(?=^\[|\Z)", SCRIPT, re.MULTILINE | re.DOTALL))
+    rows = {name: [line for line in text.splitlines() if line and not line.startswith(";")]
+            for name, text in parts.items()}
+    assert rows["InstallDelete"] == [r'Type: filesandordirs; Name: "{app}\new"']
+    *_, everything, last, notice = rows["Files"]
+    assert len(rows["Files"]) == 3 and "dontcopy" in notice
+    assert everything.startswith(r'Source: "{#Stage}\*"; DestDir: "{app}\new"; ') and "AfterInstall" not in everything
+    # only after everything else has been copied
+    assert r'DestDir: "{app}\new"; ' in last and last.endswith("; AfterInstall: PutInPlace")
+    # the two names it uses beside the program must not be those of a part of it
+    assert not {"new", "old"} & {path.name.lower() for path in staged.iterdir()}
+    code = SCRIPT[SCRIPT.index("[Code]"):]
+    done = code[code.index("procedure CurStepChanged("):code.index("procedure CurPageChanged(")]
+    assert re.search(r"if Placed then\s+Failed := not Steps\(What\)\s+else begin\s+Failed := True;", done)
+    # what could not be put in its place goes back, the last one first, and the program that was stopped starts again
+    placing = code[code.index("procedure PutInPlace;"):code.index("procedure InitializeWizard;")]
+    back = placing[placing.index("if not Placed then"):placing.index("finally\n    Parts.Free")]
+    assert "for I := Done - 1 downto 0 do begin" in back
+    assert back.index("App + 'new\\' + Parts[I]) and Whole;") < back.index(
+        "Whole := MoveSoon(App + 'old\\' + Parts[I], App + Parts[I]) and Whole;")
+    again = code[code.index("procedure StartAgain;"):code.index("procedure DeinitializeSetup;")]
+    assert again.count("Exec(") == 2 and "if Stopped and not Placed then begin" in again
+    assert "'/Run /TN \"\\FirewallMate\"'" in again and "'/Run /TN \"\\FirewallMate Advisor\"'" in again
+    assert re.search(r"\bend;\s+Stopped := False;", again)
+    end = code[code.index("procedure DeinitializeSetup;"):code.index("procedure CurStepChanged(")]
+    assert re.search(r"\bStartAgain;", end)
+    # at once, before a message or the last page waits for somebody
+    assert done.index("else if Stopped then") < done.index("StartAgain;") < done.index("SuppressibleMsgBox(")
+    # also when it could not be stopped completely
+    asked = code[code.index("function PrepareToInstall("):code.index("procedure DeinitializeSetup;")]
+    assert asked.index("Stopped := True;") < asked.index("Steps('--stop')") < asked.index("StartAgain;")
+
+
+def test_windows_list_of_apps_names_the_version_that_is_there():
+    """Windows is told of the new version before the installer knows whether that could be put in its place."""
+    [ident] = re.findall(r"^AppId=\{(\{[0-9A-F-]+\})$", SCRIPT, re.MULTILINE)
+    assert rf"Listed = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{ident}_is1';" in SCRIPT
+    code = SCRIPT[SCRIPT.index("[Code]"):]
+    asked = code[code.index("function PrepareToInstall("):code.index("procedure DeinitializeSetup;")]
+    assert "RegQueryStringValue(HKLM64, Listed, 'DisplayVersion', VersionBefore);" in asked
+    done = code[code.index("procedure CurStepChanged("):code.index("procedure CurPageChanged(")]
+    kept = "RegWriteStringValue(HKLM64, Listed, 'DisplayVersion', VersionBefore);"
+    # only where the new one was not put in its place
+    assert done.index("else begin") < done.index("if VersionBefore <> '' then") < done.index(kept)
+    assert done.index(kept) < done.index("if Failed then")
 
 
 def test_the_last_page_says_whose_it_is_when_the_update_ran_elsewhere():
@@ -316,6 +369,107 @@ def test_with_administrator_rights_of_its_own_no_browser_is_started_at_all(opene
     assert "double-click" in module.open_board("sentinel") and not seen["shown"]
     monkeypatch.setattr(module, "lent", lambda: False)          # every program of the account has them
     assert module.open_board("sentinel") == "" and len(seen["shown"]) == 1
+
+
+@pytest.mark.skipif(os.name != "nt", reason="needs Windows PowerShell")
+def test_the_setup_of_the_zip_keeps_no_permission_that_an_old_file_had(tmp_path):
+    """Written into the old file, the new one had the permissions somebody once gave that."""
+    src, dest = tmp_path / "src", tmp_path / "dest"
+    for folder, what in (src, "new"), (dest, "old"):
+        folder.mkdir()
+        (folder / "restart.ps1").write_text(what, encoding="ascii")
+    tools = core._system_directory()
+    subprocess.run([str(tools / "icacls.exe"), str(dest / "restart.ps1"), "/grant", "*S-1-1-0:(M)"],
+                   check=True, capture_output=True, timeout=60)
+    ask = "(Get-Acl -LiteralPath (Join-Path $dest 'restart.ps1')).Sddl\n"
+    done = install_parts(src, dest, "'restart.ps1'", before=ask, after=ask)
+    before, after = done.stdout.split()
+    assert ";;;WD)" in before and ";;;WD)" not in after, done.stderr
+    assert (dest / "restart.ps1").read_text(encoding="ascii") == "new"
+
+
+def install_parts(src, dest, parts, before="", after=""):
+    """What setup.ps1 does with the files of the zip. It does not wait here before it tries again."""
+    return core.run_powershell(
+        "$ErrorActionPreference = 'Stop'\n$src, $dest = $env:ZTS_SRC, $env:ZTS_DEST\n"
+        ". (& $env:ZTS_LOADER -ScriptPath $env:ZTS_SETUP -Names 'Install-Parts', 'Move-Soon', 'Remove-Tree')\n"
+        "function Start-Sleep { }\n" + before + f"Install-Parts $src $dest ({parts})\n" + after,
+        {"ZTS_SRC": str(src), "ZTS_DEST": str(dest), "ZTS_SETUP": str(ROOT / "setup.ps1"),
+         "ZTS_LOADER": str(ROOT / "tests" / "ps" / "Import-Functions.ps1")}, timeout=60)
+
+
+def tree(folder):
+    return {path.relative_to(folder).as_posix(): path.read_text(encoding="ascii")
+            for path in folder.rglob("*") if path.is_file()}
+
+
+@pytest.fixture
+def two_versions(tmp_path):
+    src, dest = tmp_path / "src", tmp_path / "dest"
+    for folder, what in (src, "new"), (dest, "old"):
+        for name in ("ztmon/core.py", f"ztmon/{what}.py", "static/x.js", "setup.ps1", "README.md"):
+            (folder / name).parent.mkdir(parents=True, exist_ok=True)
+            (folder / name).write_text(what, encoding="ascii")
+    (src / "ztmon" / "__pycache__").mkdir()
+    (src / "ztmon" / "__pycache__" / "core.pyc").write_text("new", encoding="ascii")
+    (dest / ".venv").mkdir()
+    (dest / ".venv" / "python.exe").write_text("old", encoding="ascii")
+    # what an earlier setup that was cut off left there
+    for left in ("new", "old"):
+        (dest / left).mkdir()
+        (dest / left / "setup.ps1").write_text("half", encoding="ascii")
+    return src, dest
+
+
+PARTS = "'ztmon', 'static', 'setup.ps1', 'README.md'"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="asks Windows")
+def test_the_setup_of_the_zip_replaces_whole_folders(two_versions):
+    src, dest = two_versions
+    done = install_parts(src, dest, PARTS)
+    assert done.returncode == 0, done.stderr
+    assert tree(dest) == {"ztmon/core.py": "new", "ztmon/new.py": "new", "static/x.js": "new", "setup.ps1": "new",
+                          "README.md": "new", ".venv/python.exe": "old"}
+    assert not (dest / "new").exists() and not (dest / "old").exists()
+    # what it is told to replace is everything that runs
+    text = (ROOT / "setup.ps1").read_text(encoding="ascii")
+    files = text[text.index("    $files = 'sentinel_app.py'"):text.index("    Install-Parts $src $dest (")]
+    assert set(re.findall(r"'([^']+)'", files)) >= {
+        path.name for path in ROOT.iterdir() if path.suffix in (".py", ".ps1")} - {"conftest.py", "make_icons.py"}
+    assert "Install-Parts $src $dest (@('ztmon', 'static', 'templates') + $files)" in text
+
+
+@pytest.mark.skipif(os.name != "nt", reason="asks Windows")
+@pytest.mark.parametrize("fails", ["a copy", "a file in use", "a folder in use"])
+def test_a_setup_of_the_zip_that_fails_half_way_leaves_the_version_before_whole(two_versions, fails):
+    """Each script was deleted before the new one was copied: after a failed copy there was none."""
+    src, dest = two_versions
+    was = {name: text for name, text in tree(dest).items() if not name.startswith(("new/", "old/"))}
+    parts, hold = PARTS, ""
+    if fails == "a copy":
+        parts += ", 'not there.ps1'"
+    else:
+        held = "README.md" if fails == "a file in use" else r"static\x.js"
+        hold = f"$held = [IO.File]::Open((Join-Path $dest '{held}'), 'Open', 'Read', 'None')\n"
+    done = install_parts(src, dest, parts, before=hold)
+    assert done.returncode != 0 and done.stderr.strip()
+    # what an earlier one could not put back goes only when all of the new version is there
+    left = {"old/setup.ps1": "half"} if fails == "a copy" else {}
+    assert tree(dest) == {**was, **left}
+    assert not (dest / "new").exists() and (dest / "old").exists() is bool(left)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="asks Windows")
+def test_what_the_setup_of_the_zip_cannot_put_back_is_kept_and_named(two_versions):
+    src, dest = two_versions
+    # the last part cannot be moved, and from then on nothing else either
+    broken = ("$real = ${function:Move-Soon}\nfunction Move-Soon($from, $to) {\n"
+              "  if ($script:stuck -or $from -like '*README.md') { $script:stuck = $true; throw 'in use' }\n"
+              "  & $real $from $to\n}\n")
+    done = install_parts(src, dest, PARTS, before=broken)
+    assert done.returncode != 0 and "could not be put back" in done.stdout
+    assert (dest / "old" / "ztmon" / "core.py").read_text(encoding="ascii") == "old"
 
 
 @pytest.mark.skipif(os.name != "nt", reason="asks Windows")

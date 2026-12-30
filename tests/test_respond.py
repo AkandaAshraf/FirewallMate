@@ -109,6 +109,15 @@ def test_automatic_blocks_by_itself_and_says_so(rig):
     assert any(e["kind"] == "response" and BAD in e["title"] for e in logged) and rig.told
 
 
+def test_without_a_word_about_routers_those_of_the_last_look_count(rig):
+    rig.r.release(lambda ip: "", [ROUTER])
+    rig.r.approve(rig.decide("block_hour")["id"], allowed)
+    assert rig.r._routers_then[BAD] == {ROUTER}
+    rig.r.lift(BAD)
+    rig.r.approve(rig.decide("block_hour", finding(key="later"))["id"], allowed, routers=["192.0.2.1", 7, None])
+    assert rig.r._routers_then[BAD] == {"192.0.2.1"}
+
+
 @pytest.mark.parametrize("choice", ["nothing", "notify"])
 def test_the_other_words_block_nothing_in_any_mode(rig, choice):
     rig.auto()
@@ -129,6 +138,94 @@ def test_automatic_falls_back_to_asking_when_the_first_firewall_goes(rig):
     rig.auto()
     case = rig.decide("block_hour", auto_problem="the firewall is off")
     assert case["state"] == "suggested" and rig.blocks.held == {} and case["note"] == "the firewall is off"
+
+
+def opened(**meta):
+    """A connection to a port that nothing listens on: somebody came in, or a program here called out from it."""
+    return finding(key=f"conn:{BAD}:4444", severity="warning", kind="zt-inbound", **{"unlistened": True, **meta})
+
+
+def test_automatic_asks_about_a_connection_that_this_pc_may_have_opened_itself(rig):
+    rig.auto()
+    case = rig.decide("block_day", opened(mayBeOurs=True))
+    assert case["state"] == "suggested" and rig.blocks.held == {} and case["note"] == respond.MAY_BE_OURS
+    assert rig.told == ["\U0001f6e1\ufe0f Block suggested - your decision"]
+    rig.now += respond.SUGGESTION_LASTS + 1                 # nobody clicks: it is not blocked later on by itself
+    rig.r.consider([opened(mayBeOurs=True)], allowed)
+    assert rig.r.next_case() is None and rig.blocks.held == {}
+
+
+def test_the_owner_can_still_block_it_with_a_click(rig):
+    rig.auto()
+    case = rig.decide("block_day", opened(mayBeOurs=True))
+    assert rig.r.approve(case["id"], allowed)["state"] == "blocked" and rig.blocks.held == {BAD: 86400}
+
+
+def test_a_remote_shell_is_still_blocked_by_itself(rig):
+    rig.auto()
+    assert rig.decide("block_day", opened())["state"] == "blocked" and rig.blocks.held == {BAD: 86400}
+
+
+@pytest.mark.parametrize("first", [0, 1])
+def test_a_second_finding_without_that_doubt_is_enough(rig, first):
+    rig.auto()
+    both = [opened(mayBeOurs=True), finding()]
+    rig.r.consider([both[first]], allowed)
+    case = rig.decide("block_day", both[1 - first])
+    assert case["state"] == "blocked" and rig.blocks.held == {BAD: 86400}
+
+
+def test_the_word_of_windows_can_come_after_the_question(rig):
+    rig.auto()
+    assert rig.decide("block_day", opened(mayBeOurs=True))["state"] == "suggested"
+    rig.r.consider([opened(mayBeOurs=True)], allowed)       # still nobody knows: one question is enough
+    assert rig.r.next_case() is None
+    assert rig.decide("block_day", opened())["state"] == "blocked" and rig.blocks.held == {BAD: 86400}
+
+
+@pytest.mark.parametrize("sent", [False, True])
+def test_the_word_of_windows_can_come_before_the_answer(rig, sent):
+    rig.auto()
+    rig.r.consider([opened(mayBeOurs=True)], allowed)
+    case = rig.r.next_case()
+    if sent:
+        rig.r.taken(case["id"])
+    rig.r.consider([opened()], allowed)
+    if not sent:
+        rig.r.taken(rig.r.next_case()["id"])
+    done = rig.r.decide(case["id"], "block_day", "because", "claude", allowed, "")
+    assert done["state"] == "blocked" and rig.blocks.held == {BAD: 86400}
+
+
+def test_the_word_of_windows_lifts_no_other_reason_to_wait(rig):
+    rig.auto()
+    case = rig.decide("block_day", opened(mayBeOurs=True), auto_problem="the firewall is off")
+    assert (case["state"], case["note"], case["held"]) == ("suggested", "the firewall is off", False)
+    rig.r.consider([opened()], allowed)
+    assert rig.r.next_case() is None and rig.blocks.held == {}
+    assert rig.r._cases[case["id"]]["held"] is True         # and it is a new question if it goes on after that
+
+
+def test_the_word_of_windows_is_about_one_visitor_only(rig):
+    rig.auto()
+    another = "203.0.113.99"
+    unsure = {**opened(mayBeOurs=True), "source": another, "key": f"conn:{another}:4444"}
+    rig.r.consider([opened(mayBeOurs=True), unsure], allowed)
+    rig.r.consider([opened()], allowed)
+    done = {}
+    for _ in range(2):
+        case = rig.r.next_case()
+        rig.r.taken(case["id"])
+        case = rig.r.decide(case["id"], "block_day", "because", "claude", allowed, "")
+        done[case["source"]] = case["state"]
+    assert done == {BAD: "blocked", another: "suggested"} and rig.blocks.held == {BAD: 86400}
+
+
+def test_two_findings_with_that_doubt_stay_a_question(rig):
+    rig.auto()
+    rig.r.consider([opened(mayBeOurs=True)], allowed)
+    other = {**opened(mayBeOurs=True), "key": f"conn:{BAD}:4445"}
+    assert rig.decide("block_day", other)["state"] == "suggested" and rig.blocks.held == {}
 
 
 # ------------------------------------------------------------------- the AI misbehaves

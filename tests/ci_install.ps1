@@ -97,6 +97,7 @@ if ($OldPython) {
         Where-Object { $_.CommandLine -like "*$dest*" } |
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     Remove-Item $cmdLog -ErrorAction SilentlyContinue
+    & icacls (Join-Path $dest 'sentinel_app.py') /grant '*S-1-5-32-545:(M)' /Q | Out-Null     # it must not survive the update
     [IO.Directory]::Move($held, $main)
     Write-Host "== now with Python $Python beside it"
 }
@@ -107,6 +108,8 @@ Check 'setup exits 0' ($code -eq 0)
 Check 'it is the new version' ((Read-Version) -ne '2.0.0')
 Check 'program copied' (Test-Path (Join-Path $dest 'sentinel_app.py'))
 Check 'collector copied' (Test-Path (Join-Path $dest 'ztmon\collect.ps1'))
+Check 'no script has permissions of its own' (-not @(Get-ChildItem $dest -File -Filter '*.py' | Where-Object {
+    @((Get-Acl -LiteralPath $_.FullName).Access | Where-Object { -not $_.IsInherited }).Count }).Count)
 $toast = 'HKLM:\SOFTWARE\Classes\AppUserModelId\FirewallMate'
 Check 'Windows knows the name for its notifications' ((Get-ItemProperty $toast -ErrorAction SilentlyContinue).DisplayName -eq 'FirewallMate')
 $venvPython = Join-Path $dest '.venv\Scripts\python.exe'

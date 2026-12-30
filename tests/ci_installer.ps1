@@ -1,8 +1,8 @@
 <#
 .SYNOPSIS
   The one-file installer for real, on a throwaway machine: over ZeroTier
-  Sentinel 1.5.0 and 1.6.0 and FirewallMate 2.0.0, 2.0.1, 2.1.0 and 2.1.1, an update in place, the way back,
-  and uninstall.
+  Sentinel 1.5.0 and 1.6.0 and FirewallMate 2.0.0, 2.0.1, 2.1.0, 2.1.1 and 2.2.0, an update in place, one that is
+  cut off, one that finds a file in use, the way back, and uninstall.
 
 .DESCRIPTION
   Run by the "installer" job in .github/workflows/tests.yml. It needs
@@ -23,6 +23,7 @@ $pd     = [Environment]::GetFolderPath('CommonApplicationData')
 $new    = @{ Program = "$pf\FirewallMate";     State = "$pd\FirewallMate" }
 $old    = @{ Program = "$pf\ZeroTierSentinel"; State = "$pd\ZeroTierSentinel" }
 $tasks  = 'FirewallMate', 'FirewallMate Active Sessions'
+$atSignIn = $tasks + 'FirewallMate Advisor'      # Windows starts these again a minute after they were killed, but not if ended
 $oldTasks = 'ZeroTier Sentinel', 'Active Sessions Monitor'
 $psExe  = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
 $work   = Join-Path $env:TEMP 'fm-ci'
@@ -34,6 +35,9 @@ function Check($what, [bool]$ok) {
     if ($ok) { Write-Host "  ok    $what" }
     else { Write-Host "  FAIL  $what" -ForegroundColor Red; $script:failed += $what }
 }
+$listed = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{B0B6E0B3-3C0F-4E0B-9C55-6F1C5B7E2D41}_is1'
+function Get-Listed { return [string](Get-ItemProperty $listed -ErrorAction SilentlyContinue).DisplayVersion }
+function Get-LastRun($name) { return (Get-ScheduledTaskInfo -TaskName $name -ErrorAction SilentlyContinue).LastRunTime }
 function Test-Task($name) { return $null -ne (Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue) }
 function Get-Ours {
     return @(Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' or Name='python.exe'" | Where-Object {
@@ -268,7 +272,7 @@ Check 'the old program is running before the change' (@(Get-Ours).Count -gt 0)
 $code = Invoke-Installer @()
 Check 'the installer exits 0' ($code -eq 0)
 Check 'the old program was stopped' $running.HasExited
-foreach ($name in $tasks) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
+foreach ($name in $atSignIn) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
 Stop-Ours
 Test-Replaced $before
 Test-Running "$($new.Program)\python\python.exe" $new.Program $new.State
@@ -296,7 +300,7 @@ $advisor = Get-ScheduledTask -TaskName 'FirewallMate Advisor' -ErrorAction Silen
 Check 'the AI helper runs without administrator rights' ($advisor -and $advisor.Principal.RunLevel -eq 'Limited')
 
 Write-Host '== an update that was cut off, and run again'
-foreach ($name in $tasks) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
+foreach ($name in $atSignIn) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
 Stop-Ours
 Remove-Soon (Join-Path $new.Program 'ztmon')
 Remove-Soon (Join-Path $new.Program 'python\python314.zip')             # this Python cannot start any more
@@ -305,7 +309,7 @@ Set-Content (Join-Path $new.State 'api.key.copying') 'half'
 $code = Invoke-Installer @()
 Check 'the installer repairs it' ($code -eq 0)
 Check 'the interrupted copy of the state was finished' ((Get-FileHash (Join-Path $new.State 'api.key')).Hash -eq $before['api.key'])
-foreach ($name in $tasks) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
+foreach ($name in $atSignIn) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
 Stop-Ours
 Test-Running "$($new.Program)\python\python.exe" $new.Program $new.State
 
@@ -339,9 +343,13 @@ Write-Host '== the installer over 1.6.0, used again since'
 $before = Write-OldState
 [IO.File]::WriteAllText((Join-Path $old.State 'allowlist.json'), '{"ips": ["203.0.113.78"], "users": []}')
 $before = Get-Hashes $old.State
-foreach ($name in 'FirewallMate Block 203.0.113.50', 'ZTSentinel Block 203.0.113.51', 'fm-ci unrelated') {
-    New-NetFirewallRule -DisplayName $name -Direction Inbound -Action Block -RemoteAddress 203.0.113.50 | Out-Null
+# as the versions before made them, as this one does, and two that somebody else made
+foreach ($name in 'FirewallMate Block 203.0.113.50', 'ZTSentinel Block 203.0.113.51', 'FirewallMate Block 2001:db8::50') {
+    New-NetFirewallRule -DisplayName $name -Direction Inbound -Action Block -RemoteAddress ($name -split ' ')[-1] | Out-Null
 }
+New-NetFirewallRule -Name 'FirewallMate-Block-ci' -DisplayName 'FirewallMate Block 203.0.113.52' -Direction Inbound -Action Block -RemoteAddress 203.0.113.52 | Out-Null
+New-NetFirewallRule -Name 'fm-ci-theirs' -DisplayName 'FirewallMate Block 203.0.113.53' -Direction Inbound -Action Block -RemoteAddress 203.0.113.53 | Out-Null
+New-NetFirewallRule -DisplayName 'fm-ci unrelated' -Direction Inbound -Action Block -RemoteAddress 203.0.113.50 | Out-Null
 Write-Host '-- first with a file held open, so that it has to fail'
 $held = [IO.File]::Open((Join-Path $new.State 'api.key'), 'Open', 'Read', 'Read')
 $code = Invoke-Installer @()
@@ -352,7 +360,7 @@ Check 'the old program is still there' ((Test-Path "$($old.Program)\sentinel_app
 foreach ($name in $tasks + 'FirewallMate Lists') { Check "no task '$name' was left" (-not (Test-Task $name)) }
 $code = Invoke-Installer @()
 Check 'the installer exits 0' ($code -eq 0)
-foreach ($name in $tasks) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
+foreach ($name in $atSignIn) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
 Stop-Ours
 Test-Replaced $before
 Check 'the state of the first time was set aside, not lost' (@(Get-ChildItem $pd -Directory -Filter 'FirewallMate.set-aside-*').Count -eq 1)
@@ -360,9 +368,10 @@ Check 'the state of the first time was set aside, not lost' (@(Get-ChildItem $pd
 Write-Host '== uninstall, and delete everything'
 Uninstall-New @('/PURGE')
 Check 'both state folders are gone' (-not (Test-Path $new.State) -and -not (Test-Path $old.State))
-$left = @(Get-NetFirewallRule -DisplayName '*Block 203.0.113.5*', 'fm-ci unrelated' -ErrorAction SilentlyContinue | ForEach-Object { $_.DisplayName })
-Check 'only our own block rules were removed' (($left -join '|') -eq 'fm-ci unrelated')
-Remove-NetFirewallRule -DisplayName 'fm-ci unrelated' -ErrorAction SilentlyContinue
+$left = @(Get-NetFirewallRule -DisplayName '*Block 203.0.113.5*', '*Block 2001:db8::50', 'fm-ci unrelated' -ErrorAction SilentlyContinue |
+    ForEach-Object { $_.DisplayName } | Sort-Object)
+Check "only our own block rules were removed: $($left -join ', ') stay" (($left -join '|') -eq 'FirewallMate Block 203.0.113.53|fm-ci unrelated')
+Remove-NetFirewallRule -DisplayName 'fm-ci unrelated', 'FirewallMate Block 203.0.113.53' -ErrorAction SilentlyContinue
 
 # ------------------------------------------------- the zip replaces 1.6.0 too
 Install-Old '1.6.0'
@@ -370,7 +379,7 @@ $before = Write-OldState
 Write-Host '== setup.ps1 from the zip over 1.6.0'
 & $psExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repo 'setup.ps1') -NoPause | ForEach-Object { Write-Host "    | $_" }
 Check 'setup.ps1 exits 0' ($LASTEXITCODE -eq 0)
-foreach ($name in $tasks) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
+foreach ($name in $atSignIn) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
 Stop-Ours
 Test-Replaced $before
 & $psExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repo 'setup.ps1') -Uninstall -Purge -NoPause | ForEach-Object { Write-Host "    | $_" }
@@ -379,7 +388,7 @@ Check 'everything is gone' (-not (Test-Path $new.Program) -and -not (Test-Path $
 # ------------------------------------- the published FirewallMate 2.0.0, updated
 $versionFile = Join-Path $new.Program 'ztmon\__init__.py'
 $mine = (Get-Content (Join-Path $repo 'ztmon\__init__.py') | Select-String '^__version__').Line
-function Install-Published($version, $hash) {
+function Install-Published($version, $hash, [string[]]$more = @()) {
     Write-Host "== FirewallMate $version as it was published"
     $published = Join-Path $work "FirewallMate-Setup-$version.exe"
     Invoke-WebRequest -UseBasicParsing -OutFile $published `
@@ -388,10 +397,14 @@ function Install-Published($version, $hash) {
     # the old version is not on trial here
     $keep = $env:OPENSSL_CONF, $env:PYTHONHOME, $env:PYTHONPATH
     $env:OPENSSL_CONF = $null; $env:PYTHONHOME = $null; $env:PYTHONPATH = $null
-    $run = Start-Process $published -Wait -PassThru -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+    $run = Start-Process $published -Wait -PassThru -ArgumentList (@('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') + @($more | Where-Object { $_ }))
     $env:OPENSSL_CONF, $env:PYTHONHOME, $env:PYTHONPATH = $keep
     Check "$version installs" ($run.ExitCode -eq 0)
-    foreach ($name in $tasks) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
+    # A task runs only where its account has a desktop. Where it has none, what a task starts cannot be seen.
+    for ($i = 0; $i -lt 40 -and -not @(Get-Ours).Count; $i++) { Start-Sleep -Milliseconds 500 }
+    $script:tasksRun = [bool]@(Get-Ours).Count
+    if (-not $script:tasksRun) { Write-Host '  NOT TRIED: this machine runs no task of ours, so no start by one is looked for' -ForegroundColor Yellow }
+    foreach ($name in $atSignIn) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
     Start-Sleep 2; Stop-Ours
     Check "it is $version" ((Get-Content $versionFile -Raw) -match [regex]::Escape($version))
 }
@@ -406,7 +419,7 @@ $before = Get-Hashes $new.State
 Check '2.0.0 had no key for the AI helper' (-not (Test-Path (Join-Path $new.State 'helper.key')))
 $code = Invoke-Installer @()
 Check 'the update from 2.0.0 exits 0' ($code -eq 0)
-foreach ($name in $tasks) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
+foreach ($name in $atSignIn) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
 Stop-Ours
 foreach ($name in 'api.key', 'allowlist.json', 'firewall-off.json', 'respond.json', 'settings.json') {
     Check "$name is as it was in 2.0.0" ((Get-FileHash (Join-Path $new.State $name)).Hash -eq $before[$name])
@@ -443,19 +456,121 @@ Uninstall-New @('/PURGE')
 Check 'the empty folder of the AI helper is gone' (-not (Test-Path $workplace))
 Remove-LocalUser -Name 'fm-ci-other'
 
-# --------------------------- the published FirewallMate 2.0.1, 2.1.0 and 2.1.1, updated
+# --------------------------- the published FirewallMate 2.0.1, 2.1.0, 2.1.1 and 2.2.0, updated
 $later = [ordered]@{
     '2.0.1' = '6A2940DF4FBD4B2037E604405A46C032E6E528D785D24ED8D26EBE0634F8AB3C'
     '2.1.0' = '94B86BC27805EE7DD95981B65B138486B884401B67DB2181884706F687EF21BD'
     '2.1.1' = 'ADF1CA1F13188D8175B883681EF3466E8C4E50403F93B7AD106624247D73B011'
+    '2.2.0' = '695921B6BF740254E416265D8DEAFC3F068A836C584820D60318E2DC435E2DA7'
+}
+function Get-Program {
+    # every file of the program, but not what the running program writes beside itself
+    return (Get-ChildItem -LiteralPath $new.Program -Recurse -File | Where-Object {
+        $_.FullName -notlike "$($new.Program)\new\*" -and $_.FullName -notmatch '\\__pycache__\\|\\unins\d+\.' } | Sort-Object FullName |
+        ForEach-Object { "$($_.FullName) $((Get-FileHash -LiteralPath $_.FullName).Hash)" }) -join "`n"
+}
+function Test-BrokenUpdates {
+    # A power cut or a full disk in the middle of an update left tasks that start a program that is gone.
+    $was = Get-Program
+    Check 'Windows lists 2.2.0' ((Get-Listed) -eq '2.2.0')
+    Write-Host '== an update that is cut off while it copies'
+    $run = Start-Process $exe -PassThru -WorkingDirectory $downloads -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+    $deadline = (Get-Date).AddMinutes(2)
+    while (-not (Test-Path "$($new.Program)\new\*") -and -not $run.HasExited -and (Get-Date) -lt $deadline) { }
+    # it runs as two programs: the one that was started, and the one that this unpacked
+    Get-Process | Where-Object { $_.Name -like 'FirewallMate-Setup*' } | Stop-Process -Force
+    Start-Sleep 2
+    Check 'it was cut off half-way' ((Test-Path "$($new.Program)\new\*") -and -not (Test-Path "$($new.Program)\old"))
+    Check 'the version before is whole' ((Get-Program) -ceq $was)
+    Test-Running "$($new.Program)\python\python.exe" $new.Program $new.State
+
+    Write-Host '== an update that finds a file of the version before in use'
+    $helperRan = Get-LastRun 'FirewallMate Advisor'
+    $held = [IO.File]::Open("$($new.Program)\static\sentinel.ico", 'Open', 'Read', 'None')
+    try { $code = Invoke-Installer @() } finally { $held.Close() }
+    Check 'it does not say that it worked' ($code -eq 1)
+    Check 'the version before is whole again' ((Get-Program) -ceq $was)
+    Check 'nothing of the new one is left' (-not (Test-Path "$($new.Program)\new") -and -not (Test-Path "$($new.Program)\old"))
+    Check "Windows still lists the version that is there, $(Get-Listed)" ((Get-Listed) -eq '2.2.0')
+    if ($script:tasksRun) {
+        for ($i = 0; $i -lt 40 -and -not @(Get-Ours).Count; $i++) { Start-Sleep -Milliseconds 500 }
+        Check 'the version before was started again' (@(Get-Ours).Count -gt 0)
+        Check 'and its AI helper too' ((Get-LastRun 'FirewallMate Advisor') -gt $helperRan)
+    }
+    foreach ($name in $atSignIn) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
+    Stop-Ours
+}
+function Invoke-Blocks($code) {
+    # The installed program's own functions for its block rules, on the rules of this Windows.
+    $file = Join-Path $work 'blocks.py'
+    Set-Content -Encoding ascii $file (@('import os', "os.environ.pop('OPENSSL_CONF', None)", 'import json',
+        'from ztmon import block') + $code)
+    $said = & "$($new.Program)\python\python.exe" -E -s $file | Select-Object -Last 1
+    Write-Host "    | $said"
+    return ($said | ConvertFrom-Json)
+}
+function Add-OldBlocks {
+    Write-Host '== block rules as 2.2.0 made them, and two that are not its own any more'
+    $said = Invoke-Blocks "print(json.dumps([block.block(ip, 'ci')['ip'] for ip in ('203.0.113.61', '2001:db8::61')]))"
+    Check '2.2.0 made two' (@($said).Count -eq 2)
+    New-NetFirewallRule -Name 'fm-ci-theirs-62' -DisplayName 'FirewallMate Block 203.0.113.62' -Direction Inbound -Action Block -RemoteAddress 203.0.113.62 | Out-Null
+    New-NetFirewallRule -DisplayName 'FirewallMate Block 203.0.113.63' -Direction Inbound -Action Allow -RemoteAddress 203.0.113.63 | Out-Null
+}
+function Test-OldBlocks {
+    Write-Host '== what the new version makes of them'
+    $said = Invoke-Blocks @'
+def on(): return sorted(row['ip'] for row in block.list_blocks() if row['enabled'])
+def lift(ip):
+    try: return bool(block.unblock(ip))
+    except block.BlockError as exc: return str(exc)
+before = on()
+gone = [lift(ip) for ip in ('203.0.113.61', '2001:db8::61', '203.0.113.62', '203.0.113.63')]
+after = on()
+block.block('203.0.113.64', 'ci'); block.block('203.0.113.64', 'ci')
+print(json.dumps({'before': before, 'gone': gone, 'after': after, 'new': on(), 'lifted': lift('203.0.113.64')}))
+'@
+    Check 'it lists those that block, and not the one that lets in' ((@($said.before) -join ' ') -eq '2001:db8::61 203.0.113.61 203.0.113.62')
+    Check 'it lifts both of 2.2.0' ($said.gone[0] -eq $true -and $said.gone[1] -eq $true)
+    Check 'it says that the other two stay' ($said.gone[2] -match 'stays, because' -and $said.gone[3] -match 'stays, because')
+    Check 'only the one that somebody else made still blocks' ((@($said.after) -join ' ') -eq '203.0.113.62')
+    Check 'it makes one of its own, once, and lifts it' ((@($said.new) -join ' ') -eq '203.0.113.62 203.0.113.64' -and $said.lifted -eq $true)
+    $left = @(Get-NetFirewallRule -DisplayName 'FirewallMate Block *' -ErrorAction SilentlyContinue | ForEach-Object { $_.DisplayName } | Sort-Object)
+    Check "Windows has the same: $($left -join ', ')" (($left -join '|') -eq 'FirewallMate Block 203.0.113.62|FirewallMate Block 203.0.113.63')
+    Remove-NetFirewallRule -DisplayName 'FirewallMate Block 203.0.113.62', 'FirewallMate Block 203.0.113.63' -ErrorAction SilentlyContinue
+}
+function Test-LooseFile {
+    Write-Host '== an update of a program that somebody let others change'
+    $all = $tasks + 'FirewallMate Lists' + 'FirewallMate Advisor'
+    $extra = Join-Path $new.Program 'added.py'
+    Set-Content -Encoding ascii $extra 'x = 1'
+    & icacls $extra /grant '*S-1-5-32-545:(M)' /Q | Out-Null
+    $code = Invoke-Installer @()
+    Check 'it is refused' ($code -eq 1)
+    $said = Get-Content (Join-Path $work 'setup.log') -Raw
+    Check 'it says which file, and that nothing watches now' ($said -match 'added\.py' -and $said -match 'does not watch this PC until')
+    foreach ($name in $all) { Check "task '$name' is switched off" ((Get-ScheduledTask -TaskName $name).State -eq 'Disabled') }
+    Check 'nothing of it is running' (@(Get-Ours).Count -eq 0)
+    Remove-Item $extra
+    $code = Invoke-Installer @()
+    Check 'without that file it installs' ($code -eq 0)
+    foreach ($name in $all) { Check "task '$name' is switched on again" ((Get-ScheduledTask -TaskName $name).State -ne 'Disabled') }
+    foreach ($name in $atSignIn) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
+    Stop-Ours
 }
 foreach ($version in $later.Keys) {
-    Install-Published $version $later[$version]
+    $last = $version -eq '2.2.0'
+    Install-Published $version $later[$version] $(if ($last) { '/TASKS=advisor' })
     foreach ($name in $values.Keys) { [IO.File]::WriteAllText((Join-Path $new.State $name), $values[$name] + "`n") }
     $before = Get-Hashes $new.State
+    if ($last) { Add-OldBlocks; Test-BrokenUpdates }
+    # a permission that somebody once gave one file must not survive
+    & icacls (Join-Path $new.Program 'sentinel_app.py') /grant '*S-1-5-32-545:(M)' /Q | Out-Null
     $code = Invoke-Installer @()
     Check "the update from $version exits 0" ($code -eq 0)
-    foreach ($name in $tasks) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
+    Check 'nothing of the copying is left' (-not (Test-Path "$($new.Program)\new") -and -not (Test-Path "$($new.Program)\old"))
+    Check 'no file of the program has permissions of its own' (-not @(Get-ChildItem $new.Program -Recurse -File | Where-Object {
+        @((Get-Acl -LiteralPath $_.FullName).Access | Where-Object { -not $_.IsInherited }).Count }).Count)
+    foreach ($name in $atSignIn) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
     Stop-Ours
     foreach ($name in 'api.key', 'allowlist.json', 'firewall-off.json', 'respond.json', 'settings.json') {
         Check "$name is as it was in $version" ((Get-FileHash (Join-Path $new.State $name)).Hash -eq $before[$name])
@@ -463,8 +578,11 @@ foreach ($version in $later.Keys) {
     Check "the history of $version is still there" ((Get-Content (Join-Path $new.State 'alerts.jsonl') -Raw) -match 'ci-200-alert')
     Check 'the program is the new one' ((Get-Content $versionFile) -contains $mine)
     Check 'the task for the threat lists is there' (Test-Task 'FirewallMate Lists')
+    Check 'who had the AI helper has it, and nobody else' ((Test-Task 'FirewallMate Advisor') -eq $last)
+    Check "Windows lists the new version, $(Get-Listed)" ($mine -eq "__version__ = `"$(Get-Listed)`"")
     Test-Running "$($new.Program)\python\python.exe" $new.Program $new.State
     Check 'nothing planted was loaded by the updated dashboard' (-not (Test-Path $marker))
+    if ($last) { Test-OldBlocks; Test-LooseFile }
     Uninstall-New @('/PURGE')
 }
 

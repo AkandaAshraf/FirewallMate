@@ -79,7 +79,7 @@ def test_block_passes_every_value_as_data_never_as_script(powershell):
     script, values, _ = powershell.calls[0]
     assert result == {"ip": "203.0.113.9", "rule": f"{RULE_PREFIX} 203.0.113.9"}
     assert script is block._BLOCK and "203.0.113.9" not in script and "Remove-Item C:" not in script
-    assert values == {"ZTS_RULE": f"{RULE_PREFIX} 203.0.113.9", "ZTS_IP": "203.0.113.9",
+    assert values == {"ZTS_RULE": f"{RULE_PREFIX} 203.0.113.9", "ZTS_IP": "203.0.113.9", "ZTS_MARK": block.MARK,
                       "ZTS_NOTE": '$(Remove-Item C:/ -Recurse); "quoted" and spaced'}
 
 
@@ -98,7 +98,15 @@ def test_unblock_names_only_this_apps_rule(powershell):
     assert script is block._UNBLOCK and values == {
         "ZTS_RULE": f"{RULE_PREFIX} 203.0.113.9",
         # the name the same rule had up to version 1.6.0
-        "ZTS_OLD_RULE": "ZTSentinel Block 203.0.113.9"}
+        "ZTS_OLD_RULE": "ZTSentinel Block 203.0.113.9", "ZTS_IP": "203.0.113.9", "ZTS_MARK": block.MARK}
+
+
+def test_all_three_places_know_the_same_mark():
+    from pathlib import Path
+
+    from ztmon import block, install
+    setup = (Path(__file__).resolve().parent.parent / "setup.ps1").read_text(encoding="ascii")
+    assert block.MARK == install.RULE_MARK == "FirewallMate-Block-" and f"-clike '{block.MARK}*'" in setup
 
 
 def test_block_refuses_before_touching_the_firewall(powershell):

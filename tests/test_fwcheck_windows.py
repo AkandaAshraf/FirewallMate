@@ -735,22 +735,51 @@ def test_no_second_opinion_is_said():
     assert [(got["profile"], got["enabled"]) for got in snap["firewall"]] == [("Public", True)]     # the first stays
 
 
-@pytest.mark.parametrize("given, says", [
-    ({}, "Public   on, blocks what no rule lets in"),
-    ({"Enabled": "False"}, "Public   OFF"),
-    ({"DefaultInboundAction": "Allow"}, "Public   on, but lets in what no rule blocks"),
-    ({"AllowInboundRules": "False"}, "Public   on, blocks everything from outside"),
-    ({"Enabled": "False", "DefaultInboundAction": "Allow", "AllowInboundRules": "False"}, "Public   OFF"),
-    (None, "could not be read: no such store"),
+@pytest.mark.parametrize("given, says, warns", [
+    ({}, "Public   on, blocks what no rule lets in", ""),
+    ({"Enabled": "False"}, "Public   OFF", "Windows Firewall is off on Public"),
+    ({"DefaultInboundAction": "Allow"}, "Public   on, but lets in what no rule blocks",
+     "on Public Windows Firewall lets in everything that no rule blocks"),
+    ({"AllowInboundRules": "False"}, "Public   on, blocks everything from outside", ""),
+    # "block all incoming" wins over a default of Allow
+    ({"DefaultInboundAction": "Allow", "AllowInboundRules": "False"},
+     "Public   on, blocks everything from outside", ""),
+    ({"Enabled": "False", "DefaultInboundAction": "Allow", "AllowInboundRules": "False"}, "Public   OFF",
+     "Windows Firewall is off on Public"),
+    (None, "could not be read: no such store", ""),
 ])
-def test_harden_shows_the_state_of_the_firewall_in_any_language(given, says):
+def test_harden_shows_the_state_of_the_firewall_in_any_language(given, says, warns):
     text = (Path(__file__).resolve().parent.parent / "harden.ps1").read_text(encoding="ascii")
     script = (_PROFILE_FAKES + ("function Get-NetFirewallProfile { throw 'no such store' }\n" if given is None else "")
               + between(text, "function Show-Posture {", "Show-OtherFirewall")
               + "ConvertTo-Json -Compress -InputObject @(Show-Posture 6>&1 | ForEach-Object { ([string]$_).Trim() })")
     row = {"Name": "Public", "Enabled": "True", "DefaultInboundAction": "NotConfigured", "AllowInboundRules": "True",
            **(given or {})}
-    assert run(script, {"ZTS_WORLD": json.dumps({"profiles": [row]})}) == ["Current inbound posture:", says]
+    first, state, *more = run(script, {"ZTS_WORLD": json.dumps({"profiles": [row]})})
+    assert (first, state) == ("Current inbound posture:", says)
+    if warns:
+        assert more[0].startswith(f"WARNING: {warns}")
+        assert ("Set-NetFirewallProfile -Name Public -DefaultInboundAction Block" in more) is ("lets in" in warns)
+    else:
+        assert more == []
+
+
+def test_harden_names_every_profile_that_lets_all_in():
+    text = (Path(__file__).resolve().parent.parent / "harden.ps1").read_text(encoding="ascii")
+    script = (_PROFILE_FAKES + between(text, "function Show-Posture {", "Show-OtherFirewall")
+              + "ConvertTo-Json -Compress -InputObject @(Show-Posture 6>&1 | ForEach-Object { ([string]$_).Trim() })")
+    given = ("Domain", "True", "Allow"), ("Private", "False", "Block"), ("Public", "True", "Allow")
+    rows = [{"Name": name, "Enabled": on, "DefaultInboundAction": action, "AllowInboundRules": "True"}
+            for name, on, action in given]
+    said = run(script, {"ZTS_WORLD": json.dumps({"profiles": rows})})
+    assert "Set-NetFirewallProfile -Name Domain,Public -DefaultInboundAction Block" in said
+    assert "WARNING: Windows Firewall is off on Private, so no rule counts there." in said
+
+
+def test_harden_does_not_promise_that_nothing_gets_in():
+    text = " ".join((Path(__file__).resolve().parent.parent / "harden.ps1").read_text(encoding="ascii").split())
+    assert "nothing reaches this PC" not in text and "the only way" not in text
+    assert "Rules for one program or one port stay on" in text
 
 
 @pytest.mark.parametrize("products,broken,says", [

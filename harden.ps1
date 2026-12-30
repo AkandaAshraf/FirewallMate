@@ -1,15 +1,21 @@
 <#
 .SYNOPSIS
-  Close inbound holes so nothing reaches this PC unless this PC opened the
-  connection. Reversible: every change is logged and -Undo restores it.
+  Switch off the widest way into this PC: inbound Allow rules that let anyone
+  reach any program. Rules for one program or one port stay on, so what they
+  let in still gets in. Reversible: every change is logged and -Undo restores it.
 
 .DESCRIPTION
   Windows Firewall is stateful and normally set to BlockInbound on all three
   profiles, so replies to connections YOU open are always allowed back in and
-  are never affected by this script. What this closes is the other path in:
+  are never affected by this script. What this closes is one other path in:
   enabled inbound *Allow* rules that name neither a program nor a port, and so
-  permit unsolicited traffic to arrive. Those are the only way a peer can reach
-  this machine without you starting the conversation.
+  let unsolicited traffic reach whatever listens here.
+
+  It is not the only path. A peer can still reach this PC through a rule for
+  one program or one port, and through everything on a profile that is off or
+  is set to allow what no rule blocks. The script changes neither. It lists the
+  state of each profile at the end and warns about those two. FirewallMate's
+  Firewall card shows the rules that stay on.
 
   If another security product has taken over the firewall, Windows Firewall's
   rules are not applied, and what this script changes has no effect until it is
@@ -359,16 +365,30 @@ Note: $($names -join ', ') has taken over the firewall. Windows Firewall's rules
 
 function Show-Posture {
   Write-Host "`nCurrent inbound posture:" -ForegroundColor Cyan
+  $off = @()
+  $letsIn = @()
   # Not from netsh: it answers in the language of Windows.
   try {
     foreach ($p in @(Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction Stop)) {
       $state = 'on, blocks what no rule lets in'
-      if ([string]$p.AllowInboundRules -eq 'False') { $state = 'on, blocks everything from outside' }
       if ([string]$p.DefaultInboundAction -eq 'Allow') { $state = 'on, but lets in what no rule blocks' }
+      # "Block all incoming" wins over the setting above.
+      if ([string]$p.AllowInboundRules -eq 'False') { $state = 'on, blocks everything from outside' }
       if ([string]$p.Enabled -ne 'True') { $state = 'OFF' }
+      if ($state -eq 'OFF') { $off += [string]$p.Name }
+      if ($state -like '*no rule blocks') { $letsIn += [string]$p.Name }
       Write-Host ('  {0,-8} {1}' -f $p.Name, $state)
     }
   } catch { Write-Host "  could not be read: $($_.Exception.Message)" -ForegroundColor Yellow }
+  if ($letsIn.Count) {
+    Write-Host "`nWARNING: on $($letsIn -join ', ') Windows Firewall lets in everything that no rule blocks." -ForegroundColor Red
+    Write-Host "Switching Allow rules off closes nothing there: whatever listens on this PC can be" -ForegroundColor Red
+    Write-Host "reached. The normal setting is Block. To set it, as administrator:" -ForegroundColor Red
+    Write-Host "  Set-NetFirewallProfile -Name $($letsIn -join ',') -DefaultInboundAction Block" -ForegroundColor Yellow
+  }
+  if ($off.Count) {
+    Write-Host "`nWARNING: Windows Firewall is off on $($off -join ', '), so no rule counts there." -ForegroundColor Red
+  }
 }
 
 Show-OtherFirewall
@@ -417,6 +437,7 @@ foreach ($name in $found.unread) { Write-Host "Left alone, because its program, 
 
 if (-not $targets.Count) {
   Write-Host "`nNothing to close: no unrestricted inbound Allow rule applies on Public." -ForegroundColor Green
+  Write-Host "Rules for one program or one port are not looked at here." -ForegroundColor Gray
   Show-Posture
   Read-Host "`nPress Enter to close"
   return
@@ -449,6 +470,7 @@ if ($aside) {
 $disabled = @(Close-Rules $logPath $targets)
 
 Write-Host "`nClosed $($disabled.Count) rule(s). Logged to $logPath" -ForegroundColor Cyan
+Write-Host "Rules for one program or one port are still on, and let in what they name." -ForegroundColor Gray
 Write-Host "Connections you open are unaffected - the firewall is stateful, so replies always come back in." -ForegroundColor Gray
 Write-Host "Run  .\harden.ps1 -Undo  to put everything back." -ForegroundColor Gray
 Show-Posture

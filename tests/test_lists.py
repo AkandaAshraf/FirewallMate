@@ -9,6 +9,7 @@ import json
 import time
 
 import pytest
+from test_limits_kept import held_by_another, windows
 
 from ztmon import core, lists
 from ztmon.lists import BETWEEN, DAY, HOUR, SOURCES, ListError, checked
@@ -534,6 +535,27 @@ def test_a_file_that_cannot_be_read_is_not_written_over(owner, clock, monkeypatc
     assert (core.DATA / "lists.json").read_bytes() == before
     monkeypatch.undo()
     assert held.due() is True and held.find("20.5.8.77")            # as soon as it can be read
+
+
+@windows
+def test_a_download_by_hand_stays_although_the_lists_could_not_be_read_at_the_start(owner, clock):
+    whole(fresh(owner, clock))
+    path = core.DATA / "lists.json"
+    before = path.read_bytes()
+    clock.now += DAY
+    with held_by_another(path):
+        new = fresh(owner, clock)
+        assert new.readable is False and new.find("20.5.8.77") is None
+        for _ in range(3):
+            assert new.begin(by_hand=True) is False and new.due() is False
+        assert new.view()["running"] is False
+    assert path.read_bytes() == before
+    assert new.begin(by_hand=True) and new.find("20.5.8.77")        # what was there is known again before the download
+    new.job()
+    fetch(new, "drop4", [*GOOD["drop4"], "20.77.0.0/16"])
+    for _ in range(3):
+        new.due()                                                   # every half minute
+    assert new.find("20.77.1.1") and fresh(owner, clock).find("20.77.1.1")
 
 
 def test_a_list_that_is_two_weeks_old_accuses_nobody(held, clock):

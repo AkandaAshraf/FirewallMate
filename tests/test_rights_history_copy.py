@@ -70,9 +70,12 @@ def test_real_history_is_carried_over_as_the_program_wrote_it(folders, monkeypat
                            "detail": 'a "quoted" {word}', "ts": "2026-01-01T00:00:00+00:00", "new": True})
     with (download / "alerts.jsonl").open("a", encoding="utf-8") as log:
         log.write(SECRET + "\n")
+        log.write('{"ts": "1", "kind": "x", "severity": "info", "title": "Zo\u00eb \u65e5\u672c", '
+                  '"unverified": false}\n')
     assert copy_history(download, state) is True
     kept = [json.loads(line) for name in ("alerts.jsonl", "events.jsonl")
             for line in (state / name).read_text(encoding="utf-8").splitlines()]
-    assert [row["severity"] for row in kept] == ["critical", "warning", "info"]
+    assert [row["severity"] for row in kept] == ["critical", "warning", "info", "info"]
+    assert all(row["unverified"] is True for row in kept)   # also the one that says that it is not
     assert {row["title"] for row in kept} == {"Zo\u00eb \u65e5\u672c"}
     assert copy_history(download, state) is False           # never over what is there

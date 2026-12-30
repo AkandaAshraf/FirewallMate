@@ -371,9 +371,10 @@ def test_uninstall_never_switches_a_firewall_rule_on():
     # so uninstalling leaves the rules off and says which they are.
     body = SETUP[SETUP.index("function Show-SwitchedOffRules {"):
                  SETUP.index("# ---", SETUP.index("function Show-SwitchedOffRules {"))]
+    records = SETUP[SETUP.index("function Get-OffRules("):SETUP.index("function Get-RoamingFolder(")]
+    assert "function Show-SwitchedOffRules {" in records and "function Show-HardenedRules {" in records
     for word in ("Set-NetFirewallRule", "Enable-NetFirewallRule", "Get-NetFirewallRule"):
-        assert word not in SETUP[SETUP.index("function Get-OffRules("):
-                                 SETUP.index("# ---", SETUP.index("function Get-OffRules("))]
+        assert word not in records
     assert "Set-NetFirewallRule" not in SETUP and "Enable-NetFirewallRule" not in SETUP
     assert "-replace '[^\\x20-\\x7E]'" in body          # the record's text is printed, plainly
     purge = SETUP[SETUP.index("    if ($Purge) {"):]

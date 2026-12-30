@@ -37,6 +37,25 @@ def test_what_goes_out_with_the_program_is_what_is_published():
     assert not (ROOT / "patterns" / "patterns.signed").exists() or patterns.KEYS, "a signed file, and no key for it"
 
 
+@pytest.mark.skipif(bool(UNDER_TEST), reason="it is not signed yet")
+def test_what_is_published_carries_our_signature_and_holds_the_same_patterns():
+    """Programs take patterns/patterns.signed from the main branch as soon as it is there."""
+    data = (ROOT / "patterns" / "patterns.signed").read_bytes()
+    signed = patterns.opened(data, patterns.usable_keys(patterns.KEYS), patterns.KEYS_EPOCH)
+    here = patterns.read(FILE.read_bytes())
+    assert signed.entries == here.entries and (signed.epoch, signed.needs) == (here.epoch, here.needs)
+    assert signed.version >= here.version               # a fresh date alone changes only the signed file
+
+
+def test_no_entry_names_a_program_that_many_people_have(database):
+    lines = (ROOT / "tests" / "common_programs.txt").read_text(encoding="ascii").splitlines()
+    names = [line for line in lines if line and not line.startswith("#")]
+    assert len(names) > 300 and len(set(names)) == len(names)
+    met = [(entry.id, name) for entry in database.entries for name in names
+           if patterns.program_match(entry, f"c:\\program files\\x\\{name}.exe", Facts())]
+    assert met == []
+
+
 def test_no_false_alarm_more_on_the_clean_pc(database):
     without = test_recall.false_alarms(None)
     with_it = test_recall.false_alarms(FILE)

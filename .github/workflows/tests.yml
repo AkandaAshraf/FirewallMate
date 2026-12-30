@@ -22,7 +22,81 @@ concurrency:
 # The time limits are well above what a job was seen to need. Without one, a
 # test that hangs holds a machine for six hours.
 jobs:
+  # Does this push change the three files of the pattern database and nothing
+  # else, on a commit that passed its own tests? Then the job `patterns` is
+  # enough. Everything else gets every test: a pull request, a release, a new
+  # branch, one single other file, and whenever this job has no answer.
+  scope:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      short: ${{ steps.look.outputs.short }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      # The tool as it was before this push is asked, so no push can change the
+      # answer about itself.
+      - name: Is it the pattern database alone?
+        id: look
+        if: github.event_name == 'push' && github.ref_type == 'branch'
+        shell: bash
+        env:
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          if git checkout --quiet --detach "$BEFORE" -- && test -f tools/patterns_only.py; then
+            python3 tools/patterns_only.py is "$BEFORE" "$AFTER" --repo "$GITHUB_REPOSITORY"
+          else
+            echo "Every test: the commit before it is not there, or did not have this question yet."
+          fi
+
+  # The short way, for new patterns, which should reach people on the day they
+  # are signed: the signature and the record of each pattern, the tests of the
+  # database (SHORT_TESTS in tools/patterns_only.py), and the private data.
+  patterns:
+    needs: scope
+    if: needs.scope.outputs.short == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.14"
+      - run: "python -m pip install --disable-pip-version-check --require-hashes --only-binary :all: -r requirements.txt"
+      - run: "python -m pip install --disable-pip-version-check --require-hashes --only-binary :all: -r requirements-dev.txt"
+      - run: python tools/patterns_only.py check "${{ github.event.before }}" "${{ github.sha }}"
+      - run: python -m pytest -q tests/test_patterns_database.py tests/test_patterns.py tests/test_recall.py
+      - run: python tools/check_private.py --history
+
+  # On every way, the short one too, because these files go to people's PCs without
+  # a release: the database names tools that antivirus programs look for. As strict
+  # as antivirus-scan below: anything but a whole, clean scan with a fresh database
+  # fails.
+  patterns-scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install ClamAV and update its database
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends clamav clamav-freshclam
+          sudo systemctl stop clamav-freshclam      # it holds the lock while it runs by itself
+          sudo freshclam --stdout
+      - run: python3 tools/clamav_scan.py --files patterns/patterns.json patterns/patterns.signed ztmon/patterns.shipped
+
   lint:
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.short != 'true' }}
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
@@ -44,6 +118,8 @@ jobs:
   # In two parts side by side. GitHub runs twenty jobs at once, and with more
   # parts than that they would wait for each other.
   windows:
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.short != 'true' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -110,6 +186,8 @@ jobs:
   # One of them with 3.11, the last Python that starts cmd.exe by itself, over
   # a 2.0.0 on 3.10, which setup does not take any more.
   install:
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.short != 'true' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
@@ -161,6 +239,8 @@ jobs:
   # The one-file installer is built once. What is tested below is what a release
   # publishes: release.yml takes this very file.
   build-installer:
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.short != 'true' }}
     runs-on: windows-2025
     timeout-minutes: 20
     outputs:
@@ -229,7 +309,7 @@ jobs:
           if-no-files-found: error
 
   # On a throwaway machine: over ZeroTier Sentinel 1.5.0 and 1.6.0 and FirewallMate
-  # 2.0.0, 2.0.1, 2.1.0 and 2.1.1, updated, back to 1.6.0, and removed, with planted
+  # 2.0.0, 2.0.1, 2.1.0, 2.1.1 and 2.2.0, updated, cut off, back to 1.6.0, and removed, with planted
   # libraries and variables around it.
   installer:
     needs: build-installer
@@ -266,6 +346,8 @@ jobs:
   # and the access checks are plain Python. Running them elsewhere keeps them
   # honest and proves the Windows-only tests skip cleanly.
   portable:
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.short != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:

@@ -79,14 +79,18 @@ $script:rules = @(%s)
 function Get-NetFirewallRule { [CmdletBinding()] param($DisplayName, $Name)
   if ($env:ZTS_BROKEN) { Write-Error 'the service does not answer' -Category ResourceUnavailable; return }
   $hit = @($script:rules | Where-Object {
-    ($DisplayName -and $_.DisplayName -eq $DisplayName) -or ($Name -and $_.Name -eq $Name) })
+    $it = $_
+    ($DisplayName -and @($DisplayName | Where-Object { $it.DisplayName -like $_ }).Count) -or
+    ($Name -and $it.Name -eq $Name) })
   if (-not $hit.Count) { Write-Error 'No rule' -Category ObjectNotFound; return }
   $hit }
 function New-NetFirewallRule { [CmdletBinding()]
-  param($DisplayName, $Direction, $Action, $RemoteAddress, $Profile, $Enabled, $Description)
-  $made = [PSCustomObject]@{ Name = 'new'; DisplayName = $DisplayName; Direction = $Direction; Action = $Action
+  param($Name, $DisplayName, $Direction, $Action, $RemoteAddress, $Profile, $Enabled, $Description)
+  $made = [PSCustomObject]@{ Name = $Name; DisplayName = $DisplayName; Direction = $Direction; Action = $Action
                              RemoteAddress = $RemoteAddress; Profile = $Profile; Enabled = $Enabled }
   $script:rules += $made; $made }
+function Get-NetFirewallAddressFilter { [CmdletBinding()] param([Parameter(ValueFromPipeline)]$InputObject)
+  process { $InputObject } }
 function Set-NetFirewallRule { [CmdletBinding()] param($DisplayName, $Enabled)
   $script:rules | Where-Object { $_.DisplayName -eq $DisplayName } | ForEach-Object { $_.Enabled = $Enabled } }
 function Remove-NetFirewallRule { [CmdletBinding(SupportsShouldProcess)]
@@ -95,8 +99,15 @@ function Remove-NetFirewallRule { [CmdletBinding(SupportsShouldProcess)]
     -not (($InputObject -and $_.Name -eq $InputObject.Name) -or
           ($DisplayName -and $_.DisplayName -eq $DisplayName)) }) } } }
 """
-CHANGED = ("[PSCustomObject]@{ Name = 'old'; DisplayName = 'FirewallMate Block 203.0.113.5'; Direction = 'Inbound';"
-           " Action = 'Allow'; RemoteAddress = 'Any'; Profile = 'Public'; Enabled = 'False' }")
+MARKED, NUMBER = "FirewallMate-Block-old", "{0A1B2C3D-0000-4000-8000-0123456789ab}"
+
+
+def there(name=MARKED, title="FirewallMate Block 203.0.113.5", action="Allow", way="Inbound", at="'Any'"):
+    return (f"[PSCustomObject]@{{ Name = '{name}'; DisplayName = '{title}'; Direction = '{way}'; Action = '{action}';"
+            f" RemoteAddress = {at}; Profile = 'Public'; Enabled = 'False' }}")
+
+
+CHANGED = there()
 SHOW = "\nConvertTo-Json -Compress -InputObject @($script:rules)"
 
 
@@ -137,6 +148,80 @@ def test_unblock_says_so_when_it_did_not_happen(fake_firewall):
     fake_firewall(CHANGED, ZTS_STUCK="1")
     with pytest.raises(block.BlockError, match="still there"):
         block.unblock("203.0.113.5")
+
+
+OURS = {"marked and changed": there(),
+        "of 2.2.0": there(NUMBER, action="Block", at="'203.0.113.5'"),
+        "of 1.6.0": there(NUMBER, "ZTSentinel Block 203.0.113.5", "Block", at="@('203.0.113.5')")}
+OTHERS = {"named by somebody": there("my-rule", action="Block", at="'203.0.113.5'"),
+          "one that lets in": there(NUMBER, at="'203.0.113.5'"),
+          "outgoing": there(NUMBER, action="Block", way="Outbound", at="'203.0.113.5'"),
+          "two addresses": there(NUMBER, action="Block", at="@('203.0.113.5', '203.0.113.6')"),
+          "another address": there(NUMBER, action="Block", at="'203.0.113.6'"),
+          "everybody": there(NUMBER, action="Block"),
+          "a network": there(NUMBER, action="Block", at="'203.0.113.5/255.255.255.0'")}
+
+
+@windows_only
+@pytest.mark.parametrize("rule_there", OURS.values(), ids=OURS)
+def test_a_rule_of_an_earlier_version_is_still_ours(fake_firewall, rule_there):
+    left = fake_firewall(rule_there)
+    block.unblock("203.0.113.5")
+    assert left == []
+
+
+@windows_only
+@pytest.mark.parametrize("rule_there", OTHERS.values(), ids=OTHERS)
+def test_somebody_elses_rule_with_our_name_is_left_alone(fake_firewall, rule_there):
+    """Anybody can call a rule so. It was replaced, or removed, with ours."""
+    left = fake_firewall(rule_there)
+    block.block("203.0.113.5")
+    theirs, ours = left
+    assert not theirs["Name"].startswith(block.MARK)
+    assert ours["Name"].startswith(block.MARK) and (ours["Action"], ours["Enabled"]) == ("Block", "True")
+    both = rule_there + "; " + there()
+    left = fake_firewall(both)
+    with pytest.raises(block.BlockError, match=r"'FirewallMate Block 203\.0\.113\.5' stays, because FirewallMate did"):
+        block.unblock("203.0.113.5")
+    assert [row["Name"] for row in left] == [theirs["Name"]]            # ours is gone all the same
+
+
+@windows_only
+def test_a_rule_that_blocks_nobody_is_not_listed_as_a_block(monkeypatch):
+    """One with our name that lets in was shown as a block that is on."""
+    on = {"plain": there(NUMBER, action="Block", at="'203.0.113.5'"), "marked": there(action="Block"),
+          "lets in": there(), "outgoing": there(action="Block", way="Outbound"),
+          "off": there(action="Block").replace("Enabled = 'True'", "Enabled = 'False'")}
+    rows = [row.replace("'False'", "'True'") if name != "off" else row for name, row in on.items()]
+    monkeypatch.setattr(block, "run_powershell", lambda script, values=None, timeout=60: core.run_powershell(
+        STAND_IN % "; ".join(rows) + script, values, timeout=timeout))
+    assert [row["enabled"] for row in block.list_blocks()] == [True, True, False, False, False]
+
+
+@windows_only
+def test_ipv6_is_the_same_address_however_it_is_written(fake_firewall):
+    left = fake_firewall(there(NUMBER, "FirewallMate Block 2001:db8::9", "Block", at="'2001:0DB8:0:0::9'"))
+    block.unblock("2001:db8::9")
+    assert left == []
+
+
+@windows_only
+def test_the_setup_of_the_zip_asks_the_same(fake_firewall):
+    """setup.ps1 has the function a second time: it runs where nothing of the program may be there any more."""
+    text = (ROOT / "setup.ps1").read_text(encoding="ascii")
+    start = text.index("function Test-OurBlock(")
+    functions = text[start:text.index("function Show-WhatStays", start)]
+    rows = [*OURS.values(), *OTHERS.values(), there("x", "Something else")]
+    # each its own number, as Windows gives them: what is removed goes by that
+    rows = [row.replace("0123456789ab", f"{n:012x}") for n, row in enumerate(rows)]
+    script = (STAND_IN % "; ".join(rows) + "function Say($text) { $script:said += @($text) }\n" + functions
+              + "Remove-OurBlocks\nConvertTo-Json -Compress -InputObject @($script:said, $script:rules)")
+    said = core.run_powershell(script, timeout=60)
+    assert said.returncode == 0, said.stderr
+    lines, left = json.loads(said.stdout.strip().splitlines()[-1])
+    assert len(left) == len(OTHERS) + 1 and f"removed {len(OURS)} firewall block rule(s)" in lines
+    refused = "NOT removed: the firewall rule FirewallMate Block 203.0.113.5. "
+    assert sum(line.startswith(refused) for line in lines) == len(OTHERS)
 
 
 # ------------------------------------------------------------------- the rest

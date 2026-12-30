@@ -125,7 +125,7 @@ def test_a_rule_for_everybody_counts_more_than_a_narrow_one_before_it(snap):
 @pytest.mark.parametrize("ip", ["255.255.255.255", "240.0.0.1"])
 def test_an_address_no_device_can_have_is_not_blocked(monkeypatch, ip):
     ran = []
-    monkeypatch.setattr(block, "_apply", lambda script, values: ran.append(values))
+    monkeypatch.setattr(block, "_apply", lambda script, values: ran.append(values) or "ok")
     with pytest.raises(block.BlockError, match="not the address of a device"):
         block.block(ip)
     assert ran == []

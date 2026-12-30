@@ -48,8 +48,6 @@ _ZEROTIER = {"other-device", "new-device", "first-look", "new-network", "setting
 _SEVERITIES = {"critical", "warning", "info"}
 _SAFE_TOKEN = re.compile(r"[A-Za-z0-9 ._()/-]{1,40}")
 _PATTERN_ID = re.compile(r"[a-z][a-z0-9-]{2,39}")
-_PATTERN_TEXT = re.compile(r"[A-Za-z0-9 .,;:()'/+-]+")
-PATTERN_SAYS = 350              # of what the pattern database says of a finding
 _PROC = re.compile(r"[A-Za-z0-9._-]{1,32}")
 # What an address, a ZeroTier network id, an e-mail address, a Windows account
 # id or a path looks like. Nothing in a digest has one of these forms.
@@ -391,17 +389,15 @@ def _finding(event: dict, red: Redactor) -> dict:
         if proc:
             row["process"] = proc
     if kind == "pattern":
-        # Its words are the database's, not this program's: only what has the plain shape that the
-        # database's own check asks for, cut short, and named as what the database says.
+        # Its name and its text are the database's words, written for the owner of this PC. They would tell an
+        # AI nothing that is evidence, and whoever writes that file would speak to it. So it gets the id, which is
+        # one short word, and what the severity means is said in advisor.py.
         row["found_by"] = "a pattern of the downloaded pattern database, not by a check of the tool itself"
         row["pattern_is_about"] = _vocab(meta.get("what"), {"program", "port", "address", "path"})
         # A name that has the form of an id or an address would stop the whole question further on.
         if (isinstance(meta.get("pattern"), str) and _PATTERN_ID.fullmatch(meta["pattern"])
                 and not identifying(meta["pattern"])):
             row["pattern"] = meta["pattern"]
-        said = " - ".join(t for t in (meta.get("name"), meta.get("says")) if isinstance(t, str))
-        if said and _PATTERN_TEXT.fullmatch(said) and not identifying(said):
-            row["the_database_says"] = said[:PATTERN_SAYS]
         if meta.get("state"):
             row["state_of_the_database"] = _vocab(meta.get("state"), {"expired", "failing"})
         if meta.get("port") is not None:
@@ -564,14 +560,15 @@ def _history(events: list[dict], red: Redactor, top: int | None = 25) -> list[di
         ts = str(event.get("ts") or "")
         key = (_vocab(event.get("kind"), _KINDS),
                _vocab(event.get("severity"), _SEVERITIES, "info"),
-               red.address(event.get("source")) or "none", bool(event.get("mistaken")))
+               red.address(event.get("source")) or "none",
+               bool(event.get("mistaken")), bool(event.get("unverified")))
         group = groups[key]
         group["count"] += 1
         if re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}.*", ts):
             group["days"].add(ts[:10])
             group["hours"][int(ts[11:13])] += 1
     rows = []
-    for (kind, severity, source, mistaken), group in groups.items():
+    for (kind, severity, source, mistaken, unverified), group in groups.items():
         days = sorted(group["days"])
         rows.append({
             "kind": kind, "severity": severity, "source": source,
@@ -579,6 +576,7 @@ def _history(events: list[dict], red: Redactor, top: int | None = 25) -> list[di
             "first_day": days[0] if days else None, "last_day": days[-1] if days else None,
             "busiest_hours": [h for h, _ in group["hours"].most_common(3)],
             **({"most_likely_a_false_alarm_of_an_older_version": True} if mistaken else {}),
+            **({"unverified_from_a_folder_that_others_could_change": True} if unverified else {}),
         })
     rows.sort(key=lambda r: -r["alerts"])
     return rows[:top]

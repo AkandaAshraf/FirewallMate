@@ -406,7 +406,7 @@ CARDS = """[...document.querySelectorAll(".card-head, .schematic-head")].map((he
 
 def test_each_card_has_a_heading_to_jump_to_and_signed_out_is_heard(line):
     page = line.page
-    assert page.value(CARDS).strip("|") == "" and page.value("document.querySelectorAll('h2.eyebrow').length") == 14
+    assert page.value(CARDS).strip("|") == "" and page.value("document.querySelectorAll('h2.eyebrow').length") == 15
     line.down = 401
     page.until("(document.querySelector('#banners [role=alert]')?.textContent || '').includes('Signed out')")
 

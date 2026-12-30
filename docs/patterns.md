@@ -29,8 +29,10 @@ that came with it.
   The history takes 20 warnings and 20 notes of the patterns a day, 3 of one entry, and
   names the rest in one line now and then.
 - What it finds starts no review by an AI.
-- Its words reach the page, the history and an AI cleaned, cut, and marked as words from
-  the database.
+- Its words reach the page and the history cleaned, cut, and marked as words from the
+  database. An AI gets none of them: only the entry's id, what kind of thing it is about, and
+  whether it is a note or a warning. What that means is said by FirewallMate itself.
+- The card says what the last update changed: which entries are new, changed or taken out.
 
 ## The file that is published
 
@@ -125,7 +127,7 @@ the last signing you know, all of them and not only `patterns/patterns.json`: `g
 from the commit of the last signing to now. If something is there that nobody can explain, do
 not sign.
 
-1. Edit `patterns/patterns.json`. Every entry needs a reason that a stranger can follow. It
+1. Edit `patterns/patterns.json`, or let the [daily round](#the-daily-round) do it. Every entry needs a reason that a stranger can follow. It
    holds nothing private: no address, name or path of a real PC.
 2. `python tools/sign_patterns.py check`
 3. `python tools/sign_patterns.py sign C:\keys\patterns.key`. It sets the dates, checks the file
@@ -143,6 +145,73 @@ version counts for nothing. If the signed file in the repository is not what you
 last, the window says so and shows every entry as new. If the copy that goes out with the
 program names a number far above, the tool refuses: a version that is too high cannot be taken
 back, only answered with the reserve key.
+
+## The daily round
+
+New patterns can go out every day, and only on days that have some. A day without a good one gets
+no update. The work before the signature is in `tools/pattern_round.py`:
+
+```
+python tools/pattern_round.py collect
+python tools/pattern_round.py looked KEY... --why "left out: one source only"
+python tools/pattern_round.py ready batch.json
+```
+
+1. **`collect`** reads public sources over https and lists what they name and nobody looked at
+   yet. Which sources, and under which licence, is in [pattern-sources.md](pattern-sources.md).
+   Nothing goes from there into the database by itself: a name in a catalogue is a hint and no
+   proof. `looked` notes what was used or left out, so it does not come up again until its
+   source changes it.
+2. **Somebody writes a batch** for the good ones: each entry in words of our own, a reason that a
+   stranger can follow, and at least two sources on different sites with the day they were read.
+   The form is at the top of the tool.
+3. **`ready`** checks each entry and leaves out every one with a doubt, and says which: a name that
+   could be anybody's, a program that many people have (`tests/common_programs.txt`) or that is
+   on this PC, something FirewallMate knows already, too few sources, a warning without a report
+   that says who misuses the thing. The rest goes through the tests of the database with their clean PC.
+   Then `patterns/patterns.json` is as it would be signed, and the message for the commit is
+   written. Nothing is signed.
+4. **`sign_patterns.py sign`**, as above: a person reads the changes and clicks, or does not.
+5. **The commit** has the three files of the database and nothing else, with the message that
+   `ready` wrote. That message is the record of where each entry comes from. There is no field for
+   it in the database, because older versions of FirewallMate refuse a file with a field they do not know.
+
+**Pushing to `main` is publishing.** Every PC with the daily check on fetches the file from there
+within a day, whether GitHub's tests have ended or not. So push to another branch first, and to `main`
+when that is green.
+
+### The short way on GitHub
+
+All the tests take more than half an hour. A push that changes the three files of the database, or
+the signed file alone, and nothing else, gets a short check instead (`tools/patterns_only.py`): the
+signature, the form, the number, the dates, the same content in all three files, the record in the
+message, the tests of the database, and the search for private data. **One other file in any of
+the commits, and everything is tested.** The same goes for a pull request, a release, a new branch,
+a merge, a replaced commit, and a push onto a commit whose own tests did not pass. The
+question is answered by the tool as it was before the push. On both ways ClamAV scans the files of the list
+(job `patterns-scan`), and what it finds or cannot read to the end stops them. `tools/local_ci.py` has no short way: on
+your own PC every commit gets every test.
+
+### Taking patterns back
+
+If a pattern turns out to be wrong or too loud:
+
+```
+python tools/pattern_round.py withdraw 3 --why "the new entry names an honest program"
+```
+
+This finds version 3 in the history by its signature and writes its patterns to
+`patterns/patterns.json` once more. Sign that like a new database. It gets the next number, because a PC
+never goes back to a lower one. PCs take it with their next daily check. To take out a single
+entry, name it under `out` in a batch.
+
+### How much fits
+
+400 entries and 256 KiB. An entry takes about 400 bytes, so the number of entries is the limit. A
+file with more than 400 is refused whole by the versions of FirewallMate that are out, so the limit can
+only be raised by a new version, and `needs` then has to name it. One entry holds up to eight names,
+so related tools can also share one. Each entry notifies once a day for itself, and more than three
+warnings a day are told together.
 
 ## A fresh date for the same patterns
 

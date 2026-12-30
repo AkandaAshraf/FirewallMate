@@ -63,8 +63,8 @@ def test_a_block_goes_from_the_finding_to_windows_the_history_and_back(start):
     assert found["title"] not in row["description"]                 # every account on the PC can read a rule
     [case] = [c for c in state["response"]["cases"] if c["source"] == KNOCKER]
     assert (case["state"], case["note"]) == ("closed", "you blocked this address")       # the AI is not asked about it
-    assert {f"{KNOCKER} blocked until you undo it", found["title"]} <= set(history(dash))
-    assert dash.did("toast")[-1]["title"].endswith("Address blocked")
+    assert {f"Block rule added for {KNOCKER}, until you undo it", found["title"]} <= set(history(dash))
+    assert dash.did("toast")[-1]["title"].endswith("Block rule added")
 
     dash.end()                                                      # it is a rule of Windows: it outlasts the program
     dash = start(port=dash.port)

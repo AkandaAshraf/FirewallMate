@@ -20,6 +20,8 @@ jobs:
   # tests above built and tried.
   package:
     needs: tests
+    # Said in full: one job in there is only for new patterns and is left out here.
+    if: ${{ !cancelled() && needs.tests.result == 'success' }}
     runs-on: windows-2025
     timeout-minutes: 20
     permissions:

@@ -40,6 +40,7 @@ from ztmon import (
     lists,
     makers,
     measure,
+    news,
     patterns,
     plain,
     prove,
@@ -307,7 +308,7 @@ def _patterns_view() -> dict | None:
 
 def _fetch_patterns(by_hand: bool = False) -> str:
     if not pattern_set.begin(by_hand):
-        return "a check is going on, or was a moment ago"
+        return "a check is going on, or was a moment ago" if pattern_set.readable else patterns.HELD
     why = _start_fetching()
     if why:
         pattern_set.give_up(why)
@@ -335,7 +336,7 @@ def _start_fetching() -> str:
 
 def _fetch_lists(by_hand: bool = False) -> str:
     if not threat_lists.begin(by_hand):
-        return "a download is going on, or was a moment ago"
+        return "a download is going on, or was a moment ago" if threat_lists.readable else patterns.HELD
     why = _start_fetching()
     if why:
         threat_lists.give_up(why)
@@ -870,7 +871,7 @@ def _text(value, limit: int) -> str:
 
 @app.route("/")
 def index():
-    return render_template("sentinel.html")
+    return render_template("sentinel.html", version=__version__, news=news.of(__version__))
 
 
 @app.route("/api/state")
@@ -1226,7 +1227,7 @@ def api_block():
     except blocker.BlockError as exc:
         _blocked_cache(force=True)      # part of it may have been done
         return jsonify({"ok": False, "error": str(exc)}), 400
-    respond.write_down(f"{res['ip']} blocked until you undo it" if action == "block"
+    respond.write_down(f"Block rule added for {res['ip']}, until you undo it" if action == "block"
                        else f"Lasting block on {res['ip']} undone", "Done on the dashboard.", res["ip"])
     blocked = _blocked_cache(force=True)
     if action == "block":
@@ -1236,8 +1237,9 @@ def api_block():
             toast("⚠️ Block added, but it may not be in force", f"{res['ip']}: {warning}")
             return jsonify({"ok": True, "action": action, "ip": res["ip"], "blocked": blocked,
                             "warning": warning})
-        toast("🛡️ Address blocked", f"Nothing from {res['ip']} gets in any more, on any network, "
-                                      "until you undo it on the dashboard.")
+        # The rule was added and read back. That nothing gets past it was not tried, so it is not said.
+        toast("🛡️ Block rule added", f"Windows Firewall should now stop what comes in from {res['ip']}, on every "
+                                      "network, until you undo it on the dashboard. That was not tried out.")
     return jsonify({"ok": True, "action": action, "ip": res["ip"], "blocked": blocked})
 
 
@@ -1392,7 +1394,7 @@ def _newest_finding() -> dict | None:
     """The last thing that was found: on the page if it still is, else in the history."""
     shown = {e.get("key"): e for e in _latest_events}
     past = [e for e in read_events(limit=500) if isinstance(e.get("key"), str)
-            and e.get("kind") not in ("response", "sentinel-blind")]
+            and e.get("kind") not in ("response", "sentinel-blind") and not e.get("unverified")]
     return (next((shown[e["key"]] for e in past if e["key"] in shown), None)
             or next(iter(shown.values()), None) or next(iter(past), None))
 
@@ -1814,7 +1816,7 @@ def api_advisor_decision():
         else:
             responder.decide(body.get("id"), body.get("choice"), _text(body.get("reason"), 400),
                              _text(body.get("provider"), 40), _refusal(snap),
-                             responder.auto_problem(fwcheck.first_layer(snap)))
+                             responder.auto_problem(fwcheck.first_layer(snap)), snap.get("routers"))
             if trial and body.get("choice") in tuple(respond.CHOICES):
                 trial.count(f"ai:{body['choice']}")
     except respond.RespondError as exc:
@@ -1834,7 +1836,7 @@ def api_respond():
         if action == "mode":
             responder.set_mode(body.get("mode"), first)
         elif action == "approve":
-            responder.approve(body.get("id"), _refusal(snap), first[1])
+            responder.approve(body.get("id"), _refusal(snap), first[1], snap.get("routers"))
         elif action == "dismiss":
             responder.dismiss(body.get("id"))
         elif action == "lift":

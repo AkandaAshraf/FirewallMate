@@ -82,6 +82,7 @@ FAILING_DAYS = 7                # no check got through for so long: the page and
 # What one database can put on the page at once, whatever it holds.
 ROWS = 20
 ROWS_EACH = 3                   # of one entry
+NAMED = 6                       # of what an update brought, on the card
 
 SEVERITIES = ("info", "warning")        # "critical" is the program's own word: see _entry
 KINDS = ("program", "port", "address", "path")
@@ -113,6 +114,22 @@ _EVERYDAY_PORTS = frozenset({20, 25, 53, 67, 68, 80, 88, 110, 123, 137, 138, 143
                              995, 1900, 2869, 5040, 5353, 5355, 5357, 7680, 8080, 8443})
 HIGHEST_PORT = 49151            # above it Windows hands ports out at random
 _NARROWEST = {4: 24, 6: 48}     # an entry names an address or a small network, not a part of the internet
+
+
+def differs(old: Database, new: Database) -> str:
+    """What an update brought, in one line for the owner: which entries are new, changed or taken out."""
+    was, now = ({e.id: e for e in database.entries} for database in (old, new))
+    groups = (("New", [now[i] for i in now if i not in was]),
+              ("Changed", [now[i] for i in now if i in was and now[i] != was[i]]),
+              ("Taken out", [was[i] for i in was if i not in now]))
+    said = [f"{words}: {', '.join(e.name for e in some[:NAMED])}"
+            + (f" and {len(some) - NAMED} more" if len(some) > NAMED else "") for words, some in groups if some]
+    return "; ".join(said) or "The same patterns with a newer date"
+
+
+# Why nothing newer is fetched while another program holds the file
+HELD = ("what this PC has had before cannot be read now, because another program holds the file, so something newer "
+        "could not be kept. Try again in a minute")
 
 
 class PatternError(Exception):
@@ -571,7 +588,9 @@ class Patterns:
         self._keys = usable_keys(KEYS if keys is None else keys)
         self._lock = threading.RLock()
         self._run: dict | None = None
-        self._base, self.fault = shipped(came_with)
+        self._base, self._no_base = shipped(came_with)
+        self.fault = self._no_base
+        self._held = False                      # the downloaded file is there, and another program has it open
         self._use(self._base, False)
         # (epoch, version) of what came with the program, and never below the epoch of its keys
         self._came = max((self._base.epoch, self._base.version), (self._since, 0))
@@ -595,6 +614,7 @@ class Patterns:
         return hashlib.sha256(b"".join(self._keys)).hexdigest()[:16]
 
     def _load(self) -> None:
+        self.fault, self._held = self._no_base, False
         data, self.readable = core.read_kept(self.state, "the state of the detection patterns")
         now = self._clock()
         seen: dict[str, Any] = {}
@@ -611,6 +631,8 @@ class Patterns:
             for name in ("problem", "result", "kind", "fromDay"):
                 if isinstance(data.get(name), str):
                     seen[name] = clean_text(data[name], 300)
+            if isinstance(data.get("changed"), str):
+                seen["changed"] = clean_text(data["changed"], 900)
             about = data.get("of")
             if isinstance(about, list) and len(about) == 2 and all(type(n) is int for n in about):
                 seen["of"] = about
@@ -619,25 +641,27 @@ class Patterns:
         found = None
         if self._keys:
             try:
-                with self.kept.open("rb") as file:
-                    found = opened(file.read(MAX_BYTES + 1), self._keys, self._since)
+                found = opened(self._kept_bytes(), self._keys, self._since)
             except FileNotFoundError:
                 pass
             except OSError as exc:
+                self._held = True
                 self.fault = f"the downloaded patterns cannot be read ({exc.strerror or 'disk error'})"
             except PatternError as exc:
                 self.fault = f"the downloaded patterns are not used: {exc}"
         mine = (found.epoch, found.version) if found else (0, 0)
         if found and mine >= remembered and mine > self._came:
             self._use(found, True)
-        self._floor = max(remembered, mine if found else (0, 0), self._came)
+        if self.downloaded:                     # by now, or by an earlier look at the same files
+            mine = max(mine, (self.database.epoch, self.database.version))
+        self._floor = max(remembered, mine, self._came)
         # What this PC took once and cannot find again may come a second time under the same number.
         self._gone = remembered > max(mine, self._came)
         # What the last check said was about the database of then. If another one is in use now (the kept
         # file is gone or not taken, or the program brought a newer one), it says nothing any more, and
         # the next check is not waited for.
         if seen.get("of") != [self.database.epoch, self.database.version] or self._gone or self.fault:
-            for name in ("kind", "result", "problem", "tried", "of"):
+            for name in ("kind", "result", "problem", "tried", "of", "changed"):
                 seen.pop(name, None)
 
     def _save(self) -> None:
@@ -686,13 +710,15 @@ class Patterns:
             if mine < floor or (mine == floor and not self._gone):
                 raise PatternError(f"it is older (version {found.version}) than what this PC has had "
                                    f"(version {floor[1]})", "old")
+            if not self.readable:       # in use now and gone at the next start, it would only seem to be an update
+                raise PatternError(HELD, "disk")
             before = self.database
-            if self.readable:
-                self._keep(data)        # first the file: a state that names it without it would lock it out
+            self._keep(data)            # first the file: a state that names it without it would lock it out
             self._floor, self._gone = mine, False
             self._use(found, True)
             self.fault = ""
-            self._seen.update({"from": before.version, "fromDay": before.made_on, "taken": now})
+            self._seen.update({"from": before.version, "fromDay": before.made_on, "taken": now,
+                               "changed": differs(before, found)})
             self._seen.pop("told", None)
             return (f"Updated from version {before.version} of {before.made_on or 'no date'} to version "
                     f"{found.version} of {found.made_on}." + (
@@ -710,15 +736,30 @@ class Patterns:
             now = self._clock()
             self._end_late(now)
             self._no_future(now)
-            if not self._keys or not self._daily() or self._run:
+            # what this PC has had is wanted without the daily check too
+            if not self._keys or self._run or not self._known() or not self._daily():
                 return False
-            if not self.readable:
-                self._load()
-                if not self.readable:
-                    return False
             tried = self._seen.get("tried")
             pause = EVERY if self._seen.get("kind") in ("same", "updated", "program") else AGAIN
             return tried is None or now - tried >= pause
+
+    def _known(self) -> bool:
+        """Could what this PC has had be read? If another program held it at the start, it is tried again."""
+        if not self.readable or (self._held and self._free()):
+            self._load()
+        return self.readable
+
+    def _kept_bytes(self) -> bytes:
+        with self.kept.open("rb") as file:
+            return file.read(MAX_BYTES + 1)
+
+    def _free(self) -> bool:
+        """Can the downloaded file be read by now, or is it gone?"""
+        try:
+            self._kept_bytes()
+        except OSError as exc:
+            return isinstance(exc, FileNotFoundError)
+        return True
 
     def wait(self) -> float:
         """Seconds until a check by hand is allowed; 0 for now."""
@@ -731,7 +772,7 @@ class Patterns:
         with self._lock:
             now = self._clock()
             self._end_late(now)
-            if not self._keys or self._run or (self.wait() if by_hand else not self.due()):
+            if not self._keys or self._run or not self._known() or (self.wait() if by_hand else not self.due()):
                 return False
             self._run = {"id": secrets.token_hex(16), "since": now, "given": False, "got": [], "size": 0}
             return True
@@ -917,6 +958,7 @@ class Patterns:
                     "known": len(base.known), "running": self._run is not None, "wait": int(self.wait()),
                     "checked": seen.get("tried"), "ok": seen.get("ok"), "kind": seen.get("kind", ""),
                     "result": seen.get("result", ""), "problem": seen.get("problem", ""),
+                    "changed": seen.get("changed", "") if self.downloaded else "",
                     "failingDays": age["failingDays"], "fault": self.fault,
                     "gone": self._gone, "remembered": self._floor[1], "address": URL}
 

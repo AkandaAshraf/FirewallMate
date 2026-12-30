@@ -20,6 +20,7 @@ from ztmon import clean_start  # noqa: F401 - before anything that loads OpenSSL
 import argparse
 import contextlib
 import ctypes
+import ipaddress
 import os
 import re
 import shutil
@@ -46,6 +47,7 @@ TRUSTED_INSTALLER = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478
 CODE_OWNERS = {SYSTEM, ADMINS, TRUSTED_INSTALLER}
 STATE_OWNERS = {SYSTEM, ADMINS}
 RULE_NAMES = ("FirewallMate Block ", "ZTSentinel Block ")
+RULE_MARK = "FirewallMate-Block-"       # ztmon/block.py
 STAYS = "FirewallMate stays with "      # a line that begins so is on the installer's last page
 MOVED = "An earlier state folder was set aside: "                   # and so is this one
 WORKPLACES = f"{NAME}-ai-" + "[0-9a-f]" * 16        # the folders advisor.py makes in ProgramData
@@ -53,6 +55,10 @@ WORKPLACES = f"{NAME}-ai-" + "[0-9a-f]" * 16        # the folders advisor.py mak
 
 class SetupError(Exception):
     """Why the installation stopped. The message is shown to the owner."""
+
+
+class Loose(SetupError):
+    """Ordinary programs can change something that would run as administrator: none of it may be started."""
 
 
 class App(NamedTuple):
@@ -388,6 +394,24 @@ def admin_only(path: Path) -> bool:
         can_be_changed(sddl_of(parent), swap_only=True) for parent in path.parents)
 
 
+def changeable(folder: Path) -> Path | None:
+    """The first thing in the program's folder that ordinary programs can change: a file can have permissions of its
+    own, whatever those of its folder are. A link counts, because what it points to is not looked at."""
+    safe: set[str] = set()                                # nearly all of them have the same
+    pending = [folder]
+    while pending:
+        for entry in pending.pop().iterdir():
+            if entry == folder / ".venv":
+                continue                                  # from an install from the zip: not used, and deleted later
+            rights = sddl_of(entry)
+            if is_link(entry) or (rights not in safe and can_be_changed(rights)):
+                return entry
+            safe.add(rights)
+            if entry.is_dir():
+                pending.append(entry)
+    return None
+
+
 def remove_tree(path: Path) -> None:
     """Delete a folder that only administrators can write. A link inside is
     removed as a link; what it points to is left alone."""
@@ -432,11 +456,14 @@ def copy_old_state(old: Path, new: Path) -> int:
     return copied
 
 
+# What others could write to may hold lines that they made up. Each one says so from now on: at its end, because
+# of two values with the same name the last one counts.
+UNVERIFIED = ', "unverified": true}'
 _ALERT = re.compile(r'\{(?=.*"ts": ?")(?=.*"kind": ?")(?=.*"severity": ?"(critical|warning|info)").*\}')
 
 
 def copy_history(old: Path, new: Path) -> bool:
-    """Only the alerts, as data, from a folder that others could write."""
+    """Only the alerts, as data and marked, from a folder that others could write."""
     copied = False
     if is_link(old):
         return copied
@@ -446,7 +473,8 @@ def copy_history(old: Path, new: Path) -> bool:
             if target.exists() or is_link(source) or source.stat().st_size > 16 * 2**20:
                 continue
             lines = source.read_text(encoding="utf-8", errors="replace").splitlines()
-            kept = [line for line in lines if _ALERT.fullmatch(line) and plain.row(line) is not None]
+            marked = [line[:-1] + UNVERIFIED for line in lines if _ALERT.fullmatch(line)]
+            kept = [line for line in marked if plain.row(line) is not None]
             if kept:
                 target.write_text("\n".join(kept) + "\n", encoding="utf-8", newline="\n")
                 copied = True
@@ -542,6 +570,16 @@ def delete_task(name: str) -> bool:
 
 def start(name: str) -> bool:
     return _tool("schtasks.exe", "/Run", "/TN", "\\" + name).returncode == 0
+
+
+def switch_off(tasks: list[str]) -> None:
+    """Else they would start at the next sign-in. An installation that goes well registers them anew, switched on."""
+    if not tasks:
+        return
+    say("FirewallMate was switched off. It does not watch this PC until it is installed again.")
+    for name in tasks:
+        if _tool("schtasks.exe", "/Change", "/TN", "\\" + name, "/DISABLE").returncode:
+            say(f"NOT switched off: the task {name}. Switch it off in Windows Task Scheduler.")
 
 
 # ----------------------------------------------------------------- processes
@@ -687,7 +725,7 @@ def prepare_state(data: Path, old_data: Path, sid: str, in_use: bool) -> None:
         sources.append(old_data)
     for source in sources:
         if copy_history(source, data):
-            say(f"carried over the alert history from {source}")
+            say(f"carried over the alert history from {source}, marked as unverified: others could write there")
     set_locked(data, sid)
     pending = [data]
     while pending:
@@ -737,45 +775,65 @@ def _removed_soon(path: Path) -> str:
     return problem
 
 
+def must_be_ours(folder: Path) -> None:
+    """Nothing that ordinary programs can change may run as administrator."""
+    for part in (folder, folder / "python", folder / "python" / "pythonw.exe"):
+        if not admin_only(part):
+            raise Loose(f"ordinary programs can change {part}, so it must not run as administrator")
+    loose = changeable(folder)
+    if loose:
+        raise Loose(f"ordinary programs can change {loose}, and FirewallMate, which runs as administrator, could "
+                    "load it. Delete it and run the installer again.")
+
+
 def install(folder: Path, advisor: bool = False) -> None:
     data = _folder("ProgramData")
     old = _folder("ProgramFiles") / OLD_NAME
     if folder != _folder("ProgramFiles") / NAME:
         raise SetupError(f"FirewallMate must be in {_folder('ProgramFiles') / NAME}")
-    for part in (folder, folder / "python", folder / "python" / "pythonw.exe"):
-        if not admin_only(part):
-            raise SetupError(f"ordinary programs can change {part}, so it must not run as administrator")
-    account, sid = desktop_account()
-    in_use = old_in_use(old, data / OLD_NAME, data / NAME)
     before = [app.task for app in EVERY if task_runs(app.task)]
     old_alone = APPS[0].task not in before and bool(old_tasks())          # only for what is started after a failure
-    # An update stays with whom the program belongs to, whoever is at the desktop now
-    owner = owner_of(data / OLD_NAME) if in_use else None
-    if not owner and APPS[0].task in before:
-        owner = owner_of(data / NAME)
-    if owner and owner[1] != sid:
-        say(f"{STAYS}{owner[0]}: it watches while that account is signed in, and only that account can open it. "
-            f"To give it to {account}, uninstall it first and then install it again.")
-        account, sid = owner
-    say(f"for account {account}")
-    advisor = advisor or bool(task_runs(OLD_TASKS[2]) or task_runs(ADVISOR.task))
+    in_use = False
+    # The installer has stopped the version before by now, so whatever fails from here on has to start it again.
     try:
+        in_use = old_in_use(old, data / OLD_NAME, data / NAME)
+        must_be_ours(folder)
+        account, sid = desktop_account()
+        # An update stays with whom the program belongs to, whoever is at the desktop now
+        owner = owner_of(data / OLD_NAME) if in_use else None
+        if not owner and APPS[0].task in before:
+            owner = owner_of(data / NAME)
+        if owner and owner[1] != sid:
+            say(f"{STAYS}{owner[0]}: it watches while that account is signed in, and only that account can open it. "
+                f"To give it to {account}, uninstall it first and then install it again.")
+            account, sid = owner
+        say(f"for account {account}")
+        advisor = advisor or bool(task_runs(OLD_TASKS[2]) or task_runs(ADVISOR.task))
         stop(folder, old)
         prepare_state(data / NAME, data / OLD_NAME, sid, in_use)
         for app in EVERY if advisor else WATCHED:
             register(app, folder, sid)
             say(f"task {app.task}: {'on demand' if app.delay is None else 'starts at sign-in'}")
-    except BaseException:
+    except BaseException as why:
         # What watched until now goes on watching, and only that: tasks of both
         # would start two copies at the next sign-in.
+        loose = isinstance(why, Loose)
+        if loose:
+            switch_off(before)
         if in_use or old_alone:
             for app in EVERY:
                 if app.task not in before and task_runs(app.task):
                     delete_task(app.task)
+            helper = bool(task_runs(OLD_TASKS[2]))
             if start(OLD_TASKS[0]):
                 say("ZeroTier Sentinel was started again")
-        elif APPS[0].task in before and start(APPS[0].task):
-            say("FirewallMate was started again")
+            if helper:
+                start(OLD_TASKS[2])
+        elif not loose and APPS[0].task in before:
+            if start(APPS[0].task):
+                say("FirewallMate was started again")
+            if ADVISOR.task in before:                    # it was stopped too, and stayed off until the next sign-in
+                start(ADVISOR.task)
         raise
     remove_old_program(old)
     if (folder / ".venv").is_dir():                       # from an install from the zip
@@ -788,21 +846,38 @@ def install(folder: Path, advisor: bool = False) -> None:
 
 
 # ----------------------------------------------------------------- uninstall
-def block_rules(values: list[str]) -> list[str]:
-    """The names of the block rules this program made, out of Windows' list."""
-    names = set()
-    for value in values:
-        for part in value.split("|"):
-            if part.startswith("Name=") and part[5:].startswith(RULE_NAMES):
-                names.add(part[5:])
-    return sorted(names)
+def _our_block(ident: str, name: str, parts: list[str]) -> bool:
+    """The same question as Test-OurBlock in ztmon/block.py, asked of a rule as Windows writes it down."""
+    if ident.startswith(RULE_MARK):
+        return True
+    there = [part[4:] for part in parts if part.startswith(("RA4=", "RA6="))]
+    numbered = re.fullmatch(r"\{[0-9A-Fa-f-]{36}\}", ident)
+    if not numbered or not {"Dir=In", "Action=Block"} <= set(parts) or len(there) != 1:
+        return False
+    try:
+        return ipaddress.ip_address(there[0]) == ipaddress.ip_address(name.rpartition(" ")[2])
+    except ValueError:
+        return False
 
 
-def _firewall_rules() -> list[str]:
+def block_rules(rules: list[tuple[str, str]]) -> tuple[list[str], list[str]]:
+    """What the block rules of this program are called, out of Windows' list. Then what others with such a name
+    are called, also if there is one of ours with the same: what deletes rules here goes by that name alone."""
+    names: dict[str, bool] = {}
+    for ident, value in rules:
+        parts = value.split("|")
+        name = next((part[5:] for part in parts if part.startswith("Name=")), "")
+        if name.startswith(RULE_NAMES):
+            names[name] = _our_block(ident, name, parts) and names.get(name, True)
+    return sorted(name for name in names if names[name]), sorted(name for name in names if not names[name])
+
+
+def _firewall_rules() -> list[tuple[str, str]]:
     import winreg
     path = r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules"
     with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path) as key:
-        return [str(winreg.EnumValue(key, i)[1]) for i in range(winreg.QueryInfoKey(key)[1])]
+        rows = [winreg.EnumValue(key, i) for i in range(winreg.QueryInfoKey(key)[1])]
+    return [(str(row[0]), str(row[1])) for row in rows]
 
 
 def switched_off(state: Path) -> list[str]:
@@ -849,7 +924,7 @@ def uninstall(folder: Path, purge: bool) -> None:
         except OSError:
             say(f"NOT removed: {work}, a folder that the AI helper worked in. Delete it yourself.")
     if not purge:
-        blocks = block_rules(_firewall_rules())
+        blocks, _ = block_rules(_firewall_rules())
         if blocks:
             say(f"{len(blocks)} block(s) you added stay ACTIVE in Windows Firewall. To lift them, delete the rules "
                 "called 'FirewallMate Block' or 'ZTSentinel Block' in Windows Defender Firewall.")
@@ -862,10 +937,14 @@ def uninstall(folder: Path, purge: bool) -> None:
             remove_tree(state)
         elif state.exists():
             say(f"NOT removed: {state} is not locked down, so what is in it may be links. Delete it yourself.")
-    for name in block_rules(_firewall_rules()):
+    for name in block_rules(_firewall_rules())[0]:
         _tool("netsh.exe", "advfirewall", "firewall", "delete", "rule", f"name={name}")
-    for name in block_rules(_firewall_rules()):
+    left, others = block_rules(_firewall_rules())
+    for name in left:
         say(f"NOT removed: the firewall rule {name}. Delete it in Windows Defender Firewall.")
+    for name in others:
+        say(f"NOT removed: the firewall rule {name}. FirewallMate did not make every rule with this name, or one was "
+            "changed since. Look at it in Windows Defender Firewall.")
     for aside in sorted(data.glob("*.set-aside-*")):
         if aside.name.startswith((NAME + ".", OLD_NAME + ".")):
             say(f"NOT removed: {aside}, an earlier state folder. Delete it yourself.")

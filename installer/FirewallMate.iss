@@ -47,15 +47,15 @@ SolidCompression=yes
 Name: advisor; Description: "Also start the optional AI helper at sign-in (it asks no AI until you choose one on the dashboard)"; Flags: unchecked
 
 [InstallDelete]
-; Nothing of an earlier version may stay behind: Python would load it
-Type: filesandordirs; Name: "{app}\python"
-Type: filesandordirs; Name: "{app}\ztmon"
-Type: filesandordirs; Name: "{app}\static"
-Type: filesandordirs; Name: "{app}\templates"
-Type: filesandordirs; Name: "{app}\licenses"
+; what an update left that was cut off
+Type: filesandordirs; Name: "{app}\new"
 
 [Files]
-Source: "{#Stage}\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion notimestamp
+; Beside the version that is there, which stays whole until all of the new one is on the disk: an update that is
+; cut off, or finds no more room, leaves a program that still starts. PutInPlace then changes the one for the other.
+Source: "{#Stage}\*"; DestDir: "{app}\new"; Flags: recursesubdirs createallsubdirs ignoreversion notimestamp
+; the last one, a second time: only to know that all are there
+Source: "{#Stage}\LICENSE"; DestDir: "{app}\new"; Flags: ignoreversion notimestamp; AfterInstall: PutInPlace
 Source: "notice.txt"; Flags: dontcopy notimestamp
 
 [Icons]
@@ -79,8 +79,12 @@ Type: filesandordirs; Name: "{app}"
 
 [Code]
 var
-  Failed: Boolean;
-  Output, Stays, Moved: String;
+  Failed, Stopped, Placed, Whole: Boolean;
+  Output, Stays, Moved, VersionBefore: String;
+
+const
+  // where Windows keeps the list of installed apps; the name is the AppId above
+  Listed = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{B0B6E0B3-3C0F-4E0B-9C55-6F1C5B7E2D41}_is1';
 
 function OpensHere: Boolean;
 begin
@@ -115,6 +119,72 @@ begin
   Result := Result and (Code = 0);
 end;
 
+function MoveSoon(const From, Dest: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  // Windows moves no folder while a scanner has a file in it open
+  for I := 1 to 40 do begin
+    Result := RenameFile(From, Dest);
+    if Result then Exit;
+    Sleep(250);
+  end;
+end;
+
+// Each part of the new version takes the place of the old one, which goes to {app}\old as a whole: nothing of it
+// may stay behind, Python would load it. If one cannot be moved, all are put back as they were. Whole says whether
+// that went well.
+procedure PutInPlace;
+var
+  App: String;
+  Found: TFindRec;
+  Parts: TStringList;
+  I, Done: Integer;
+begin
+  App := ExpandConstant('{app}\');
+  Parts := TStringList.Create;
+  try
+    if FindFirst(App + 'new\*', Found) then
+      try
+        repeat
+          if (Found.Name <> '.') and (Found.Name <> '..') then Parts.Add(Found.Name);
+        until not FindNext(Found);
+      finally
+        FindClose(Found);
+      end;
+    DelTree(App + 'old', True, True, True);
+    Placed := (Parts.Count > 0) and ForceDirectories(App + 'old');
+    Done := 0;
+    while Placed and (Done < Parts.Count) do begin
+      if FileOrDirExists(App + Parts[Done]) then
+        Placed := MoveSoon(App + Parts[Done], App + 'old\' + Parts[Done]);
+      if Placed then
+        Placed := MoveSoon(App + 'new\' + Parts[Done], App + Parts[Done]);
+      Done := Done + 1;
+    end;
+    Whole := True;
+    if not Placed then
+      for I := Done - 1 downto 0 do begin
+        // the last one may have gone only half of the way, or not at all
+        if not FileOrDirExists(App + 'new\' + Parts[I]) then
+          Whole := MoveSoon(App + Parts[I], App + 'new\' + Parts[I]) and Whole;
+        // where the old one never left its place, one in {app}\old is from an update long ago
+        if FileOrDirExists(App + 'old\' + Parts[I]) and not FileOrDirExists(App + Parts[I]) then
+          Whole := MoveSoon(App + 'old\' + Parts[I], App + Parts[I]) and Whole;
+      end;
+  finally
+    Parts.Free;
+  end;
+  if Placed then
+    DelTree(App + 'old', True, True, True)
+  else begin
+    DelTree(App + 'new', True, True, True);
+    // only if it is empty: what could not be put back is not deleted
+    RemoveDir(App + 'old');
+  end;
+end;
+
 procedure InitializeWizard;
 var
   Notice: AnsiString;
@@ -126,28 +196,72 @@ begin
     'You use FirewallMate at your own risk.', Notice);
 end;
 
+// It was stopped for an update that then did not come about: the version before goes on watching.
+procedure StartAgain;
+var
+  Code: Integer;
+begin
+  if Stopped and not Placed then begin
+    Exec(ExpandConstant('{sys}\schtasks.exe'), '/Run /TN "\FirewallMate"', '', SW_HIDE, ewWaitUntilTerminated, Code);
+    // and the AI helper, which was stopped too; where nobody wanted it there is no such task
+    Exec(ExpandConstant('{sys}\schtasks.exe'), '/Run /TN "\FirewallMate Advisor"', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  end;
+  Stopped := False;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
+  VersionBefore := '';
+  RegQueryStringValue(HKLM64, Listed, 'DisplayVersion', VersionBefore);
   if CompareText(ExpandConstant('{app}'), ExpandConstant('{commonpf64}\FirewallMate')) <> 0 then
     Result := 'FirewallMate can only be installed in ' + ExpandConstant('{commonpf64}\FirewallMate') + '.'
   // A Python that cannot even start is what a cut-off update left: this run
   // repairs it. Only a copy that says it is still running is a reason to stop.
-  else if FileExists(ExpandConstant('{app}\python\python.exe')) and not Steps('--stop') and (Pos('stopped: ', Output) > 0) then
-    Result := 'The running copy of FirewallMate could not be stopped. Restart the PC and try again.' + #13#10 + Output;
+  else if FileExists(ExpandConstant('{app}\python\python.exe')) then begin
+    Stopped := True;
+    if not Steps('--stop') and (Pos('stopped: ', Output) > 0) then begin
+      Result := 'The running copy of FirewallMate could not be stopped. Restart the PC and try again.' + #13#10 + Output;
+      // a part of it may have been stopped
+      StartAgain;
+    end;
+  end;
+end;
+
+procedure DeinitializeSetup;
+begin
+  // the copying itself went wrong, on a full disk for example
+  StartAgain;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  What: String;
+  What, Problem: String;
 begin
   if CurStep = ssPostInstall then begin
+    Problem := 'FirewallMate was copied but could not be set up:';
     WizardForm.StatusLabel.Caption := 'Registering and starting FirewallMate...';
     What := '--install';
     if WizardIsTaskSelected('advisor') then What := What + ' --advisor';
-    Failed := not Steps(What);
+    if Placed then
+      Failed := not Steps(What)
+    else begin
+      Failed := True;
+      Problem := 'FirewallMate was not installed:';
+      Output := 'Another program has one of its files open, so the new version could not be put in its place. ';
+      if not Whole then
+        Output := Output + 'Not every file of the version before could be put back, so it may not start. '
+      else if Stopped then
+        Output := Output + 'The version before is still there, and is started again. ';
+      Output := Output + 'Restart the PC first.' + #13#10;
+      // now, and not when somebody closes the last page
+      StartAgain;
+      // Windows was told of the new version already
+      if VersionBefore <> '' then
+        RegWriteStringValue(HKLM64, Listed, 'DisplayVersion', VersionBefore);
+    end;
     if Failed then
-      SuppressibleMsgBox('FirewallMate was copied but could not be set up:' + #13#10#13#10 + Output + #13#10 +
+      SuppressibleMsgBox(Problem + #13#10#13#10 + Output + #13#10 +
         'Fix the problem and run this installer again.', mbCriticalError, MB_OK, IDOK);
   end;
 end;

@@ -452,8 +452,9 @@ def test_a_block_is_announced_as_before_when_windows_firewall_is_in_charge(page,
     body = page.post("/api/block", action="block", ip="203.0.113.5").get_json()
     assert body["ok"] and not body.get("warning")
     [(title, message)] = page.toasts
-    assert "Address blocked" in title
-    assert message.startswith("Nothing from 203.0.113.5 gets in any more, on any network, until you undo it")
+    assert "Block rule added" in title
+    assert message.startswith("Windows Firewall should now stop what comes in from 203.0.113.5, on every network")
+    assert "not tried out" in message
 
 
 def test_unblocking_and_refusals_are_the_same_with_another_product_in_charge(page):

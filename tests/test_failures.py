@@ -139,7 +139,8 @@ def test_a_failed_save_never_leaves_half_a_file(tmp_path, monkeypatch):
 def test_nothing_is_blocked_for_good_while_the_router_is_unknown(sentinel, snap, monkeypatch):
     client, headers = sentinel
     made = []
-    monkeypatch.setattr(app.blocker, "_apply", lambda script, values: made.append(values.get("ZTS_IP", "lifted")))
+    monkeypatch.setattr(app.blocker, "_apply", lambda script, values: made.append(     # only a new rule has a note
+        values["ZTS_IP"] if "ZTS_NOTE" in values else "lifted") or "ok")
     for lifelines in ({"lifelines": [], "lifelinesRead": False}, {"lifelines": [], "lifelinesRead": None}):
         snap.update(lifelines)
         monkeypatch.setattr(app.poller, "_snapshot", snap)
@@ -153,7 +154,8 @@ def test_nothing_is_blocked_for_good_while_the_router_is_unknown(sentinel, snap,
 def test_nothing_is_blocked_for_good_on_an_old_reading_of_the_router(sentinel, snap, monkeypatch, old):
     client, headers = sentinel
     made = []
-    monkeypatch.setattr(app.blocker, "_apply", lambda script, values: made.append(values.get("ZTS_IP", "lifted")))
+    monkeypatch.setattr(app.blocker, "_apply", lambda script, values: made.append(     # only a new rule has a note
+        values["ZTS_IP"] if "ZTS_NOTE" in values else "lifted") or "ok")
     snap.update(lifelines=["192.168.50.1"], lifelinesRead=True, stale=old.get("stale", False))
     monkeypatch.setattr(app.poller, "_snapshot", snap)
     monkeypatch.setattr(app.poller, "_blind", old.get("blind", False))

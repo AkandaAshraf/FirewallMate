@@ -6,10 +6,10 @@ import time
 from types import SimpleNamespace
 
 import pytest
-from flask import Flask, Response, jsonify, render_template, request
+from flask import Flask, Response, jsonify, request
 from real_mouse import Browser
 from test_page_clicks import browser_program, served
-from test_pages_say_what_they_know import ROOT
+from test_pages_say_what_they_know import INDEX, ROOT
 
 import sessions_app
 from ztmon import again, web, window
@@ -84,7 +84,7 @@ def board(request, sentinel, tmp_path, monkeypatch):
     def started():
         app = Flask("dash", template_folder=str(ROOT / "templates"), static_folder=str(ROOT / "static"))
         page = "sentinel.html" if name == "FirewallMate" else "sessions.html"
-        app.add_url_rule("/", "page", lambda: render_template(page))
+        app.add_url_rule("/", "page", INDEX[page])
         app.add_url_rule("/api/sessions", "sessions", sessions_app.api_sessions)
 
         @app.route("/api/<path:path>")

@@ -6,12 +6,13 @@ import subprocess
 import sys
 
 import pytest
+from test_limits_kept import held_by_another, windows
 from test_lists import GOOD, NOON, Clock, drop, rules
 
 import fetch_lists
 import sentinel_app as app
 from conftest import HELPER_KEY, LISTS_KEY, PEER, SENTINEL_KEY
-from ztmon import core, lists, redact, threat, web
+from ztmon import core, lists, patterns, redact, threat, web
 from ztmon.threat import Detector
 
 REAL_START = app._start_fetching            # the fixture `sentinel` puts another in its place
@@ -195,6 +196,20 @@ def test_by_hand_says_why_not(ready, monkeypatch):
     clock.now += lists.RUN_SECONDS
     status, said = now()
     assert status == 409 and "again in 56 minutes" in said
+
+
+@windows
+def test_by_hand_is_refused_while_another_program_holds_the_lists(ready, monkeypatch):
+    client, headers, _ = ready
+    started = []
+    monkeypatch.setattr(app, "_start_fetching", lambda: started.append(1) or "")
+    choose(ready, on=True)
+    app.threat_lists._save()
+    with held_by_another(core.DATA / "lists.json"):
+        app.threat_lists._load()                                    # as at a start in that moment
+        got = client.post("/api/lists/now", json={}, headers=headers)
+        assert (got.status_code, got.get_json()["error"], started) == (409, patterns.HELD, [])
+    assert client.post("/api/lists/now", json={}, headers=headers).status_code == 200 and started == [1]
 
 
 # ------------------------------------------------------------------ a whole download

@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 import pytest
 import test_remote
 from demo import FakeFirewall, FakeRules
-from flask import Flask, Response, has_request_context, render_template, request
+from flask import Flask, Response, has_request_context, request
 from real_mouse import Browser
 from test_page_clicks import (  # noqa: F401
     BAD,
@@ -71,7 +71,8 @@ def walls(line, monkeypatch):
 def test_block_from_an_alert_and_undo_it(line, walls):
     page = line.page
     page.click(f'[data-block="{BAD}"]')
-    says(page, f"Blocked until you undo it: {BAD}. Nothing comes in from it any more, on any network.")
+    says(page, f"Block rule added for {BAD}, until you undo it. Windows Firewall should now stop what comes in "
+               "from it, on every network. That was not tried out.")
     assert [r["ip"] for r in walls.list_blocks()] == [BAD]
     page.until(f"!!document.querySelector('[data-unblock=\"{BAD}\"]')")
     assert page.value(f"document.querySelector('[data-block=\"{BAD}\"]')") is None      # not offered twice
@@ -82,7 +83,7 @@ def test_block_from_an_alert_and_undo_it(line, walls):
 
 
 @pytest.mark.parametrize("typed, answer, blocked", [
-    ("198.51.100.9", "Blocked until you undo it: 198.51.100.9.", ["198.51.100.9"]),
+    ("198.51.100.9", "Block rule added for 198.51.100.9, until you undo it.", ["198.51.100.9"]),
     ("2001:db8::9", "has others, and may come back with one of those", ["2001:db8::9"]),
     ("10.0.0", "Not done: '10.0.0' is not a valid IP address", []),
     ("127.0.0.1", "Not done: 127.0.0.1 is loopback", [])])
@@ -110,11 +111,12 @@ def test_a_block_or_unblock_that_fails_is_not_shown_as_done(line, walls, monkeyp
     says(page, "Not done: the firewall command timed out")
     drawn_anew(line)
     page.until(f"document.querySelector('[data-block=\"{BAD}\"]')?.disabled === false")     # it can be tried again
-    assert "blocked until you undo it" not in page.text("#alerts").lower()
+    assert "block rule is on until you undo it" not in page.text("#alerts").lower()
     monkeypatch.setattr(sentinel_app.blocker, "block", good)
     monkeypatch.setattr(sentinel_app.blocker, "unblock", refused)
     page.click(f'[data-block="{BAD}"]')
-    says(page, "Blocked until")
+    says(page, f"Block rule added for {BAD}")
+    page.until("document.getElementById('alerts').textContent.includes('block rule is on until you undo it')")
     page.click(f'[data-unblock="{BAD}"]')
     says(page, "Not done: the firewall command timed out")
     drawn_anew(line)
@@ -130,7 +132,7 @@ def test_a_block_that_may_do_nothing_and_one_that_is_off_say_so(line, walls, mon
     assert "not known to work" in page.text("#alerts").lower()
     walls._rules[BAD]["enabled"] = False
     sentinel_app._blocks_at = 0.0
-    page.until("document.getElementById('block-list').textContent.includes('(rule is off)')")
+    page.until("document.getElementById('block-list').textContent.includes('(blocks nothing now)')")
     page.until(f"!!document.querySelector('[data-block=\"{BAD}\"]')")       # so blocking is on offer again
 
 
@@ -578,6 +580,17 @@ def test_an_old_alarm_that_was_most_likely_false_says_so(line):
     assert "Most likely a false alarm: the version of then" in line.page.text("#past-rows")
 
 
+def test_a_line_that_others_may_have_written_says_so_and_hides_no_other(line):
+    row = {"ts": datetime.now().astimezone().isoformat(), "kind": "inbound", "severity": "warning", "key": "k",
+           "source": "203.0.113.9", "title": "Somebody came in"}
+    core.ALERTS_LOG.write_text("".join(json.dumps(one) + "\n" for one in ({**row, "unverified": True}, row)),
+                               encoding="utf-8")
+    line.page.click("#past > summary")
+    line.page.until("document.querySelectorAll('#past-rows .past-row').length === 2")
+    rows = line.page.value("[...document.querySelectorAll('#past-rows .past-row')].map((e) => e.innerText)")
+    assert sorted("Unverified: carried over from an old folder" in row for row in rows) == [False, True]
+
+
 @pytest.mark.parametrize("down", [True, 500])
 def test_a_history_that_cannot_be_read_is_not_an_empty_one(line, down):
     line.down = down
@@ -865,7 +878,7 @@ def test_the_first_days_of_learning_are_not_an_all_clear(line):
 def sessions(tmp_path, monkeypatch):
     state = {"down": None, "body": {}}
     app = Flask(__name__, template_folder=str(ROOT / "templates"), static_folder=str(ROOT / "static"))
-    app.add_url_rule("/", "page", lambda: render_template("sessions.html"))
+    app.add_url_rule("/", "page", sessions_app.index)
 
     @app.route("/api/sessions")
     def answer():

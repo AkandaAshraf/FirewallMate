@@ -21,7 +21,8 @@ def purge(tmp_path, locked=True):
     """Run setup's own purge lines on a throwaway state folder. The firewall is replaced."""
     start = SETUP.index("    if ($Purge) {\n") + len("    if ($Purge) {\n")
     lines = SETUP[start:SETUP.index("\n    } else {", start)]
-    names = re.findall(r"^function (Show-\S+|Get-OffRules|Remove-Tree|Say)\b", SETUP, re.MULTILINE)
+    names = re.findall(r"^function (Show-\S+|Get-OffRules|Remove-Tree|Remove-OurBlocks|Test-OurBlock|Say)\b",
+                       SETUP, re.MULTILINE)
     script = tmp_path / "purge.ps1"
     script.write_text(
         "$ErrorActionPreference = 'Stop'\n"
@@ -144,10 +145,75 @@ def test_a_setup_that_fails_leaves_the_tasks_of_one_program_only():
     trap = text[text.index("\ntrap {"):text.index("$sys32 = ")]
     order = [trap.index(part) for part in ("$script:oldInUse", "Unregister-ScheduledTask", "'ZeroTier Sentinel' -Err")]
     assert order == sorted(order)
-    assert "elseif ($script:updating)" in trap
+    assert "elseif ($script:updating -and -not $script:loose)" in trap
     assert text.count("$registered += ") == 3 and text.count("Register-ScheduledTask @") == 1
+    assert text.count("\n    $loose = $true\n    throw ") == 1
     # the folder alone does not decide which state counts
     assert "if ($oldInUse -and (Test-LockedDir $oldDataDir) -and (Test-LockedDir $dataDir)" in text
+
+# The tasks of a PC, and what the commands of Windows would do with them
+STAND_IN = """
+$tasks = @($env:ZTS_TASKS -split ';')
+function Get-ScheduledTask($TaskName, $TaskPath, $ErrorAction) { if ($tasks -contains $TaskName) { $TaskName } }
+function Start-ScheduledTask($TaskName, $ErrorAction) {
+    if ($tasks -notcontains $TaskName) { throw 'none' }
+    "start $TaskName" | Out-Host
+}
+function Disable-ScheduledTask($TaskName, $TaskPath, $ErrorAction) {
+    if ($TaskName -eq $env:ZTS_REFUSES) { throw 'refused' }
+    "off $TaskName" | Out-Host
+}
+function Unregister-ScheduledTask($TaskName, $TaskPath, [switch]$Confirm) { "delete $TaskName" | Out-Host }
+$NoPause = $true
+$apps = @{ Task = 'FirewallMate' }, @{ Task = 'FirewallMate Active Sessions' }
+$listsTask, $advisorTask = 'FirewallMate Lists', 'FirewallMate Advisor'
+"""
+OURS = ("FirewallMate", "FirewallMate Active Sessions", "FirewallMate Lists")
+
+
+def failed_setup(tmp_path, state, tasks, refuses=""):
+    text = (ROOT / "setup.ps1").read_text(encoding="ascii")
+    trap = text[text.index("\ntrap {"):text.index("\n}\n", text.index("\ntrap {")) + 3]
+    script = tmp_path / "trap.ps1"
+    script.write_text("$ErrorActionPreference = 'Stop'" + trap + STAND_IN + state + "\nthrow 'the reason'\n",
+                      encoding="ascii")
+    env = dict(os.environ, ZTS_TASKS=";".join(tasks), ZTS_REFUSES=refuses)
+    done = subprocess.run([core.POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)], env=env,
+                          capture_output=True, encoding="utf-8", errors="replace", timeout=60, check=False)
+    assert done.returncode == 1 and "Setup stopped: the reason" in done.stdout, done.stdout + done.stderr
+    return done.stdout, re.findall(r"^(?:start|off|delete) .+$", done.stdout, re.MULTILINE)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="runs Windows PowerShell")
+@pytest.mark.parametrize("helper", [True, False])
+def test_a_setup_that_fails_starts_again_what_it_stopped(tmp_path, helper):
+    has = [*OURS, "FirewallMate Advisor"] if helper else OURS
+    said, ran = failed_setup(tmp_path, "$updating = $true", has)
+    assert ran == ["start FirewallMate"] + ["start FirewallMate Advisor"] * helper
+    assert "FirewallMate was started again." in said and "switched off" not in said
+    # and nothing that was not there
+    assert failed_setup(tmp_path, "$updating = $false", ())[1] == []
+
+
+@pytest.mark.skipif(os.name != "nt", reason="runs Windows PowerShell")
+@pytest.mark.parametrize("refuses", ["", "FirewallMate"])
+def test_a_setup_that_finds_a_folder_others_can_change_leaves_nothing_that_would_run_from_it(tmp_path, refuses):
+    """It was started again from there, as administrator."""
+    has = [*OURS, "FirewallMate Advisor"]
+    said, ran = failed_setup(tmp_path, "$updating = $loose = $true", has, refuses)
+    assert ran == [f"off {name}" for name in has if name != refuses]
+    assert "It does not watch this PC until setup has gone well." in said and "started again" not in said
+    assert ("NOT switched off: the task FirewallMate." in said) is bool(refuses)
+    # the program with the old name has a folder of its own, and goes on
+    said, ran = failed_setup(tmp_path, "$oldInUse = $loose = $true", ["ZeroTier Sentinel"])
+    assert ran == ["start ZeroTier Sentinel"] and "FirewallMate was switched off" not in said
+
+
+def test_a_setup_that_goes_well_switches_the_ai_helper_on_again():
+    text = (ROOT / "setup.ps1").read_text(encoding="ascii")
+    part = text[text.index("# --- scheduled tasks and shortcuts"):]
+    assert part.index("'ZeroTier Sentinel Advisor', $advisorTask -ErrorAction SilentlyContinue) { $Advisor = $true }") \
+        < part.index("if ($Advisor) {")
 
 
 @pytest.mark.skipif(os.name != "nt", reason="elsewhere a folder in use can be deleted")

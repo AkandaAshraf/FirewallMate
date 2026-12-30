@@ -139,7 +139,7 @@ def test_what_is_not_one_other_machine_is_never_blocked(sentinel, snap, monkeypa
 def test_the_block_is_for_that_machine_and_can_be_lifted(sentinel, snap, monkeypatch, dll, address, written):
     client, headers = sentinel
     changed = []
-    monkeypatch.setattr(app.blocker, "_apply", lambda script, values: changed.append(values))
+    monkeypatch.setattr(app.blocker, "_apply", lambda script, values: changed.append(values) or "ok")
     monkeypatch.setattr(app.poller, "_snapshot", snap)
     if not written.strip().startswith("["):     # brackets are refused there, in words
         for action in ("block", "unblock"):

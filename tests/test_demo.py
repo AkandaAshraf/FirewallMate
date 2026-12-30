@@ -194,7 +194,7 @@ def test_with_the_fakes_installed_the_dashboard_works_and_nothing_real_runs(sent
 
     # the test notification and the block notification went to the fake
     assert client.post("/api/test-toast", headers=headers).get_json() == {"ok": True}
-    assert any("Address blocked" in title for title, _ in toasts.shown)
+    assert any("Block rule added" in title for title, _ in toasts.shown)
     assert any("Test alert" in body for _, body in toasts.shown)
 
     # Trust works against the throwaway state folder

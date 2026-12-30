@@ -64,16 +64,30 @@ trap {
     Write-Host ''
     Write-Host "  Setup stopped: $($_.Exception.Message)" -ForegroundColor Red
     Write-Host '  Fix the problem above and run setup again; it is safe to re-run.'
+    if ($script:loose) {
+        # Nothing that ordinary programs can change may run as administrator, at the next
+        # sign-in either. A setup that goes well registers the tasks anew, switched on.
+        $off = @(@($apps | ForEach-Object { $_.Task }) + $listsTask + $advisorTask | Where-Object {
+            Get-ScheduledTask -TaskName $_ -TaskPath '\' -ErrorAction SilentlyContinue })
+        if ($off.Count) { Write-Host '  FirewallMate was switched off. It does not watch this PC until setup has gone well.' }
+        foreach ($t in $off) {
+            try { Disable-ScheduledTask -TaskName $t -TaskPath '\' -ErrorAction Stop | Out-Null }
+            catch { Write-Host "  NOT switched off: the task $t. Switch it off in Windows Task Scheduler." }
+        }
+    }
     # What watched until now goes on watching, and only that: tasks of both the
-    # old and the new program would start two copies at the next sign-in.
+    # old and the new program would start two copies at the next sign-in. The AI
+    # helper was stopped too, and would be off until then; most have none.
     try {
         if ($script:oldInUse -or $script:oldAlone) {
             foreach ($t in $script:registered) { Unregister-ScheduledTask -TaskName $t -TaskPath '\' -Confirm:$false }
             Start-ScheduledTask -TaskName 'ZeroTier Sentinel' -ErrorAction Stop
             Write-Host '  ZeroTier Sentinel was started again.'
-        } elseif ($script:updating) {
+            Start-ScheduledTask -TaskName 'ZeroTier Sentinel Advisor' -ErrorAction Stop
+        } elseif ($script:updating -and -not $script:loose) {
             Start-ScheduledTask -TaskName 'FirewallMate' -ErrorAction Stop
             Write-Host '  FirewallMate was started again.'
+            Start-ScheduledTask -TaskName $advisorTask -ErrorAction Stop
         }
     } catch { }
     Write-Host ''
@@ -163,6 +177,7 @@ $oldTasks   = 'ZeroTier Sentinel', 'Active Sessions Monitor', 'ZeroTier Sentinel
 $oldInUse   = $false      # Test-OldInUse; a folder it left behind does not count
 $oldAlone   = $false      # its tasks are there and FirewallMate's is not: only for what is started after a failure
 $updating   = $false
+$loose      = $false      # ordinary programs can change the program folder
 $registered = @()         # tasks that this run added
 
 function Say($text, $colour = 'Gray') { Write-Host "  $text" -ForegroundColor $colour }
@@ -606,6 +621,8 @@ function Copy-History($fromDir, $toDir) {
     # read, and the copy is readable by the installing account. A link can be
     # in any folder above, or appear after a check, so what counts is what was
     # read: only lines that are alerts or notes of this program are kept.
+    # They may have been made up, so each is marked: at its end, because of two
+    # values with the same name the last one counts.
     # Returns $true if a file was copied.
     $line = '^\{(?=.*"ts": ?")(?=.*"kind": ?")(?=.*"severity": ?"(critical|warning|info)").*\}$'
     $utf8 = New-Object Text.UTF8Encoding $false
@@ -617,7 +634,8 @@ function Copy-History($fromDir, $toDir) {
             if (-not $from.Exists -or [IO.File]::Exists($to)) { continue }
             if ($from.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }   # a link: not followed
             if ($from.Length -gt 16MB) { continue }                                      # the program caps it at 5 MB
-            $kept = @([IO.File]::ReadAllLines($from.FullName, $utf8) -cmatch $line)
+            $kept = @(@([IO.File]::ReadAllLines($from.FullName, $utf8)) -cmatch $line |
+                ForEach-Object { $_.Substring(0, $_.Length - 1) + ', "unverified": true}' })
             if (-not $kept.Count) { continue }
             [IO.File]::WriteAllLines($to, [string[]]$kept, $utf8)
             $copied = $true
@@ -690,6 +708,57 @@ function Remove-Tree($path) {
     $info.Delete()
 }
 
+function Move-Soon($from, $to) {
+    # Windows moves no folder while a scanner has a file in it open.
+    for ($i = 1; ; $i++) {
+        try { [IO.Directory]::Move($from, $to); return } catch { if ($i -ge 40) { throw } }
+        Start-Sleep -Milliseconds 250
+    }
+}
+
+function Install-Parts($src, $dest, [string[]]$parts) {
+    # Everything is copied to a folder beside it first, and only then takes the
+    # place of the old files: a copy that fails, on a full disk for example,
+    # leaves the version before whole. Moved, and not written into the old
+    # files: a new one would keep whatever permissions somebody once gave that.
+    $new = Join-Path $dest 'new'
+    $old = Join-Path $dest 'old'
+    $done = @()
+    try {
+        Remove-Tree $new
+        [void][IO.Directory]::CreateDirectory($new)
+        foreach ($part in $parts) {
+            Copy-Item -LiteralPath (Join-Path $src $part) -Destination (Join-Path $new $part) -Recurse -Force
+        }
+        Get-ChildItem -LiteralPath $new -Recurse -Directory -Filter '__pycache__' | Remove-Item -Recurse -Force
+        Remove-Tree $old
+        [void][IO.Directory]::CreateDirectory($old)
+        foreach ($part in $parts) {
+            $at = Join-Path $dest $part
+            $done = @($part) + $done
+            if (Test-Path -LiteralPath $at) { Move-Soon $at (Join-Path $old $part) }
+            Move-Soon (Join-Path $new $part) $at
+        }
+    } catch {
+        $why = $_
+        foreach ($part in $done) {
+            $at = Join-Path $dest $part
+            try {
+                # the last one may have gone only half of the way, or not at all
+                if (-not (Test-Path -LiteralPath (Join-Path $new $part))) { Move-Soon $at (Join-Path $new $part) }
+                if (-not (Test-Path -LiteralPath $at) -and (Test-Path -LiteralPath (Join-Path $old $part))) {
+                    Move-Soon (Join-Path $old $part) $at
+                }
+            } catch { Write-Host "  $at could not be put back. The one before is in $old" }
+        }
+        try { Remove-Tree $new } catch { }
+        # only if it is empty: what could not be put back is not deleted
+        try { [IO.Directory]::Delete($old) } catch { }
+        throw $why
+    }
+    foreach ($folder in $new, $old) { try { Remove-Tree $folder } catch { } }
+}
+
 function Get-OffRules([string]$file, [string]$key) {
     # A record of switched-off rules: the Firewall card's or harden.ps1's. One
     # that is there and cannot be read is said to be so, not taken for empty.
@@ -746,6 +815,34 @@ function Get-RoamingFolder($account) {
         if ($folder) { return (Join-Path $folder 'AppData\Roaming') }
     } catch { }
     return [Environment]::GetFolderPath('ApplicationData')
+}
+
+function Test-OurBlock($rule, $ip) {
+    # The same question as in ztmon\block.py: did this program make the rule?
+    if ([string]$rule.Name -clike 'FirewallMate-Block-*') { return $true }
+    # Up to version 2.2.0 they had no mark, only a number that Windows gave
+    # them. One of those counts if it still blocks this one address.
+    if ([string]$rule.Name -notmatch '^\{[0-9A-Fa-f-]{36}\}$') { return $false }
+    if ([string]$rule.Direction -ne 'Inbound' -or [string]$rule.Action -ne 'Block') { return $false }
+    $there = @(($rule | Get-NetFirewallAddressFilter -ErrorAction Stop).RemoteAddress)
+    $one = $two = $null
+    return ($there.Count -eq 1 -and [Net.IPAddress]::TryParse([string]$there[0], [ref]$one) -and
+            [Net.IPAddress]::TryParse([string]$ip, [ref]$two) -and $one.Equals($two))
+}
+
+function Remove-OurBlocks {
+    $removed = 0
+    foreach ($rule in @(Get-NetFirewallRule -DisplayName 'FirewallMate Block *', 'ZTSentinel Block *' -ErrorAction SilentlyContinue)) {
+        $name = [string]$rule.DisplayName
+        if (Test-OurBlock $rule ($name -split ' ')[-1]) {
+            $rule | Remove-NetFirewallRule -Confirm:$false
+            $removed++
+        } else {
+            Say "NOT removed: the firewall rule $name. FirewallMate did not make it, or it was changed since." 'Yellow'
+            Say 'Look at it in Windows Defender Firewall.' 'Yellow'
+        }
+    }
+    if ($removed) { Say "removed $removed firewall block rule(s)" 'DarkGray' }
 }
 
 function Show-WhatStays {
@@ -828,11 +925,7 @@ if ($Uninstall) {
             Say "removed state     $oldDataDir" 'DarkGray'
         }
         Show-WhatStays
-        $blocks = @(Get-NetFirewallRule -DisplayName 'FirewallMate Block *', 'ZTSentinel Block *' -ErrorAction SilentlyContinue)
-        if ($blocks.Count) {
-            $blocks | Remove-NetFirewallRule -Confirm:$false
-            Say "removed $($blocks.Count) firewall block rule(s)" 'DarkGray'
-        }
+        Remove-OurBlocks
     } else {
         Say ''
         Say "Kept your alert history and trusted list in $dataDir"
@@ -946,22 +1039,14 @@ $destAcl = $destInfo.GetAccessControl('Owner')
 $destAcl.SetOwner((New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-544'))
 $destInfo.SetAccessControl($destAcl)
 if (-not (Test-AdminOnlyPath $dest)) {
+    $loose = $true
     throw "$dest is writable by non-administrators; refusing to register an elevated task that runs from it."
 }
 if ((Resolve-Path $src).Path -ne (Resolve-Path $dest).Path) {
-    foreach ($dir in 'ztmon', 'static', 'templates') {
-        $target = Join-Path $dest $dir
-        if (Test-Path $target) { Remove-Item $target -Recurse -Force }
-        Copy-Item (Join-Path $src $dir) $target -Recurse -Force
-    }
-    Get-ChildItem $dest -Recurse -Directory -Filter '__pycache__' -ErrorAction SilentlyContinue |
-        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-    foreach ($file in 'sentinel_app.py', 'sessions_app.py', 'fetch_lists.py', 'advisor.py', 'launch.ps1',
-                      'restart.ps1', 'harden.ps1', 'setup.ps1', 'requirements.txt',
-                      'README.md', 'SECURITY.md', 'LICENSE') {
-        $from = Join-Path $src $file
-        if (Test-Path $from) { Copy-Item $from (Join-Path $dest $file) -Force }
-    }
+    $files = 'sentinel_app.py', 'sessions_app.py', 'fetch_lists.py', 'advisor.py', 'launch.ps1',
+             'restart.ps1', 'harden.ps1', 'setup.ps1', 'requirements.txt',
+             'README.md', 'SECURITY.md', 'LICENSE' | Where-Object { Test-Path -LiteralPath (Join-Path $src $_) }
+    Install-Parts $src $dest (@('ztmon', 'static', 'templates') + $files)
 }
 Say 'program files in place' 'Green'
 
@@ -1054,13 +1139,15 @@ if ($aside) { $carryFrom += $aside }
 if ($oldInUse -and -not (Test-LockedDir $oldDataDir)) { $carryFrom += $oldDataDir }
 $carryFrom += Join-Path $src 'data'
 foreach ($from in $carryFrom) {
-    if (Copy-History $from $dataDir) { Say "carried over the alert history from $from" 'DarkGray' }
+    if (Copy-History $from $dataDir) {
+        Say "carried over the alert history from $from, marked as unverified: others could write there" 'DarkGray'
+    }
 }
 Protect-DataDir   # re-apply so carried-over files inherit the locked-down ACL
 
 # --- scheduled tasks and shortcuts ----------------------------------------
-# Whoever had the old advisor task gets the new one.
-if (Get-ScheduledTask -TaskName 'ZeroTier Sentinel Advisor' -ErrorAction SilentlyContinue) { $Advisor = $true }
+# Whoever had the advisor task, the old one or this, gets it anew.
+if (Get-ScheduledTask -TaskName 'ZeroTier Sentinel Advisor', $advisorTask -ErrorAction SilentlyContinue) { $Advisor = $true }
 $shell = New-Object -ComObject WScript.Shell
 [void][IO.Directory]::CreateDirectory($menuDir)
 foreach ($a in $apps) {
@@ -1131,8 +1218,6 @@ if ($Advisor) {
         -Description 'Optional AI second opinion on FirewallMate findings (runs without admin rights)' | Out-Null
     Say "task      $($advisorTask.PadRight(26)) (unelevated, starts at sign-in)" 'Green'
     Say '          choose an AI on the dashboard, under Set up the AI' 'DarkGray'
-} elseif (Get-ScheduledTask -TaskName $advisorTask -ErrorAction SilentlyContinue) {
-    Say "task      $advisorTask left as it was" 'DarkGray'
 }
 
 # The name and picture Windows shows on the notifications

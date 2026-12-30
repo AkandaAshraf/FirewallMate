@@ -1,6 +1,10 @@
 """Scan the release files with ClamAV and write down what came of it.
 
     python tools/clamav_scan.py --packages dist --contents stage --out scan
+    python tools/clamav_scan.py --files patterns/patterns.json ...
+
+The second way is for the pattern database, which names tools that such scanners look for: it goes to people's PCs
+without a release. Nothing is written then, only said.
 
 For the build machines (Linux). `--packages` holds the .exe and .zip that will
 be published, `--contents` the files the installer was made from, in case
@@ -84,12 +88,32 @@ def report(packages: list[Path], contents: int, about: tuple[str, str, str]) -> 
         "the installer. No threat was found. One scan cannot prove that a file is safe."]) + "\n"
 
 
+def these_files(files: list[Path]) -> None:
+    try:
+        if gone := [path.name for path in files if not path.is_file() or not path.stat().st_size]:
+            raise ScanError(f"missing or empty: {', '.join(gone)}")
+        engine, database, date = version()
+        check_scanner()
+        scan(files)
+    except ScanError as exc:
+        raise SystemExit(f"scan failed: {exc}") from exc
+    print(f"ClamAV {engine} (database {database} of {date}) scanned {', '.join(path.name for path in files)}. "
+          "No threat was found. One scan cannot prove that a file is safe.")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Scan the release files with ClamAV")
-    parser.add_argument("--packages", type=Path, required=True)
-    parser.add_argument("--contents", type=Path, required=True)
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--packages", type=Path)
+    parser.add_argument("--contents", type=Path)
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--files", type=Path, nargs="+")
     args = parser.parse_args()
+    release = (args.packages, args.contents, args.out)
+    if args.files and release == (None, None, None):
+        these_files([path.resolve() for path in args.files])
+        return
+    if args.files or None in release:
+        parser.error("either --files, or --packages, --contents and --out")
     packages = sorted((p.resolve() for p in args.packages.iterdir() if p.suffix in (".exe", ".zip")),
                       key=lambda p: p.suffix)
     contents = sorted(p.resolve() for p in args.contents.rglob("*") if p.is_file())

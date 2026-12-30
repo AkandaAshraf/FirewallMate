@@ -3,9 +3,9 @@ import threading
 
 import pytest
 import test_integration as e2e
-from flask import Flask, jsonify, render_template
+from flask import Flask, jsonify
 from real_mouse import Browser
-from test_pages_say_what_they_know import ROOT
+from test_pages_say_what_they_know import INDEX, ROOT
 
 import sentinel_app
 import sessions_app
@@ -29,7 +29,7 @@ def test_the_page_says_that_the_first_look_failed(sentinel, tmp_path, monkeypatc
         with module.app.test_request_context(path):
             state = module.api_sessions().get_json()
     app = Flask(__name__, template_folder=str(ROOT / "templates"), static_folder=str(ROOT / "static"))
-    app.add_url_rule("/", "page", lambda: render_template(page))
+    app.add_url_rule("/", "page", INDEX[page])
     app.add_url_rule(path, "state", lambda: jsonify(state))
     program = e2e.find_browser()
     if not program:

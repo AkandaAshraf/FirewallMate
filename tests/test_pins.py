@@ -98,6 +98,13 @@ def test_the_published_files_are_compared_with_what_the_building_job_reported():
     assert release.index("sha256sum --check --strict -") < release.index("attest-build-provenance")
 
 
+def test_a_release_is_made_although_a_job_was_left_out_and_never_after_one_that_failed():
+    """One job of the tests runs only for new patterns. GitHub would leave out what follows a job that was left out."""
+    release = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    package = release[release.index("\n  package:"):]
+    assert "\n    if: ${{ !cancelled() && needs.tests.result == 'success' }}\n" in package.partition("\n    steps:")[0]
+
+
 def test_a_newer_push_stops_the_older_run_but_never_one_of_a_release_or_of_main():
     text = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
     [rule] = re.findall(r"^  group: tests-\$\{\{ (.+) \}\}\n  cancel-in-progress: true$", text, re.MULTILINE)

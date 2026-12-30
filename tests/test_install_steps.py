@@ -125,17 +125,44 @@ def test_only_alerts_come_from_a_folder_that_was_not_locked(tmp_path):
     (old / "events.jsonl").write_text(f"secret line\n{alert}\n", encoding="utf-8")
     (old / install.KEY).write_text("planted", encoding="ascii")
     assert install.copy_history(old, new) is True
-    assert (new / "events.jsonl").read_text(encoding="utf-8") == alert + "\n"
+    marked = '{"ts": "2026-01-01", "kind": "note", "severity": "info", "unverified": true}\n'
+    assert (new / "events.jsonl").read_text(encoding="utf-8") == marked
     assert [f.name for f in new.iterdir()] == ["events.jsonl"]
     assert install.copy_history(old, new) is False
 
 
+NUMBER = "{0A1B2C3D-0000-4000-8000-0123456789ab}"
+
+
+def written(address, title="FirewallMate Block", **other):
+    said = {"Action": "Block", "Active": "TRUE", "Dir": "In", "RA6" if ":" in address else "RA4": address, **other}
+    return "v2.31|" + "|".join(f"{k}={v}" for k, v in said.items()) + f"|Name={title} {address}|Desc=x|"
+
+
 def test_only_our_own_block_rules_are_removed():
-    rules = ["v2.31|Action=Block|Active=TRUE|Dir=In|RA4=203.0.113.9|Name=FirewallMate Block 203.0.113.9|Desc=x|",
-             "v2.31|Action=Block|Name=ZTSentinel Block 203.0.113.8|",
-             "v2.31|Action=Allow|Name=Something else|Desc=Name=FirewallMate Block 1|",
-             "v2.31|Action=Allow|Name=My FirewallMate Block rule|"]
-    assert install.block_rules(rules) == ["FirewallMate Block 203.0.113.9", "ZTSentinel Block 203.0.113.8"]
+    rules = [("FirewallMate-Block-1", written("203.0.113.1")),
+             ("FirewallMate-Block-2", "v2.31|Action=Allow|Active=FALSE|Dir=In|Name=FirewallMate Block 203.0.113.2|"),
+             (NUMBER, written("203.0.113.9")), (NUMBER, written("203.0.113.8", "ZTSentinel Block")),
+             (NUMBER, written("2001:db8::9")),
+             (NUMBER, "v2.31|Action=Allow|Name=Something else|Desc=Name=FirewallMate Block 1|"),
+             (NUMBER, "v2.31|Action=Allow|Name=My FirewallMate Block rule|")]
+    assert install.block_rules(rules) == ([
+        "FirewallMate Block 2001:db8::9", "FirewallMate Block 203.0.113.1", "FirewallMate Block 203.0.113.2",
+        "FirewallMate Block 203.0.113.9", "ZTSentinel Block 203.0.113.8"], [])
+
+
+@pytest.mark.parametrize("theirs", [
+    ("my-rule", written("203.0.113.9")),
+    (NUMBER, written("203.0.113.9", Action="Allow")), (NUMBER, written("203.0.113.9", Dir="Out")),
+    (NUMBER, written("203.0.113.9", RA4="203.0.113.7")),
+    (NUMBER, written("203.0.113.9", RA4="203.0.113.0/255.255.255.0")),
+    (NUMBER, written("203.0.113.9") + "RA4=203.0.113.7|"),
+    (NUMBER, "v2.31|Action=Block|Active=TRUE|Dir=In|Name=FirewallMate Block 203.0.113.9|")])
+def test_a_name_that_somebody_else_uses_too_is_not_deleted_by_name(theirs):
+    """netsh deletes every rule with the name, so one of theirs is enough."""
+    ours = ("FirewallMate-Block-1", written("203.0.113.9"))
+    for rules in [theirs], [ours, theirs], [theirs, ours]:
+        assert install.block_rules(rules) == ([], ["FirewallMate Block 203.0.113.9"])
 
 
 def test_only_pythons_from_our_folders_are_stopped():
@@ -161,6 +188,7 @@ def test_a_failed_change_starts_the_old_program_again(monkeypatch, tmp_path):
     started = []
     folders = {"ProgramFiles": tmp_path / "pf", "ProgramData": tmp_path / "pd", "System": tmp_path}
     (tmp_path / "pf" / install.OLD_NAME).mkdir(parents=True)
+    (tmp_path / "pf" / install.NAME).mkdir()
     monkeypatch.setattr(install, "_folder", folders.__getitem__)
     monkeypatch.setattr(install, "admin_only", lambda path: True)
     monkeypatch.setattr(install, "desktop_account", lambda: ("PC\\sam", SID))
@@ -173,7 +201,7 @@ def test_a_failed_change_starts_the_old_program_again(monkeypatch, tmp_path):
     monkeypatch.setattr(install, "prepare_state", broken)
     with pytest.raises(install.SetupError):
         install.install(tmp_path / "pf" / install.NAME)
-    assert started == ["ZeroTier Sentinel"]
+    assert started == ["ZeroTier Sentinel", "ZeroTier Sentinel Advisor"]
     with pytest.raises(install.SetupError, match="must be in"):
         install.install(tmp_path / "elsewhere")
     monkeypatch.setattr(install, "admin_only", lambda path: path.name != "python")
@@ -213,7 +241,7 @@ def test_what_windows_answers_is_understood(tmp_path):
     finally:
         child.kill()
     assert install.task_runs("no such task of ours") == ""
-    assert all("|" in rule for rule in install._firewall_rules()[:5])
+    assert all(ident and "|" in rule for ident, rule in install._firewall_rules()[:5])
 
 
 @windows
@@ -238,6 +266,7 @@ class PretendPC:
         self.others = set()                               # folders another account may read
         self.reader = {}                                  # who may read a locked folder, besides administrators
         self.tasks, self.refuses = {}, set()
+        self.off = set()                                  # tasks that are switched off
         (self.new / "python").mkdir(parents=True)
         (self.new / "python" / "pythonw.exe").write_text("x", encoding="ascii")
         self.data.mkdir()
@@ -250,7 +279,8 @@ class PretendPC:
             "read_by_others": lambda path, sid: path in self.others,
             "sddl_of": lambda path: f"O:BAD:P{GOOD}(A;OICI;0x1200a9;;;{self.reader.get(path, SID)})",
             "make_locked": self.make, "set_locked": self.reader.__setitem__, "inherit": self.inherited.append,
-            "_firewall_rules": lambda: ["v2.31|Name=ZTSentinel Block 203.0.113.8|", "v2.31|Name=Other|"],
+            "_firewall_rules": lambda: [(NUMBER, written("203.0.113.8", "ZTSentinel Block")),
+                                        ("mine", written("203.0.113.7")), (NUMBER, "v2.31|Name=Other|")],
         }.items():
             monkeypatch.setattr(install, name, stand_in)
         if os.name != "nt":                               # what Windows says of all these: no account it knows
@@ -270,6 +300,13 @@ class PretendPC:
             self.tasks[name] = Path(args[-1]).read_text(encoding="utf-16")
         elif good and what == "/Delete":
             del self.tasks[name]
+        elif good and what == "/Change":
+            assert args[-1] == "/DISABLE" and name in self.tasks
+            self.off.add(name)
+        elif good and what == "/Run":
+            good = name in self.tasks and name not in self.off
+        if good and what == "/Create":
+            self.off.discard(name)
         return subprocess.CompletedProcess(args, 0 if good else 1, self.tasks.get(name, ""), "refused")
 
     def with_old_program(self):
@@ -289,6 +326,41 @@ REAL_STOP = install.stop
 @pytest.fixture
 def pc(tmp_path, monkeypatch):
     return PretendPC(tmp_path, monkeypatch)
+
+
+@pytest.mark.parametrize("where", ["sentinel_app.py", "advisor.py", "python/Lib/json.py", "ztmon", "added.py"])
+def test_one_loose_file_is_enough_to_refuse(pc, monkeypatch, where):
+    """The folder's own permissions say nothing about a file that was once given others."""
+    for name in ("sentinel_app.py", "advisor.py", "python/Lib/json.py", "ztmon/core.py", "added.py",
+                 ".venv/python.exe"):
+        (pc.new / name).parent.mkdir(parents=True, exist_ok=True)
+        (pc.new / name).write_text("x", encoding="ascii")
+    good, loose = install.sddl_of(pc.new), pc.new / where
+    # what is left of an install from the zip is not used any more
+    rights = {pc.new / ".venv": f"O:BAD:{GOOD}(A;;FA;;;WD)"}
+    monkeypatch.setattr(install, "sddl_of", lambda path: rights.get(path, good))
+    assert install.changeable(pc.new) is None
+    install.install(pc.new)
+    pc.ran.clear()
+    rights[loose] = f"O:BAD:{GOOD}(A;;0x1301bf;;;BU)"
+    with pytest.raises(install.SetupError, match="can change " + re.escape(str(loose))):
+        install.install(pc.new)
+    # nothing was registered or started, now or at the next sign-in
+    assert {what.split()[0] for what in pc.ran} == {"/Query", "/Change"} and pc.off == set(pc.tasks)
+    # somebody else's file, whatever its list says, and a link, which nobody looked behind
+    rights[loose] = "O:" + SID + good[good.index("D:"):]
+    assert install.changeable(pc.new) == loose
+    rights[loose] = good
+    monkeypatch.setattr(install, "is_link", lambda path: path == loose)
+    assert install.changeable(pc.new) == loose
+
+
+@windows
+def test_what_windows_says_of_a_file_of_its_own_and_of_one_of_ours(tmp_path):
+    (tmp_path / "x.py").write_text("x", encoding="ascii")
+    assert install.changeable(tmp_path) == tmp_path / "x.py"            # an account's own file
+    windows_own = install._folder("System") / "WindowsPowerShell" / "v1.0" / "Modules" / "NetSecurity"
+    assert windows_own.is_dir() and install.changeable(windows_own) is None
 
 
 def test_a_first_install(pc, capsys):
@@ -407,6 +479,70 @@ def test_a_failed_update_starts_firewallmate_again(pc, monkeypatch):
     with pytest.raises(install.SetupError):
         install.install(pc.new)
     assert pc.ran[-1] == "/Run FirewallMate" and len(pc.tasks) == 3
+
+
+def test_a_failed_update_starts_the_ai_helper_again_too(pc):
+    """The installer stops it with the rest. It stayed off until the next sign-in."""
+    install.install(pc.new, advisor=True)
+    pc.refuses.add("/Create")
+    with pytest.raises(install.SetupError):
+        install.install(pc.new)
+    assert pc.ran[-2:] == ["/Run FirewallMate", "/Run FirewallMate Advisor"]
+    pc.tasks.clear()                                                      # and that of the old program
+    pc.with_old_program()
+    pc.tasks["ZeroTier Sentinel Advisor"] = "advisor.py"
+    install.remove_tree(pc.state)
+    with pytest.raises(install.SetupError):
+        install.install(pc.new)
+    assert [what for what in pc.ran if what.startswith("/Run")][-2:] == [
+        "/Run ZeroTier Sentinel", "/Run ZeroTier Sentinel Advisor"]
+
+
+@pytest.mark.parametrize("fails", ["desktop_account", "old_in_use", "owner_of", "changeable", "stop"])
+def test_whatever_stops_an_update_the_version_before_goes_on(pc, monkeypatch, fails):
+    """The installer has stopped it by then. Some of these came before anything was started again."""
+    install.install(pc.new)
+    pc.ran.clear()
+
+    def broken(*args):
+        raise OSError(5, "no")
+    monkeypatch.setattr(install, fails, broken)
+    with pytest.raises(OSError):
+        install.install(pc.new)
+    assert pc.ran[-1] == "/Run FirewallMate" and not pc.off
+
+
+@pytest.mark.parametrize("refuses", [False, True])
+def test_a_program_others_can_change_is_switched_off_and_that_is_said(pc, capsys, refuses):
+    """Its tasks stayed, and would have started it as administrator at the next sign-in, and nobody was told that
+    until then nothing watched."""
+    install.install(pc.new, advisor=True)
+    pc.open_to_all.add(pc.new / "python")
+    pc.ran.clear()
+    capsys.readouterr()
+    if refuses:
+        pc.refuses.add("/Change")
+    with pytest.raises(install.SetupError, match="must not run as administrator"):
+        install.install(pc.new)
+    said = capsys.readouterr().out
+    assert "It does not watch this PC until it is installed again." in said and "started again" not in said
+    assert not [what for what in pc.ran if what.startswith("/Run")]
+    assert said.count("NOT switched off: the task ") == (4 if refuses else 0)
+    assert pc.off == (set() if refuses else set(pc.tasks)) and len(pc.tasks) == 4
+    # put right, the next installation switches all of them on again, the AI helper too
+    pc.open_to_all.clear()
+    pc.refuses.clear()
+    install.install(pc.new)
+    assert not pc.off and pc.ran[-2:] == ["/Run FirewallMate", "/Run FirewallMate Advisor"]
+
+
+def test_the_old_program_goes_on_where_the_new_one_may_not_run(pc, capsys):
+    pc.with_old_program()
+    pc.open_to_all.add(pc.new)
+    with pytest.raises(install.SetupError, match="must not run as administrator"):
+        install.install(pc.new)
+    assert pc.ran[-1] == "/Run ZeroTier Sentinel" and set(pc.tasks) == set(install.OLD_TASKS[:2]) and not pc.off
+    assert "FirewallMate was switched off" not in capsys.readouterr().out
 
 
 def test_an_old_folder_left_behind_never_brings_its_state_back(pc, monkeypatch, capsys):
@@ -539,6 +675,7 @@ def test_uninstall_says_which_firewall_rules_stay_off(pc, capsys):
     said = capsys.readouterr().out
     assert "17 firewall rule(s) switched off" in said and "  Demo? rule\n" in said and "and 2 more" in said
     assert "NOT removed: the firewall rule ZTSentinel Block 203.0.113.8" in said and "set-aside-1" in said
+    assert "NOT removed: the firewall rule FirewallMate Block 203.0.113.7. FirewallMate did not make every" in said
     (pc.state).mkdir()
     assert install.switched_off(pc.state) == []
 
@@ -857,7 +994,7 @@ def test_setup_asks_the_same_of_the_installed_python_if_only_administrators_can_
     setup = (ROOT / "setup.ps1").read_text(encoding="ascii")
     assert "& $python -E -s -m ztmon.install --close" in setup
     steps = [found.start() for found in re.finditer(r"^ *Close-Windows\b", setup, re.MULTILINE)]
-    assert len(steps) == 3 and steps[1] < setup.index("Copy-Item (Join-Path $src $dir)") < steps[2]
+    assert len(steps) == 3 and steps[1] < setup.index("    Install-Parts $src $dest (") < steps[2]
     assert steps[2] < setup.index("Register-ScheduledTask @params")
 
 

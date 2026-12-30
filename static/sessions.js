@@ -242,6 +242,7 @@
         $("headline").textContent = "Locked";
         $("note").textContent = "This window is no longer signed in.";
         $("foot-live").textContent = "locked";
+        $("mast-version").hidden = true;            // after an update it is another one
         draw($("banners"), `<div class="banner err" role="alert"><span class="banner-k">Signed out</span><span>${
           signedIn.out("Active Sessions")}</span></div>`);
         return;
@@ -278,6 +279,7 @@
   function renderHead(d) {
     delete document.body.dataset.offline;
     delete document.body.dataset.locked;
+    $("mast-version").hidden = false;
     signedIn.title("Active Sessions");
 
     const zt = d.counts.byScope.zerotier || 0;

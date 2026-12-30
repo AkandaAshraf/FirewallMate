@@ -161,7 +161,8 @@ made it, including a program running as you, is moved aside whole
 (`FirewallMate.set-aside-<date>`), and a new folder is created together
 with its permissions and checked to be empty. An access key, trusted list or
 firewall undo log found in a folder that was not locked down is never used;
-only the alert history is copied across, as data to display. A link placed
+only the alert history is copied across, as data to display, with each line
+marked as unverified. A link placed
 inside the folder is never followed.
 Without the key the dashboards return 401 for every page and API call.
 
@@ -805,9 +806,9 @@ installer on the release page could replace that file too. The statement is the
 stronger check, and strongest when it also has to name the workflow and the tag:
 
 ```powershell
-gh attestation verify FirewallMate-Setup-2.2.0.exe --repo AkandaAshraf/FirewallMate `
+gh attestation verify FirewallMate-Setup-2.3.0.exe --repo AkandaAshraf/FirewallMate `
   --signer-workflow AkandaAshraf/FirewallMate/.github/workflows/release.yml `
-  --source-ref refs/tags/v2.2.0
+  --source-ref refs/tags/v2.3.0
 ```
 
 **FirewallMate never updates itself.** If you switched the threat lists on, it asks GitHub

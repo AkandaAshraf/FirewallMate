@@ -92,6 +92,11 @@ NOT_ASKED = ("The AI is not asked about threats now: a question could not be cou
 A_LIFELINE = "it is this PC's router, DNS or DHCP server"
 
 
+MAY_BE_OURS = ("a program on this PC may have opened that connection itself, and FirewallMate cannot see which side "
+               "did: so this one waits for your click")
+NOW_KNOWN = "Windows says by now that this visitor came in, so the AI is asked again"
+
+
 class RespondError(Exception):
     """An action was refused; the message is user-facing."""
 
@@ -128,6 +133,10 @@ def refusal(ip, snap: dict, trusted: set[str], mine: set[str]) -> str:
     if not known and snap.get("lifelinesRead") is not True:
         return "this PC's router and DNS servers could not be read, and it might be one of them"
     return known
+
+
+def _addresses(routers) -> frozenset[str]:
+    return frozenset(norm_ip(r) for r in routers or () if isinstance(r, str))
 
 
 def _guesses(event: dict) -> int:
@@ -461,6 +470,11 @@ class Responder:
                         or (event.get("meta") or {}).get("protocol") == "udp"
                         or refused(source)):
                     continue
+                # Who opened it is not known, so an answer alone blocks nobody. A second finding about the same
+                # visitor that has no such doubt is enough for Automatic.
+                doubt = (event.get("meta") or {}).get("mayBeOurs") is True
+                if not doubt:
+                    self._no_doubt(key)
                 if source in self.blocks.active():
                     if key in self._judged:
                         self._was_blocked[key] = (rank, now, source)
@@ -485,13 +499,15 @@ class Responder:
                     if rank > case["rank"]:
                         case.update(key=key, rank=rank, title=title, not_before=0.0)
                     case["keys"].add(key)
+                    case["doubt"] = case["doubt"] and doubt
                     continue
                 for done in [i for i, c in self._cases.items() if c["key"] == key and c["state"] == "closed"]:
                     del self._cases[done]
                 case = {"id": secrets.token_hex(8), "key": key, "keys": {key}, "source": source, "rank": rank,
                         "title": title, "opened": now, "since": now, "tries": 0, "not_before": 0.0,
                         "state": "waiting", "choice": None, "reason": "", "provider": "", "note": "",
-                        "held": False}          # Automatic would have blocked it, and could not at that moment
+                        "held": False,          # Automatic would have blocked it, and could not at that moment
+                        "doubt": doubt}
                 self._cases[case["id"]] = case
                 if len(self._cases) > 4 * CASES_KEPT:
                     self._make_room()           # thousands at once would make each one slower than the last
@@ -513,7 +529,7 @@ class Responder:
         """
         with self._lock:
             self._kept = ""
-            self._routers = frozenset(norm_ip(r) for r in routers or () if isinstance(r, str))
+            self._routers = _addresses(routers)
             held = {*self.blocks.active(), *self.blocks.waiting()}
             self._claims &= held
             self._routers_then = {ip: then for ip, then in self._routers_then.items() if ip in held}
@@ -582,6 +598,18 @@ class Responder:
         for key, (rank, _, whose) in self._judged.items():
             if whose == source:
                 self._was_blocked[key] = (rank, self._clock(), source)
+
+    def _no_doubt(self, key: str) -> None:
+        """Windows' word that a visitor came in can arrive after the question. What was held back only for want of
+        it is asked again, so that Automatic decides about it as about any other."""
+        for case in self._cases.values():
+            if case["doubt"] and key in case["keys"]:
+                case["doubt"] = False
+                if case["state"] == "suggested" and case["note"] == MAY_BE_OURS:
+                    case.update(state="closed", note=NOW_KNOWN)
+                    self._forget(case)
+                elif case["state"] == "suggested" and case["note"]:     # something else holds Automatic back too
+                    case["held"] = not self._is_spared(case["source"])
 
     def _forget(self, case: dict) -> None:
         """Nobody has judged what this case is about: look at it again."""
@@ -683,8 +711,8 @@ class Responder:
             else:
                 self._again(case, why)
 
-    def decide(self, case_id, choice, reason: str, provider: str, refused, auto_problem: str) -> dict:
-        """The AI's word on a case. Returns the case as it now stands."""
+    def decide(self, case_id, choice, reason: str, provider: str, refused, auto_problem: str, routers=None) -> dict:
+        """The AI's word on a case. Returns the case as it now stands. `routers`: as for `approve`."""
         with self._lock:
             self._expire(self._clock())
             case = self._find(case_id, "asking")
@@ -712,7 +740,8 @@ class Responder:
                         hold = NOT_COUNTED
                 if self.mode == "auto" and not hold:
                     try:
-                        self._block(case, refused, by="automatically", shown=True)      # or there was a problem
+                        self._block(case, refused, by="automatically", shown=True,      # or there was a problem
+                                    routers=routers)
                     except RespondError as exc:
                         self._auto.pop()            # nothing was blocked, so nothing is used up
                         self._save()
@@ -726,7 +755,8 @@ class Responder:
                             self._tell("🔎 The AI would block this address, but it was not blocked",
                                        f"{case['title']}. {exc}")
                 if case["state"] == "asking":
-                    case.update(state="suggested", note=hold, held=bool(hold) and not self._is_spared(case["source"]))
+                    case.update(state="suggested", note=hold,
+                                held=bool(hold) and not case["doubt"] and not self._is_spared(case["source"]))
                     self._tell("🛡️ Block suggested - your decision", f"{case['title']}. Open the dashboard to "
                                "approve or dismiss it.")
             return dict(case)
@@ -740,12 +770,12 @@ class Responder:
             return "the limit for automatic blocks this hour is reached"
         if self._is_spared(case["source"]):
             return "you lifted a block on this address not long ago"
-        return ""
+        return MAY_BE_OURS if case["doubt"] else ""
 
     def _is_spared(self, source: str) -> bool:
         return self._clock() - self._spared.get(source, float("-inf")) < SPARE_SECONDS
 
-    def _block(self, case: dict, refused, by: str, shown: bool) -> None:
+    def _block(self, case: dict, refused, by: str, shown: bool, routers=None) -> None:
         source, seconds = case["source"], CHOICES[case["choice"]]
         why_not = refused(source)
         if why_not:
@@ -760,7 +790,7 @@ class Responder:
             raise RespondError(f"{source} was not blocked: {exc}") from exc
         self._new_if_it_goes_on(source)
         self._why[source] = case["title"]
-        self._routers_then[source] = self._routers
+        self._routers_then[source] = self._routers if routers is None else _addresses(routers)
         length = "a day" if seconds >= 86400 else "an hour"
         case.update(state="blocked", since=self._clock(), note=f"blocked {by} for {length}")
         if shown:
@@ -772,12 +802,13 @@ class Responder:
         self._log(f"{source} blocked {by} for {length}", f"Reason: {case['title']}", source)
 
     # ------------------------------------------------------ the owner's clicks
-    def approve(self, case_id, refused, beside: str = "") -> dict:
-        """`beside`: the firewall that is in charge now. Not known: then nothing is said to hold."""
+    def approve(self, case_id, refused, beside: str = "", routers=None) -> dict:
+        """`beside`: the firewall that is in charge now. Not known: then nothing is said to hold.
+        `routers`: those of the look that `refused` judges by; if not given, those of the last `release`."""
         with self._lock:
             self._expire(self._clock())
             case = self._find(case_id, "suggested")
-            self._block(case, refused, by="with your approval", shown=self.holds(beside))
+            self._block(case, refused, by="with your approval", shown=self.holds(beside), routers=routers)
             return dict(case)
 
     def dismiss(self, case_id) -> dict:

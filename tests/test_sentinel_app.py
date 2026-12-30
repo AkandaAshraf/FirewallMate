@@ -181,7 +181,7 @@ def test_block_and_unblock_call_the_firewall_layer_and_notify(sentinel, monkeypa
     assert resp.status_code == 200 and calls[1] == ("unblock", "203.0.113.9") and len(toasts) == 1
     history = client.get("/api/events", headers=h).get_json()["events"]
     assert [e["title"] for e in history] == ["Lasting block on 203.0.113.9 undone",
-                                             "203.0.113.9 blocked until you undo it"]
+                                             "Block rule added for 203.0.113.9, until you undo it"]
     assert {e["source"] for e in history} == {"203.0.113.9"}
 
     assert client.get("/api/blocks", headers=h).get_json() == {"ok": True, "blocked": blocked_now}

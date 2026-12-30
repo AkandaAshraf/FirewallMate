@@ -19,7 +19,7 @@ from collections import defaultdict
 
 from flask import Flask, jsonify, render_template
 
-from ztmon import core, faults, vpn, web
+from ztmon import __version__, core, faults, vpn, web
 from ztmon.core import Poller, norm_ip
 from ztmon.threat import (
     SENSITIVE_PORTS,
@@ -80,7 +80,7 @@ def _build_nets(snap: dict):
 
 @app.route("/")
 def index():
-    return render_template("sessions.html")
+    return render_template("sessions.html", version=__version__)
 
 
 @app.route("/api/sessions")

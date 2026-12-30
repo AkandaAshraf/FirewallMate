@@ -6,6 +6,7 @@ about. Every test here reproduces one of those and fails on the old rules.
 The other half of each fix is in the same place: what must stay quiet so the
 fix does not become a false alarm.
 """
+import json
 from datetime import datetime, timedelta
 from itertools import pairwise
 
@@ -1446,6 +1447,14 @@ def test_a_connection_to_a_port_nothing_listens_on_is_a_bind_shell(snap, analyse
     assert event["severity"] == "warning" and event["meta"]["unlistened"] is True
     assert event["title"] == "ZeroTier peer connected to port 4444, which nothing listens on"
     assert "accepted this one and then stopped listening" in event["detail"]
+    # Whoever holds it is a shell or a tool for one, or else this PC may have called out from that port.
+    for proc, asks in (("nc", False), ("PowerShell", False), ("pwsh", False), ("cmd", False), ("sync-tool", True),
+                       ("", True)):
+        snap["tcp"] = [conn(ZT_IP, 4444, PEER, rport=51515, onZt=True, proc=proc)]
+        event = kinds(analyse(snap), "zt-inbound")[0]
+        assert (event["severity"], event["meta"].get("mayBeOurs", False)) == ("warning", asks), proc
+    snap["tcp"] = [listen(4444), conn(ZT_IP, 4444, PEER, rport=51515, onZt=True, proc="sync-tool")]
+    assert "mayBeOurs" not in kinds(analyse(snap), "zt-inbound")[0]["meta"]
     # over the local network that shape is too common to mean anything
     snap["tcp"] = [conn(LAN_IP, 4444, "192.168.50.77", rport=51515)]
     assert not kinds(analyse(snap), "inbound")
@@ -1513,6 +1522,39 @@ def test_who_came_in_is_remembered_for_as_long_as_the_connection_is_there(snap, 
     assert said() == [False] and said() == [False]
     assert said(tcp=snap["tcp"][:1]) == []
     assert said() == [True]                                         # another connection, of which nothing is known
+
+
+@pytest.mark.parametrize("port, rport", [(4444, 51515), (4444, 443), (51234, 40000)])
+@pytest.mark.parametrize("told_by", ["heard", "visits"])
+def test_whom_windows_saw_come_in_stays_a_visitor_without_any_doubt(snap, told_by, port, rport):
+    """A one-shot shell in a program of any name. The visitor chose the port on the other side, or the shell a high
+    one, and it became a note, or left the page, as soon as Windows' word was ten minutes old."""
+    row = conn(ZT_IP, port, PEER, rport=rport, onZt=True, proc="sync-tool")
+    word = {**row, "protocol": "tcp", "heard": told_by == "heard", "at": datetime.now().timestamp()}
+    detector = Detector(notify=False)
+
+    def said(**more):
+        return [e for e in detector.analyse({**snap, **more}) if e["kind"] == "zt-inbound"]
+    before = said(tcp=[row])
+    assert not [e for e in before if e["severity"] == "warning" and not e["meta"].get("mayBeOurs")]    # nobody knows
+    for more in {told_by: [word]}, {}, {}:
+        (event,) = said(tcp=[row], **more)
+        assert (event["severity"], event["source"], event["meta"]["port"]) == ("warning", PEER, port)
+        assert "mayBeOurs" not in event["meta"] and "asked for this" not in event["detail"], more
+    assert said(tcp=[]) == []                               # it is over, and so is what was known of it
+    assert [(e["severity"], e["title"], e["meta"].get("mayBeOurs")) for e in said(tcp=[row])] == [
+        (e["severity"], e["title"], e["meta"].get("mayBeOurs")) for e in before]
+
+
+def test_a_visitor_heard_between_two_passes_is_told_at_once_although_the_last_pass_was_not_sure(snap):
+    """The connection was there in the last pass, as one that this PC may have opened. Then Windows' word comes."""
+    row = conn(ZT_IP, 4444, PEER, rport=443, onZt=True, proc="sync-tool")
+    detector = Detector(notify=False)
+    detector.analyse({**snap, "tcp": [row]})
+    word = {**row, "protocol": "tcp", "heard": True, "folder": "program files", "at": datetime.now().timestamp()}
+    out = []
+    detector._connections(out, detector._context({**snap, "tcp": [row], "heard": [word]}), only_heard=True)
+    assert [(e["severity"], e["source"]) for e in out if e["kind"] == "zt-inbound"] == [("warning", PEER)]
 
 
 def test_the_ai_is_told_that_a_visitor_can_choose_the_port():
@@ -1639,6 +1681,18 @@ def test_the_same_notes_are_not_written_down_again_after_every_start(snap):
     snap["failedLogons"].append(failure("192.168.70.10"))
     Detector(notify=False).analyse(snap)
     assert lines() == ["10 new notes in one pass", "9 new notes in one pass", "10 new notes in one pass"]
+
+
+def test_a_line_that_others_may_have_written_keeps_no_notes_quiet(snap):
+    """A history carried over from a folder that others could write: they know how many notes there will be."""
+    snap["localIps"] += [f"192.168.70.{n}" for n in range(1, 11)]
+    snap["failedLogons"] = [failure(f"192.168.70.{n}") for n in range(1, 11)]
+    Detector(notify=False).analyse(snap)
+    [line] = [e for e in core.read_events() if e["kind"] == "summary"]
+    for more, lines in (({"unverified": True}, 2), ({}, 1)):
+        core.EVENTS_LOG.write_text(json.dumps({**line, **more}) + "\n", encoding="utf-8")
+        Detector(notify=False).analyse(snap)
+        assert len([e for e in core.read_events() if e["kind"] == "summary"]) == lines
 
 
 def test_as_many_other_notes_are_written_down(snap):

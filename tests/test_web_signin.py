@@ -13,7 +13,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from flask import Flask, jsonify, render_template
+from flask import Flask, jsonify
+from test_pages_say_what_they_know import INDEX
 
 from ztmon import web
 
@@ -380,7 +381,7 @@ def test_the_locked_page_names_its_shortcut_and_runs_no_code_of_its_own():
 def real_page(template):
     root = Path(web.__file__).parent.parent
     app = Flask(__name__, template_folder=str(root / "templates"), static_folder=str(root / "static"))
-    app.add_url_rule("/", "page", lambda: render_template(template))
+    app.add_url_rule("/", "page", INDEX[template])
     web.protect(app, PORT, key=KEY)
     return app.test_client()
 
@@ -396,10 +397,10 @@ def test_the_page_and_its_files_have_another_address_at_every_start(template, fi
         address = came.headers["Location"].partition("#")[0]
         shown = get(client, address)
         assert shown.status_code == 200 and shown.headers["Cache-Control"] == "no-store"
-        named = re.findall(r'(?:src|href)="([^":]*)"', shown.get_data(as_text=True))
+        named = re.findall(r'(?:src|href)="([^":#]*)"', shown.get_data(as_text=True))       # no jump inside the page
         assert len(named) == files and len(locked) == 1
         # also from the page without that address
-        assert named == re.findall(r'(?:src|href)="([^":]*)"', get(client, "/").get_data(as_text=True))
+        assert named == re.findall(r'(?:src|href)="([^":#]*)"', get(client, "/").get_data(as_text=True))
         for file in named + locked:
             sent = get(client, file)
             assert sent.status_code == 200 and sent.mimetype in ("text/javascript", "text/css"), file

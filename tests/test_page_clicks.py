@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 import test_integration as e2e
-from flask import Flask, Response, jsonify, render_template, request
+from flask import Flask, Response, jsonify, request
 from real_mouse import Browser
 from test_mesh import card
 from test_pages_say_what_they_know import ROOT
@@ -49,7 +49,7 @@ def line(sentinel, snap, tmp_path, monkeypatch):
     monkeypatch.setattr(sentinel_app.poller, "_snapshot", snap)
     monkeypatch.setattr(sentinel_app, "_latest_events", [finding(BAD), finding(WORSE)])
     app = Flask(__name__, template_folder=str(ROOT / "templates"), static_folder=str(ROOT / "static"))
-    app.add_url_rule("/", "page", lambda: render_template("sentinel.html"))
+    app.add_url_rule("/", "page", sentinel_app.index)
     line = SimpleNamespace(down=False, asked=0, posts=[], state=lambda state: state,       # what a test makes of it
                            post=lambda path, body: client.post(path, json=body, headers=headers))
 

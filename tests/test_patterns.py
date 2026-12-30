@@ -22,6 +22,7 @@ from pretend_patterns import (
     tool,
     written,
 )
+from test_limits_kept import held_by_another, windows
 
 from ztmon import core, ed25519, lists, patterns, remote, threat
 from ztmon.remote import Facts
@@ -48,9 +49,9 @@ def held(tmp_path):
     return held
 
 
-def again(held) -> patterns.Patterns:
+def again(held, daily: bool = True) -> patterns.Patterns:
     """The same PC after a restart."""
-    new = patterns.Patterns(keys=KEYS, clock=held.clock, came_with=held.folder / "came-with.json")
+    new = patterns.Patterns(lambda: daily, KEYS, held.clock, held.folder / "came-with.json")
     new.clock, new.folder = held.clock, held.folder
     return new
 
@@ -363,6 +364,41 @@ def test_what_came_with_the_program_counts_too(tmp_path):
     assert "from version 7" in held.take(signed(database(8)))
 
 
+def test_an_update_says_what_it_changed_also_after_a_restart(held):
+    first = database(5)["entries"]
+    new = [{**first[0], "severity": "info"}, first[1],
+           {**first[0], "id": "tool-new", "name": "Something new", "files": ["some-new"]}]
+    held.take(signed(database(5)))
+    held.take(signed(database(6, entries=new)))
+    said = "New: Something new; Changed: Example Tunnel; Taken out: Example network, Example folder"
+    assert held.view()["changed"] == said
+    held.begin(True)
+    held.failed(held.job(), "offline")                  # a check that fails takes nothing away
+    assert held.view()["changed"] == again(held).view()["changed"] == said
+    held.take(signed(database(7, entries=new)))
+    assert held.view()["changed"] == "The same patterns with a newer date"
+    held.clock.now += 2 * patterns.BY_HAND
+    assert held.begin(True) and held.job()              # from here on the notes on the disk are about version 7
+    assert again(held).view()["changed"] != ""
+    held.kept.write_bytes(signed(database(8)))
+    now = again(held)
+    assert (now.database.version, now.view()["changed"]) == (8, "")     # nobody knows what this one changed
+    held.kept.unlink()
+    assert again(held).view()["changed"] == ""
+
+
+def test_a_large_update_is_told_in_a_short_line():
+    def tool(n, name):
+        return {**ENTRIES[0], "id": f"tool-{n}", "name": name, "files": [f"some-tool-{n}"]}
+    many = [tool(n, f"Tool {n}") for n in range(400)]
+    new = patterns.read(written(database(2, entries=many)))
+    assert patterns.differs(patterns.EMPTY, new) == "New: Tool 0, Tool 1, Tool 2, Tool 3, Tool 4, Tool 5 and 394 more"
+    longest = [tool(n, f"Tool {n:03} {'x' * 31}") for n in range(60)]
+    was, now = (patterns.read(written(database(2, entries=rows))) for rows in (
+        longest[:40], [{**row, "severity": "info"} for row in longest[20:40]] + longest[40:]))
+    assert len(patterns.differs(was, now)) < 900        # what is kept of it from run to run
+
+
 def test_no_way_back_after_a_restart(held):
     held.take(signed(database(5)))
     held._save()
@@ -388,6 +424,107 @@ def test_no_way_back_when_the_kept_file_was_deleted_or_damaged(held):
         assert refused(new, signed(database(4))).kind == "old"
         # the same number may come once more, because the file with it is not there any more
         assert "to version 5" in new.take(data) and new.view()["gone"] is False
+
+
+def by_hand(held, data: bytes) -> str:
+    """The owner presses Update now, and this is what comes."""
+    assert held.begin(by_hand=True)
+    run = held.job()
+    held.part(run, data.decode("ascii"))
+    return held.done(run, len(data))
+
+
+@windows
+@pytest.mark.parametrize("daily", [True, False])
+def test_an_update_by_hand_stays_although_the_state_could_not_be_read_at_the_start(held, daily):
+    held.take(signed(database(3)))
+    held._save()
+    with held_by_another(held.state):
+        new = again(held, daily)
+        assert new.readable is False and new.database.version == 3
+    assert by_hand(new, signed(database(4))).startswith("Updated from version 3")
+    for _ in range(3):
+        new.due()                                       # every half minute
+        assert new.database.version == 4 and new.view()["kind"] == "updated"
+    assert again(new).database.version == 4 and json.loads(new.state.read_text(encoding="utf-8"))["highest"] == 4
+
+
+@windows
+@pytest.mark.parametrize("daily", [True, False])
+def test_nothing_newer_is_taken_while_the_state_cannot_be_read(held, daily):
+    held.take(signed(database(3)))
+    held._save()
+    files = held.state.read_bytes(), held.kept.read_bytes()
+    with held_by_another(held.state):
+        new = again(held, daily)
+        for _ in range(3):
+            assert not new.begin(by_hand=True) and not new.due() and not new.begin()
+        assert new.view()["running"] is False and new.job() is None
+        told = refused(new, signed(database(4)))        # nor when a file comes all the same
+        assert told.kind == "disk" and "could not be kept" in str(told) and "another program" in str(told)
+        new._save()
+    assert (held.state.read_bytes(), held.kept.read_bytes()) == files
+    new.due()                                           # with the daily check off as well
+    assert new.readable is True and "to version 4" in by_hand(new, signed(database(4)))
+
+
+@windows
+@pytest.mark.parametrize("daily", [True, False])
+def test_downloaded_patterns_that_are_held_at_the_start_are_used_as_soon_as_they_can_be_read(held, daily):
+    held.take(signed(database(5)))
+    held._save()
+    with held_by_another(held.kept):
+        new = again(held, daily)
+        assert new.database.version == 1 and "cannot be read" in new.view()["fault"]
+        assert new.due() is daily                       # a new download would help as well
+        if daily:
+            assert new.begin()
+            new.failed(new.job(), "offline")
+        for _ in range(3):
+            assert new.due() is False and new.database.version == 1     # and it is not tried every half minute
+        assert refused(new, signed(database(4))).kind == "old"
+    new.due()
+    view = new.view()
+    assert (view["version"], view["downloaded"], view["fault"], view["gone"]) == (5, True, "", False)
+    assert refused(new, signed(database(4))).kind == "old" and "to version 6" in new.take(signed(database(6)))
+
+
+@windows
+def test_a_held_file_that_is_gone_afterwards_is_said_to_be_gone(held):
+    held.take(signed(database(5)))
+    held._save()
+    with held_by_another(held.kept):
+        new = again(held, daily=False)
+        assert "cannot be read" in new.view()["fault"]
+    held.kept.unlink()
+    assert new.due() is False
+    view = new.view()
+    assert (view["fault"], view["gone"], view["version"], view["remembered"]) == ("", True, 1, 5)
+    assert "to version 5" in by_hand(new, signed(database(5))) and again(new).database.version == 5
+
+
+@windows
+def test_what_is_in_use_is_not_forgotten_by_the_second_look(held):
+    held.take(signed(database(5)))
+    held._save()
+    with held_by_another(held.state):
+        new = again(held)
+        assert new.database.version == 5
+        held.kept.unlink()
+    held.state.unlink()                                 # now both are gone, and version 5 is in use
+    new.due()
+    assert new.readable and new.database.version == 5 and new.view()["gone"] is False
+    assert refused(new, signed(database(4))).kind == "old"
+
+
+def test_a_fault_of_the_program_itself_is_not_forgotten_by_the_second_look(held, monkeypatch):
+    (held.folder / "came-with.json").write_text("{", encoding="ascii")
+    with monkeypatch.context() as busy:
+        busy.setattr(core, "read_kept", lambda path, what: (None, False))
+        new = again(held)
+    assert "came with the program" in new.fault
+    new.due()
+    assert new.readable and "came with the program" in new.view()["fault"]
 
 
 def test_no_way_back_when_only_the_state_was_deleted(held):

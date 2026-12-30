@@ -26,8 +26,8 @@ def quoted(text: str) -> list[str]:
 
 def test_package_lists_match_what_setup_installs(builder):
     setup = (ROOT / "setup.ps1").read_text(encoding="utf-8")
-    dirs = re.search(r"foreach \(\$dir in ([^)]+)\)", setup)
-    files = re.search(r"foreach \(\$file in ('sentinel_app\.py'[^)]+)\)", setup)
+    dirs = re.search(r"Install-Parts \$src \$dest \(@\(([^)]+)\) \+ \$files\)", setup)
+    files = re.search(r"\$files = ('sentinel_app\.py'[^|]+) \| Where-Object", setup)
     assert dirs and files, "the copy step in setup.ps1 changed shape; update this test"
     assert tuple(quoted(dirs.group(1))) == builder.PROGRAM_DIRS
     assert tuple(quoted(files.group(1))) == builder.PROGRAM_FILES

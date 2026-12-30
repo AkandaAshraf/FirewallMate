@@ -162,7 +162,7 @@ if ($state -eq 'free') {
     try {
         Start-ScheduledTask -TaskName $cfg.Task -ErrorAction Stop
     } catch {
-        Show-Message ("The scheduled task '$($cfg.Task)' is not registered yet.`n`n" +
+        Show-Message ("The scheduled task '$($cfg.Task)' is not there, or was switched off.`n`n" +
             "Right-click setup.ps1 and choose 'Run with PowerShell' to finish installing.") `
             'FirewallMate - setup needed' 'Warning'
         exit 1

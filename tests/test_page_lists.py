@@ -103,6 +103,22 @@ def test_what_went_wrong_and_a_newer_version_are_said(line, started, monkeypatch
     assert "downloading" not in page.text("#lists-state")
 
 
+def test_a_window_left_open_during_an_update_says_nothing_of_versions_any_more(line, started):
+    """It went on saying that the new version is out, on a PC that had it."""
+    page = line.page
+    whole_now(page)
+    assert page.text("#mast-version").strip() and "New in version" in page.text("#about")
+    line.down = 401
+    page.until("document.getElementById('headline').textContent === 'Locked'")
+    assert not page.text("#lists-ask").strip()
+    shown = "[...document.querySelectorAll('#mast-version, #about')].filter((e) => e.offsetParent).length"
+    assert page.value(shown) == 0
+    line.down = False
+    page.until("document.getElementById('headline').textContent !== 'Locked'")
+    page.until("document.getElementById('lists-ask').textContent.includes('9.1.0')")
+    assert page.value(shown) == 2
+
+
 @pytest.mark.parametrize("wide", [360, 1400])
 def test_it_can_be_read_and_nothing_is_cut_off(line, started, wide):
     page = line.page

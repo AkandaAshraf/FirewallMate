@@ -111,6 +111,68 @@ def test_missing_files_stop_the_release(bench, tool):
         run()
 
 
+@pytest.fixture
+def lists(bench, tool, monkeypatch):
+    clam, _, folder = bench
+    files = [folder / "patterns.json", folder / "patterns.signed"]
+    for path in files:
+        path.write_text("some patterns", encoding="ascii")
+
+    def run(*more):
+        monkeypatch.setattr("sys.argv", ["x", "--files", *map(str, files), *more])
+        tool.main()
+    return clam, run, files
+
+
+def test_the_pattern_database_is_scanned_by_itself(lists, capsys):
+    clam, run, files = lists
+    run()
+    said = capsys.readouterr().out
+    assert "scanned patterns.json, patterns.signed. No threat was found. One scan cannot prove" in said
+    [scan] = [call for call in clam.calls if any(a.startswith("--file-list=") for a in call)]
+    assert {"--alert-exceeds-max=yes", "--fail-if-cvd-older-than=3"} <= set(scan)
+    assert ("--no-summary", "-") in clam.calls                      # the scanner itself was tried first
+    assert not (files[0].parent / "scan").exists()
+
+
+@pytest.mark.parametrize("name", ["patterns.json", "patterns.signed"])
+@pytest.mark.parametrize("said", ["Win.Test FOUND", "Heuristics.Limits.Exceeded.MaxFileSize FOUND", "Excluded", ""])
+def test_a_pattern_file_that_is_found_or_skipped_is_red(lists, capsys, name, said):
+    clam, run, _ = lists
+    clam.odd[name] = said
+    with pytest.raises(SystemExit, match="not scanned with a clean result"):
+        run()
+    assert "No threat was found" not in capsys.readouterr().out
+
+
+def test_a_pattern_file_that_is_missing_or_empty_and_an_old_database_are_red(lists):
+    clam, run, files = lists
+    clam.code = 2
+    with pytest.raises(SystemExit, match="ended with code 2"):
+        run()
+    clam.code, clam.notices = 0, False
+    with pytest.raises(SystemExit, match="did not notice the harmless test file"):
+        run()
+    clam.notices = True
+    files[1].write_bytes(b"")
+    with pytest.raises(SystemExit, match=r"missing or empty: patterns\.signed"):
+        run()
+    files[1].unlink()
+    with pytest.raises(SystemExit, match=r"missing or empty: patterns\.signed"):
+        run()
+
+
+def test_half_an_order_is_refused(lists, tool, monkeypatch, capsys):
+    _, run, _ = lists
+    with pytest.raises(SystemExit):
+        run("--out", "scan")
+    for args in ([], ["--packages", "dist", "--contents", "stage"], ["--out", "scan"]):
+        monkeypatch.setattr("sys.argv", ["x", *args])
+        with pytest.raises(SystemExit):
+            tool.main()
+    assert "either --files, or --packages" in capsys.readouterr().err
+
+
 def test_nothing_is_published_without_the_scan():
     tests = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
     release = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")

@@ -14,6 +14,7 @@
     <div class="mast-id">
       <h1 class="mast-title">FirewallMate</h1>
       <div class="mast-sub" id="mast-sub">a second pair of eyes on your firewall</div>
+      <a class="mast-version" id="mast-version" href="#about">version {{ version }}</a>
     </div>
 
     <div class="verdict">
@@ -327,7 +328,8 @@
       <div class="card-body pad">
         <p class="fw-help">A block here is a rule in Windows Firewall. While that is in charge and switched on, the
           block stops everything that comes in from that address, on every network, also after a restart. The card Firewall
-          below says whether it is. This PC can still connect to the address. One address can be shared by several people or
+          below says whether it is. No block here is tried out: <strong>Test that blocks hold</strong> tries the temporary
+          blocks of the AI firewall, which are made in another way. This PC can still connect to the address. One address can be shared by several people or
           devices, and one device can have several, above all with IPv6. Undo it with the ✕.</p>
         <div class="ai-help warn" id="block-problem"></div>
         <div class="row" style="margin-bottom:12px">
@@ -368,6 +370,29 @@
         </thead>
         <tbody id="fw-rows"></tbody>
       </table>
+    </div>
+  </section>
+
+  <!-- it comes with the program, so it can be read without the internet -->
+  <section class="card about" id="about" style="margin-top:18px">
+    <div class="card-head">
+      <h2 class="eyebrow">About <em>who makes it, and what is new</em></h2>
+      <span class="eyebrow">version {{ version }}</span>
+    </div>
+    <div class="card-body pad">
+      <p class="fw-help">FirewallMate is made by Akanda Wahid-Ul-Ashraf. The code was written largely by AI agents, and
+        it is not a finished product: use it at your own risk.</p>
+      <h3>New in version {{ version }}</h3>
+      <ul class="fw-help">{% for line in news %}
+        <li>{{ line }}</li>{% endfor %}
+      </ul>
+      <p class="fw-help">Licence: private use on your own computer is free under The Robot Shrug License 1.2. Every
+        company, public office or other organisation needs written permission first. There is one exception, in
+        section 5A. The licence text is the authority; this line is not. It is the file LICENSE in the folder of the program.</p>
+      <div class="row">
+        <a class="btn" href="https://firewallmate.com" target="_blank" rel="noopener noreferrer">firewallmate.com</a>
+        <a class="btn" href="https://github.com/AkandaAshraf/FirewallMate/releases" target="_blank" rel="noopener noreferrer">All versions on GitHub</a>
+      </div>
     </div>
   </section>
 

@@ -1,10 +1,11 @@
 """The Firewall card: the rules that let other machines in, and a switch.
 
 FirewallMate is not a firewall; Windows Firewall is. This module reads
-Windows Firewall's enabled inbound Allow rules - the only things that let a
-connection this PC did not ask for come in - and says for each one what it
-lets in, from where, and on which kind of network. Any one of them can be
-switched off from the dashboard, and switched back on again.
+Windows Firewall's enabled inbound Allow rules - what lets in a connection
+this PC did not ask for, while the firewall is on and set to block the rest -
+and says for each one what it lets in, from where, and on which kind of
+network. Any one of them can be switched off from the dashboard, and switched
+back on again.
 
 Nothing is ever deleted or created here, and nothing happens without a click.
 

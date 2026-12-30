@@ -441,7 +441,7 @@
                  e.kind === "listed" ? "I know this address: stop alerts from" : "Trust: stop alerts from"} ${esc(e.source)}</button>`}
                ${!blockable(e) ? "" : blockedIps.has(e.source)
                  ? (blockProblem ? `<span class="chip c-warn" title="${esc(blockProblem)}">block saved, not known to work</span>`
-                                 : `<span class="chip c-good">blocked until you undo it</span>`)
+                                 : `<span class="chip c-good">block rule is on until you undo it</span>`)
                  : `<button class="btn danger" data-block="${esc(e.source)}"
                       data-reason="${esc(e.title)}" title="While Windows Firewall is in charge and switched on, this stops everything that comes in from this address, on every network, until you undo it in the Blocked card. Several people or devices can share one address."
                       >Block ${esc(e.source)} until I undo it</button>`}`
@@ -962,7 +962,7 @@
     const host = $("block-list");
     draw(host, rows.length
       ? `<div class="row">${rows.map((r) =>
-          `<span class="chip ${r.enabled ? "c-crit" : ""}">${esc(r.ip)}${r.enabled ? "" : " (rule is off)"}
+          `<span class="chip ${r.enabled ? "c-crit" : ""}">${esc(r.ip)}${r.enabled ? "" : " (blocks nothing now)"}
             <button class="btn" style="padding:0 4px;border:0;letter-spacing:0"
               data-unblock="${esc(r.ip)}" aria-label="Unblock ${esc(r.ip)}">✕</button>
           </span>`).join("")}</div>${rows.filter((r) => r.conflict).map((r) =>
@@ -1251,7 +1251,7 @@
       if (d < since) continue;
       const day = d.toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "long" });
       if (!days.has(day)) days.set(day, new Map());
-      const seen = days.get(day), id = `${e.severity}|${e.title}|${e.mistaken}`;
+      const seen = days.get(day), id = `${e.severity}|${e.title}|${e.mistaken}|${Boolean(e.unverified)}`;
       if (seen.has(id)) seen.get(id).times += 1;
       else seen.set(id, { e, at: d, times: 1 });
     }
@@ -1263,6 +1263,7 @@
         <span><span class="chip ${SEV_CHIP[r.e.severity] || ""}">${esc(r.e.severity)}</span></span>
         <span>${esc(r.e.title)}${r.times > 1 ? ` <span class="faint">and ${r.times - 1} more that day</span>` : ""}${
           r.e.mistaken ? `<div class="faint">${esc(r.e.mistaken)}</div>` : ""}${
+          r.e.unverified ? `<div class="faint">Unverified: carried over from an old folder that other programs could change, so one of them may have written this.</div>` : ""}${
           odd(r.e) ? `<div class="faint">When exactly is not known: its time cannot be right. It was on this day or before.</div>` : ""}</span></div>`).join("")}</div>`).join("")
       || `<div class="empty">Nothing was found in the last 7 days.</div>`);
   }
@@ -1538,6 +1539,10 @@
     say("note", "This window is no longer signed in.");
     $("checked").textContent = "";
     $("foot-live").textContent = "locked";
+    // After an update this window still belongs to the version before: what it says of versions is no longer true.
+    draw($("lists-ask"), "");
+    for (const id of ["mast-version", "about"]) $(id).hidden = true;
+    $("foot-version").textContent = "FirewallMate";
     draw($("banners"),
       `<div class="banner err" role="alert"><span class="banner-k">Signed out</span><span>${
         signedIn.out("FirewallMate")}</span></div>`);
@@ -1589,7 +1594,7 @@
     if (btn) { btn.disabled = true; btn.textContent = action === "block" ? "Blocking…" : "…"; }
     const res = await post("/api/block", { action, ip, reason });
     if (res.ok && res.warning) notice(`Saved, but it may do nothing: ${res.warning}`);
-    else if (res.ok) notice(action === "block" ? `Blocked until you undo it: ${res.ip}. Nothing comes in from it any more, on any network.${
+    else if (res.ok) notice(action === "block" ? `Block rule added for ${res.ip}, until you undo it. Windows Firewall should now stop what comes in from it, on every network. That was not tried out.${
       res.ip.includes(":") ? " A device with such an IPv6 address has others, and may come back with one of those." : ""}`
       : `No longer blocked: ${res.ip}.`, true);
     await refresh();
@@ -1773,6 +1778,7 @@
     say("patterns-help", [
       p.version ? `In use: version ${p.version}, made ${p.made}, good until ${p.expires}, ${
         p.downloaded ? "downloaded" : "as it came with the program"}.` : "",
+      p.changed ? `What the last update changed: ${p.changed}.` : "",
       p.expired && p.setUp ? `It is past that date. Its patterns stay in use. ${p.kind === "program" ? "The newer one needs a newer FirewallMate."
         : !p.daily ? "The daily check is off, so no newer one was looked for: press Update now."
         : p.problem ? "The last check failed. If that goes on, somebody may be keeping updates from this PC: press Update now."
@@ -1867,6 +1873,7 @@
     part("Threat lists", () => renderLists(state.lists, state.version));
     part("Detection patterns", () => renderPatterns(state.patterns));
     $("foot-version").textContent = `FirewallMate ${state.version || ""}`;
+    for (const id of ["mast-version", "about"]) $(id).hidden = false;
     $("btn-notify").textContent = state.notify ? "Notifications: on" : "Notifications: off";
     $("btn-notify").setAttribute("aria-pressed", String(Boolean(state.notify)));
     $("btn-notify").title = state.notify ? "Press to switch them off. This page and the history go on." : "Press to switch them on";

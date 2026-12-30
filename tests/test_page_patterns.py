@@ -58,6 +58,7 @@ def test_update_now_says_from_which_version_to_which_and_then_that_it_is_the_new
     hand_over(signed(database(3)))
     page.until("document.getElementById('patterns-result').textContent.includes('Updated from version 1 of')")
     assert "to version 3 of" in page.text("#patterns-result") and "In use: version 3" in page.text("#patterns-help")
+    assert "What the last update changed: The same patterns with a newer date." in page.text("#patterns-help")
     assert page.text("#patterns-state").lower() == "up to date as far as known"
     assert "seconds left" in page.value("document.getElementById('patterns-now').title")
     app.pattern_set._clock.now += 2 * patterns.BY_HAND

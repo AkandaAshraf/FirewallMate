@@ -407,6 +407,14 @@ def test_an_ai_is_told_that_an_old_alarm_was_most_likely_false():
     assert "8.8.4.4" not in str(rows)
 
 
+def test_an_ai_is_told_which_lines_others_may_have_written():
+    from ztmon import redact
+    red = redact.Redactor()
+    rows = redact._history([old_line(version="2.1.0"), old_line(version="2.1.0", unverified=True)], red)
+    assert [(r["alerts"], "unverified_from_a_folder_that_others_could_change" in r) for r in rows] in (
+        [(1, False), (1, True)], [(1, True), (1, False)])
+
+
 def test_a_program_that_never_stops_talking_does_not_fill_the_memory(monkeypatch):
     monkeypatch.setattr(core, "MAX_OUTPUT", 200_000)
     done = core._run([sys.executable, "-c", "import sys\nfor _ in range(100): sys.stdout.write('x' * 65536)"], 60, None)

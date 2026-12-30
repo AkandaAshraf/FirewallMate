@@ -201,7 +201,13 @@ as after a restart, says so, and the shortcut puts a new one in its place. This 
 Brave, Chrome, Chromium or Edge; with another browser each click opens a new tab.
 
 To update, run the newer installer. It closes the open windows of the dashboards, and no
-other window of your browser; those of version 1.6.0 and older you close yourself. FirewallMate stays with the Windows account it
+other window of your browser; those of version 1.6.0 and older you close yourself. The new version is copied
+beside the one that is there and takes its place only when all of it is on the disk. If the update is cut off
+before that, by a power cut for example, the version before is still whole and starts when you next sign in. Run
+the installer again then. If the update fails for another reason, FirewallMate is started again at once.
+There is one exception: a file in the program's folder that ordinary programs can change could give them
+administrator rights. The installer names it and switches FirewallMate off, and nothing watches this PC until you
+have deleted that file and run the installer again. FirewallMate stays with the Windows account it
 was installed for, whoever is signed in when you update; to give it to another
 account, uninstall it first and install it again there. To uninstall, use **Installed apps** in
 Windows Settings. It asks whether to delete the alert history, the trusted
@@ -227,7 +233,9 @@ Old shortcuts on your own desktop go when you first open a dashboard from a new 
   the old ones needs the new names.
 - New blocks are Windows Firewall rules called `FirewallMate Block <address>`.
   Older ones keep the name `ZTSentinel Block <address>` and can still be
-  removed on the dashboard.
+  removed on the dashboard. FirewallMate gives its rules a mark that Windows keeps, so a rule
+  of yours with such a name is not replaced or removed. Rules made by 2.2.0 and earlier have no
+  mark; they count as long as they still block that one address.
 - If you pinned the old shortcuts to the taskbar or Start, unpin them and pin the
   new ones: the old ones point to a folder that is gone.
 - The dashboard window has a new browser profile. The old one stays in
@@ -272,7 +280,7 @@ powershell -ExecutionPolicy Bypass -File setup.ps1 -AllowUserPython
 If `C:\ProgramData\FirewallMate` already exists and is not locked down
 (something other than setup created it), setup moves it aside to
 `FirewallMate.set-aside-<date>` and starts with a new folder. The alert
-history is carried over; the access key and the trusted list are not.
+history is carried over, each line marked as unverified; the access key and the trusted list are not.
 
 To uninstall, use the copy of setup that was installed. The first line keeps
 your alert history; the second also deletes it, with the trusted list, the settings of the
@@ -643,7 +651,7 @@ told instead.
 |---|---|
 | Advice only | you are told; nothing is blocked |
 | Ask first (the default) | you are asked, and one click within the hour blocks |
-| Automatic | the address is blocked and you are told, at most 5 an hour. Past that, and for an address whose block you lifted in the last day, you are asked, as in Ask first |
+| Automatic | the address is blocked and you are told, at most 5 an hour. Past that, for an address whose block you lifted in the last day, and for a connection that this PC may have opened itself, you are asked, as in Ask first |
 
 A suggested block waits one hour for your click. After that nothing is blocked, and as a rule
 the AI is not asked about the same finding again for a day, unless it gets worse.
@@ -867,9 +875,10 @@ How it is checked, and how the keys are kept, is in [docs/patterns.md](docs/patt
 ### Closing the door: `harden.ps1`
 
 While Windows Firewall is in charge, it blocks inbound traffic by default and
-lets replies to your own connections back in. The only other way in is an enabled inbound *Allow*
+lets replies to your own connections back in. The other way in is an enabled inbound *Allow*
 rule, and a rule that names neither a program nor a port lets anything
-listening accept unsolicited traffic.
+listening accept unsolicited traffic. (If a profile is off, or set to allow what no rule
+blocks, everything gets in there. FirewallMate warns about both, and so does the script.)
 
 FirewallMate reports those rules where they apply to the **Public** profile
 (where ZeroTier adapters sit unless you made that network *Private* in Windows), graded by
@@ -884,7 +893,8 @@ A rule for Private networks only is not reported here, and `harden.ps1` does not
 you made a ZeroTier network Private, look at *Which rules let in too much?* on the Firewall
 card: that also covers the networks in use.
 
-`harden.ps1` acts on them:
+`harden.ps1` switches off the widest of them, those open to every program. It does not close the
+PC: what a rule for one program or one port lets in still gets in.
 
 ```powershell
 cd "C:\Program Files\FirewallMate"
@@ -905,8 +915,9 @@ lets traffic in.
 
 FirewallMate is not a firewall: Windows Firewall is, unless another
 security product has taken over from it. The **Firewall** card at the bottom of the dashboard shows Windows
-Firewall's enabled inbound *Allow* rules, the only things that let in a
-connection this PC did not ask for. For each one it shows what it lets in
+Firewall's enabled inbound *Allow* rules. While the firewall is on and set to
+block the rest, as is normal, only they let in a connection this PC did not
+ask for. For each one it shows what it lets in
 (protocol and ports), for which program, from where, and on which kind of
 network. Rules a finding points at come first, with that finding next to
 them.
@@ -1403,7 +1414,8 @@ Please report security problems privately: see [SECURITY.md](SECURITY.md).
   because Windows then gives the new folder to your account and not to the
   administrators. This was not tried.
 - **Alerts carried over from an old version** are only as good as the old folder: a
-  program that could write to it could have added false ones.
+  program that could write to it could have added false ones. From such a folder each line says
+  "Unverified" in the history, and to the AI. Lines carried over by 2.2.0 or earlier do not say so.
 - **Checked by its authors, not independently.** The security review that
   shaped this version was done by AI agents attacking the code; several of
   the defences that only matter with two Windows accounts, or with
@@ -1473,8 +1485,10 @@ blocks an address that belongs to nobody (192.0.2.7) for a moment.
 
 Windows PowerShell 5.1 runs the scripts; the page tests use a Chromium browser.
 The workflow in `.github/workflows/tests.yml` runs the suite on Windows Server
-2022 and 2025 with Python 3.11 to 3.14 on every push. Windows 10, and Windows
-11 Pro and Enterprise, have not been tried yet; reports are welcome.
+2022 and 2025 with Python 3.11 to 3.14 on every push. Only new detection patterns,
+which are data, get a [shorter check](docs/patterns.md#the-short-way-on-github).
+Windows 10, and Windows 11 Pro and Enterprise, have not been tried yet; reports
+are welcome.
 
 ### Project layout
 
@@ -1518,6 +1532,7 @@ ztmon/plain.py      reads JSON so that no odd form of it can stop a page or a ch
 ztmon/install.py    what the installer does after copying the files
 ztmon/open.py       what the shortcuts start: opens a dashboard
 ztmon/clean_start.py    runs first in every program: drops variables that could make it load other code
+ztmon/news.py       what is new in this version, for the part About of the page
 ztmon/window.py     which windows are the dashboards': one is left of each, an update closes them
 installer/          the one-file installer (Inno Setup) and the notice it shows
 setup.ps1           install / update / uninstall, from the zip or a checkout

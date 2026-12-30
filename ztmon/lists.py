@@ -415,12 +415,16 @@ class Lists:
                 self._build()
             if not on or self._run:
                 return False
-            if not self.readable:
-                self._load()
-                if not self.readable:
-                    return False                        # what is there now must not be written over
+            if not self._known():
+                return False                            # what is there now must not be written over
             moment = last_moment(now, at, self._spread)
             return bool(self._wanting(moment)) and now >= max(self._next_try(moment), self._not_before)
+
+    def _known(self) -> bool:
+        """Could what this PC has had be read? If another program held it at the start, it is tried again."""
+        if not self.readable:
+            self._load()
+        return self.readable
 
     def _next_try(self, moment: float) -> float:
         """The earliest time for the next download, by those already tried for this day."""
@@ -451,7 +455,7 @@ class Lists:
         with self._lock:
             now = self._clock()
             self._end_late(now)
-            if self._run or (self.wait() if by_hand else not self.due()):
+            if self._run or not self._known() or (self.wait() if by_hand else not self.due()):
                 return False
             wanted = [*SOURCES, "release"] if by_hand else self._wanting(
                 last_moment(now, self._chosen()[1], self._spread))

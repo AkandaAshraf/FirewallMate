@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 import test_integration as e2e
-from flask import Flask, jsonify, render_template
+from flask import Flask, jsonify
 
 import sentinel_app
 import sessions_app
@@ -67,10 +67,14 @@ def test_only_a_loopback_listener_is_local_only(sessions, snap, local, exposed):
 
 
 # ------------------------------------------------------------------------------ what is shown
+# Each page as the program itself gives it, with the version and everything else that it puts in.
+INDEX = {"sentinel.html": sentinel_app.index, "sessions.html": sessions_app.index}
+
+
 def shown(page: str, answers: dict, tmp_path, monkeypatch) -> str:
     """The page as a real browser draws it, given these answers from the API."""
     app = Flask(__name__, template_folder=str(ROOT / "templates"), static_folder=str(ROOT / "static"))
-    app.add_url_rule("/", "page", lambda: render_template(page))
+    app.add_url_rule("/", "page", INDEX[page])
     for path, answer in answers.items():
         app.add_url_rule(path, path, lambda answer=answer: jsonify(answer))
     sock = web.listen_socket(0)
@@ -102,8 +106,8 @@ def test_a_block_rule_that_is_off_is_not_shown_as_a_block(sentinel, snap, tmp_pa
                         lambda: [{"ip": OFF, "enabled": False}, {"ip": ON, "enabled": True}])
     state = client.get("/api/state", headers=headers).get_json()
     dom = shown("sentinel.html", {"/api/state": state}, tmp_path, monkeypatch)
-    assert f'data-block="{OFF}"' in dom and f"{OFF} (rule is off)" in dom
-    assert f'data-block="{ON}"' not in dom and f"{ON} (rule is off)" not in dom
+    assert f'data-block="{OFF}"' in dom and f"{OFF} (blocks nothing now)" in dom
+    assert f'data-block="{ON}"' not in dom and f"{ON} (blocks nothing now)" not in dom
 
 
 @pytest.mark.integration

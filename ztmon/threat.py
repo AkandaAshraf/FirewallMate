@@ -647,6 +647,8 @@ _WIDE = 1000                    # a rule for more ports than this is about none 
 _FOR_OTHERS = frozenset({"bash", "cmd", "conhost", "cscript", "dllhost", "forfiles", "hh", "installutil", "msbuild",
                          "mshta", "msiexec", "powershell", "powershell_ise", "regasm", "regsvcs", "regsvr32",
                          "rundll32", "wmic", "wscript", "wsl"})
+# Who holds the connection of a one-shot remote shell: one of those, or a tool that ties a shell to a port.
+_SHELLS = _FOR_OTHERS | {"nc", "nc64", "ncat", "netcat", "powercat", "pwsh", "socat"}
 
 
 _SIGNED_IN_TO = frozenset({"termservice", "lanmanserver", "winrm", "sshd"})
@@ -1953,7 +1955,9 @@ class Detector:
         which = hashlib.sha256("\n".join(keys).encode("utf-8", "replace")).hexdigest()
         if self._last_notes is None:
             try:
-                old = next((e for e in core.read_events(200, {"info"}) if e.get("key") == "notes"), {})
+                # one that somebody else may have written must not keep this quiet
+                old = next((e for e in core.read_events(200, {"info"})
+                            if e.get("key") == "notes" and not e.get("unverified")), {})
             except (OSError, ValueError):
                 old = {}
             self._last_notes = which
@@ -2879,11 +2883,14 @@ class Detector:
             if told and told["severity"] != "info":
                 continue                        # open during the pass, or the UDP half of the same visit
             how = classify_connection(c, listening, classes, dynamic_start)
+            lport = c.get("lport")
+            taken = (remote, lport) in self._came_in
             if heard:                           # Windows said so: a program here took it
                 how.update(direction="inbound", unlistened=False, unsure=False)
+            elif taken and not only_heard:      # and that stays true for as long as it is open
+                how.update(direction="inbound", unsure=False)
             if (how["direction"] != "inbound" and not how["unsure"]) or how["via"] not in ("zt", "vpn", "lan"):
                 continue
-            lport = c.get("lport")
             if ctx.chatter(c):
                 continue
             # A remote-control program is one on any port; a number like 4000 alone says little.
@@ -2892,8 +2899,7 @@ class Detector:
             svc, control = ctx.service(lport, proc)
             # Nothing calls out from a port for remote control or files: whoever is there came in. A remote-control
             # program at a port of its own may.
-            how["either"] = (how["either"] and not control and not heard
-                             and (remote, lport) not in self._came_in)
+            how["either"] = how["either"] and not control and not heard and not taken
             if tool:
                 svc, control = f"{tool} (remote control)", True
             label = (svc if tool else _named(svc, lport, proc)) if svc else f"port {lport}"
@@ -2927,10 +2933,12 @@ class Detector:
                 sev = "warning"
                 title = f"{who} connected to port {lport}, which nothing listens on"
                 detail = (f"{remote} has a connection to local port {lport} on {where} "
-                          f"(process: {proc}), but nothing is listening there now. Windows does "
-                          "not pick a port that low for connections it opens itself, so most "
-                          "likely a program here accepted this one and then stopped listening. "
-                          "A program that asked for this very port to call out looks the same.")
+                          f"(process: {proc}), but nothing is listening there now. ")
+                detail += ("Windows saw it come in: a program here accepted this one and then stopped listening."
+                           if taken else
+                           "Windows does not pick a port that low for connections it opens itself, so most "
+                           "likely a program here accepted this one and then stopped listening. "
+                           "A program that asked for this very port to call out looks the same.")
             elif how["unsure"]:
                 sev = "info"
                 title = f"A connection between port {lport} here and a service port of {remote}"
@@ -2956,6 +2964,9 @@ class Detector:
                 "title": title, "detail": detail, "source": remote,
                 "meta": {"port": lport, "service": svc, "proc": proc, "via": via,
                          "nwid": c.get("ztNwid"), "local": local, "unlistened": how["unlistened"],
+                         # said for the AI firewall, which then asks the owner: see Responder.consider
+                         **({"mayBeOurs": True} if how["unlistened"] and not taken and proc.lower() not in _SHELLS
+                            else {}),
                          **({"either": True} if how["either"] else {}),
                          **({"heard": True} if heard else {}), **({"protocol": "udp"} if udp else {})}}
         lately = [e for e in found.values() if e["meta"].get("heard")]

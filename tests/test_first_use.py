@@ -318,6 +318,8 @@ def test_the_newest_finding_may_be_one_that_is_over(web, monkeypatch):
     core.append_event({"key": "old", "severity": "warning", "kind": "inbound", "title": "older", "detail": "d"})
     core.append_event({"key": "new", "severity": "warning", "kind": "inbound", "title": "newer", "detail": "d"})
     core.append_event({"key": "r", "severity": "info", "kind": "response", "title": "a block", "detail": "d"})
+    core.append_event({"key": "u", "severity": "critical", "kind": "inbound", "title": "made up?", "detail": "d",
+                       "unverified": True})                 # out of a folder that others could write
     assert web.post("/api/ask", key="ask:newest")[1]["question"]["title"] == "Explain the newest finding: newer"
     [question] = web.poll()["questions"]
     assert (question["key"], question["past"]) == ("new", True)
