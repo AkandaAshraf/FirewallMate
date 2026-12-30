@@ -37,11 +37,21 @@ function Check($what, [bool]$ok) {
 }
 $listed = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{B0B6E0B3-3C0F-4E0B-9C55-6F1C5B7E2D41}_is1'
 function Get-Listed { return [string](Get-ItemProperty $listed -ErrorAction SilentlyContinue).DisplayVersion }
-function Get-LastRun($name) { return (Get-ScheduledTaskInfo -TaskName $name -ErrorAction SilentlyContinue).LastRunTime }
 function Test-Task($name) { return $null -ne (Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue) }
 function Get-Ours {
     return @(Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' or Name='python.exe'" | Where-Object {
         $_.CommandLine -match 'Program Files\\(FirewallMate|ZeroTierSentinel)\\' })
+}
+function Test-Started($what, $script, $since) {
+    # By the program that runs, not by the time that the task tells: Windows Server 2022 puts the minute in the place
+    # of its seconds, so two starts in one minute look the same there.
+    for ($i = 0; $i -lt 40; $i++) {
+        $runs = @(Get-Ours | Where-Object { $_.CommandLine -match "\\$([regex]::Escape($script))" -and $_.CreationDate -gt $since })
+        if ($runs.Count) { break }
+        Start-Sleep -Milliseconds 500
+    }
+    Write-Host "    | $script runs since: $(($runs | ForEach-Object { $_.CreationDate }) -join ', '); the installer began $since"
+    Check $what ($runs.Count -gt 0)
 }
 function Stop-Ours {
     # And the PowerShell that reads the firewall: it outlives its dashboard and has files of the program open.
@@ -499,18 +509,15 @@ function Test-BrokenUpdates {
     Test-Running "$($new.Program)\python\python.exe" $new.Program $new.State
 
     Write-Host '== an update that finds a file of the version before in use'
-    $helperRan = Get-LastRun 'FirewallMate Advisor'
+    $began = Get-Date
     $held = [IO.File]::Open("$($new.Program)\static\sentinel.ico", 'Open', 'Read', 'None')
     try { $code = Invoke-Installer @() } finally { $held.Close() }
     Check 'it does not say that it worked' ($code -eq 1)
     Test-Whole 'the version before is whole again' $was
     Check "Windows still lists the version that is there, $(Get-Listed)" ((Get-Listed) -eq '2.2.0')
     if ($script:tasksRun) {
-        for ($i = 0; $i -lt 40 -and -not @(Get-Ours).Count; $i++) { Start-Sleep -Milliseconds 500 }
-        Check 'the version before was started again' (@(Get-Ours).Count -gt 0)
-        for ($i = 0; $i -lt 40 -and (Get-LastRun 'FirewallMate Advisor') -le $helperRan; $i++) { Start-Sleep -Milliseconds 500 }
-        Write-Host "    | its last start was $helperRan, and is $(Get-LastRun 'FirewallMate Advisor') now; asked $($i + 1) time(s), until $(Get-Date)"
-        Check 'and its AI helper too' ((Get-LastRun 'FirewallMate Advisor') -gt $helperRan)
+        Test-Started 'the version before was started again' 'sentinel_app.py' $began
+        Test-Started 'and its AI helper too' 'advisor.py' $began
     }
     foreach ($name in $atSignIn) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
     Stop-Ours
