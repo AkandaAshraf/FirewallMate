@@ -85,7 +85,7 @@ class Pretend:
 
 
 @pytest.fixture
-def pc():
+def pc(another_number):
     (core.DATA / "remote-tools.json").unlink(missing_ok=True)
     yield Pretend()
     (core.DATA / "remote-tools.json").unlink(missing_ok=True)
@@ -274,6 +274,13 @@ def clock(page, monkeypatch):
     monkeypatch.setattr(app.threat.time, "time", lambda: at[0])
     monkeypatch.setattr(page.tools, "_clock", lambda: at[0])
     return at
+
+
+def test_a_look_leaves_out_itself_and_no_other(pc, monkeypatch):
+    pc.start(os.getpid(), DOWNLOADS + "AnyDesk.exe")            # a pretend one may have the number of this test run
+    assert [list(row["pids"]) for row in watched(pc).view()["running"]] == [[os.getpid()]]
+    monkeypatch.setattr(remote, "os", os)
+    assert watched(pc).view()["running"] == []
 
 
 def copies(page, clock, looks, each, seconds=2.0):

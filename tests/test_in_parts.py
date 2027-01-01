@@ -1,4 +1,5 @@
 """The tests in parts on GitHub (tools/in_parts.py): whatever is missing afterwards is said. On a small program."""
+import ast
 import configparser
 import importlib.util
 import re
@@ -141,3 +142,40 @@ def test_the_workflow_starts_each_part_and_puts_all_of_them_together():
     assert re.findall(r"^          pattern: (.+)\n          path: (.+)$", whole, re.MULTILINE) == [
         (f"{name.replace('${{ matrix.os }}', system)}*", system) for system in systems.split(", ")]
     assert re.findall(r"in_parts\.py together (.+)", whole) == [f"{of} {system}" for system in systems.split(", ")]
+
+
+def test_every_file_can_be_loaded_where_there_is_no_windows():
+    """GitHub runs the tests on Linux too, and one file that does not load there ends that before the first test."""
+    only_there = {"winreg", "msvcrt", "_winapi", "winsound", "WinDLL", "windll", "WinError", "WINFUNCTYPE"}
+    files = [file for folder in (ROOT, ROOT / "ztmon", ROOT / "tests", ROOT / "tools") for file in folder.glob("*.py")]
+    taken = [(file.name, name.name) for file in files for node in ast.parse(file.read_text(encoding="utf-8")).body
+             if isinstance(node, ast.Import | ast.ImportFrom) for name in node.names]
+    assert ("alive.py", "ctypes") in taken and ("test_alive.py", "alive") in taken
+    assert not [f"{file}: {name}" for file, name in taken if name in only_there]
+
+
+def asks_windows(text: str) -> list[str]:
+    """The tests in this text that ask Windows itself, also by way of something else in the file, and are not skipped
+    where there is none. What they ask by way of the program is not seen here: only a run without Windows shows it."""
+    tree = ast.parse(text)
+    kept = re.compile(r"win32|os\.name|'windll'|except \(AttributeError|@windows|pytestmark = .*windows")
+    if any(isinstance(node, ast.Assign) and "pytestmark" in (said := ast.unparse(node)) and kept.search(said)
+           for node in tree.body):
+        return []
+    parts = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef | ast.ClassDef)}
+    uses = {name: {n.id if isinstance(n, ast.Name) else n.arg if isinstance(n, ast.arg) else ast.unparse(n)
+                   for n in ast.walk(node) if isinstance(n, ast.Name | ast.arg | ast.Attribute)}
+            for name, node in parts.items() if not kept.search(ast.unparse(node))}
+    found = {name for name, used in uses.items() if any(re.search(r"ctypes\.(WinDLL|windll)$", one) for one in used)}
+    while more := {name for name, used in uses.items() if used & found} - found:
+        found |= more
+    return sorted(name for name in found if name.startswith("test_"))
+
+
+def test_what_asks_windows_is_skipped_where_there_is_none():
+    helper = "def one():\n    ctypes.WinDLL('x')\n\n\n"
+    assert asks_windows(helper + "def test_a(one):\n    pass\n\n\ndef test_b():\n    with one():\n        pass\n") == [
+        "test_a", "test_b"]
+    assert not asks_windows(helper + "@pytest.mark.skipif(os.name != 'nt', reason='')\ndef test_a(one):\n    pass\n")
+    found = {file.name: asks_windows(file.read_text(encoding="utf-8")) for file in (ROOT / "tests").glob("test_*.py")}
+    assert not {name: tests for name, tests in found.items() if tests}

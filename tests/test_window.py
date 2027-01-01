@@ -74,6 +74,8 @@ class Board:
 
 @pytest.fixture
 def board(screen, monkeypatch, tmp_path):
+    if sys.platform != "win32":
+        pytest.skip("a window is known by a folder as Windows writes it")
     made = Board(screen, tmp_path)
     for name, stand_in in {"listening": lambda port, key: opener.web.OURS, "read_key": lambda: "k" * 43,
                            "lent": lambda: False, "show": made.show, "browsers": lambda: iter([made.exe]),

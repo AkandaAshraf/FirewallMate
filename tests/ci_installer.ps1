@@ -626,7 +626,11 @@ function Test-Guard {
     Start-ScheduledTask -TaskName $guard
     Test-Started 'the guard starts one that was ended again' 'sentinel_app.py' $began 60
     $second = Wait-Sign $first
+    $given = Get-Date
     Start-Sleep 5
+    # what is not told yet stands in the signs, and the next start would tell both times as one
+    for ($i = 0; $i -lt 110 -and (Get-ItemProperty $signs).PSObject.Properties.Name -contains 'untold'; $i++) { Start-Sleep -Milliseconds 500 }
+    Write-Host "    | told after $([int]((Get-Date) - $given).TotalSeconds) s at the latest"
     $said = @(Read-Gaps)
     $said | ForEach-Object { Write-Host "    | $_" }
     Check 'and it says from when to when nobody watched' ($said.Count -eq 1 -and $said[0] -match 'did not watch from \d\d:\d\d to \d\d:\d\d' -and $said[0] -match '"stood": ?false')
@@ -641,8 +645,12 @@ function Test-Guard {
     Check 'and was ended first' $still.HasExited
     $third = Wait-Sign $second
     Start-Sleep 5
+    for ($i = 0; $i -lt 110 -and (Get-ItemProperty $signs).PSObject.Properties.Name -contains 'untold'; $i++) { Start-Sleep -Milliseconds 500 }
     $said = @(Read-Gaps)
     Check 'it says so' ($third -and $said.Count -eq 2 -and $said[1] -match 'stood still' -and $said[1] -match '"stood": ?true')
+    # as long as the note of this try is there, the next look at one that does not run is the second
+    for ($i = 0; $i -lt 90 -and (Get-ItemProperty $signs).PSObject.Properties.Name -contains 'tried'; $i++) { Start-Sleep -Milliseconds 500 }
+    Check 'and takes the note of the try away' ((Get-ItemProperty $signs).PSObject.Properties.Name -notcontains 'tried')
 
     # its own five minutes must not come between these two looks
     foreach ($name in $guard, 'FirewallMate') {
@@ -672,9 +680,13 @@ function Test-Question {
     $said = & "$($new.Program)\python\python.exe" -E -s (Join-Path $PSScriptRoot 'ci_question.py') | Select-Object -Last 1
     Write-Host "    | $said"
     $said = $said | ConvertFrom-Json
-    if ($said.apart) { Check 'a program with fewer rights cannot press OK' ($said.below[1] -eq 'refused') }
-    else { Write-Host '  NOT TRIED: this Windows keeps no rights apart, so nothing is below' -ForegroundColor Yellow }
-    if ($said.apart) { Check 'nor in one that only tells something' ($said.told[1][0] -eq 'refused') }
+    if (-not $said.apart) { Write-Host '  NOT TRIED: this Windows keeps no rights apart, so nothing is below' -ForegroundColor Yellow }
+    elseif ($said.below[1] -eq 'exit code 3221225794' -and $said.told[1][0] -eq $said.below[1]) {
+        Write-Host '  NOT TRIED: this machine starts no program with fewer rights, so nobody below pressed OK' -ForegroundColor Yellow
+    } else {
+        Check 'a program with fewer rights cannot press OK' ($said.below[1] -eq 'refused')
+        Check 'nor in one that only tells something' ($said.told[1][0] -eq 'refused')
+    }
     Check 'OK there counts as read' ($said.told[0] -eq $true -and $said.told[1][1] -eq 'sent')
     Check 'and nobody there does not' ($said.'told nobody'[0] -eq $false)
     Write-Host "    | closed with its X it counts as read: $($said.'told and closed'[0]). This machine shows notifications: $($said.'shows notifications')"
@@ -694,8 +706,14 @@ function Test-Question {
     Check 'the history has the question and what was done' (($said.history -contains 'Asked, not confirmed: Switch the notifications off?') -and
         ($said.history -contains 'Notifications switched off'))
 }
+function Test-Kept($version, $before, $names) {
+    foreach ($name in $names) {
+        Check "$name is as it was in $version" ((Get-FileHash (Join-Path $new.State $name)).Hash -eq $before[$name])
+    }
+}
 foreach ($version in $later.Keys) {
     $all = $version -in $whole
+    $kept = 'api.key', 'allowlist.json', 'firewall-off.json', 'respond.json', 'settings.json'
     Install-Published $version $later[$version] $(if ($all) { '/TASKS=advisor' })
     foreach ($name in $values.Keys) { [IO.File]::WriteAllText((Join-Path $new.State $name), $values[$name] + "`n") }
     $before = Get-Hashes $new.State
@@ -704,14 +722,17 @@ foreach ($version in $later.Keys) {
     & icacls (Join-Path $new.Program 'sentinel_app.py') /grant '*S-1-5-32-545:(M)' /Q | Out-Null
     $code = Invoke-Installer @()
     Check "the update from $version exits 0" ($code -eq 0)
-    if ($version -eq $whole[-1]) { Test-Guard; Test-Question }
+    if ($version -eq $whole[-1]) {
+        Test-Guard
+        Test-Kept $version $before $kept
+        $kept = $kept | Where-Object { $_ -ne 'settings.json' }     # what is switched next is written there
+        Test-Question
+    }
     Stop-Watch
     # not while it runs: Python then writes files beside the program, under names that are gone a moment later
     Check 'no file of the program has permissions of its own' (-not @(Get-ChildItem $new.Program -Recurse -File | Where-Object {
         @((Get-Acl -LiteralPath $_.FullName).Access | Where-Object { -not $_.IsInherited }).Count }).Count)
-    foreach ($name in 'api.key', 'allowlist.json', 'firewall-off.json', 'respond.json', 'settings.json') {
-        Check "$name is as it was in $version" ((Get-FileHash (Join-Path $new.State $name)).Hash -eq $before[$name])
-    }
+    Test-Kept $version $before $kept
     Check "the history of $version is still there" ((Get-Content (Join-Path $new.State 'alerts.jsonl') -Raw) -match 'ci-200-alert')
     Check 'the program is the new one' ((Get-Content $versionFile) -contains $mine)
     Check 'the task for the threat lists is there' (Test-Task 'FirewallMate Lists')

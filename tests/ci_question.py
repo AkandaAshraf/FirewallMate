@@ -17,6 +17,7 @@ COMMAND, OK, CLOSE = 0x111, 1, 0x10
 TOLD = "FirewallMate has something to say"
 LEFT, ENTER, SOME_LETTER = 0x25, 0x0D, 0x41
 SAID = {"sent": 11, "refused": 12, "no window": 13}         # the exit code of the program below
+NOT_STARTED = 0xC0000142                                    # the one that Windows gives it if it gets no screen
 
 
 class _Label(ctypes.Structure):
@@ -33,10 +34,11 @@ class _Process(ctypes.Structure):
                 ("tid", wintypes.DWORD)]
 
 
-def run_from_below(argv: list[str], level: str) -> int:
+def run_from_below(argv: list[str], level: str, member: bool = False) -> int:
     """The exit code of a program that Windows trusts less than this one, from its first moment on. One that gives up
     its rights later is no test: Windows' window system goes on with those it had when it first met it.
-    What it is an administrator by is taken away too, as Windows does for the programs of an administrator."""
+    What it is an administrator by is taken away too, as Windows does for the programs of an administrator, unless it
+    is to stay a `member`: its level is what Windows goes by for clicks and keys."""
     advapi, kernel = ctypes.WinDLL("advapi32", use_last_error=True), ctypes.WinDLL("kernel32", use_last_error=True)
     handle, dword, pointer = wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p
     kernel.GetCurrentProcess.restype = handle
@@ -56,7 +58,8 @@ def run_from_below(argv: list[str], level: str) -> int:
             raise ctypes.WinError(ctypes.get_last_error())
     mine, less, sid, code = handle(), handle(), pointer(), dword()
     did(advapi.OpenProcessToken(kernel.GetCurrentProcess(), 0x8B, ctypes.byref(mine)))
-    did(advapi.CreateRestrictedToken(mine, 0x4, 0, None, 0, None, 0, None, ctypes.byref(less)))     # LUA_TOKEN
+    flags = 0 if member else 0x4                 # LUA_TOKEN
+    did(advapi.CreateRestrictedToken(mine, flags, 0, None, 0, None, 0, None, ctypes.byref(less)))
     did(advapi.ConvertStringSidToSidW(level, ctypes.byref(sid)))
     label = _Label(sid.value, 0x20)
     did(advapi.SetTokenInformation(less, 25, ctypes.byref(label), ctypes.sizeof(label)))
@@ -79,6 +82,9 @@ def user32():
     user = ctypes.WinDLL("user32", use_last_error=True)
     user.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
     user.FindWindowW.restype = wintypes.HWND
+    user.FindWindowExW.argtypes = [wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR]
+    user.FindWindowExW.restype = wintypes.HWND
+    user.GetDlgCtrlID.argtypes = [wintypes.HWND]
     user.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
     return user
 
@@ -89,15 +95,19 @@ def press(title: str) -> str:
     window = user.FindWindowW(None, title)
     if not window:
         return "no window"
-    if user.PostMessageW(window, COMMAND, OK, 0):
+    button = user.FindWindowExW(window, None, "Button", None)       # the first one. Where OK is the only one it has
+    number = user.GetDlgCtrlID(button) if button else OK            # the number of Cancel, and no other one counts
+    if user.PostMessageW(window, COMMAND, number, 0):
         return "sent"
     return "refused" if ctypes.get_last_error() == 5 else f"error {ctypes.get_last_error()}"
 
 
 def press_from_below(title: str, level: str = "S-1-16-8192") -> str:        # what an ordinary program has
     """The same by a program with fewer rights than this one."""
-    code = run_from_below([getattr(sys, "_base_executable", "") or sys.executable, "-E", "-s", "-B", __file__, "press",
-                           title], level)
+    argv = [getattr(sys, "_base_executable", "") or sys.executable, "-E", "-s", "-B", __file__, "press", title]
+    code = run_from_below(argv, level)
+    if code == NOT_STARTED:                     # where only administrators get to the screen, as on GitHub's machines
+        code = run_from_below(argv, level, member=True)
     return next((word for word, number in SAID.items() if number == code), f"exit code {code}")
 
 
@@ -125,12 +135,14 @@ def in_front(title: str) -> bool:
     return bool(user.GetForegroundWindow()) and user.GetForegroundWindow() == user.FindWindowW(None, title)
 
 
-def end_from_below(pid: int) -> dict[str, bool]:
+def end_from_below(pid: int) -> dict[str, bool | None]:
     """Whether an ordinary program can end the dashboard: by its task, and by its process."""
     system, ended = os.path.join(os.environ["SystemRoot"], "System32"), {}
     for name, argv in (("process", ["taskkill.exe", "/F", "/PID", str(pid)]),
                        ("task", ["schtasks.exe", "/End", "/TN", "\\FirewallMate"])):
-        run_from_below([os.path.join(system, argv[0]), *argv[1:]], "S-1-16-8192")
+        if run_from_below([os.path.join(system, argv[0]), *argv[1:]], "S-1-16-8192") == NOT_STARTED:
+            ended[name] = None                  # not tried
+            continue
         time.sleep(3)
         listed = subprocess.run([os.path.join(system, "tasklist.exe"), "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"],
                                 capture_output=True, timeout=60, check=True).stdout

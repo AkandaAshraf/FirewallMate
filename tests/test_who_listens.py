@@ -7,7 +7,6 @@ import subprocess
 import sys
 import types
 import uuid
-import winreg
 from pathlib import Path
 
 import pytest
@@ -15,6 +14,10 @@ import pytest
 from ztmon import again, alive, core, loopback, remote, web
 from ztmon import open as opener
 
+if sys.platform == "win32":
+    import winreg
+
+pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="asks Windows")
 HERE, EVERYWHERE = socket.inet_aton("127.0.0.1"), bytes(4)
 
 

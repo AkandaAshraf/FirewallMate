@@ -451,7 +451,7 @@ CONTRAST = """(() => {
 
 
 @pytest.fixture
-def pc(line, monkeypatch):
+def pc(line, another_number, monkeypatch):
     """A pretend Windows on which nothing of the kind runs yet; `starts` starts a program and looks."""
     pretend = test_remote.Pretend()
     tools = sentinel_app.remote.RemoteTools(pretend, folders=("c:\\program files\\", "c:\\windows\\"))

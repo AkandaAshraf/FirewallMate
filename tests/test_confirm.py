@@ -370,7 +370,10 @@ def test_windows_does_not_let_a_program_with_fewer_rights_press_it():
     assert window
     try:
         assert ci_question.press(title) == "sent"                       # with the same rights it can
-        assert ci_question.press_from_below(title, "S-1-16-4096") == "refused"      # below an ordinary one, as this is
+        below = ci_question.press_from_below(title, "S-1-16-4096")          # below an ordinary one, as this is
+        if below == f"exit code {ci_question.NOT_STARTED}" and ctypes.windll.shell32.IsUserAnAdmin():
+            pytest.skip("this machine lets no program with fewer rights start")
+        assert below == "refused"
         assert ci_question.press_from_below(title + "x", "S-1-16-4096") == "no window"
         assert ci_question.press(title + "x") == "no window"
     finally:
@@ -440,6 +443,7 @@ def test_a_full_disk_counts_too_where_the_file_opens_and_takes_nothing(asks, mon
     assert asks.history() == [("what happened meanwhile", "info")]
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="only Windows lets one program have a file alone")
 @pytest.mark.parametrize("log", ["EVENTS_LOG", "ALERTS_LOG"])
 def test_nothing_is_let_in_while_the_history_cannot_say_so(asks, log):
     """An ordinary program may read the history, and so it can hold its file open for itself alone."""

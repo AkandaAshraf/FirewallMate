@@ -252,6 +252,7 @@ def handed_over(ready, monkeypatch):
         assert app._fetch_lists() == ""
         return fetch_lists.main(get)
     web.lists_key_path().write_text(LISTS_KEY, encoding="ascii")
+    monkeypatch.setattr(fetch_lists, "elevated", lambda: False)         # also where the tests run as administrator
     monkeypatch.setattr(fetch_lists.Dashboard, "tell", tell)
     monkeypatch.setattr(app, "_start_fetching", lambda: "")
     monkeypatch.setattr(sys, "argv", ["fetch_lists.py"])

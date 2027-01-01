@@ -34,6 +34,7 @@ class Checkout:
         for name in ("post-checkout", "pre-push", "pre-commit"):
             hook = self.here / ".githooks" / name
             hook.write_text(f'#!/bin/sh\necho {name} >> "{self.ran.as_posix()}"\n', encoding="utf-8", newline="\n")
+            hook.chmod(0o755)                           # as git writes it down; elsewhere than on Windows it looks
         self.commit("theirs")
         self.git("switch", "-q", "main")
 
@@ -124,7 +125,7 @@ def test_no_file_of_ours_is_in_a_place_where_git_replaces_yours_without_asking(r
     for name in names:
         (repo.here / name).parent.mkdir(parents=True)
         (repo.here / name).write_text("x", encoding="ascii")
-    repo.git("add", "-A")
+    repo.git("-c", "core.ignorecase=true", "add", "-A")
     assert there(repo.here) == []
     repo.git("add", "-f", *names)
     assert there(repo.here) == sorted(names)

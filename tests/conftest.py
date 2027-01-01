@@ -202,6 +202,22 @@ def this_program_runs(monkeypatch):
             where=lambda pid: (sys.executable, 1234567) if pid == os.getpid() else None))
 
 
+class _AnotherNumber:
+    """The module os, for a program with the number 3. Windows gives that to none."""
+    def __getattr__(self, name):
+        return getattr(os, name)
+
+    @staticmethod
+    def getpid():
+        return 3
+
+
+@pytest.fixture
+def another_number(monkeypatch):
+    """The programs of a pretend PC have numbers that this test run can have itself, and a look leaves itself out."""
+    monkeypatch.setattr(remote, "os", _AnotherNumber())
+
+
 SENTINEL_KEY = "k" * 43
 HELPER_KEY = "h" * 43
 LISTS_KEY = "l" * 43

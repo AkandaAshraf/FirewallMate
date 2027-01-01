@@ -199,7 +199,7 @@ def test_where_it_stood_still_is_in_the_list_of_faults(monkeypatch, toasts, tmp_
     log = tmp_path / "faults.log"
     monkeypatch.setattr(faults, "_file", lambda: log)
     monkeypatch.setattr(faults, "_program", "dashboard")
-    (core.DATA / "stands-still.txt").write_text(STOOD.format(ours=core.ROOT), encoding="utf-8")
+    (core.DATA / "stands-still.txt").write_text(STOOD.replace("\\", os.sep).format(ours=core.ROOT), encoding="utf-8")
     signs(monkeypatch, alive.Gap(NOON, NOON + 400, True))
     [line] = log.read_text(encoding="utf-8").splitlines()
     assert line.endswith("dashboard: stood still at alive.py:204, names.py:70") and "secret" not in line

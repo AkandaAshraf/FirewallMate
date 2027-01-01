@@ -329,6 +329,7 @@ def test_where_remote_desktop_waits_is_read_from_windows_and_nothing_is_changed(
     assert core.remote_desktop_ports() is None
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="asks Windows")
 @pytest.mark.parametrize("place", ["Environment", "Volatile Environment", "Volatile Environment\\7", ""])
 def test_a_variable_of_the_account_is_found_in_each_place_that_windows_has(monkeypatch, place):
     places = {"Environment": ["Path"], "Volatile Environment": ["USERNAME"], "Volatile Environment\\1": ["SESSIONNAME"],

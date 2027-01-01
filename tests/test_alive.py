@@ -6,13 +6,16 @@ import subprocess
 import sys
 import time
 import uuid
-import winreg
 from pathlib import Path
 
 import pytest
 
 from ztmon import alive
 
+if sys.platform == "win32":
+    import winreg
+
+pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="asks Windows")
 ROOT = Path(__file__).resolve().parent.parent
 OURS = "D:P(A;;KA;;;SY)(A;;KA;;;BA)(A;;KA;;;OW)"       # so that a test without administrator rights can write
 NOW = 1_800_000_000.0
@@ -20,7 +23,9 @@ NOW = 1_800_000_000.0
 
 @pytest.fixture
 def board():
-    """The real thing, in a key of this account that no FirewallMate looks at."""
+    """The real thing, in a key of this account that no FirewallMate looks at. Other files take it from here."""
+    if sys.platform != "win32":
+        pytest.skip("only Windows has a registry")
     one = alive.Board(winreg.HKEY_CURRENT_USER, rf"SOFTWARE\FirewallMate test {uuid.uuid4()}", OURS)
     yield one
     with contextlib.suppress(OSError):              # there only if a test found that the key is not one in memory
@@ -101,7 +106,13 @@ def sign_of(board, at=NOW):
     return alive.Sign(board, lambda: at)
 
 
-def test_the_first_start_has_nothing_to_tell(board):
+@pytest.fixture
+def new_here(monkeypatch):
+    """It was put here after the owner signed in, also where the files of this test run are older than that."""
+    monkeypatch.setattr(alive, "put_here", lambda: alive.signed_in() + 60)
+
+
+def test_the_first_start_has_nothing_to_tell(board, new_here):
     sign = sign_of(board)
     assert sign.begin() == []
     assert board.read() == {**sign._mine(), "seen": str(NOW)}
@@ -129,6 +140,15 @@ def test_a_clock_that_was_set_back_gives_no_time_that_ends_before_it_begins(boar
     sign.end()
 
 
+def where_it_stands(file):
+    """What Python wrote into it. It writes in small pieces, so a file that is no longer empty can lack the rest."""
+    limit, text = time.monotonic() + 60, ""
+    while "Thread 0x" not in text and time.monotonic() < limit:
+        time.sleep(0.02)
+        text = file.read_text(encoding="utf-8")
+    return text
+
+
 def test_the_file_for_a_standstill_can_come_after_the_first_sign(board, tmp_path, monkeypatch):
     monkeypatch.setattr(alive, "STILL", alive.BEAT + 0.3)
     file = tmp_path / "still.txt"
@@ -138,10 +158,7 @@ def test_the_file_for_a_standstill_can_come_after_the_first_sign(board, tmp_path
         sign.begin()
         sign.write_where(where)
         assert "last time" not in file.read_text(encoding="utf-8")
-        limit = time.monotonic() + 60
-        while not file.stat().st_size and time.monotonic() < limit:
-            time.sleep(0.02)
-        assert "Thread 0x" in file.read_text(encoding="utf-8")
+        assert "Thread 0x" in where_it_stands(file)
         sign.end()
         then = file.stat().st_size
         sign.write_where(where)                 # it ended before the file was there
@@ -258,10 +275,7 @@ def test_after_the_end_nothing_is_written_down_as_a_standstill(board, tmp_path, 
     with (tmp_path / "still.txt").open("a+", encoding="utf-8") as where:
         sign = sign_of(board)
         sign.begin(where)
-        limit = time.monotonic() + 60
-        while not (tmp_path / "still.txt").stat().st_size and time.monotonic() < limit:
-            time.sleep(0.02)
-        assert "Thread 0x" in (tmp_path / "still.txt").read_text(encoding="utf-8")      # it does write
+        assert "Thread 0x" in where_it_stands(tmp_path / "still.txt")       # it does write
         sign._where_it_stands()
         sign.end()
         then = (tmp_path / "still.txt").read_text(encoding="utf-8")
@@ -270,7 +284,7 @@ def test_after_the_end_nothing_is_written_down_as_a_standstill(board, tmp_path, 
 
 
 @pytest.mark.parametrize("why", ["setup", "owner", "another sign-in", "a second copy", "damaged"])
-def test_a_start_that_has_a_reason_says_nothing(board, program, why):
+def test_a_start_that_has_a_reason_says_nothing(board, program, new_here, why):
     board.make()
     board.write(**{**ended(), "signedIn": str(alive.signed_in()), "seen": str(NOW - 260)})
     if why in ("setup", "owner"):
@@ -556,6 +570,7 @@ re.match(r"(a|aa)+$", "a" * 90 + "b")       # nothing else in this program runs 
 
 
 def test_a_program_in_which_nothing_runs_any_more_is_noticed_and_ended(board, tmp_path, monkeypatch):
+    monkeypatch.setattr(alive, "SIGN_IN", 0.0)      # the guard waits after a sign-in, and a test PC can be a minute old
     file = tmp_path / "stands-still.txt"
     code = STANDS.format(root=str(ROOT), path=board.path, rights=OURS, file=str(file))
     with subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as one:
@@ -563,14 +578,15 @@ def test_a_program_in_which_nothing_runs_any_more_is_noticed_and_ended(board, tm
             assert one.stdout.readline().strip() == b"runs"
             one.stdin.write(b"\n")
             one.stdin.flush()
-            limit = time.monotonic() + 120
-            while not file.stat().st_size and time.monotonic() < limit:
+            # On a slow PC it writes where it stands also before that, and then goes on: so wait until it really stands
+            limit, seen, since = time.monotonic() + 120, "", time.monotonic()
+            while time.monotonic() < limit and not (file.stat().st_size and time.monotonic() - since > 5):
+                if (sign := board.read()["seen"]) != seen:
+                    seen, since = sign, time.monotonic()
                 time.sleep(0.1)
-            seen = board.read()["seen"]
-            monkeypatch.setattr(alive, "STILL", 1.0)
             starts = []
-            what = alive.guard(lambda: False, board, wait=lambda seconds: time.sleep(2),
-                               run=lambda: starts.append(1) or True)
+            what = alive.guard(lambda: False, board, clock=lambda: float(seen) + alive.STILL + 1,
+                               wait=lambda seconds: time.sleep(2), run=lambda: starts.append(1) or True)
             assert what == "still" and starts == [1] and one.wait(30) == 1
             assert board.read()["seen"] == seen and board.read()["stood"] == "yes"
         finally:
