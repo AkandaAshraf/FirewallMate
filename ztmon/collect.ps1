@@ -115,7 +115,8 @@ try {
       foreach ($addr in @(Get-NetIPAddress -InterfaceIndex $a.ifIndex -EA Stop |
           Where-Object { $_.IPAddress })) {
         $bare = ($addr.IPAddress -split '%')[0]
-        $ips.Add($bare)
+        # as above: one that Windows found at another machine is not this PC's. The network around it is still known
+        if ([string]$addr.AddressState -in 'Preferred', 'Deprecated') { $ips.Add($bare) }
         $nets.Add(('{0}/{1}' -f $bare, [int]$addr.PrefixLength))
       }
     } catch { }
@@ -185,17 +186,25 @@ if (Get-Command Get-VpnConnection -EA SilentlyContinue) {
 # Interfaces that carry a default route. A VPN that takes all traffic either
 # owns 0.0.0.0/0 (or ::/0) or splits it into two halves that together cover
 # everything, which outranks the real default route without replacing it.
+# Several may have one; for IPv4 the metric says which of them Windows uses.
 $defaultRouteIf = @{}
+$defaultMetricIf = @{}
 try {
   $halves = @{}
   foreach ($r in @(Get-NetRoute -EA Stop)) {
     $prefix = [string]$r.DestinationPrefix
     $i = [int]$r.ifIndex
-    if ($prefix -eq '0.0.0.0/0' -or $prefix -eq '::/0') { $defaultRouteIf[$i] = $true }
+    if ($prefix -eq '0.0.0.0/0' -or $prefix -eq '::/0') {
+      $defaultRouteIf[$i] = $true
+      $metric = [long]$r.RouteMetric + [long]$r.InterfaceMetric
+      if ($prefix -eq '0.0.0.0/0' -and ($null -eq $defaultMetricIf[$i] -or $metric -lt $defaultMetricIf[$i])) {
+        $defaultMetricIf[$i] = $metric
+      }
+    }
     elseif ($prefix -eq '0.0.0.0/1' -or $prefix -eq '128.0.0.0/1') {
       if (-not $halves.ContainsKey($i)) { $halves[$i] = @{} }
       $halves[$i][$prefix] = $true
-      if ($halves[$i].Count -eq 2) { $defaultRouteIf[$i] = $true }
+      if ($halves[$i].Count -eq 2) { $defaultRouteIf[$i] = $true; $defaultMetricIf[$i] = [long]-1 }
     }
   }
 } catch { Note 'netRoutes' $_.Exception.Message }
@@ -217,7 +226,7 @@ try {
     $netAdapters.Add([ordered]@{
       name = [string]$a.Name; description = [string]$a.InterfaceDescription
       status = [string]$a.Status; ifIndex = $i
-      ips = AsArray $ipsByIf[$i]; defaultRoute = [bool]$defaultRouteIf[$i]
+      ips = AsArray $ipsByIf[$i]; defaultRoute = [bool]$defaultRouteIf[$i]; defaultMetric = $defaultMetricIf[$i]
     })
   }
   # A connected built-in VPN is a dial-up style interface, not an adapter, so
@@ -231,7 +240,7 @@ try {
     $adapterNames[$v.name] = $true
     $netAdapters.Add([ordered]@{
       name = $v.name; description = ''; status = 'Up'; ifIndex = $i
-      ips = AsArray $ipsByIf[$i]; defaultRoute = [bool]$defaultRouteIf[$i]
+      ips = AsArray $ipsByIf[$i]; defaultRoute = [bool]$defaultRouteIf[$i]; defaultMetric = $defaultMetricIf[$i]
     })
   }
 } catch { Note 'netAdapters' $_.Exception.Message }
@@ -414,11 +423,13 @@ function Read-OvpnText([string]$text) {
   return [ordered]@{ lines = AsArray $lines; blocks = AsArray $blocks; unclear = $unclear; waits = $waits }
 }
 
-function Read-OvpnFile([string]$path, [int]$maxBytes) {
+function Read-OvpnFile([string]$path, [int]$maxBytes, [string]$top) {
   # The file's text, one character per byte as OpenVPN counts them, opened so
-  # that a program holding it open for writing does not stop the read.
+  # that a program holding it open for writing does not stop the read. The way
+  # to it is looked at once more while it is open, before anything is read.
   $stream = New-Object IO.FileStream $path, 'Open', 'Read', 'ReadWrite, Delete'
   try {
+    if (-not (Test-NoLinkBetween $top $path)) { throw 'a config folder became a link while it was looked through, so the file was not read' }
     if ($stream.Length -gt $maxBytes) { return $null }
     $bytes = New-Object byte[] ([int]$stream.Length)
     $read = 0
@@ -435,8 +446,8 @@ function Read-OvpnFile([string]$path, [int]$maxBytes) {
 
 function Test-NoLinkBetween([string]$base, [string]$path) {
   # True if no folder from $base down to $path, nor $path itself, is a link.
-  # Checked again right before a file is opened, not only when its folder was
-  # listed: a folder can be swapped for a link in between.
+  # Checked again right before a file is opened and right after, not only when
+  # its folder was listed: a folder can be swapped for a link in between.
   $at = $path
   while ($at.Length -ge $base.Length) {
     $attrs = [IO.File]::GetAttributes($at)
@@ -448,12 +459,21 @@ function Test-NoLinkBetween([string]$base, [string]$path) {
   return $true
 }
 
+# Compared as text: nothing outside is touched to find that out.
+function Test-Below([string]$path, [string]$above) {
+  if (-not $path -or -not $above) { return $false }
+  try { $path = [IO.Path]::GetFullPath($path); $above = [IO.Path]::GetFullPath($above) } catch { return $false }
+  return $path.StartsWith($above.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)
+}
+
 function Read-OvpnFolder([string]$dir, [string]$kind, $into, [string[]]$extensions = @('.ovpn'),
                          [string]$top = $dir) {
   # Config files two folders deep, as OpenVPN GUI finds them. A link (file
   # or folder) is never followed: this runs elevated, and a link planted in
   # a folder the user can write could point at a file only administrators
   # may read. A file that cannot be read is still listed, as unreadable.
+  # $ovpnSkipped says that a folder was passed over, a link or one further
+  # down: a config that runs and is not in the list may lie there.
   # $top is the first folder on the way to $dir that the user can swap for a
   # link; everything from there down is checked, not only what is in $dir.
   if (-not $dir) { return }
@@ -488,12 +508,14 @@ function Read-OvpnFolder([string]$dir, [string]$kind, $into, [string[]]$extensio
     } catch { Note 'openvpnConfigs' $_.Exception.Message; continue }
     $entries = @($entries | Sort-Object Name)
     foreach ($entry in $entries) {
-      if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+      $link = $entry.Attributes -band [IO.FileAttributes]::ReparsePoint
       if ($entry -is [IO.DirectoryInfo]) {
-        if ([int]$item[1] -lt 2) { $pending.Enqueue(@($entry.FullName, ([int]$item[1] + 1))) }
+        if ($link -or [int]$item[1] -ge 2) { $script:ovpnSkipped = $true }
+        else { $pending.Enqueue(@($entry.FullName, ([int]$item[1] + 1))) }
         continue
       }
       if ($extensions -notcontains $entry.Extension) { continue }
+      if ($link) { Note 'openvpnConfigs' "a config in the $kind config folder is a link, so it was not read"; continue }
       if ($into.Count -ge $maxFiles) { Note-LeftOut 'openvpnConfigs' "more than $maxFiles config files; the rest were not read"; return }
       $row = [ordered]@{
         folder = $kind; name = $entry.BaseName
@@ -502,7 +524,7 @@ function Read-OvpnFolder([string]$dir, [string]$kind, $into, [string[]]$extensio
       }
       try {
         if (-not (Test-NoLinkBetween $top $entry.FullName)) { continue }
-        $text = Read-OvpnFile $entry.FullName $maxBytes
+        $text = Read-OvpnFile $entry.FullName $maxBytes $top
         if ($null -eq $text) { $row.tooBig = $true }
         else {
           $parsed = Read-OvpnText $text
@@ -526,6 +548,7 @@ $ovpnMs = 15000
 $ovpnClock = [Diagnostics.Stopwatch]::StartNew()
 $openvpnConfigs = NewList
 $openvpnAutoStart = $false
+$ovpnSkipped = $false
 $ovpnExtensions = @('.ovpn')
 try {
   $pfDir = [Environment]::GetFolderPath('ProgramFiles')
@@ -554,10 +577,16 @@ try {
   if ($homeDir) {
     Read-OvpnFolder (Join-Path $homeDir 'OpenVPN\config') 'user' $openvpnConfigs $ovpnExtensions (Join-Path $homeDir 'OpenVPN')
   }
+  # The account can name any folder there. One outside its own is not read with these rights.
   $roaming = [Environment]::GetFolderPath('ApplicationData')
-  if ($roaming) {
-    $connectDir = Join-Path $roaming 'OpenVPN Connect'
-    Read-OvpnFolder (Join-Path $connectDir 'profiles') 'connect' $openvpnConfigs @('.ovpn') $connectDir
+  if (Test-Below $roaming $homeDir) {
+    # Everything on the way there can be a link, so it is checked from the first folder below the account's own.
+    $roaming = [IO.Path]::GetFullPath($roaming)
+    $own = [IO.Path]::GetFullPath($homeDir).TrimEnd('\')
+    $first = Join-Path $own $roaming.Substring($own.Length + 1).Split('\')[0]
+    Read-OvpnFolder (Join-Path $roaming 'OpenVPN Connect\profiles') 'connect' $openvpnConfigs @('.ovpn') $first
+  } elseif (Test-Path -LiteralPath (Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'OpenVPN Connect')) {
+    Note 'openvpnConfigs' 'The profiles of OpenVPN Connect are not in the folder of this account.'
   }
 } catch { Note 'openvpnConfigs' $_.Exception.Message }
 
@@ -635,8 +664,11 @@ if (@($wireguardTunnels | Where-Object { $_.status -eq 'Running' }).Count -gt 0)
 
 # -------------------------------------------------------------- ZeroTier API
 # The service keeps its API token under ProgramData (admin-only). The ZeroTier
-# desktop UI keeps a copy the signed-in user can read, so fall back to that and
-# the mesh view survives an unelevated run.
+# desktop UI keeps a copy the signed-in user can read, so an unelevated run falls
+# back to that and the mesh view survives it. An elevated one never reads that copy.
+#
+# Without ZeroTier any account can make a folder of that name there. So the service
+# is asked for first, and without it no file is opened.
 #
 # The token gives control of ZeroTier, whose service runs as SYSTEM. While that
 # service is stopped any account on this PC can listen on its port, so the
@@ -670,24 +702,34 @@ function Test-ZeroTierListens([int]$port) {
   return $false
 }
 
+# A token or a port is a few characters; a longer file is not one, and is not read.
+function Read-ZtFile([string]$path) {
+  if ((Get-Item -LiteralPath $path -Force -EA Stop).Length -gt 4096) { throw "$path is too long" }
+  return (Get-Content -LiteralPath $path -Raw -EA Stop).Trim()
+}
+
 $zt = [ordered]@{
   ok = $false; installed = $true; address = $null; version = $null; online = $null
   networks = @(); peers = @(); peerCount = 0; directPeers = 0
 }
 try {
+  if ([string](Get-Service ZeroTierOneService -EA Stop).Status -ne 'Running') { throw 'the ZeroTier service does not run' }
   # asked of Windows: a variable could name a folder with another port and token
   $ztDir = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'ZeroTier\One'
   $token = $null
-  foreach ($tokenFile in @((Join-Path $ztDir 'authtoken.secret'),
-                           (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'ZeroTier\authtoken.secret'))) {
+  $tokenFiles = @(Join-Path $ztDir 'authtoken.secret')
+  if (-not $elevated) {
+    $tokenFiles += Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'ZeroTier\authtoken.secret'
+  }
+  foreach ($tokenFile in $tokenFiles) {
     try {
-      $token = (Get-Content $tokenFile -Raw -EA Stop).Trim()
+      $token = Read-ZtFile $tokenFile
       if ($token) { break }
     } catch { }
   }
   if (-not $token) { throw 'no readable ZeroTier API token' }
   $port  = 9993
-  try { $port = [int]((Get-Content (Join-Path $ztDir 'zerotier-one.port') -Raw -EA Stop).Trim()) } catch { }
+  try { $port = [int](Read-ZtFile (Join-Path $ztDir 'zerotier-one.port')) } catch { }
   if (-not (Test-ZeroTierListens $port)) { throw "port $port is not held by the ZeroTier service, so nothing was sent to it" }
   $hdr  = @{ 'X-ZT1-Auth' = $token }
   $base = "http://127.0.0.1:$port"
@@ -718,10 +760,12 @@ try {
   $zt.directPeers = @($peers | Where-Object { $_.pathActive -and $_.role -ne 'PLANET' }).Count
 } catch {
   $ztErr = [string]$_.Exception.Message
-  $ztState = $null
-  try { $ztState = [string](Get-Service ZeroTierOneService -EA Stop).Status } catch { }
+  $ztState = $null; $notHere = $false; $why = 'Windows gave no state'
+  try { $ztState = [string](Get-Service ZeroTierOneService -EA Stop).Status }
+  catch { $notHere = $_.FullyQualifiedErrorId -like 'NoServiceFoundForGivenName*'; $why = $_.Exception.Message }
   # ZeroTier is one of the things watched, not something this PC must have
-  if (-not $ztState) { $zt.installed = $false }
+  if ($notHere) { $zt.installed = $false }
+  elseif (-not $ztState) { Note 'zt' "whether ZeroTier is on this PC could not be read: $why" }
   elseif ($ztState -eq 'Stopped') { $zt.stopped = $true }
   elseif ($ztState -ne 'Running') { Note 'zt' "the ZeroTier service is $ztState, so there is no ZeroTier network to watch" }
   else { Note 'zt' ('the ZeroTier API did not answer: ' + $ztErr) }
@@ -878,6 +922,10 @@ function Get-FailedLogonXPath([int64]$ms) {
 #     Windows did not keep where it came from.
 # Remote desktop has a query, and so a budget, of its own: network sign-ins can
 # come by the hundred within seconds, and must not push one of those out.
+# So have those with a key at Windows' SSH server: it asks for the sign-in itself,
+# as SYSTEM and without a password (3 or 4), and no address is recorded. Scheduled
+# tasks look the same but for the program, so svchost is left out in the query,
+# and the few others after it: how the path is written there is not certain.
 # So have sessions without an account (ANONYMOUS LOGON), which need no password.
 # They matter when they come from outside the home network; the detector knows
 # which address is where.
@@ -903,6 +951,12 @@ function Get-NamelessLogonXPath([int64]$ms) {
     " and EventData[Data[@Name='TargetUserSid']='S-1-5-7' and Data[@Name='LogonType']='3'" +
     " and Data[@Name='IpAddress']!='-' and Data[@Name='IpAddress']!='127.0.0.1'" +
     " and Data[@Name='IpAddress']!='::1']]"
+}
+
+function Get-KeyLogonXPath([int64]$ms, [string]$svchost) {
+  return Get-LogonXPath $ms ("(Data[@Name='LogonType']='3' or Data[@Name='LogonType']='4')" +
+    " and Data[@Name='SubjectUserSid']='S-1-5-18' and Data[@Name='IpAddress']='-'" +
+    " and Data[@Name='ProcessName']!='$svchost'")
 }
 
 function LeafName([string]$path) {
@@ -940,12 +994,14 @@ try {
     })
   }
   $nameless = Get-NamelessLogonXPath $lookbackMs
-  foreach ($xpath in (Get-DesktopLogonXPath $lookbackMs), (Get-NetworkLogonXPath $lookbackMs), $nameless) {
+  $keyed = Get-KeyLogonXPath $lookbackMs "$windowsDir\System32\svchost.exe"
+  foreach ($xpath in (Get-DesktopLogonXPath $lookbackMs), (Get-NetworkLogonXPath $lookbackMs), $keyed, $nameless) {
     $found = @(Read-SecurityEvents $xpath)
     # a chatty device at home opens hundreds without an account in a day: no news
-    if ($found.Count -ge $MaxEvents -and $xpath -ne $nameless) { $logonEventsCapped.succeeded = $true }
+    if ($found.Count -ge $MaxEvents -and $xpath -ne $nameless -and $xpath -ne $keyed) { $logonEventsCapped.succeeded = $true }
     foreach ($r in $found) {
       $x = $r.Properties
+      if ($xpath -eq $keyed -and (LeafName ([string]$x[17].Value)) -notmatch '^sshd(-session|-auth)?\.exe$') { continue }
       $netLogons.Add([ordered]@{
         id = [int64]$r.RecordId
         time = $r.TimeCreated.ToString('o'); user = [string]$x[5].Value
@@ -1563,6 +1619,7 @@ $payload = [ordered]@{
   runningServices = AsArray $runningServices
   openvpnConfigs = AsArray $openvpnConfigs
   openvpnAutoStart = [bool]$openvpnAutoStart
+  openvpnSkipped = [bool]$ovpnSkipped
   openvpnProcesses = AsArray $openvpnProcesses
   wireguardTunnels = AsArray $wireguardTunnels
   wgShow = $wgShow

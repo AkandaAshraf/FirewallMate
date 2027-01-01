@@ -85,6 +85,18 @@ def test_the_firewall_card_and_the_check_count_only_rules_open_to_everything(sna
     assert (found["wide"]["state"] == "ok") is not wide
 
 
+def test_the_check_says_that_a_rule_with_every_port_for_one_service_is_not_counted():
+    left_out = "Nor is a rule that opens every port to one Windows service and names no program."
+    row = fw.describe(rule(localPorts=["Any"], protocol="Any", service="ExampleService", edge="Allow"))
+    found = {i["id"]: i for i in fwcheck._rule_items([row], {}, False)}
+    for key in ("sensitive", "wide", "programs"):
+        assert found[key]["state"] == "ok" and left_out in found[key]["detail"]
+    # where such a rule does count, nothing says that it does not
+    assert found["edge"]["rules"] == [row["name"]]
+    for item in fwcheck._rule_items([], {}, False):
+        assert (left_out in item["detail"]) is (item["id"] in ("sensitive", "wide", "programs"))
+
+
 # --------------------------------------------------- what is read, on made-up rules
 FAKES = r"""
 $ErrorActionPreference = 'Stop'
@@ -95,11 +107,16 @@ function One($r) {
   [PSCustomObject]@{ InstanceID = $r.name; Name = $r.name; DisplayName = $r.name; Direction = 'Inbound'
                      Action = 'Allow'; Enabled = $(if ($on[$r.name]) { 'True' } else { 'False' })
                      Profile = 'Public'; Owner = $r.owner
-                     DisplayGroup = ''; Group = ''; PolicyStoreSourceType = 'Local'; EdgeTraversalPolicy = 'Block' } |
+                     DisplayGroup = ''; Group = ''; EdgeTraversalPolicy = 'Block'
+                     PolicyStoreSourceType = $(if ($r.source) { $r.source } else { 'Local' }) } |
     ForEach-Object { if ($null -ne $r.family) { $_ | Add-Member PackageFamilyName $r.family }; $_ }
 }
 function Get-NetFirewallRule { [CmdletBinding()] param($PolicyStore, $Direction, $Action, $Enabled, $Name)
-  foreach ($r in $world) { if ((-not $Name -or $r.name -ceq $Name) -and (-not $Enabled -or $on[$r.name])) { One $r } }
+  if ($PolicyStore -and $env:ZTS_NO_STORE) { throw 'the store is not there' }
+  foreach ($r in $world) {
+    if ($r.source -and -not $PolicyStore) { continue }      # not among this PC's own settings, which are the default
+    if ((-not $Name -or $r.name -ceq $Name) -and (-not $Enabled -or $on[$r.name])) { One $r }
+  }
 }
 function Get-NetFirewallApplicationFilter { [CmdletBinding()]
   param([Parameter(ValueFromPipeline)]$Of, [switch]$All, $PolicyStore)
@@ -109,7 +126,8 @@ function Get-NetFirewallApplicationFilter { [CmdletBinding()]
 function Get-NetFirewallPortFilter { [CmdletBinding()]
   param([Parameter(ValueFromPipeline)]$Of, [switch]$All, $PolicyStore)
   process { foreach ($r in $world) { if ($All -or $r.name -ceq $Of.Name) {
-    [PSCustomObject]@{ InstanceID = $r.name; Protocol = 'TCP'; LocalPort = $r.port } } } }
+    $protocol = $(if ($r.protocol) { $r.protocol } else { 'TCP' })
+    [PSCustomObject]@{ InstanceID = $r.name; Protocol = $protocol; LocalPort = $r.port } } } }
 }
 function Get-NetFirewallAddressFilter { [CmdletBinding()]
   param([Parameter(ValueFromPipeline)]$Of, [switch]$All, $PolicyStore)
@@ -189,6 +207,16 @@ def test_the_collector_tells_a_rule_for_an_app_from_one_for_an_account():
 
 
 @windows
+def test_the_list_of_rules_tells_one_for_an_account_from_one_for_an_app():
+    whose = {"container": {"package": "S-1-15-2-1", "family": ""}, "family": {"family": "Example.App_1"},
+             "account": {"family": ""}, "olderWindows": {}}
+    rules = [made_up(name, port="22", owner="S-1-5-21-1-1001", **more) for name, more in whose.items()]
+    rows = {r["name"]: fw.describe(r) for r in run(FAKES + fw._LIST, values([*rules, made_up("anyone")]))}
+    assert [name for name, row in rows.items() if row["forAccount"]] == ["account"]
+    assert [name for name, row in rows.items() if not row["owned"]] == ["anyone"]
+
+
+@windows
 def test_a_port_in_other_digits_does_not_end_the_reading_of_the_rules():
     odd = "\u0664\u0664\u0665"                             # digits to a pattern, but not to [int]
     snap = collected([made_up("odd", port=odd), made_up("range", port=f"{odd}-9"), *RULES])
@@ -227,7 +255,7 @@ def test_the_list_of_rules_stands_without_the_services(broken):
 
 
 # ------------------------------------------------------------------- harden.ps1
-def hardened(rules, tmp_path, then="", broken=False):
+def hardened(rules, tmp_path, then="", broken=False, no_store=""):
     script = (FAKES + "$IncludePing = $false; $log = $env:ZTS_LOG\n"
               + between(HARDEN, "function Test-OpenToPublic(", "function Show-OtherFirewall {")
               + "$first = @{} + $on\n$said = @(. {\n"
@@ -236,7 +264,7 @@ def hardened(rules, tmp_path, then="", broken=False):
               "$same = -not @($first.Keys | Where-Object { $first[$_] -ne $on[$_] }).Count\n"
               "ConvertTo-Json -Compress ([ordered]@{ targets = @($targets | ForEach-Object { $_.name }) -join ','\n"
               "  off = @($off) -join ','; asked = $asked -join ','; same = $same; said = $said -join ' ' })")
-    return run(script, values(rules, broken, ZTS_LOG=str(tmp_path / "harden-log.json")))
+    return run(script, values(rules, broken, ZTS_LOG=str(tmp_path / "harden-log.json"), ZTS_NO_STORE=no_store))
 
 
 OFF = "$off = @($on.Keys | Where-Object { -not $on[$_] } | Sort-Object)\n"
@@ -253,6 +281,14 @@ def test_harden_closes_what_is_open_to_everything_and_undo_puts_it_back(tmp_path
 
 
 @windows
+def test_harden_closes_a_rule_that_names_every_port_by_number_and_undo_puts_it_back(tmp_path):
+    world = [made_up("one", port="1-65535"), made_up("zero", port="0-65535"), made_up("less", port="2-65535"),
+             made_up("program", program=SSHD, port="1-65535")]
+    got = hardened(world, tmp_path, "[void](Close-Rules $log $targets)\n" + OFF + "[void](Restore-Rules $log)\n")
+    assert got["targets"] == "one,zero" and got["off"] == "one,zero" and got["same"] is True
+
+
+@windows
 def test_harden_changes_nothing_when_the_services_cannot_be_read(tmp_path):
     with pytest.raises(AssertionError, match="the service filters cannot be read"):
         hardened(RULES, tmp_path, "[void](Close-Rules $log $targets)\n", broken=True)
@@ -265,6 +301,35 @@ def test_undo_still_restores_a_rule_for_a_service_that_an_older_version_closed(t
     was_off = [made_up("oneService", "ExampleService", on=False), made_up("another", on=False)]
     got = hardened(was_off, tmp_path, "[void](Restore-Rules $log)\n" + OFF)
     assert got["off"] == "another" and "re-enabled  oneService" in got["said"]
+
+
+NOTHING = "no unrestricted inbound Allow rule applies on Public"
+
+
+@windows
+@pytest.mark.parametrize("world,store,says", [
+    ([made_up("port", port="22"), made_up("oneService", "ExampleService")], "", None),
+    ([made_up("byPolicy", "ExampleService", source="GroupPolicy"), made_up("narrow", port="22", source="Dynamic"),
+      made_up("program", program=SSHD, source="GroupPolicy")], "", None),
+    ([made_up("notSaid", None)], "", "What the 1 rule(s) named above let in is not known."),
+    ([made_up("ping", protocol="ICMPv4")], "", "1 rule(s) for ping (ICMP) apply on Public and stay on. -IncludePing"),
+    ([made_up("byPolicy", source="GroupPolicy"), made_up("byWindows", source="Dynamic")], "",
+     "2 unrestricted rule(s) apply on Public that policy set or a Windows feature added. "
+     "This script does not switch them:   byPolicy   byWindows"),
+    ([made_up("notSaid", None, source="GroupPolicy")], "", "does not switch them:   notSaid"),
+    ([made_up("port", port="22")], "1", "could not be read: the store is not there")])
+def test_harden_says_that_nothing_is_open_only_if_it_knows(tmp_path, world, store, says):
+    got = hardened(world, tmp_path, "Show-NothingToClose $found\n", no_store=store)
+    assert got["targets"] == "" and got["same"] is True
+    assert (NOTHING in got["said"]) is (says is None)
+    assert ("No rule was found that this script switches off." in got["said"]) is (says is not None)
+    assert says is None or says in got["said"]
+
+
+def test_harden_asks_what_is_known_before_it_says_that_nothing_is_open():
+    assert HARDEN.count(NOTHING) == 1
+    part = HARDEN[HARDEN.index("if (-not $targets.Count) {"):]
+    assert "  Show-NothingToClose $found" in part[:part.index("return")]
 
 
 REAL = r"""

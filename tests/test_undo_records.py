@@ -30,6 +30,18 @@ def test_harden_writes_its_list_before_it_switches_anything(tmp_path):
     assert (r["restoredLater"], r["logAtTheEnd"], r["leftBehind"]) == (1, "-", 0)
 
 
+@windows_only
+def test_an_undo_without_a_list_says_so_and_waits_to_be_read(tmp_path):
+    """The window that harden.ps1 opens for itself closed at once, and the rules could be taken for restored."""
+    text = (ROOT / "harden.ps1").read_text(encoding="ascii")
+    start = text.index("if ($Undo) {")
+    out = powershell("-Command", f"$Undo = $true; $logPath = '{tmp_path / 'harden-log.json'}'\n"
+                     "function Read-Host { 'waited' }\nfunction Restore-Rules { 'not here' }\n"
+                     + text[start:text.index("\n}\n", start) + 3] + "'went on'")
+    assert "Nothing was switched on" in out and "they may still be off" in out
+    assert out.splitlines()[-1] == "waited" and "not here" not in out
+
+
 # --------------------------------------------- the card's list of switched-off rules
 @pytest.fixture
 def windows(monkeypatch):
@@ -81,8 +93,9 @@ function Get-NetFirewallRule { [CmdletBinding()] param($DisplayName, $Name)
   $hit = @($script:rules | Where-Object {
     $it = $_
     ($DisplayName -and @($DisplayName | Where-Object { $it.DisplayName -like $_ }).Count) -or
-    ($Name -and $it.Name -eq $Name) })
-  if (-not $hit.Count) { Write-Error 'No rule' -Category ObjectNotFound; return }
+    ($Name -and $it.Name -like $Name) })
+  if (-not $hit.Count -and "$DisplayName$Name" -notlike '*`**') {
+    Write-Error 'No rule' -Category ObjectNotFound; return }
   $hit }
 function New-NetFirewallRule { [CmdletBinding()]
   param($Name, $DisplayName, $Direction, $Action, $RemoteAddress, $Profile, $Enabled, $Description)
@@ -181,7 +194,16 @@ def test_somebody_elses_rule_with_our_name_is_left_alone(fake_firewall, rule_the
     assert ours["Name"].startswith(block.MARK) and (ours["Action"], ours["Enabled"]) == ("Block", "True")
     both = rule_there + "; " + there()
     left = fake_firewall(both)
-    with pytest.raises(block.BlockError, match=r"'FirewallMate Block 203\.0\.113\.5' stays, because FirewallMate did"):
+    with pytest.raises(block.BlockError, match=r"'FirewallMate Block 203\.0\.113\.5' stays, because FirewallMate did"
+                       ) as told:
+        block.unblock("203.0.113.5")
+    assert told.value.removed
+    fake_firewall(rule_there)
+    with pytest.raises(block.BlockError) as told:
+        block.unblock("203.0.113.5")
+    assert not told.value.removed                                       # none of ours was there
+    left = fake_firewall(both)
+    with pytest.raises(block.BlockError):
         block.unblock("203.0.113.5")
     assert [row["Name"] for row in left] == [theirs["Name"]]            # ours is gone all the same
 
@@ -199,6 +221,66 @@ def test_a_rule_that_blocks_nobody_is_not_listed_as_a_block(monkeypatch):
 
 
 @windows_only
+def test_a_block_that_was_given_another_name_is_still_listed(monkeypatch):
+    """It blocks as before, and the page said that nothing does."""
+    rows = [there(title="Kitchen tablet", action="Block", at="'203.0.113.5'").replace("'False'", "'True'"),
+            there("FirewallMate-Block-two", action="Block", at="'203.0.113.6'").replace("'False'", "'True'"),
+            there("my-rule", "Kitchen printer", "Block", at="'203.0.113.7'")]
+    monkeypatch.setattr(block, "run_powershell", lambda script, values=None, timeout=60: core.run_powershell(
+        STAND_IN % "; ".join(rows) + script, values, timeout=timeout))
+    assert [(row["rule"], row["ip"], row["enabled"]) for row in block.list_blocks()] == [
+        ("FirewallMate Block 203.0.113.5", "203.0.113.6", True), ("Kitchen tablet", "203.0.113.5", True)]
+
+
+MANY = r"""
+$script:rules = @(1..%d | ForEach-Object { [PSCustomObject]@{ Name = "FirewallMate-Block-$_"; InstanceID = "id-$_"
+  DisplayName = "FirewallMate Block 203.0.113.$_"; Direction = 'Inbound'; Action = 'Block'; Enabled = 'True' } })
+$script:asked = 0
+function Get-NetFirewallAddressFilter { [CmdletBinding()]
+  param([Parameter(ValueFromPipeline)]$InputObject, [switch]$All)
+  process {
+    $script:asked++
+    if ($All -and $env:ZTS_REFUSED) { Write-Error 'Access is denied' -Category PermissionDenied; return }
+    $them = @(if ($All) { $script:rules } else { $InputObject })
+    foreach ($r in $them) {
+      [PSCustomObject]@{ InstanceID = $r.InstanceID; RemoteAddress = '203.0.113.' + ($r.InstanceID -split '-')[1] } }
+    if ($All) { foreach ($n in 1, 2) { [PSCustomObject]@{ InstanceID = 'id-7'; RemoteAddress = '198.51.100.7' } } }
+  } }
+"""
+
+
+@windows_only
+@pytest.mark.parametrize("many, refused, asks", [(60, "", 2), (60, "1", 61), (3, "", 3)])
+def test_a_long_list_of_blocks_does_not_ask_for_each_rule(monkeypatch, many, refused, asks):
+    """A hundred questions took longer than the time there is, and then no block could be undone on the page."""
+    asked = []
+
+    def with_stand_ins(script, values=None, timeout=60):
+        proc = core.run_powershell(STAND_IN % "" + MANY % many + script + "\n$script:asked",
+                                   {**(values or {}), "ZTS_REFUSED": refused}, timeout=60)
+        assert proc.returncode == 0, proc.stderr
+        proc.stdout, _, said = proc.stdout.strip().rpartition("\n")
+        asked.append(int(said))
+        return proc
+    monkeypatch.setattr(block, "run_powershell", with_stand_ins)
+    assert [(row["ip"], row["rule"]) for row in block.list_blocks()] == [
+        (f"203.0.113.{n}", f"FirewallMate Block 203.0.113.{n}") for n in range(1, many + 1)]
+    assert asked == [asks]                              # all at once, and once more for the one that is there twice
+
+
+@pytest.mark.parametrize("ip, places, blocked", [
+    ("203.0.113.5", "203.0.113.5", True), ("203.0.113.5", "203.0.113.6", False),
+    ("203.0.113.5", "203.0.113.4, 203.0.113.5", True), ("203.0.113.5", "203.0.113.0/255.255.255.0", True),
+    ("203.0.113.5", "203.0.113.1-203.0.113.9", True), ("203.0.113.5", "203.0.113.6-203.0.113.9", False),
+    ("203.0.113.5", "2001:db8::1-2001:db8::9", False), ("2001:db8::5", "2001:db8::/32", True),
+    ("2001:db8::5", "2001:0DB8:0::5", True), ("203.0.113.5", "Any", True), ("203.0.113.5", "LocalSubnet", False)])
+def test_what_a_rule_says_about_its_addresses_is_understood(ip, places, blocked):
+    row = {"ip": places, "rule": "FirewallMate Block 203.0.113.9", "enabled": True}
+    assert bool(block.still_blocked(ip, [row])) is blocked
+    assert block.still_blocked(ip, [{**row, "enabled": False}]) == ""
+
+
+@windows_only
 def test_ipv6_is_the_same_address_however_it_is_written(fake_firewall):
     left = fake_firewall(there(NUMBER, "FirewallMate Block 2001:db8::9", "Block", at="'2001:0DB8:0:0::9'"))
     block.unblock("2001:db8::9")
@@ -211,7 +293,8 @@ def test_the_setup_of_the_zip_asks_the_same(fake_firewall):
     text = (ROOT / "setup.ps1").read_text(encoding="ascii")
     start = text.index("function Test-OurBlock(")
     functions = text[start:text.index("function Show-WhatStays", start)]
-    rows = [*OURS.values(), *OTHERS.values(), there("x", "Something else")]
+    renamed = there(title="Kitchen tablet", action="Block", at="'203.0.113.7'")
+    rows = [*OURS.values(), *OTHERS.values(), there("x", "Something else"), renamed.replace(MARKED, MARKED + "-2")]
     # each its own number, as Windows gives them: what is removed goes by that
     rows = [row.replace("0123456789ab", f"{n:012x}") for n, row in enumerate(rows)]
     script = (STAND_IN % "; ".join(rows) + "function Say($text) { $script:said += @($text) }\n" + functions
@@ -219,7 +302,7 @@ def test_the_setup_of_the_zip_asks_the_same(fake_firewall):
     said = core.run_powershell(script, timeout=60)
     assert said.returncode == 0, said.stderr
     lines, left = json.loads(said.stdout.strip().splitlines()[-1])
-    assert len(left) == len(OTHERS) + 1 and f"removed {len(OURS)} firewall block rule(s)" in lines
+    assert len(left) == len(OTHERS) + 1 and f"removed {len(OURS) + 1} firewall block rule(s)" in lines
     refused = "NOT removed: the firewall rule FirewallMate Block 203.0.113.5. "
     assert sum(line.startswith(refused) for line in lines) == len(OTHERS)
 

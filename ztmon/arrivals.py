@@ -74,7 +74,7 @@ class Arrivals:
             return
         # From the local network only the remote-control ports are told about, so
         # a web server's many visitors must not take the places here.
-        if udp and _to_a_group(local):
+        if udp and norm_ip(local) not in self._mine and _to_a_group(local):     # one that ends in .255 can be our own
             return
         name, folder = self._program(pid)       # at once: it may have ended a second from now
         control = service_at(lport, name, self._desktop)[1] or bool(self.remote_control(pid))

@@ -12,6 +12,10 @@ library to load. An ordinary program can set variables for this account, and
 the dashboards run with administrator rights, so those variables are dropped
 here, before OpenSSL is loaded.
 
+Four more name the language that Python looks for its own messages in: with a
+damaged file in the right place no program that takes options would start. TZ
+moves the clock by hours, and "at an unusual hour" goes by it. Windows says both.
+
 SystemRoot is the other one: Windows' own socket code finds its library by it,
 at the first socket, and so do programs started from here. It and the
 variables that say the same are set to what Windows answers when asked.
@@ -26,7 +30,8 @@ import platform
 platform._syscmd_ver = lambda system="", release="", version="", *_: (system, release, version)     # type: ignore
 
 for _name in list(os.environ):
-    if _name.upper().startswith("OPENSSL_") or _name.upper() == "SSLKEYLOGFILE":
+    if _name.upper().startswith("OPENSSL_") or _name.upper() in (
+            "SSLKEYLOGFILE", "LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG", "TZ"):
         del os.environ[_name]
 
 if os.name == "nt":

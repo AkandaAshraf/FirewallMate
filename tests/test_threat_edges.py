@@ -4,6 +4,7 @@ import ipaddress
 from pathlib import Path
 
 import pytest
+from staging import until
 
 from conftest import LAN_IP, NWID, PEER, ZT_IP
 from ztmon import core, redact, threat
@@ -66,6 +67,18 @@ def test_toast_async_runs_in_the_background(monkeypatch):
     monkeypatch.setattr(threat, "toast", lambda title, body: done.set())
     threat._toast_async("t", "b")
     assert done.wait(2)
+
+
+@pytest.mark.parametrize("answer", [True, False])
+def test_what_became_of_a_notification_is_known_once_windows_answered(monkeypatch, answer):
+    import threading
+    go_on = threading.Event()
+    monkeypatch.setattr(threat, "toast", lambda title, body: go_on.wait(60) and answer)
+    sent = threat._toast_async("t", "b")
+    assert sent.shown is None
+    go_on.set()
+    until(lambda: sent.shown is not None, 1)
+    assert sent.shown is answer
 
 
 def test_a_full_disk_does_not_stop_the_alert(monkeypatch, snap):

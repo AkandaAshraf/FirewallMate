@@ -11,6 +11,7 @@ not say that the program is wanted: remote-control tools are signed too.
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import functools
 import hashlib
 import os
@@ -18,6 +19,7 @@ import re
 import time
 import unicodedata
 from collections.abc import Callable
+from ctypes import wintypes
 from pathlib import PureWindowsPath
 from typing import Any
 
@@ -120,9 +122,10 @@ class Makers:
                     held = (mark, self._facts(path, mark[0]), time.monotonic())
                 if _mark(path) != mark:
                     return _unsure({**facts, **held[1]})    # the names may be from one file, the signature from another
-                if len(self._held) >= KEPT:
-                    self._held.clear()
-                self._held[path] = held
+                if held[1]["signature"] != UNSURE:          # else another program holds it: it is read again next time
+                    if len(self._held) >= KEPT:
+                        self._held.clear()
+                    self._held[path] = held
             facts.update(held[1], service=self._service(path, pid), named=self._named(path))
         except Exception:           # whatever is wrong with one file, the next one and the check have to go on
             facts["signature"] = UNKNOWN
@@ -135,13 +138,16 @@ class Makers:
         return clean_text(", ".join(names[:3]), 120) if now and etw._long(now[0]).lower() == path.lower() else ""
 
     def _facts(self, path: str, size: int) -> dict[str, str]:
-        said = self._windows.facts(path)
-        signature = LARGE if size > MOST_READ else self._windows.signature(path)
+        said, signature = remote.Facts(), UNSURE
+        with contextlib.suppress(PermissionError):      # another program holds it: what is known of it still counts
+            said = self._windows.facts(path)
+            signature = LARGE if size > MOST_READ else self._windows.signature(path)
         tool = remote.recognise(path, said)
-        return {"signature": signature if signature in SIGNATURES else UNKNOWN,
+        facts = {"signature": signature if signature in SIGNATURES else UNKNOWN,
                 "signer": clean_text(said.signer, 80), "product": clean_text(said.product, 80),
                 "company": clean_text(said.company, 80), "about": clean_text(said.description, 80),
                 "tool": tool.name if tool else ""}
+        return _unsure(facts) if signature == UNSURE else facts
 
     def _named(self, path: str) -> str:
         """How many of the folders that _inside_programs gives only an administrator can have named, from the first on.
@@ -235,15 +241,40 @@ def _plain(name: str) -> str:
     return _spaced(name).replace(" ", "")
 
 
+@functools.cache
+def _windows_says() -> dict[str, str]:
+    """What this account, its folder and this PC are called, each under the variable that should say the same."""
+    if os.name != "nt":
+        return {}
+    kernel, secur, userenv = (ctypes.WinDLL(name, winmode=0x800)            # type: ignore[attr-defined,unused-ignore]
+                              for name in ("kernel32", "secur32", "userenv"))
+
+    def ask(call: Any, *what: Any) -> str:
+        room, size = ctypes.create_unicode_buffer(1024), wintypes.DWORD(1024)
+        return room.value if call(*what, room, ctypes.byref(size)) else ""
+    secur.GetUserNameExW.restype = ctypes.c_ubyte
+    domain, _, user = ask(secur.GetUserNameExW, 2).rpartition("\\")         # NameSamCompatible
+    return {"USERNAME": user, "USERDOMAIN": domain,
+            "COMPUTERNAME": ask(kernel.GetComputerNameExW, 4),              # of this very PC, also in a cluster
+            "HOSTNAME": ask(kernel.GetComputerNameExW, 5),                  # that one is cut at 15 characters
+            "USERPROFILE": ask(userenv.GetUserProfileDirectoryW, ctypes.c_void_p(-4))}      # of this process
+
+
+def names(*which: str) -> set[str]:
+    """What Windows says, and only where it says nothing the variable: any program of the account can set those, and so
+    let a name through, or have a word taken out that the owner should read."""
+    says = _windows_says()
+    return {(says.get(name) or os.environ.get(name, "")).rsplit("\\", 1)[-1] for name in which}
+
+
 def ours(name: str) -> bool:
     """Whether the name of this PC or of its account is in it: what somebody signs or names themselves can hold it.
     However it is joined to other words; one of up to four letters, which many words hold, only as a word."""
-    env, words = os.environ, _spaced(_WITH_A_NAME.sub(" ", name))
-    names = {env.get("USERNAME", ""), env.get("COMPUTERNAME", ""), env.get("USERDOMAIN", ""),
-             env.get("USERPROFILE", "").rsplit("\\", 1)[-1]}
+    words = _spaced(_WITH_A_NAME.sub(" ", name))
+    here = names("USERNAME", "COMPUTERNAME", "HOSTNAME", "USERDOMAIN", "USERPROFILE")
     return any(own in words.replace(" ", "") if len(own) > 4 else
                re.search(r"(?<![^\W\d_])" + " ?".join(own) + r"(?![^\W\d_])", words)
-               for own in set(map(_plain, names)).difference(_EVERYDAY.split()) if len(own) > 1)
+               for own in set(map(_plain, here)).difference(_EVERYDAY.split()) if len(own) > 1)
 
 
 def _words(text: str) -> str:

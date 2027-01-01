@@ -10,7 +10,7 @@ import pytest
 
 import sentinel_app as app
 from conftest import LAN_IP, PEER, ZT_IP
-from ztmon import arrivals, etw, redact
+from ztmon import arrivals, core, etw, redact
 from ztmon.threat import CONTROL_PORTS, Detector
 
 FAR, NEAR = "203.0.113.9", "192.168.50.7"
@@ -169,6 +169,17 @@ def test_the_udp_half_of_a_visit_is_not_a_second_alert(running, heard):
     assert len(by(PEER)) == len(running) == 1
 
 
+def test_an_address_of_this_pc_that_looks_like_everybody_on_the_network_is_reached_like_any_other(heard, snap):
+    own = "10.10.10.255"                                    # in a network larger than the usual one
+    heard.add("udp", "in", 5, own, 3389, PEER, 7000)
+    assert heard.recent() == ([], 0)                                    # not known to be ours
+    snap["localIps"] = [*snap["localIps"], own]
+    snap["ztInterfaces"][0]["ips"] = [*snap["ztInterfaces"][0]["ips"], own]
+    heard.learn(snap)
+    heard.add("udp", "in", 5, own, 3389, PEER, 7000)
+    assert [e["source"] for e in looked(heard, snap) if e["key"].startswith("conn")] == [PEER]
+
+
 @pytest.mark.parametrize("before,flow", [
     ([("udp", "out", 5, ZT_IP, 4000, PEER, 7000)], ("udp", "in", 5, ZT_IP, 4000, PEER, 7000)),      # an answer
     ([], ("udp", "in", 5, ZT_IP, 27015, PEER, 27015)),                                              # a game
@@ -275,8 +286,40 @@ def test_a_scan_over_udp_is_told_with_its_doubt_and_never_blocked(running, heard
         heard.add("udp", "in", 5, ZT_IP, port, PEER, 50000)
     app._on_arrival()
     (event,) = by(PEER)
-    assert event["key"] == f"doors:{PEER}" and "forged" in event["detail"] and event["severity"] == "warning"
+    assert event["key"] == f"doors:udp:{PEER}" and "forged" in event["detail"] and event["severity"] == "warning"
     assert app.responder.next_case() is None
+
+
+def test_what_somebody_sends_in_the_name_of_a_device_is_not_counted_with_what_it_did(running, heard):
+    ports = sorted(CONTROL_PORTS)[:10]
+    heard.add("tcp", "in", 5, ZT_IP, ports[0], PEER, 50000)
+    for port in ports:
+        heard.add("udp", "in", 5, ZT_IP, port, PEER, 50000)
+    app._on_arrival()
+    found = {e["key"]: e for e in by(PEER)}
+    assert set(found) == {f"conn:{PEER}:{ports[0]}", f"doors:udp:{PEER}"}
+    assert found[f"doors:udp:{PEER}"]["meta"]["protocol"] == "udp" and "forged" in found[f"doors:udp:{PEER}"]["detail"]
+    assert app.responder.next_case()["key"] == f"conn:{PEER}:{ports[0]}"
+    for port in range(1000, 1010):                              # and what it did itself is told without that doubt
+        heard.add("tcp", "in", 5, ZT_IP, port, PEER, 50000)
+    app._on_arrival()
+    (scan,) = [e for e in by(PEER) if e["key"] == f"doors:{PEER}"]
+    assert scan["meta"]["portCount"] == 11 and "protocol" not in scan["meta"] and "forged" not in scan["detail"]
+
+
+def test_senders_that_can_be_forged_do_not_take_the_place_of_a_real_visitor(running, heard):
+    for i in range(Detector.VISITORS + 5):
+        heard.add("udp", "in", 5, LAN_IP, 3389, f"192.168.1.{i + 100}", 50000)
+    app._on_arrival()                                           # they are listed, and told about already
+    heard.add("tcp", "in", 5, LAN_IP, 3389, NEAR, 50000)
+    app._on_arrival()
+    assert [e["severity"] for e in by(NEAR)] == ["warning"] and "over UDP" not in by(NEAR)[0]["title"]
+    assert NEAR in core.ALERTS_LOG.read_text(encoding="utf-8")
+    listed = [e["key"] for e in app._latest_events if e["key"].startswith("conn")]
+    heard.add("udp", "in", 5, LAN_IP, 3389, "192.168.1.100", 50001)
+    app._on_arrival()                                           # one of them again: nobody else takes its place
+    assert sorted(listed) == sorted(e["key"] for e in app._latest_events if e["key"].startswith("conn"))
+    assert len(listed) == Detector.VISITORS + 1 and "conn:many" in listed
 
 
 @pytest.mark.parametrize("protocol,port", [("tcp", 8080), ("udp", 4000)])
@@ -328,6 +371,25 @@ def test_a_steady_flood_is_not_a_notification_a_second_and_nothing_is_kept_quiet
     assert len(running) == 2 * Detector.MAX_TOASTS_PER_PASS + 1
     app._on_snapshot(copy.deepcopy(snap))
     assert len(running) == 2 * Detector.MAX_TOASTS_PER_PASS + 1
+
+
+def test_who_comes_in_while_a_programs_file_is_slow_to_read_is_told_at_once(running, heard, snap, monkeypatch):
+    files = app.flows.Flows(type("Programs", (), {
+        "__call__": lambda self, pid: ("tool", "another folder"), "path": lambda self, pid: "C:\\Tools\\tool.exe"})())
+    told = []
+
+    def slow(path, pid):
+        assert not app._looking.locked()                        # or whoever comes in now would have to wait
+        heard.add("tcp", "in", 500, ZT_IP, 22, PEER, 50111)
+        app._on_arrival()
+        told.extend(running)
+        return {**dict.fromkeys(app.makers.FIELDS, ""), "path": path, "signature": app.makers.NONE}
+    files._look = slow
+    monkeypatch.setattr(app, "connections", files)
+    files.add("tcp", "out", 7, LAN_IP, 50001, FAR, 443)
+    app._on_snapshot(copy.deepcopy(snap))
+    assert len(told) == 1 and "SSH" in told[0]
+    assert files.view()["groups"][0]["files"][0]["signature"] == app.makers.NONE
 
 
 def test_with_notifications_off_nothing_piles_up_for_later(running, heard, snap, monkeypatch):

@@ -23,17 +23,20 @@ import hashlib
 import ipaddress
 import re
 import socket
+from collections.abc import Collection
 from dataclasses import dataclass
 
 from .core import VPN_ID, clean_text, norm_ip
 
 MAX_ADAPTERS = 256
 MAX_SERVICES = 4000
-MAX_CONNECTIONS = 256
+MAX_CONNECTIONS, MAX_READ = 256, 20000
 MAX_ROWS = 64
 MAX_IPS = 8
 MAX_CONFIGS = 64
+MAX_LOCALS = 8                  # of the `local` lines of a config the last ones, as in the collector
 MAX_PEERS = 64
+MAX_SETTINGS = 1024             # more than fit on a command line, which is cut after 2,000 letters
 
 
 @dataclass(frozen=True)
@@ -147,6 +150,16 @@ def product_name(product_id) -> str | None:
     return _PRODUCTS.get(product_id) if isinstance(product_id, str) else None
 
 
+def _connected(profile: dict) -> bool:
+    return _text(profile.get("status"), 32).lower() == "connected"
+
+
+def _profiles(snap: dict) -> list[dict]:
+    """Windows' own VPN profiles. The connected ones first: any program can save hundreds more, and what is cut are
+    those."""
+    return sorted(_rows(snap, "vpnConnections", MAX_READ), key=lambda row: not _connected(row))[:MAX_CONNECTIONS]
+
+
 def _rows(snap: dict, key: str, limit: int) -> list[dict]:
     """A list of objects from the snapshot, whatever shape it arrived in."""
     found = snap.get(key)
@@ -238,6 +251,23 @@ class _Row:
         }
 
 
+def _in_use(adapter: dict) -> bool:
+    return _text(adapter.get("status"), 32).lower() == "up" and bool(_addresses(adapter.get("ips")))
+
+
+def _metric(adapter: dict) -> int | None:
+    value = adapter.get("defaultMetric")
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _takes_all(adapter: dict, best: int | None) -> bool:
+    """Whether Windows uses this adapter's default route. Several adapters can have one: then the
+    lowest metric counts (`best`, of the adapters in use), and where it is not known, any of them."""
+    if adapter.get("defaultRoute") is not True:
+        return False
+    return best is None or "defaultMetric" not in adapter or _metric(adapter) == best
+
+
 def detect(snap: dict) -> list[dict]:
     """Every VPN or overlay network other than ZeroTier, one row each.
 
@@ -257,19 +287,21 @@ def detect(snap: dict) -> list[dict]:
 
     # Windows VPN profiles, connected or merely saved.
     profiles: dict[str, _Row] = {}
-    for conn in _rows(snap, "vpnConnections", MAX_CONNECTIONS):
+    for conn in _profiles(snap):
         name = _text(conn.get("name"), 64)
         if not name:
             continue
         entry = row(instance_id(WINDOWS.id, name), WINDOWS)
         entry.sources.add("connection")
         entry.name(name)
-        if _text(conn.get("status"), 32).lower() == "connected":
+        if _connected(conn):
             entry.connected = True
         profiles[name.casefold()] = entry
 
     zt_indexes = {_index(i.get("ifIndex")) for i in _rows(snap, "ztInterfaces", MAX_ADAPTERS)}
     zt_indexes.discard(None)
+    best = min((m for a in _rows(snap, "netAdapters", MAX_ADAPTERS) if _in_use(a) and (m := _metric(a)) is not None),
+               default=None)
     for adapter in _rows(snap, "netAdapters", MAX_ADAPTERS):
         description = _text(adapter.get("description"))
         name = _text(adapter.get("name"), 64)
@@ -277,10 +309,10 @@ def detect(snap: dict) -> list[dict]:
             continue    # the mesh being watched, not another VPN
         up = _text(adapter.get("status"), 32).lower() == "up"
         ips = _addresses(adapter.get("ips"))
-        default_route = adapter.get("defaultRoute") is True
+        default_route = _takes_all(adapter, best)
         sig = next((s for s in SIGNATURES if s.matches_adapter(description, name)), None)
-        if sig is None and name.casefold() in profiles:
-            # the interface Windows creates for a connected profile
+        if sig is None and name.casefold() in profiles and profiles[name.casefold()].connected:
+            # the interface Windows creates for a connected profile. One that is only saved can have any card's name
             profiles[name.casefold()].adapter(name, up, ips, default_route)
             continue
         in_use = up and bool(ips)
@@ -304,7 +336,8 @@ def detect(snap: dict) -> list[dict]:
         entry.sources.add("service")
         entry.name(tunnel["name"])
         entry.connected = entry.connected or tunnel["running"]
-        entry.details = dict(tunnel, kind="wireguard")
+        # those that are up come first, and one that is not up says nothing about them
+        entry.details = entry.details or dict(tunnel, kind="wireguard")
 
     # OpenVPN's config files. A server is a door of its own, so it gets a row
     # of its own that can be marked as expected on its own, and so does a
@@ -349,7 +382,10 @@ def detect(snap: dict) -> list[dict]:
     out = [r.export() for r in rows.values()]
     out = [r for r in out if VPN_ID.fullmatch(r["id"])]
     out.sort(key=lambda r: (r["status"] != "connected", r["product"].lower(), r["name"].lower(), r["id"]))
-    return out[:MAX_ROWS]
+    # The rows of OpenVPN's configs have a limit of their own, see openvpn_configs(). Any program of the account can
+    # make many of them, and they push no other VPN out.
+    others = {r["id"] for r in [r for r in out if r["role"] is None][:MAX_ROWS]}
+    return [r for r in out if r["role"] is not None or r["id"] in others]
 
 
 # Adapters that lead to software on this PC (a virtual machine, a container,
@@ -387,7 +423,7 @@ def interface_classes(snap: dict) -> dict[str, dict]:
         add(iface.get("ips"), "zt", "ZeroTier")
     zt_indexes.discard(None)
     profiles = {_text(conn.get("name"), 64).casefold()
-                for conn in _rows(snap, "vpnConnections", MAX_CONNECTIONS)}
+                for conn in _profiles(snap) if _connected(conn)}
     profiles.discard("")
     for adapter in _rows(snap, "netAdapters", MAX_ADAPTERS):
         description = _text(adapter.get("description"))
@@ -431,7 +467,8 @@ _PICKED_FROM = 49152            # from here on Windows picks a port for a progra
 # A key both ends share, without which a packet gets no answer at all.
 _GATES = {"tls-auth", "tls-crypt", "tls-crypt-v2", "secret"}
 # Why a config's role could not be told, in the words the dashboard uses.
-UNREAD_REASONS = ("unreadable", "too big", "late", "unclear", "includes", "elsewhere", "missed", "command line")
+UNREAD_REASONS = ("unreadable", "too big", "late", "unclear", "includes", "elsewhere", "missed", "command line",
+                  "no command")
 # How many words may follow each setting. OpenVPN does not know a line with more
 # or fewer: it refuses the file or, after `setenv opt` or `ignore-unknown-option`,
 # goes on without that line. So it must not count here either.
@@ -513,6 +550,7 @@ def _port(value) -> int | None:
     return None
 
 
+@functools.lru_cache(maxsize=4096)      # Windows takes milliseconds for a name, and each look asks for the same ones
 def _local_port(text: str, proto: str) -> int | None:
     """The port a config waits on, or None. OpenVPN leaves the word to Windows, which also takes
     a name (https) and digits in other ways (000443), and so does this. No computer is looked up."""
@@ -550,8 +588,9 @@ def _management(args: list[str] | None) -> dict | None:
 
 
 def _processes(snap: dict) -> list[dict]:
-    """Running openvpn.exe processes: which config each runs, and what its
-    command line sets before and after naming it."""
+    """Running openvpn.exe processes: which config each runs, what its
+    command line sets before and after naming it, and where it waits. Each is
+    compared with each file, so all that takes time is done here, once."""
     out = []
     for proc in _rows(snap, "openvpnProcesses", MAX_CONFIGS):
         pid = proc.get("pid")
@@ -577,12 +616,18 @@ def _processes(snap: dict) -> list[dict]:
                        if row[0] == "cd" and len(row) == 2), "")
         if config and folder and not re.match(r"[a-z]:|\\", config):
             config = folder.replace("/", "\\").casefold().rstrip("\\") + "\\" + config
+        # the rest, or how it splits, is not known and may change everything
+        cut = proc.get("cut") is True or line.endswith("\u2026") or not sure
         split = files[-1] if files else len(given)
         settings = _settings([row[:7] for row in given])
-        out.append({"pid": pid, "config": config, "before": given[:split], "after": given[split + 1:],
+        waits = _waiting(snap, pid)
+        out.append({"pid": pid, "config": config,
+                    "before": _settings(given[:split]), "after": _settings(given[split + 1:]), "waits": waits,
+                    "open": [(port, proto) for local, port, proto in waits if not _is_loopback(local)],
                     "management": (settings[0].get("management") if settings else None) or None,
-                    # the rest, or how it splits, is not known and may change everything
-                    "cut": proc.get("cut") is True or line.endswith("\u2026") or not sure,
+                    "cut": cut,
+                    # which file it runs is not known: Windows gave no command, or no file is in what was read of it
+                    "unread": not line.strip() or (cut and not config),
                     "path": proc.get("path") if isinstance(proc.get("path"), str) else ""})
     return out
 
@@ -593,38 +638,37 @@ def _with_command_line(running: dict, seen: dict[str, list[str]],
     it. OpenVPN takes them in the order given, and the last one counts."""
     all_seen: dict[str, list[str]] = {}
     all_remotes: list[list[str]] = []
-    for part, more in (_settings(running["before"]), (seen, remotes), _settings(running["after"])):  # type: ignore
+    for part, more in (running["before"], (seen, remotes), running["after"]):
         for head, args in part.items():
             all_seen.pop(head, None)
             all_seen[head] = args
         all_remotes += more
+    _last_locals(all_seen)
     return all_seen, all_remotes
+
+
+def _last_locals(seen: dict[str, list[str]]) -> None:
+    for head in [head for head in seen if head.startswith("local ")][:-MAX_LOCALS]:
+        del seen[head]
 
 
 def _waiting(snap: dict, pid: int) -> list[tuple[str, int, str]]:
     """Where a process waits for packets: its UDP sockets and TCP listeners."""
-    out = []
+    out: dict[tuple[str, int, str], None] = {}
     for key, proto in (("udp", "udp"), ("tcp", "tcp")):
         for sock in _rows(snap, key, 20000):
             if sock.get("pid") != pid or (proto == "tcp" and sock.get("state") != "Listen"):
                 continue
             port = sock.get("lport")
             if isinstance(port, int) and not isinstance(port, bool):
-                place = (clean_text(sock.get("local"), 48), port, proto)
-                if place not in out:
-                    out.append(place)
-    return out
+                out[clean_text(sock.get("local"), 48), port, proto] = None
+    return list(out)
 
 
-def _open_ports(snap: dict, pid: int, management: dict | None) -> list[tuple[int, str]]:
-    """The ports of _waiting() others can reach, without OpenVPN's control port."""
+def _open_ports(running: dict, management: dict | None) -> list[tuple[int, str]]:
+    """The ports a process waits on that others can reach, without OpenVPN's control port."""
     control = (management or {}).get("port")
-    return [(port, proto) for local, port, proto in _waiting(snap, pid)
-            if not _is_loopback(local) and (port, proto) != (control, "tcp")]
-
-
-def _sockets(snap: dict, pid: int) -> list[str]:
-    return [f"{local}:{port}/{proto}" for local, port, proto in _waiting(snap, pid)][:8]
+    return [door for door in running["open"] if door != (control, "tcp")]
 
 
 def _settings(lines) -> tuple[dict[str, list[str]], list[list[str]]] | None:
@@ -639,7 +683,7 @@ def _settings(lines) -> tuple[dict[str, list[str]], list[list[str]]] | None:
         return None
     seen: dict[str, list[str]] = {}
     remotes: list[list[str]] = []
-    for found in lines[:256]:
+    for found in lines[:MAX_SETTINGS]:
         # a one-word line, should JSON have unwrapped it
         line = [found] if isinstance(found, str) else found
         if not isinstance(line, list) or not line or not isinstance(line[0], str):
@@ -657,6 +701,7 @@ def _settings(lines) -> tuple[dict[str, list[str]], list[list[str]]] | None:
         else:
             seen.pop(head, None)
             seen[head] = args
+    _last_locals(seen)
     return seen, remotes
 
 
@@ -675,8 +720,9 @@ def _base(folder: str, name: str, file: str, running: dict | None, snap: dict) -
         "bind": None,
         "remotes": [],
         "running": running is not None,
+        "runningKnown": True,
         "program": running["path"] if running else "",
-        "listening": _sockets(snap, running["pid"]) if running else [],
+        "listening": [f"{local}:{port}/{proto}" for local, port, proto in running["waits"][:8]] if running else [],
         "autostart": folder == "auto" and snap.get("openvpnAutoStart") is True,
         "management": (_management(running["management"])
                        if running and running["management"] else None),
@@ -696,38 +742,31 @@ def _lets_in(config: dict) -> tuple[int, bool, bool]:
             bool(config["management"] and config["management"]["network"]))
 
 
-def _config(row: dict, procs: list[dict], snap: dict) -> dict | None:
-    """What one OpenVPN config file sets up. Started more than once, with
-    different settings on the command line: the one that lets in the most."""
-    rows = [_as_run(row, running, snap) for running in procs or [None]]    # type: ignore[list-item]
-    return max((r for r in rows if r), key=_lets_in, default=None)
-
-
-def _another(row: dict, proc: dict, snap: dict) -> bool:
+def _another(config: dict | None, proc: dict) -> bool:
     """Whether a process matched by a file's name alone runs another file of that name.
 
     What it waits on tells: this file would connect out, and the process has a
     port open that a client does not have. A client waits on no TCP port, and
-    its UDP port is the one it names or one that Windows picked.
+    its UDP port is the one it names or one that Windows picked. `config` is
+    the file as this process would run it.
     """
-    config = _as_run(row, proc, snap)
     if not config or config["role"] != "client":
         return False
     own = None if config["nobind"] else config["port"]
     return any(proto == "tcp" or (port != own and port < _PICKED_FROM)
-               for port, proto in _open_ports(snap, proc["pid"], config["management"]))
+               for port, proto in _open_ports(proc, config["management"]))
 
 
-def _as_run(row: dict, running: dict | None, snap: dict) -> dict | None:
+def _as_run(row: dict, running: dict | None, snap: dict, folders: Collection[str] = _FOLDERS) -> dict | None:
     """What a config sets up as `running` started it, from the lines the collector kept."""
-    folder = row.get("folder")
+    folder: str = row.get("folder", "")
     name = _text(row.get("name"), 64)
     file = _text(row.get("file"), 160)
-    if folder not in _FOLDERS or not name:
+    if folder not in folders or not name:
         return None
     out = _base(folder, name, file, running, snap)
     parsed = None if row.get("unreadable") is True or row.get("tooBig") is True \
-        else _settings(row.get("lines"))
+        else row["settings"]
     if parsed is None:
         out["reason"] = "too big" if row.get("tooBig") is True else "late" if row.get("late") is True else "unreadable"
         return out
@@ -756,6 +795,10 @@ def _as_run(row: dict, running: dict | None, snap: dict) -> dict | None:
         and ("nobind" not in seen or not {"secret", "tls-server"} & (seen.keys() | blocks)))
     # OpenVPN and the collector may not have read the same settings
     unclear = row.get("unclear") is True
+    # What the file says of its control port counts over what stood before it on the command line. Where it is not
+    # certain which of them does, the one that others can reach is told.
+    if not (unclear and (out["management"] or {}).get("network")):
+        out["management"] = _management(last("management"))
     if "config" in seen:
         # it reads another file too, which may change everything below
         out["reason"] = "includes"
@@ -792,7 +835,7 @@ def _as_run(row: dict, running: dict | None, snap: dict) -> dict | None:
         doors.setdefault((port or out["port"], proto), []).append(args[0])
     if running and role == "server":
         # where it really waits, if that is none of these
-        real = _open_ports(snap, running["pid"], out["management"] or _management(last("management")))
+        real = _open_ports(running, out["management"])
         if real and not set(real) & (set(doors) or {(out["port"], out["proto"])}):
             doors = {real[0]: []}
     # the last one is this row's, as it is the only one that counts to an older OpenVPN
@@ -822,7 +865,6 @@ def _as_run(row: dict, running: dict | None, snap: dict) -> dict | None:
     if unclear and client_auth != "none":
         client_auth = None
 
-    out["management"] = out["management"] or _management(last("management"))
     shown_remotes = []
     for args in remotes[:4]:
         host = clean_text(args[0], 64) if args else ""
@@ -843,16 +885,25 @@ def _as_run(row: dict, running: dict | None, snap: dict) -> dict | None:
 
 
 def _elsewhere(proc: dict, snap: dict) -> dict:
-    """A running OpenVPN whose config is in none of the folders that were read."""
+    """A running OpenVPN whose config is in none of the folders that were read, or that has none."""
     config = proc["config"]
+    if not config and not proc["unread"]:
+        # All that it does stands on its command line. One that lets others in is said to, and is not the same for the
+        # owner as one that calls somebody: what they said of that one does not hold for it.
+        alone = _as_run({"folder": "process", "name": "command line", "settings": ({}, [])}, proc, snap, ("process",))
+        if alone and alone["role"] == "server":
+            where = hashlib.sha256(proc["path"].casefold().encode("utf-8")).hexdigest()[:6]
+            return dict(alone, id=instance_id("openvpn", f"process/server/{where}"))
     leaf = config.rsplit("\\", 1)[-1]
     name = clean_text(leaf.rsplit(".", 1)[0] if "." in leaf else leaf, 64) or "command line"
     out = _base("process", name, clean_text(leaf, 160), proc, snap)
     # the whole path tells two such configs apart, but only the file's name
     # shows in the id: the path can hold the account's name
     where = hashlib.sha256((config or proc["path"]).casefold().encode("utf-8")).hexdigest()[:6]
-    out["id"] = instance_id("openvpn", f"process/{leaf or 'none'}/{where}")
-    out["reason"] = "missed" if (snap.get("errors") or {}).get("openvpnConfigs") else "elsewhere"
+    out["id"] = instance_id("openvpn", f"process/{leaf or ('unread' if proc['unread'] else 'none')}/{where}")
+    out["reason"] = ("no command" if proc["unread"]
+                     else "missed" if ((snap.get("errors") or {}).get("openvpnConfigs")
+                                       or snap.get("openvpnSkipped") is True) else "elsewhere")
     return out
 
 
@@ -865,7 +916,8 @@ def openvpn_configs(snap: dict) -> list[dict]:
     remote, as with `proto tcp-server`), "client" for one that
     connects out, and "unknown" (with a `reason`) for one that could not be
     read in full or for certain, that pulls in another file, or that runs from
-    a file outside the folders read. Config files are written by whoever can write
+    a file outside the folders read. `runningKnown` is False for one that may be
+    running although no process was seen to run it. Config files are written by whoever can write
     the folder, so everything taken from them is cleaned and bounded, and an
     id is never taken from the file: it is made from its name.
     """
@@ -874,34 +926,44 @@ def openvpn_configs(snap: dict) -> list[dict]:
     procs = _processes(snap)
     found: dict[str, dict] = {}
     matched: set[int] = set()
-    for row in _rows(snap, "openvpnConfigs", MAX_CONFIGS):
-        path = _text(row.get("path"), 512)
-        mine = []
+    for sent in _rows(snap, "openvpnConfigs", MAX_CONFIGS):
+        row = dict(sent, settings=_settings(sent.get("lines")))
+        file, path = _text(row.get("file"), 160), _text(row.get("path"), 512)
+        mine, runs = [], []
         for proc in procs:
-            how = _runs(proc["config"], _text(row.get("file"), 160), path)
-            if how == "path" or (how and not _another(row, proc, snap)):
-                mine.append(proc)
-        config = _config(row, mine, snap)
+            how = _runs(proc["config"], file, path)
+            as_run = _as_run(row, proc, snap) if how else None
+            if how == "path" or (how and not _another(as_run, proc)):
+                mine.append(proc["pid"])
+                runs.append(as_run)
+        # started more than once, with different settings on the command line: the one that lets in the most
+        config = max((r for r in (runs if mine else [_as_run(row, None, snap)]) if r), key=_lets_in, default=None)
         if config and VPN_ID.fullmatch(config["id"]):
-            matched.update(p["pid"] for p in mine)
+            matched.update(mine)
             # two files whose names look the same here: the one that lets in the most
             had = found.get(config["id"])
             if had is None or _lets_in(config) > _lets_in(had):
                 found[config["id"]] = config
-    out, ids = list(found.values()), set(found)
     for proc in procs:
         if proc["pid"] in matched:
             continue
         config = _elsewhere(proc, snap)
-        if config["id"] not in ids and VPN_ID.fullmatch(config["id"]) and len(out) < MAX_CONFIGS:
-            ids.add(config["id"])
-            out.append(config)
+        # it runs, so it is told however many files lie in the folders; the processes have a limit of their own.
+        # Of several that are one here, again the one that lets in the most
+        had = found.get(config["id"])
+        if VPN_ID.fullmatch(config["id"]) and (had is None or _lets_in(config) > _lets_in(had)):
+            found[config["id"]] = config
+    out, ids = list(found.values()), set(found)
+    # without the whole list of processes, or with one that does not say what it runs, any of the others may be running
+    listed = (not (snap.get("errors") or {}).get("openvpnProcesses") and not any(p["unread"] for p in procs)
+              and len(_rows(snap, "openvpnProcesses", MAX_CONFIGS + 1)) <= MAX_CONFIGS)
     for config in list(out):
+        config["runningKnown"] = config["running"] or listed
         # each further port it waits on is a row of its own, for the firewall may let in one and not the other
         doors = config.pop("doors")
         for port, proto, bind in doors if config["role"] == "server" else ():
             row_id = instance_id("openvpn", f"{config['folder']}/{config['file']} {proto} {port}")
-            if row_id not in ids and len(out) < MAX_CONFIGS:
+            if row_id not in ids and len(out) < MAX_CONFIGS * (2 if config["running"] else 1):
                 ids.add(row_id)
                 out.append(dict(config, id=row_id, port=port, proto=proto, bind=bind, management=None))
     return out
@@ -909,6 +971,7 @@ def openvpn_configs(snap: dict) -> list[dict]:
 
 # ------------------------------------------------------------- WireGuard
 _KEY = re.compile(r"[A-Za-z0-9+/]{42,43}=?")
+MAX_WG = 512                    # lines of one answer; the collector sends no more either
 _WG_FIELDS = ("listen-port", "endpoints", "allowed-ips", "latest-handshakes", "persistent-keepalive")
 
 
@@ -919,7 +982,7 @@ def _wg_lines(snap: dict, field: str) -> list[list[str]]:
     if not isinstance(found, list):
         return []
     return [[part for part in line if isinstance(part, str)]
-            for line in found[:512] if isinstance(line, list)]
+            for line in found[:MAX_WG] if isinstance(line, list)]
 
 
 def _networks(text: str) -> list[str]:
@@ -939,7 +1002,9 @@ def wireguard_tunnels(snap: dict) -> list[dict]:
     Windows, the UDP port it listens on and the peers it accepts.
 
     WireGuard answers only peers whose public key is listed, so the peers are
-    the whole list of machines that can come in through a tunnel. Keys are
+    the whole list of machines that can come in through a tunnel. Only a tunnel
+    that is up has them, and only if `wg` answered every question: `peersKnown`
+    says so, for no peers and peers not known are not the same. Keys are
     cut short: enough to tell peers apart, and they are not secrets anyway.
     """
     if not isinstance(snap, dict):
@@ -950,7 +1015,8 @@ def wireguard_tunnels(snap: dict) -> list[dict]:
         key = name.casefold()
         if key not in tunnels:
             tunnels[key] = {"id": instance_id("wireguard", name), "name": name, "running": False,
-                            "autostart": False, "listenPort": None, "peers": [], "peerCount": 0}
+                            "autostart": False, "listenPort": None, "peers": [], "peerCount": 0,
+                            "peersKnown": False}
         return tunnels[key]
 
     for row in _rows(snap, "wireguardTunnels", MAX_ADAPTERS):
@@ -963,11 +1029,16 @@ def wireguard_tunnels(snap: dict) -> list[dict]:
 
     peers: dict[tuple[str, str], dict] = {}
     beyond: set[tuple[str, str]] = set()
+    show = snap.get("wgShow")
+    # a list as long as may be was cut: nobody knows whose peers are missing
+    answered = isinstance(show, dict) and all(isinstance(show.get(field), list) and len(show[field]) < MAX_WG
+                                              for field in _WG_FIELDS)
     for parts in _wg_lines(snap, "listen-port"):
         name = clean_text(parts[0], 64) if parts else ""
         if name and len(parts) == 2:
             entry = tunnel(name)
             entry["running"] = True
+            entry["peersKnown"] = answered
             entry["listenPort"] = _port(parts[1].strip())
     for field in _WG_FIELDS[1:]:
         for parts in _wg_lines(snap, field):

@@ -93,7 +93,7 @@ def test_the_event_log_service_accepts_the_sign_in_queries():
     r = run_helper("logon_queries.ps1", "-Repo", str(ROOT))
     assert r["plain"] is True and r["broken"] is False and r["unknownFunction"] is False, \
         "the check cannot tell a good query from a bad one on this machine"
-    for query in (r["failed"], r["desktop"], r["network"], r["nameless"]):
+    for query in (r["failed"], r["desktop"], r["network"], r["nameless"], r["keyed"]):
         assert query["accepted"] is True and "3600000" in query["xpath"], query["xpath"]
     assert r["leaf"] == ["svchost.exe", "", "", "sshd.exe"]
 
@@ -169,7 +169,8 @@ def test_sign_in_rows_carry_what_the_rules_grade_them_by(snapshot):
         assert {"id", "time", "user", "srcIp", "srcPort", "workstation", "logonType", "remoteCaller",
                 "process", "logonProcess", "nameless"} <= set(row)
         assert whole(row["id"]) and isinstance(row["remoteCaller"], bool) and isinstance(row["nameless"], bool)
-        assert row["logonType"] in ("3", "7", "8", "10", "12", "13")
+        assert row["logonType"] in ("3", "7", "8", "10", "12", "13") or (
+            row["logonType"] == "4" and row["process"].lower().startswith("sshd"))
         assert re.fullmatch(r"-|\d{1,5}", row["srcPort"])
         if row["logonType"] in ("7", "10", "12", "13"):
             assert row["srcIp"] not in ("", "-")

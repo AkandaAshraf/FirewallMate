@@ -52,18 +52,17 @@ def test_setup_corrects_the_same_variables_before_it_starts_python():
 
 # ------------------------------------------------- PowerShell's own list
 @windows
-def test_powershell_keeps_its_list_of_modules_in_the_state_folder():
-    kept = core.DATA / "powershell-modules.cache"
-    kept.unlink(missing_ok=True)
-    assert core.powershell_env()["PSModuleAnalysisCachePath"] == str(kept)
-    # it is written some seconds after a module was looked for, by a thread of its own
-    core.run_powershell("Get-Command Get-NetFirewallRule | Out-Null; Get-Module -ListAvailable | Out-Null; "
-                        "foreach ($i in 1..60) { if (Test-Path $env:PSModuleAnalysisCachePath) { break }; "
-                        "Start-Sleep -Milliseconds 500 }", timeout=120)
-    assert kept.is_file()
+def test_powershell_keeps_no_list_of_modules():
+    """Whoever holds such a file, and any program that may read it can, makes each PowerShell wait that starts then."""
+    assert core.powershell_env()["PSModuleAnalysisCachePath"] == "nul"
+    before = set(core.DATA.iterdir())
+    # it would be written some seconds after a module was looked for, by a thread of its own
+    done = core.run_powershell("Get-Command Get-NetFirewallRule | Out-Null; Get-Module -ListAvailable | Out-Null; "
+                               "Start-Sleep 12; [bool](Get-Command Get-NetTCPConnection)", timeout=120)
+    assert done.stdout.strip() == "True" and set(core.DATA.iterdir()) == before
 
 
-@pytest.mark.parametrize("name", ["setup.ps1", "restart.ps1", "harden.ps1"])
+@pytest.mark.parametrize("name", ["setup.ps1", "restart.ps1", "harden.ps1", "launch.ps1"])
 def test_scripts_run_by_hand_keep_no_list_at_all(name):
     text = (ROOT / name).read_text(encoding="ascii")
     first = next(line for line in text[text.index("$env:PSModulePath"):].splitlines()[1:]

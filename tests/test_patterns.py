@@ -1,6 +1,7 @@
 """The pattern database: what a file must be to be taken, in which order it is checked, and that an
 older, a broken or a stranger's file changes nothing. Keys and files are made here; nothing goes online."""
 import json
+import threading
 import time
 
 import pytest
@@ -212,7 +213,7 @@ def test_the_program_holds_nothing_that_runs_or_opens_what_a_database_says():
                  "fnmatch", "glob"):
         assert word not in source, word
     # the one place that opens files opens its own two, by names that are fixed
-    assert source.count(".open(") == 3 and source.count("read_text") == 0
+    assert source.count("statefile.opened(") == 3 and source.count("open(") == source.count("read_text") == 0
 
 
 # ------------------------------------------------------- what the program knows
@@ -553,6 +554,67 @@ def test_a_state_that_cannot_be_right_is_not_believed_blindly(held):
     assert again(held)._floor == (0, 1)
 
 
+def test_file_work_that_does_not_come_back_keeps_neither_the_watch_nor_the_page_waiting(held, monkeypatch):
+    held.take(signed(database(5)))
+    held._save()
+    new, inside, go_on, answers = again(held), threading.Event(), threading.Event(), []
+    new.clock.now = NOW + 31 * 86400                    # past its date, which is still said
+
+    def never_comes_back(*a):
+        inside.set()
+        assert go_on.wait(120)
+    monkeypatch.setattr(new, "_save", never_comes_back)
+    assert new.begin()
+    keeper = threading.Thread(target=new.job, daemon=True)
+    looks = threading.Thread(target=lambda: answers.extend((
+        new.found([(1, RUNS + "extunnel.exe", Facts())], {"tcp": []}), new.view(), new.told(5))), daemon=True)
+    keeper.start()
+    try:
+        assert inside.wait(60)
+        new.clock.now += 2 * patterns.RUN_SECONDS       # to end the download would be file work too
+        looks.start()
+        looks.join(60)
+        assert not looks.is_alive() and len(answers) == 3 and keeper.is_alive()
+        found, view, told = answers
+        assert [r["id"] for r in found["rows"]] == ["tunnel-example"] and found["age"]["expired"] is True
+        assert (view["version"], view["running"], view["expired"], told) == (5, True, True, False)
+    finally:
+        go_on.set()
+        keeper.join(60)
+    assert not keeper.is_alive() and new.told(5) is True and new.age()["told"] is True
+
+
+def test_a_first_check_that_never_ends_does_not_keep_the_warnings_back_for_good(held, monkeypatch):
+    held.take(signed(database(5)))
+    held._save()
+    held.kept.unlink()                                  # so something newer than what is in use is missing too
+    held.clock.now = NOW + 31 * 86400
+    new, inside, go_on = again(held), threading.Event(), threading.Event()
+
+    def never_comes_back(*a):
+        inside.set()
+        assert go_on.wait(120)
+
+    def said() -> tuple[bool, bool, str]:
+        found = new.found([], {"tcp": []})
+        return found["age"]["expired"], found["age"]["waits"], found["unused"]
+    monkeypatch.setattr(new, "_save", never_comes_back)
+    assert said() == (True, True, "") and new.begin()
+    keeper = threading.Thread(target=new.job, daemon=True)
+    keeper.start()
+    try:
+        assert inside.wait(60)
+        new.clock.now += patterns.FIRST_CHECK - 1
+        assert said() == (True, True, "")
+        new.clock.now += 1
+        expired, waits, unused = said()
+        assert (expired, waits) == (True, False) and "version 5" in unused and keeper.is_alive()
+    finally:
+        go_on.set()
+        keeper.join(60)
+    assert not keeper.is_alive()
+
+
 def test_a_file_from_the_future_is_refused_and_one_within_two_days_is_not(held):
     assert refused(held, signed(database(made=day(NOW + 4 * 86400), expires=day(NOW + 9 * 86400)))).kind == "clock"
     assert "Updated" in held.take(signed(database(made=day(NOW + 86400), expires=day(NOW + 9 * 86400))))
@@ -572,7 +634,7 @@ def test_what_is_in_use_goes_out_of_date_and_stays_in_use(held):
     assert held.view()["expired"] is True and len(held.database.entries) == 4
     assert held.age() == {"expired": True, "expiredOn": day(NOW + 30 * 86400), "version": 2, "told": False,
                           "failingDays": 0, "problem": "", "daily": True, "kind": "", "waits": True}
-    held.told()
+    held.told(held.database.version)
     assert held.age()["told"] is True and again(held).age()["told"] is True
     held.take(signed(database(3, made=day(held.clock.now), expires=day(held.clock.now + 86400 * 30))))
     assert held.age()["expired"] is False and held.age()["told"] is False
@@ -584,6 +646,32 @@ def test_a_program_that_is_too_old_for_the_file_says_so_and_keeps_what_it_has(he
     told = refused(held, signed(database(format=2)))
     assert told.kind == "program" and "newer form" in str(told)
     assert "Updated" in held.take(signed(database(needs=patterns.__version__)))
+
+
+@pytest.mark.parametrize("more", [
+    {"entries": [{**ENTRIES[1], "id": f"port-{n}", "ports": [1000 + n]} for n in range(patterns.MAX_ENTRIES + 1)]},
+    {"entries": [{**ENTRIES[0], "kind": "service"}]}, {"entries": [{**ENTRIES[0], "since": "2027"}]},
+    {"entries": [{**ENTRIES[1], "ports": [8080]}]}, {"entries": {}}, {"made": 7}, {"about": "x"},
+], ids=lambda more: json.dumps(more)[-40:])
+def test_a_file_for_a_newer_program_says_so_whatever_else_is_new_in_it(held, more):
+    assert refused(held, signed(database(**more))).kind in ("form", "wide")         # for this program it is faulty
+    told = refused(held, signed(database(**{**more, "needs": "99.0.0"})))
+    assert told.kind == "program" and "needs FirewallMate 99.0.0" in str(told)
+    told = refused(held, signed(database(**{**more, "format": 2})))
+    assert told.kind == "program" and "newer form" in str(told)
+
+
+def test_only_a_newer_file_says_that_the_program_is_too_old(held):
+    held.take(signed(database(5)))
+    for more in ({}, {"about": "x"}):
+        assert refused(held, signed(database(4, needs="99.0.0", **more))).kind == "old"
+        assert refused(held, signed(database(6, needs="99.0.0", **more))).kind == "program"
+        assert refused(held, signed(database(6, needs="99.0.0", **more), STRANGER)).kind == "signature"
+        assert refused(held, signed(database(6, epoch=1, needs="99.0.0", **more))).kind == "signature"
+    held.take(after(1))
+    assert refused(held, signed(database(900, needs="99.0.0"))).kind == "old"       # by the key that was replaced
+    for number in ({"version": "6"}, {"version": 0}, {"epoch": -1}, {"what": "x"}):
+        assert refused(held, signed(database(**{"needs": "99.0.0", **number}))).kind == "form"
 
 
 # ------------------------------------------------------------------ the epoch
@@ -821,11 +909,30 @@ def test_a_wrong_database_cannot_fill_the_page(held):
     assert found["rows"][0]["severity"] == "warning"                            # warnings are not what is cut
 
 
+def test_an_entry_that_warns_is_never_only_counted(held):
+    tools = [{**ENTRIES[0], "id": f"tool-{n}", "name": f"Tool {n}", "files": [f"tool{n:02}"], "starts": [],
+              "signers": [], "products": []} for n in range(30)]
+    held.take(signed(database(entries=[ENTRIES[1], *tools])))
+
+    def seen(which) -> tuple[list[str], list[str], int]:
+        found = held.found([(100 * n + m, f"{RUNS}{m}\\tool{n:02}.exe", Facts()) for n in which for m in range(3)],
+                           {"tcp": [listens(4567)]})
+        assert len(found["rows"]) <= patterns.ROWS
+        return [r["id"] for r in found["rows"]], [r["id"] for r in found["unshown"]], found["leftOut"]
+    rows, unshown, left = seen(range(7))                        # more matches than there are places
+    assert len(rows) == patterns.ROWS and {f"tool-{n}" for n in range(7)} == set(rows) and (unshown, left) == ([], 2)
+    rows, unshown, left = seen(range(8))                        # and one more tool: it takes a second or third place
+    assert "tool-7" in rows and (unshown, left) == ([], 5)
+    rows, unshown, left = seen(range(23))                       # more tools than places: the others are named apart
+    assert rows == [f"tool-{n}" for n in range(20)] and unshown == ["tool-20", "tool-21", "tool-22"]
+    assert left == 23 * 3 + 1 - patterns.ROWS
+
+
 def test_without_any_file_there_is_nothing_and_no_fault(tmp_path):
     held = patterns.Patterns(keys=KEYS, clock=Clock(), came_with=tmp_path / "none.json")
     assert held.database == patterns.EMPTY and held.fault == ""
     assert held.found([(1, RUNS + "extunnel.exe", Facts())], {"tcp": [listens(4567)]}) == {
-        "rows": [], "leftOut": 0, "version": 0, "faulty": [], "age": held.age()}
+        "rows": [], "unshown": [], "unused": "", "leftOut": 0, "version": 0, "faulty": [], "age": held.age()}
     assert held.age()["expired"] is False
 
 

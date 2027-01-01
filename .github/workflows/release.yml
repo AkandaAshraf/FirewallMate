@@ -32,12 +32,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0      # with main, for the check below
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.13"
-      - name: The tag must match the program's version
+      - name: The tag must match the program's version, and its commit must be on main
         shell: bash
         run: |
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "the commit of tag $GITHUB_REF_NAME is not on main" >&2
+            exit 1
+          fi
           version="$(python -c 'import ztmon; print(ztmon.__version__)')"
           if [ "v$version" != "$GITHUB_REF_NAME" ]; then
             echo "tag $GITHUB_REF_NAME does not match ztmon.__version__ $version" >&2
@@ -55,16 +60,22 @@ jobs:
         shell: bash
         env:
           BUILT: ${{ needs.tests.outputs.built }}
+          SCANNED: ${{ needs.tests.outputs.scanned }}
         run: |
+          set -x                # what did not match can be read in the log
           cd dist
-          test "$(printf '%s\n' "$BUILT" | wc -l)" -eq "$(ls -- *.exe *.zip | wc -l)"
-          printf '%s\n' "$BUILT" | sha256sum --check --strict -
-          sha256sum --check -- *.sha256
-          test -f "FirewallMate-Setup-${GITHUB_REF_NAME#v}.exe"
-          test -f "FirewallMate-${GITHUB_REF_NAME#v}.zip"
+          setup="FirewallMate-Setup-${GITHUB_REF_NAME#v}.exe"
+          zip="FirewallMate-${GITHUB_REF_NAME#v}.zip"
           scan="FirewallMate-${GITHUB_REF_NAME#v}-clamav.txt"
-          for file in *.exe *.zip; do
-            grep -qxF "$(sha256sum "$file" | cut -d' ' -f1)  $file" "$scan"
+          # these five and nothing else: whatever is here is published
+          test "$(ls -A | LC_ALL=C sort)" = "$(printf '%s\n' "$setup" "$setup.sha256" "$zip" "$zip.sha256" "$scan" | LC_ALL=C sort)"
+          test "$(printf '%s\n' "$BUILT" | wc -l)" -eq 2
+          printf '%s\n' "$BUILT" | sha256sum --check --strict -
+          test "$(sha256sum "$scan" | cut -d' ' -f1)" = "$SCANNED"
+          for file in "$setup" "$zip"; do
+            line="$(sha256sum "$file" | cut -d' ' -f1)  $file"
+            test "$(cat "$file.sha256")" = "$line"
+            grep -qxF "$line" "$scan"
           done
           { cat ../docs/release-notes.md; printf '\n## Antivirus scan\n\n'; tail -n 1 "$scan"; } > ../notes.md
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2

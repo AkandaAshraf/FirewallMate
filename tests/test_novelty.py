@@ -1,10 +1,11 @@
 """What is normal on this PC, and what is pointed out (ztmon/novelty.py)."""
 import json
 import time
+from types import SimpleNamespace
 
 import pytest
 
-from ztmon import core, novelty
+from ztmon import core, novelty, threat
 from ztmon.threat import Detector
 
 PEER, OTHER, MINE = "192.168.50.77", "203.0.113.9", "192.168.50.20"
@@ -46,6 +47,25 @@ def settled(pc):
 def test_while_learning_nothing_new_is_pointed_out(pc):
     assert pc.look((PEER, 22), (OTHER, 3389), listen=[("new.exe", 4444)]) == []
     assert pc.base.view()["learning"] is True
+
+
+def test_what_came_while_the_file_could_not_be_read_is_told_once_it_can(settled, monkeypatch):
+    """Else whoever holds it over a restart has what begins meanwhile learned as normal."""
+    real, held = core.read_kept, [True]
+    monkeypatch.setattr(core, "read_kept", lambda *args: (None, False) if held[0] else real(*args))
+    settled.now += 60
+    settled.base = novelty.Baseline()                       # the next start
+    seen = ((PEER, 8080), (OTHER, 8080)), {"listen": [("demo.exe", 8080), ("new.exe", 4444)]}
+    for _ in range(3):
+        assert settled.look(*seen[0], **seen[1]) == []      # what is known is not known now, so nothing is new
+        settled.now += 60
+    held[0] = False
+    for _ in range(2):
+        found = {(e["meta"]["problem"], e["source"] or e["meta"]["proc"]) for e in settled.look(*seen[0], **seen[1])}
+        assert found == {("new-listener", "new.exe"), ("new-peer", OTHER)}
+        settled.now += 60
+    settled.now += DAY                                      # and from then on it is known
+    assert settled.look(*seen[0], **seen[1]) == []
 
 
 def test_a_first_connection(settled):
@@ -267,6 +287,55 @@ def test_the_detector_uses_it(snap, monkeypatch):
     assert json.loads((core.DATA / "baseline.json").read_text(encoding="utf-8"))["failures"] == {}
 
 
+@pytest.fixture
+def program(snap, monkeypatch):
+    """A PC after the learning days, on which a program begins to listen: `look(seconds)` returns the notifications
+    of the next check, each with what became of it."""
+    now = {"t": 1_800_000_000.0}
+    monkeypatch.setattr(novelty.time, "time", lambda: now["t"])
+    sent: list[tuple[str, threat.Sent]] = []
+
+    def send(title, text):
+        sent.append((title, threat.Sent()))
+        return sent[-1][1]
+    monkeypatch.setattr(threat, "_toast_async", send)
+    snap["tcp"] = []
+    Detector(notify=False).analyse(snap)
+    now["t"] += novelty.LEARN_SECONDS + 1
+    pc = SimpleNamespace(detector=Detector(notify=True))
+
+    def look(seconds=20.0, *names):
+        now["t"] += seconds
+        snap["tcp"] = [*snap["tcp"], *({"state": "Listen", "local": "0.0.0.0", "lport": 4444, "proc": name, "pid": 9000,
+                                        "path": f"C:\\Users\\sam\\Downloads\\{name}.exe"} for name in names)]
+        del sent[:]
+        pc.detector.analyse(snap)
+        return [(title, one) for title, one in sent if any(name in title for name in ("update", "helper"))]
+    pc.look = look
+    return pc
+
+
+@pytest.mark.parametrize("shown", [True, False])
+def test_a_program_that_ends_the_watch_while_its_own_warning_is_on_its_way_is_told_by_the_next_start(program, shown):
+    program.look(0)
+    assert len(program.look(20, "update")) == 1 and program.look() == []
+    program.detector = Detector(notify=True)
+    ((_, sent),) = program.look()                       # told again: nobody had seen it
+    sent.shown = shown                                  # and what Windows does not show, the page says
+    assert program.look() == []
+    program.detector = Detector(notify=True)
+    assert program.look() == []
+
+
+def test_new_notifications_do_not_keep_the_file_from_being_written_for_good(program):
+    program.look(0)
+    assert len(program.look(20, "update")) == 1
+    assert len(program.look(Detector.SHOWN_WITHIN - 1, "helper")) == 1      # neither was shown so far
+    kept = core.DATA / "baseline.json"
+    assert "update" not in kept.read_text(encoding="utf-8")
+    assert program.look(1) == [] and "update" in kept.read_text(encoding="utf-8")
+
+
 @pytest.mark.parametrize("path, severity", [
     ("C:\\Users\\sam\\Downloads\\update.exe", "warning"),
     ("C:\\Users\\sam\\AppData\\Local\\Temp\\update.exe", "warning"), ("C:\\Windows\\Temp\\update.exe", "warning"),
@@ -372,6 +441,19 @@ def test_two_wrong_passwords_are_two_days_not_three(snap, monkeypatch):
     returns(start + 23 * 3600, fails=True)                  # the day after
     assert not returns(start + 44 * 3600)                   # the third day, and nothing new
     assert returns(start + 45 * 3600, fails=True)
+
+
+def test_a_crowd_that_fails_to_sign_in_does_not_hide_one_that_keeps_coming_back(settled):
+    base, day = settled.base, int(settled.now // 86400)
+    crowd = {f"2001:db8::{n:x}": [day] for n in range(1, novelty.MAX_PEERS + 100)}
+    base.failures = {PEER: [day - 2, day - 1], **crowd}
+    base._prune(settled.now, day)
+    assert base.failures[PEER] == [day - 2, day - 1] and len(base.failures) == novelty.MAX_PEERS
+    # but how often somebody came long ago keeps nobody's place from one who comes back now
+    base.failures = {PEER: [day - 9, day - 8, day - 7], "192.0.2.9": [*range(day - 40, day - 10)],
+                     **{ip: [day - 2, day - 1, day] for ip in list(crowd)[:novelty.MAX_PEERS - 1]}}
+    base._prune(settled.now, day)
+    assert PEER in base.failures and "192.0.2.9" not in base.failures
 
 
 def test_a_flood_of_addresses_does_not_fill_the_memory(settled):

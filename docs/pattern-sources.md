@@ -8,7 +8,8 @@ Each entry since version 3 has at least two sources on different sites, and at l
 below. They are in the message of the commit that brought it, with the day they were read: `git log
 patterns/patterns.signed`. **The 25 entries of versions 1 and 2 had no such record.** They were
 written from general knowledge of these tools and tested like all others. Three of them have one since
-version 3, with their new texts.
+version 3 and 15 more since version 4, with their new texts. The other seven, four about ports and three
+about folders, still have none.
 
 ## Used
 

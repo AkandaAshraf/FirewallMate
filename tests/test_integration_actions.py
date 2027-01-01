@@ -19,6 +19,7 @@ from pathlib import Path
 import demo
 import pytest
 from staging import ANYDESK, Staged, leave, until
+from stand_in import theirs_to_close
 from test_helper_key import OPEN, ROUTES
 from test_integration import KEY_HEADER, render, text_of
 
@@ -41,6 +42,14 @@ def history(dash: Staged) -> list[str]:
 
 def blocked(dash: Staged) -> list[str]:
     return [row["ip"] for row in dash.state()["blocked"]]
+
+
+def checks_in(dash: Staged, helper: dict, **more) -> str | None:
+    """The AI helper asks what there is to do. Returns the case that it is given."""
+    status, _, text = dash.request("/api/advisor/poll", method="POST", headers=helper,
+                                   body={"enabled": True, "ready": True, "preset": "command", **more})
+    assert status == 200, text
+    return (json.loads(text)["case"] or {}).get("id")
 
 
 def on_stage(stage, name: str = "snap.json", **changes) -> dict:
@@ -139,8 +148,17 @@ def test_a_temporary_block_needs_a_yes_and_ends_with_the_program(start):
 
     def answers(path="/api/advisor/decision", **body):
         return dash.request(path, method="POST", headers=helper, body={"id": case["id"], **body})[0]
-    assert answers(state="asking") == 200
-    assert answers(state="decided", choice="block_day", reason="many tries", provider="somebody") == 200
+
+    def suggests(wanted, choice):           # the most serious case comes first, so others may come before it
+        for _ in range(5):
+            given = checks_in(dash, helper)
+            assert answers(state="asking", id=given) == 200
+            assert answers(state="decided", id=given, choice=choice, reason="many tries", provider="somebody") == 200
+            if given == wanted:
+                return
+        pytest.fail("the case was not given out")
+    assert answers(state="asking") == 409               # the helper takes what it is given, not what it likes
+    suggests(case["id"], "block_day")
     response = dash.state()["response"]
     assert (response["mode"], response["blocks"]) == ("ask", []) and dash.did(*ACTS) == []
     assert [c["state"] for c in response["cases"] if c["id"] == case["id"]] == ["suggested"]
@@ -157,7 +175,8 @@ def test_a_temporary_block_needs_a_yes_and_ends_with_the_program(start):
 
     # Windows forgets such a block with the program, so the next start must not show one
     [case] = [c for c in dash.state()["response"]["cases"] if c["source"] == demo.PEER_RDP]
-    assert answers(state="asking", id=case["id"]) == answers(state="decided", id=case["id"], choice="block_hour") == 200
+    if case["state"] == "waiting":
+        suggests(case["id"], "block_hour")
     assert dash.say("/api/respond", action="approve", id=case["id"])[0] == 200
     assert [b["ip"] for b in dash.state()["response"]["blocks"]] == [demo.PEER_RDP]
     dash.end()
@@ -245,10 +264,11 @@ def test_the_helpers_key_cannot_do_harm_where_it_is_let_in(start, tmp_path):
             "text": "<img src=x onerror=alert(1)>\x1b[31m\x00\n" + "x" * 9000,
             "reason": "<script>alert(1)</script>", "verdicts": [], "id": "x"}
     for method, path in sorted(OPEN):
-        for case in ({"id": "x"}, *({"id": c["id"]} for c in cases)):
+        for number in range(len(cases) + 1):
+            ident = checks_in(dash, helper) if number else "x"          # the cases in the order they are given out
             for word in ("asking", "decided", "working", "answered", "failed"):
                 status = dash.request(path, method=method, headers=helper,
-                                      body=None if method == "GET" else {**evil, **case, "state": word})[0]
+                                      body=None if method == "GET" else {**evil, "id": ident, "state": word})[0]
                 assert status in (200, 400, 404, 409), (path, status)
     state = dash.state()
     assert [c["state"] for c in state["response"]["cases"]] == ["suggested"] * len(cases) != []
@@ -353,8 +373,9 @@ class AI:
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
-                for at in range(0, len(data), 65536):       # in one piece, Windows may cut a big one off
-                    self.wfile.write(data[at:at + 65536])
+                self.wfile.write(data)
+                if len(data) > 32768:
+                    theirs_to_close(self.connection)
 
             def log_message(self, *args):
                 pass
@@ -461,7 +482,7 @@ def attackers(count: int) -> dict:
     one = snap["failedLogons"][0]
     snap.update(smbSessions=[], smbOpenFiles=[], netLogons=[], rdpEvents=[],
                 tcp=[c for c in snap["tcp"] if c["state"] == "Listen"],
-                failedLogons=[{**one, "id": 90000 + 10 * n + i, "srcIp": f"203.0.113.{101 + n}"}
+                failedLogons=[{**one, "id": 90000 + 10 * n + i, "srcIp": f"198.18.{101 + n}.9"}
                               for n in range(count) for i in range(8)])
     return snap
 

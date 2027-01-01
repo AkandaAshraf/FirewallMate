@@ -296,10 +296,13 @@ def test_a_blocked_machine_does_not_free_itself_by_acting_as_a_router(page, snap
 
 
 def test_in_another_network_the_new_router_is_let_go_with_what_it_was_blocked_for(page, snap):
-    snap.update(lifelines=["192.168.50.1"], routers=["192.168.50.1"])
+    """Also where an address of this PC goes with it, as one of a VPN does: the router is what a network is known by."""
+    snap.update(lifelines=["192.168.50.1"], routers=["192.168.50.1"],
+                netKinds=[{"ip": "10.77.7.5", "profile": "Private"}, {"ip": "192.168.50.7", "profile": "Private"}])
     app._on_snapshot(snap)
     blocked_by_an_answer("192.168.8.1")
-    snap.update(lifelines=["192.168.8.1"], routers=["192.168.8.1"])
+    snap.update(lifelines=["192.168.8.1"], routers=["192.168.8.1"],
+                netKinds=[{"ip": "10.77.7.5", "profile": "Private"}, {"ip": "192.168.8.7", "profile": "Public"}])
     app._on_snapshot(snap)
     assert page.blocks.held == {}
     [row] = [e for e in core.read_events() if e["severity"] == "warning"]
@@ -336,6 +339,23 @@ def test_a_block_made_before_any_router_was_known_is_lifted(page, snap):
     snap.update(lifelines=["192.168.8.1"], routers=["192.168.8.1"])
     app._on_snapshot(snap)
     assert page.blocks.held == {}
+
+
+@pytest.mark.parametrize("moved", [False, True])
+def test_in_a_network_without_a_router_a_blocked_machine_does_not_free_itself_either(page, snap, moved):
+    """There was no router to know the network by, and so its word alone lifted the block."""
+    snap.update(lifelines=[], routers=[], netKinds=[{"ip": "169.254.7.9", "profile": "Public"}])
+    app._on_snapshot(snap)
+    blocked_by_an_answer("169.254.8.1")
+    page.told.clear()
+    snap.update(lifelines=["169.254.8.1"], routers=["169.254.8.1"])
+    if moved:
+        snap["netKinds"] = [{"ip": "169.254.99.9", "profile": "Public"}]
+    app._on_snapshot(snap)
+    assert set(page.blocks.held) == (set() if moved else {"169.254.8.1"}) and len(page.told) == 1
+    if not moved:
+        assert "still in the network where it had no router" in page.state()["response"]["blockProblem"]
+        assert "The block stays" in history()[0][1]
 
 
 def test_trust_ends_the_block_whatever_the_machine_calls_itself(page, snap):

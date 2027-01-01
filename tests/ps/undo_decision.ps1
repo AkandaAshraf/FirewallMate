@@ -20,6 +20,7 @@ function New-Rule($change = @{}) {
     anyProfile           = Get-UndoRefusal (New-Rule @{ Profile = 'Any' }) 'Any' 'Any'
     publicAndPrivate     = Get-UndoRefusal (New-Rule @{ Profile = 'Private, Public' }) 'Any' 'Any'
     portSpecific         = Get-UndoRefusal (New-Rule) 'Any' '3389'
+    everyPortByNumber    = Get-UndoRefusal (New-Rule) 'Any' '1-65535'
     severalPorts         = Get-UndoRefusal (New-Rule) 'Any' @('80', '443')
     programSpecific      = Get-UndoRefusal (New-Rule) 'C:\Somewhere\server.exe' 'Any'
     privateOnly          = Get-UndoRefusal (New-Rule @{ Profile = 'Domain, Private' }) 'Any' 'Any'
@@ -32,6 +33,11 @@ function New-Rule($change = @{}) {
         open        = Test-OpenToPublic 'Public' 'Any' 'Any'
         emptyFilter = Test-OpenToPublic 'Any' '' ''
         port        = Test-OpenToPublic 'Public' 'Any' '445'
+        fromZero    = Test-OpenToPublic 'Public' 'Any' '0-65535'
+        fromOne     = Test-OpenToPublic 'Public' 'Any' '1-65535'
+        amongOthers = Test-OpenToPublic 'Public' 'Any' ([string]@('80', '1-65535'))
+        fromTwo     = Test-OpenToPublic 'Public' 'Any' '2-65535'
+        twoPorts    = Test-OpenToPublic 'Public' 'Any' ([string]@('80', '443'))
         program     = Test-OpenToPublic 'Public' 'C:\Somewhere\server.exe' 'Any'
         privateOnly = Test-OpenToPublic 'Private' 'Any' 'Any'
     }

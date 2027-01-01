@@ -4,6 +4,8 @@ import itertools
 import json
 import subprocess
 import sys
+import time
+from types import SimpleNamespace
 
 import pytest
 from test_limits_kept import held_by_another, windows
@@ -11,7 +13,7 @@ from test_lists import GOOD, NOON, Clock, drop, rules
 
 import fetch_lists
 import sentinel_app as app
-from conftest import HELPER_KEY, LISTS_KEY, PEER, SENTINEL_KEY
+from conftest import HELPER_KEY, LISTS_KEY, NWID, PEER, SENTINEL_KEY
 from ztmon import core, lists, patterns, redact, threat, web
 from ztmon.threat import Detector
 
@@ -51,7 +53,10 @@ def test_no_list_is_downloaded_until_the_owner_says_yes(ready, monkeypatch):
     app._keep_lists()
     view = state(ready)["lists"]
     assert view["asked"] is False and view["on"] is False and started == []
-    assert choose(ready, on=False).status_code == 200
+    for _ in range(2):
+        assert choose(ready, on=False).status_code == 200
+        # it is not offered again, so the history has who may not have been the owner. Once
+        assert [e["title"] for e in core.read_events()] == ["Threat lists: the offer was answered with no"]
     app._keep_lists()
     view = state(ready)["lists"]
     assert view["asked"] is True and view["on"] is False and started == []
@@ -152,7 +157,7 @@ class Started(list):
     (False, False, True, "", "program"), (False, True, True, "without administrator rights", "nothing")])
 def test_the_part_that_downloads_never_gets_administrator_rights(monkeypatch, installed, elevated, works, said, how):
     tasks, programs = [], Started()
-    monkeypatch.setattr(core, "_installed", lambda: installed)
+    monkeypatch.setattr(core, "installed", lambda: installed)
     monkeypatch.setattr(app.opener, "elevated", lambda: elevated)
     monkeypatch.setattr(app.opener, "start_task", lambda name: tasks.append(name) or works)
     monkeypatch.setattr(app.subprocess, "Popen", programs)
@@ -171,7 +176,7 @@ def test_a_start_that_fails_is_said_on_the_page_and_tried_again(ready, monkeypat
 
     def broken(name):
         raise problem
-    monkeypatch.setattr(core, "_installed", lambda: True)
+    monkeypatch.setattr(core, "installed", lambda: True)
     monkeypatch.setattr(app.opener, "start_task", broken)
     monkeypatch.setattr(app, "_start_fetching", REAL_START)
     got = client.post("/api/lists/now", json={}, headers=headers)
@@ -306,6 +311,21 @@ def test_with_nothing_to_do_it_goes_online_for_nothing(ready, handed_over, capsy
     assert len(handed_over.asked) == before and "Nothing is wanted" in capsys.readouterr().out
 
 
+def test_lists_that_are_wanted_while_the_patterns_are_fetched_come_in_the_same_start(ready, handed_over, monkeypatch):
+    """Windows makes no second start while the first one runs."""
+    jobs: list = []
+    assert app.pattern_set.begin(by_hand=True)
+
+    def patterns_first(dashboard, run, get):
+        assert app._fetch_lists(by_hand=True) == ""                 # Download now, pressed in this moment
+        jobs.append(run)
+    monkeypatch.setattr(fetch_lists, "bring_patterns", patterns_first)
+    assert fetch_lists.main(lambda url, limit: FILES[url]) == 0
+    view = state(ready)["lists"]
+    assert len(jobs) == 1 and view["running"] is False
+    assert [(g["inUse"], g["problem"]) for g in view["groups"]] == [(True, ""), (True, "")]
+
+
 # ------------------------------------------------------------------ the finding
 def hit(remote=OUTSIDE, direction="out", port=443, proc="viewer", ident="drop4", **more):
     return {"direction": direction, "protocol": "tcp", "remote": remote, "port": port, "proc": proc, "list": ident,
@@ -328,6 +348,18 @@ def test_how_bad_it_is(snap, row, severity):
     assert lists.GROUPS[lists.SOURCES[row["list"]].group].name in event["detail"]
 
 
+def test_a_route_of_a_zerotier_network_hides_no_address_on_the_internet(snap):
+    snap["zt"] = {"networks": [{"nwid": NWID, "routes": ["20.0.0.0/8", "0.0.0.0/1", "10.77.0.0/16"]}]}
+    called = {"id": "address-example", "kind": "address", "severity": "warning", "name": "Example network", "text": "x",
+              "direction": "out", "port": 443, "proc": "viewer"}
+    behind = "10.77.3.4"                                    # and what is at home there is left out as before
+    event, = found(snap, hit(), hit(behind))
+    assert event["source"] == OUTSIDE and event["severity"] == "warning"
+    snap["patterns"] = {"version": 2, "rows": [{**called, "remote": OUTSIDE}, {**called, "remote": behind}]}
+    event, = [e for e in Detector(notify=False).analyse(snap) if e["kind"] == "pattern"]
+    assert event["source"] == OUTSIDE and event["severity"] == "warning"
+
+
 def test_lists_that_are_too_old_are_a_warning_of_their_own(snap, ready, handed_over):
     _, _, clock = ready
     assert handed_over(FILES) == 0 and app._with_news(snap)["listsTooOld"] == []
@@ -340,6 +372,86 @@ def test_lists_that_are_too_old_are_a_warning_of_their_own(snap, ready, handed_o
     assert event["severity"] == "warning" and "Spamhaus DROP" in event["detail"] and "14 days" in event["detail"]
     choose(ready, on=False)                                         # the owner's choice, so nothing to say
     assert app._with_news(snap)["listsTooOld"] == []
+
+
+def test_the_yes_after_a_month_is_not_answered_with_that_warning(snap, ready, handed_over):
+    _, _, clock = ready
+    assert handed_over(FILES) == 0
+    choose(ready, on=False)
+    clock.now += 30 * lists.DAY
+    choose(ready, on=True)
+    assert app._with_news(snap)["listsTooOld"] == []
+    clock.now += lists.NO_WORD - 1
+    choose(ready, on=True, at="07:00")                              # another time of the day is no new yes
+    clock.now += 1
+    assert len(app._with_news(snap)["listsTooOld"]) == 2
+
+
+def test_lists_that_never_came_are_a_warning_of_their_own(snap, ready, handed_over):
+    _, _, clock = ready
+    bad = {url: fetch_lists.FetchError("proof") for url in FILES}
+    assert handed_over(bad) == 0
+    clock.now += lists.NONE_FOR
+    event, = [e for e in Detector(notify=False).analyse(app._with_news(snap)) if e["kind"] == "listed"]
+    assert event["severity"] == "warning" and "never came" in event["title"] and "3 days" in event["detail"]
+    assert "Spamhaus DROP and Emerging Threats" in event["detail"]
+    assert handed_over(FILES) == 0
+    assert not [e for e in Detector(notify=False).analyse(app._with_news(snap)) if e["kind"] == "listed"]
+
+
+@pytest.mark.parametrize("what", ["settings", "lists"])
+def test_a_file_that_stays_shut_is_a_warning_and_a_moment_is_not(snap, ready, monkeypatch, what):
+    choose(ready, on=True)
+    monkeypatch.setattr(app, "_start_fetching", lambda: "")
+    monkeypatch.setattr(app, "_lists_shut", None)
+    held, now = core.SETTINGS if what == "settings" else core.DATA / "lists.json", [1000.0]
+    monkeypatch.setattr(app, "time", SimpleNamespace(monotonic=lambda: now[0], time=time.time))
+    real, shut = core.read_kept, [True]
+    monkeypatch.setattr(core, "read_kept", lambda path, name: (None, False) if shut[0] and path == held
+                        else real(path, name))
+    if what == "settings":
+        app._lists_choice, app._lists_choice_read = None, False     # as at a start in that moment
+    app.threat_lists._load()
+
+    def look(seconds):
+        now[0] += seconds
+        app._keep_lists()
+        return [e for e in Detector(notify=False).analyse(app._with_news(snap)) if e["kind"] == "listed"]
+    assert look(0) == [] and look(app.LISTS_SHUT - 1) == []
+    event, = look(1)
+    assert event["severity"] == "warning" and "cannot read" in event["title"] and "is not noticed" in event["detail"]
+    assert ("settings" in event["detail"]) is (what == "settings") is not state(ready)["lists"]["known"]
+    shut[0] = False
+    assert look(30) == [] and state(ready)["lists"]["on"] is True
+    shut[0] = True
+    assert look(app.LISTS_SHUT) == []                               # read once is enough
+
+
+def test_without_the_page_what_was_held_is_read_again_and_told_and_nothing_is_fetched(snap, ready, handed_over,
+                                                                                      monkeypatch):
+    _, _, clock = ready
+    assert handed_over(FILES) == 0
+    clock.now += 2 * lists.DAY                                      # so it is time for the next download
+    started, now, real, shut = [], [1000.0], core.read_kept, [True]
+    monkeypatch.setattr(app, "_start_fetching", lambda: started.append(1) or "")
+    monkeypatch.setattr(app, "_lists_shut", None)
+    monkeypatch.setattr(app, "time", SimpleNamespace(monotonic=lambda: now[0], time=time.time))
+    monkeypatch.setattr(core, "read_kept", lambda path, name: (None, False) if shut[0] and path.name == "lists.json"
+                        else real(path, name))
+    monkeypatch.setattr(app, "threat_lists", lists.Lists(app._lists_chosen, "2.0.1", clock))    # a start just then
+    monkeypatch.setattr(app, "hits", lists.Hits(app.threat_lists.find, lambda pid: ("viewer", "program folder"), clock))
+
+    def look(seconds):
+        now[0] += seconds
+        app._keep_lists(page=False)
+        return [e["title"] for e in Detector(notify=False).analyse(app._with_news(snap)) if e["kind"] == "listed"]
+    assert look(0) == [] and app.threat_lists.find(OUTSIDE) is None
+    [title] = look(app.LISTS_SHUT)
+    assert "cannot read" in title
+    shut[0] = False
+    assert look(30) == [] and app.threat_lists.find(OUTSIDE) and not started
+    app._keep_lists()
+    assert started == [1]
 
 
 def news(events):
@@ -394,6 +506,11 @@ def test_addresses_the_owner_trusts_and_own_networks_are_left_out(snap):
     near = dict(snap, localNets=["20.6.0.0/16"])
     assert found(near, hit(), hit("20.6.1.1"), hit(PEER), hit("nonsense")) == []
     assert [e["source"] for e in found(near, hit("20.7.8.1"))] == ["20.7.8.1"]
+    # whoever gives this PC its address must not be able to call half the internet its own network
+    wide = dict(snap, localNets=["20.6.0.0/15", "2001:db8::5/47", "10.10.10.201/1"])
+    six = "2001:db8::9"
+    assert [e["source"] for e in found(wide, hit("20.6.1.1"), hit(six))] == ["20.6.1.1", six]
+    assert found(dict(snap, localNets=["2001:db8::5/48"]), hit(six)) == []
 
 
 def test_many_of_one_program_are_one_finding(snap):

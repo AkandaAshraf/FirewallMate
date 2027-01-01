@@ -9,7 +9,6 @@ same, because a page can be photographed or shown to somebody.
 """
 from __future__ import annotations
 
-import os
 import re
 
 from . import makers
@@ -35,9 +34,12 @@ _RULES = [(re.compile(rule, re.I), instead) for rule, instead in (
     # the programs that take it without a space: mysql -ppassword, 7z -ppassword, curl -uname:password
     (rf"(\b(?:mysql\w*+|mariadb[\w-]*+|7z\w*+|(?:win|un)?rar)(?:\.exe)?[\"']?\s(?:.{{0,500}}?\s)??-h?p)(?!\s){_VALUE}",
      rf"\1{GONE}"),
-    (rf"(\bcurl(?:\.exe)?[\"']?\s(?:.{{0,500}}?\s)??-u)(?!\s){_VALUE}", rf"\1{GONE}"),
+    # also as the last of several letters that need no value of their own: -sSu name:password
+    (rf"(\bcurl(?:\.exe)?[\"']?\s(?:.{{0,500}}?\s)??(?-i:-[sSkLfviIgGjJnNOpqRZaBlM0-46#]{{0,12}}[uU])\s*+){_VALUE}",
+     rf"\1{GONE}"),
     # net use X: \\server\share password, net user name password
-    (r"(\bnet1?(?:\.exe)?[\"']?\s+user?\s+(?:(?:\w:|\*)\s+)?[^\s/]\S*\s+)(?![-/])\S+", rf"\1{GONE}"),
+    (r"(\bnet1?(?:\.exe)?[\"']?\s+user?\s++(?:/\S++\s++){0,6}(?:(?:\w:|\*)\s++(?:/\S++\s++){0,6})?"
+     r"[^\s/]\S*+\s++(?:/\S++\s++){0,6})(?![-/])\S+", rf"\1{GONE}"),
     # what follows the ? of an address on the web
     (r"(?<!\S)([\"']?\w{2,12}://[^\s\"'?]*\?)[^\s\"']+", rf"\1{GONE}"),
     # name@ and name:password@
@@ -55,8 +57,7 @@ def _code(found: re.Match[str]) -> str:
 
 def _names() -> list[str]:
     """What this account and this PC are called, the longest first."""
-    env = os.environ
-    found = {env.get("USERNAME", ""), env.get("COMPUTERNAME", ""), env.get("USERPROFILE", "").rsplit("\\", 1)[-1]}
+    found = makers.names("USERNAME", "COMPUTERNAME", "HOSTNAME", "USERPROFILE")
     return sorted((name for name in found if len(name) > 2 and makers.ours(name)), key=len, reverse=True)
 
 

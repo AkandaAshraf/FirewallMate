@@ -30,6 +30,8 @@ $dest    = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'FirewallMat
 $dataDir = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'FirewallMate'
 $psExe   = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
 $tasks   = 'FirewallMate', 'FirewallMate Active Sessions'
+$guard   = 'FirewallMate Guard'
+$signs   = 'HKLM:\SOFTWARE\FirewallMate running'
 $port    = 5155
 $failed  = @()
 
@@ -150,6 +152,11 @@ $lists = Get-ScheduledTask -TaskName 'FirewallMate Lists' -ErrorAction SilentlyC
 Check 'the part that downloads lists runs without administrator rights, and only when asked to' ($lists -and
     $lists.Principal.RunLevel -eq 'Limited' -and -not @($lists.Triggers | Where-Object { $_ }).Count -and
     $lists.Actions[0].Execute -like "$dest\*" -and $lists.Actions[0].Arguments -match '^-E -s ')
+$again = Get-ScheduledTask -TaskName $guard -ErrorAction SilentlyContinue
+Check 'the guard runs from the install folder, elevated, every five minutes' ($again -and $again.Principal.RunLevel -eq 'Highest' -and
+    $again.Actions[0].Execute -like "$dest\*" -and $again.Actions[0].Arguments -match '^-E -s .*\\guard\.py' -and
+    @($again.Triggers).Count -eq 1 -and $again.Triggers[0].Repetition.Interval -eq 'PT5M' -and -not $again.Triggers[0].Repetition.Duration)
+Disable-ScheduledTask -TaskName $guard | Out-Null       # or it starts the rest again in the middle of this
 Start-Sleep -Seconds 3
 Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' or Name='python.exe'" |
     Where-Object { $_.CommandLine -like "*$dest*" } |
@@ -211,6 +218,7 @@ $code = Invoke-Setup @('-NoPause')
 Check 'second setup run exits 0' ($code -eq 0)
 Check 'the access key survived the update' ((Get-Content (Join-Path $dataDir 'api.key') -Raw) -eq $keyBefore)
 Check 'nor did the update' ((Read-Asked).Count -eq 0)
+Check 'an update switches the guard on again' ((Get-ScheduledTask -TaskName $guard).State -ne 'Disabled')
 foreach ($name in $tasks) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
 
 Write-Host '== uninstall'
@@ -219,7 +227,8 @@ Check 'uninstall exits 0' ($code -eq 0)
 Check 'install folder removed' (-not (Test-Path $dest))
 Check 'the name for its notifications is gone' (-not (Test-Path $toast))
 Check 'state folder removed' (-not (Test-Path $dataDir))
-foreach ($name in $tasks + 'FirewallMate Lists') {
+Check 'the sign that it runs is gone' (-not (Test-Path $signs))
+foreach ($name in $tasks + 'FirewallMate Lists' + $guard) {
     Check "task '$name' removed" ($null -eq (Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue))
 }
 

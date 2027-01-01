@@ -387,7 +387,8 @@ def test_a_known_sign_in_is_hidden_until_it_happens_again(web, snap, signed_in):
     state = signed_in()
     assert event["key"] not in [e["key"] for e in state["events"]]
     assert [e["key"] for e in state["hidden"]] == [event["key"]]
-    assert core.read_events()[0]["key"] == event["key"]                             # the history has it
+    done, was = core.read_events()[:2]                                              # the history has it, and in order
+    assert done["title"].startswith("Taken off the page") and was["key"] == event["key"]
     snap["netLogons"].insert(0, logon(PEER, id=101, time=ago(5)))
     state = signed_in()
     assert event["key"] in [e["key"] for e in state["events"]] and state["hidden"] == []
@@ -495,7 +496,8 @@ def test_what_the_pc_needs_for_its_network_cannot_be_blocked_by_hand(web, snap, 
     assert blocks == []
 
 
-def test_a_block_by_hand_settles_what_was_suggested(web, snap, blocks):
+def test_a_block_by_hand_settles_what_was_suggested(web, monkeypatch, blocks):
+    monkeypatch.setattr(sentinel_app.fwcheck, "not_in_force", lambda snap: "")      # Windows Firewall works here
     event = {"key": "k", "severity": "critical", "kind": "failed-logon", "source": BAD, "title": "t", "detail": "d",
              "meta": {"origin": "remote", "count": 9}}
     responder = sentinel_app.responder
@@ -507,6 +509,21 @@ def test_a_block_by_hand_settles_what_was_suggested(web, snap, blocks):
     assert web.post("/api/block", action="block", ip=BAD)[0] == 200 and blocks == [BAD]
     [case] = web.state()["response"]["cases"]
     assert case["state"] == "closed" and case["note"] == "you blocked this address"
+
+
+def test_a_block_that_does_nothing_leaves_the_suggestion_open(web, monkeypatch, blocks):
+    """The case was closed as blocked, and the same finding does not open it again."""
+    monkeypatch.setattr(sentinel_app.fwcheck, "not_in_force", lambda snap: "Example Security is in charge")
+    event = {"key": "k", "severity": "critical", "kind": "failed-logon", "source": BAD, "title": "t", "detail": "d",
+             "meta": {"origin": "remote", "count": 9}}
+    responder = sentinel_app.responder
+    responder.consider([event], lambda ip: "")
+    case = responder.next_case()
+    responder.taken(case["id"])
+    responder.decide(case["id"], "block_hour", "because", "claude", lambda ip: "", "")
+    status, answer = web.post("/api/block", action="block", ip=BAD)[:2]
+    assert status == 200 and blocks == [BAD] and "Example Security" in str(answer)
+    assert web.state()["response"]["cases"][0]["state"] == "suggested"
 
 
 def test_a_block_that_does_nothing_is_said_for_as_long_as_it_is_true(web, snap, monkeypatch):

@@ -74,6 +74,28 @@ def test_settings_that_cannot_be_read_just_now_are_not_written_over(sentinel, mo
     assert core.SETTINGS.read_text(encoding="utf-8") == before
 
 
+def test_a_file_that_is_held_just_after_it_was_read_costs_no_choice(monkeypatch):
+    """Also what a change is judged by has to be what the owner chose."""
+    core.change_settings(lambda data: data.update(checkAfter=5, lists={"on": True, "at": "07:30"}))
+    real, reads, seen = core.Path.read_text, [], []
+
+    def once(path, **how):
+        if path == core.SETTINGS:
+            reads.append(path)
+            if len(reads) > 1:
+                raise PermissionError(13, "in use by another program")
+        return real(path, **how)
+
+    def change(data):
+        seen.append(dict(data))
+        data.update(notify=True)
+    with monkeypatch.context() as held:
+        held.setattr(core.Path, "read_text", once)
+        core.change_settings(change)
+    now = core.load_settings()
+    assert seen == [now] and now["checkAfter"] == 5 and now["lists"] == {"on": True, "at": "07:30"}
+
+
 def test_a_pause_given_at_the_start_is_not_changed_from_the_page(sentinel, monkeypatch):
     client, headers = sentinel
     monkeypatch.setattr(sentinel_app.poller, "interval", 5.0)

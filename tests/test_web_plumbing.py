@@ -57,14 +57,18 @@ def test_already_serving_checks_against_the_key_on_disk(tmp_path, monkeypatch):
 def test_server_is_bound_to_loopback_only_on_a_socket_of_its_own(monkeypatch):
     import waitress
     seen = {}
-    monkeypatch.setattr(waitress, "serve", lambda app, **kwargs: seen.update(kwargs, app=app))
+
+    class Server:
+        def run(self):
+            seen["runs"] = self.channel_class.__name__
+    monkeypatch.setattr(waitress, "create_server", lambda app, **kwargs: seen.update(kwargs, app=app) or Server())
     app = Flask(__name__)
     sock = web.listen_socket(0)
     try:
         address, port = sock.getsockname()
         assert address == "127.0.0.1" and port in web._bound_at
         web.serve(app, port, sock)
-        assert seen["sockets"] == [sock] and seen["app"] is app
+        assert seen["sockets"] == [sock] and seen["app"] is app and seen["runs"] == "Connection"
         # the socket is ours, so waitress is not asked to make (and share) one
         assert "host" not in seen and "port" not in seen and "listen" not in seen
         assert seen["max_request_body_size"] == web.MAX_BODY
@@ -99,12 +103,12 @@ def test_loopback_names():
 
 
 @pytest.mark.parametrize("value,same", [
-    (f"http://{HOST}", True), (f"http://{HOST}/page?x=1", True), (f"http://LOCALHOST:{PORT}", True),
+    (f"http://{HOST}", True), (f"http://{HOST}/page?x=1", True), (f"http://localhost:{PORT}", False),
     (f"https://{HOST}", False), (f"http://{HOST}.attacker.example", False),
     (f"http://127.0.0.1:{PORT + 1}", False), ("null", False), ("", False), ("http://[bad", False),
 ])
 def test_origin_comparison_is_exact(value, same):
-    assert web._same_origin(value, {HOST, f"localhost:{PORT}"}) is same
+    assert web._same_origin(value, {HOST}) is same
 
 
 def test_referer_is_checked_when_origin_is_absent(client):

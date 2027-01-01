@@ -16,7 +16,7 @@ import pytest
 from flask import Flask
 from stand_in import IMPOSTORS, KEY, Stranger, assert_nothing_secret_reached, http, nonce_of
 
-from ztmon import again, core, web
+from ztmon import again, alive, core, web
 
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell only")
 
@@ -207,6 +207,51 @@ def test_restart_sends_the_key_only_after_the_challenge():
     # the branch that refuses leaves the loop body before the key is used
     refusal = loop[refuse:send]
     assert "continue" in refusal and "the access key was not sent" in refusal
+
+
+def test_restart_promises_no_alerts_when_it_cannot_tell_what_has_the_port():
+    """It blamed another program and said that alerts still work, also if FirewallMate stood still or had ended."""
+    text = (ROOT / "restart.ps1").read_text(encoding="ascii")
+    start = text.index("$deadline = ")
+    part = text[start:text.index('Read-Host "', start)]
+    script = ("$ErrorActionPreference = 'Stop'; $keyFile = 'none'; $script:asked = 0\n"
+              "function Start-Sleep { }\nfunction Get-Content { 'key' }\n"
+              "function Invoke-RestMethod { throw 'not to be asked' }\n"
+              "function Test-Dashboard { $script:asked++; 'stranger' }\n" + part
+              + "\nWrite-Host \"asked $script:asked\"")
+    proc = subprocess.run([core.POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", script],
+                          capture_output=True, encoding="utf-8", errors="replace", timeout=60)
+    said = " ".join(proc.stdout.split())
+    assert said.endswith("asked 6"), proc.stdout + proc.stderr
+    assert "another program, or FirewallMate itself" in said and "not known whether FirewallMate watches" in said
+    assert "lerts still" not in said and "is not FirewallMate" not in said and "nother program is" not in said
+
+
+def test_restart_compares_which_process_has_the_port_with_the_one_that_was_written_down():
+    """Whoever holds the key can answer rightly, and every program of the account can read the key."""
+    text = (ROOT / "restart.ps1").read_text(encoding="ascii")
+    function = text[text.index("function Test-Holder {"):text.index("\n}\n", text.index("function Test-Holder {")) + 3]
+    mine = f"{os.getpid()} {alive.began(os.getpid())}"
+    with again.ask(lambda: socket.create_server(("127.0.0.1", 0))) as door:
+        port = door.getsockname()[1]
+        said = {"mine": mine, "": "", "of an earlier one": f"{os.getpid()} 5", "another": f"{os.getppid()} 5"}
+        script = ("$ErrorActionPreference = 'Stop'\n" + function
+                  + "".join(f"Test-Holder -Port {port} -Said '{one}'\n" for one in said.values()))
+        proc = subprocess.run([core.POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", script],
+                              capture_output=True, encoding="utf-8", errors="replace", timeout=60)
+    assert dict(zip(said, proc.stdout.split(), strict=True)) == {
+        "mine": "True", "": "True", "of an earlier one": "False", "another": "False"}, proc.stderr
+    # and where it is asked: the listener knew the key, and counts as a stranger all the same
+    start = text.index("$deadline = ")
+    part = text[start:text.index('Read-Host "', start)]
+    script = ("$ErrorActionPreference = 'Stop'; $keyFile = 'none'; $script:asked = 0\n"
+              "function Start-Sleep { }\nfunction Get-Content { 'key' }\n"
+              "function Invoke-RestMethod { throw 'not to be asked' }\nfunction Test-Holder { $false }\n"
+              "function Test-Dashboard { $script:asked++; 'ours' }\n" + part + "\nWrite-Host \"asked $script:asked\"")
+    proc = subprocess.run([core.POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", script],
+                          capture_output=True, encoding="utf-8", errors="replace", timeout=60)
+    said_so = " ".join(proc.stdout.split())
+    assert said_so.endswith("asked 6") and "not known whether FirewallMate watches" in said_so, proc.stderr
 
 
 @pytest.mark.parametrize("status", ["200 OK", "302 Found", "307 Again"])

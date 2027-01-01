@@ -123,6 +123,27 @@ def test_a_clock_set_back_does_not_silence_an_alert(clock, snap):
     assert raised()
 
 
+def test_a_clock_set_right_does_not_silence_the_next_sign_in(clock, snap):
+    detector, rows = Detector(notify=False), []
+
+    def raised(sign_in=False):
+        if sign_in:
+            when = clock.stamp(clock.now)
+            rows.append({"id": len(rows) + 1, "time": when, "user": "alex", "srcIp": PEER, "logonType": "10"})
+        [event] = [e for e in detector.analyse(dict(copy.deepcopy(snap), netLogons=copy.deepcopy(rows)))
+                   if e["kind"] == "remote-logon"]
+        shown = clock.stamp(clock.now)[:19].replace("T", " ")
+        return bool(event.get("new")), shown in event["detail"]
+    clock.now += 5 * 3600                   # another system left it five hours ahead
+    assert raised(True) == (True, True)
+    clock.now -= 5 * 3600
+    assert raised()[0] is False
+    clock.now += 2 * 3600
+    assert raised(True) == (True, True)
+    clock.now += 300
+    assert raised(True) == (False, True)    # within ten minutes it is the same visit
+
+
 def test_a_collector_that_never_returns_is_noticed(monkeypatch, snap):
     calls, release, told = [], threading.Event(), []
 

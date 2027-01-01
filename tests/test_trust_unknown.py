@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 import sentinel_app
-from ztmon import core, threat
+from ztmon import confirm, core, threat
 
 FRIEND, OFFICE, OTHER = "203.0.113.9", "203.0.113.20", "203.0.113.77"
 
@@ -62,6 +62,15 @@ def test_nothing_is_blocked_while_it_is_not_known_who_is_trusted(trusting, monke
     assert "no temporary block" in trusting.state()["errors"]["trusted"]
 
 
+def test_the_card_does_not_say_that_nothing_is_trusted_when_that_is_not_known():
+    page = (Path(sentinel_app.__file__).parent / "static" / "sentinel.js").read_text(encoding="utf-8")
+    assert "failed ? [`<div" in page and "Not known: the trusted list could not be read." in page
+    assert 'trustFailed ? "Not known whether it is expected' in page
+    for card in ("renderAllowlist(state.allowlist", "renderVpns(state.vpns"):
+        [line] = [line for line in page.splitlines() if card in line]
+        assert line.endswith("unmade.trusted));"), card
+
+
 def signed_in(snap, *ips, user="dana"):
     snap["netLogons"] = [{"user": user, "domain": "TESTPC", "srcIp": ip, "logonType": "3", "id": n,
                           "time": "2026-01-01T00:00:00+00:00"} for n, ip in enumerate(ips, 1)]
@@ -84,7 +93,7 @@ def test_only_an_address_the_owner_confirmed_is_safe_from_a_block(account):
     assert reported(threat.Detector(notify=False), account.snap) == [OTHER]
     refused = sentinel_app._refusal(account.snap)
     assert refused(OFFICE) == refused(OTHER) == ""                      # not even one from before the update
-    assert account.state()["accountAddresses"] == [{"account": "dana", "ip": ip, "yours": False}
+    assert account.state()["accountAddresses"] == [{"account": "dana", "ip": ip, "yours": False, "quiet": ip == OFFICE}
                                                    for ip in (OFFICE, OTHER)]
     assert account("add", f"dana|{OFFICE}", "own").status_code == 200
     refused = sentinel_app._refusal(account.snap)
@@ -158,6 +167,73 @@ def test_a_trusted_list_that_cannot_be_read_costs_no_remembered_address(account,
     assert threat.KnownSources().accounts == {}
 
 
+@pytest.mark.parametrize("ip, at_first", [(OTHER, [OTHER]), (OFFICE, [])])
+def test_what_the_owner_takes_back_on_the_page_is_told_again(account, ip, at_first):
+    """First it was theirs, then it is not any more: known it stays, and quiet it must not be."""
+    running = threat.Detector(notify=False)
+    signed_in(account.snap, ip)
+    assert reported(running, account.snap) == at_first
+    assert account("add", f"dana|{ip}", "own").status_code == 200
+    assert reported(running, account.snap) == [] == reported(threat.Detector(notify=False), account.snap)
+    assert account("remove", f"dana|{ip}", "own").status_code == 200
+    assert reported(running, account.snap) == [ip] == reported(threat.Detector(notify=False), account.snap)
+
+
+def test_an_address_from_before_the_account_was_trusted_is_marked_and_can_be_denied(account):
+    """It is not told, so the page has to say so, and the owner needs a way to hear of it."""
+    signed_in(account.snap, OFFICE)
+    running = threat.Detector(notify=False)
+    assert reported(running, account.snap) == []
+
+    def row():
+        [found] = account.state()["accountAddresses"]
+        return found["yours"], found["quiet"]
+    assert row() == (False, True)
+    for _ in range(2):                                      # the second time there is nothing left to change
+        assert account("remove", f"dana|{OFFICE}", "own").status_code == 200
+        assert row() == (False, False)
+        assert [e["title"] for e in core.read_events()] == [f"No longer trusted: dana from {OFFICE}"]
+    assert reported(running, account.snap) == [OFFICE] == reported(threat.Detector(notify=False), account.snap)
+    assert account("add", f"dana|{OFFICE}", "own").status_code == 200 and row() == (True, False)
+    page = (Path(sentinel_app.__file__).parent / "static" / "sentinel.js").read_text(encoding="utf-8")
+    assert 'a.quiet ? ", not told"' in page and 'data-own-action="deny"' in page
+
+
+def test_denying_an_address_that_was_never_seen_learns_nothing(account):
+    before = sources().read_bytes()
+    for value in (f"dana|{OTHER}", f"eve|{OFFICE}"):
+        assert account("remove", value, "own").status_code == 200
+    assert sources().read_bytes() == before and not core.read_events()
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+@pytest.mark.parametrize("how", ["busy", "cut short", "not saved"])
+def test_taking_an_address_back_is_not_said_to_be_done_when_it_is_not(account, monkeypatch, how, confirmed):
+    if confirmed:
+        assert account("add", f"dana|{OFFICE}", "own").status_code == 200
+    kept, lines, good = core.load_allowlist(), core.read_events(), sources().read_bytes()
+    with monkeypatch.context() as during:
+        if how == "busy":
+            busy(during, sources())
+        elif how == "cut short":
+            sources().write_bytes(b'{"accounts": {"da')
+        else:
+            write = core._atomic_write
+
+            def full(path, text):
+                if path == sources():
+                    raise OSError(28, "No space left on device")
+                write(path, text)
+            during.setattr(core, "_atomic_write", full)
+        answer = account("remove", f"dana|{OFFICE}", "own")
+    assert answer.status_code == 409 and "nothing was changed" in answer.get_json()["error"]
+    assert core.load_allowlist() == kept and core.read_events() == lines
+    sources().write_bytes(good)
+    assert account("remove", f"dana|{OFFICE}", "own").status_code == 200
+    signed_in(account.snap, OFFICE)
+    assert reported(threat.Detector(notify=False), account.snap) == [OFFICE]
+
+
 def test_a_trusted_list_that_is_held_for_a_moment_is_tried_again(account, monkeypatch):
     read, tries = Path.read_text, []
 
@@ -178,6 +254,19 @@ def test_a_crowd_of_new_addresses_pushes_out_no_confirmed_one():
         known.learn("dana", f"198.51.100.{n}")
     assert OFFICE in known.accounts["dana"] and len(known.accounts["dana"]) == known.MAX_PER_ACCOUNT
     assert "198.51.100.69" in known.accounts["dana"]
+
+
+def test_it_is_said_that_a_trusted_address_counts_in_every_network(trusting):
+    """Also in a cafe, where another machine has it. Whoever trusts one has to know that."""
+    trusting.snap["netKinds"] = [{"ip": ip, "profile": "Public"} for ip in trusting.snap["localIps"]]
+    trusting("add", "192.168.50.77")
+    assert sentinel_app._refusal(trusting.snap)("192.168.50.77") == "it is trusted"
+    root = Path(sentinel_app.__file__).parent
+    card = " ".join((root / "templates" / "sentinel.html").read_text(encoding="utf-8").split())
+    readme = " ".join((root / "README.md").read_text(encoding="utf-8").split())
+    assert "another machine can have a trusted address, and is then trusted too" in card
+    assert "another machine can have the same address, and is then trusted too" in confirm.QUESTIONS["trust-ips"].means
+    assert "Any other address is trusted on every network this PC is on" in readme
 
 
 def test_no_files_yet_means_nobody_is_trusted(trusting):

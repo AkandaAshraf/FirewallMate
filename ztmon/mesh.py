@@ -110,16 +110,31 @@ def _addresses(found) -> dict[str, dict]:
             kept[name] = {"device": row["device"], "seen": float(row["seen"])}
             if isinstance(row.get("now"), str) and _a_time(row.get("since")):
                 kept[name] |= {"now": row["now"], "since": float(row["since"])}
+                if _a_time(row.get("last")):
+                    kept[name]["last"] = float(row["last"])
     return kept
 
 
-def _devices(found) -> dict[str, dict]:
-    return {device: {"first": float(row["first"]), "seen": float(row["seen"]),
-                     "nwid": row["nwid"] if isinstance(row.get("nwid"), str) else "",
-                     "ip": row["ip"] if isinstance(row.get("ip"), str) else ""}
-            for device, row in (found.items() if isinstance(found, dict) else ())
-            if DEVICE.fullmatch(device) and isinstance(row, dict)
-            and _a_time(row.get("first")) and _a_time(row.get("seen"))}
+def _devices(found, addresses: dict[str, dict]) -> dict[str, dict]:
+    kept = {}
+    for device, row in found.items() if isinstance(found, dict) else ():
+        if (DEVICE.fullmatch(device) and isinstance(row, dict)
+                and _a_time(row.get("first")) and _a_time(row.get("seen"))):
+            kept[device] = {"first": float(row["first"]), "seen": float(row["seen"]),
+                            "nwid": row["nwid"] if isinstance(row.get("nwid"), str) else "",
+                            "ip": row["ip"] if isinstance(row.get("ip"), str) else "",
+                            "before": row.get("before") is True}
+            if isinstance(row.get("nets"), list):
+                kept[device]["nets"] = [n for n in row["nets"] if isinstance(n, str) and NETWORK.fullmatch(n)]
+    # An older version did not write down the networks. Those where it had an address are known all the same.
+    older = {device: {row["nwid"]} - {""} for device, row in kept.items() if "nets" not in row}
+    for name, known in addresses.items():
+        for device in (known["device"], known.get("now")):
+            if device in older:
+                older[device].add(name.partition("|")[0])
+    for device, nets in older.items():
+        kept[device]["nets"] = sorted(nets)
+    return kept
 
 
 def _networks(found) -> dict[str, dict] | None:
@@ -149,10 +164,12 @@ class Mesh:
     def __init__(self) -> None:
         self.path = core.DATA / "zerotier.json"
         # "network|address" -> {"device", "seen": when it was last there}, and while another one is there
-        # {"now": that one, "since": when it was first there}
+        # {"now": that one, "since": when it was first there, "last": when it was last there}. For a trusted address
+        # that is new on a network, "device" is the one that has it on another network
         self.addresses: dict[str, dict] = {}
         # number of a device -> {"first": when it came (0: it was there from the beginning), "seen", and the network and
-        # address it was last seen with, "" for one that was only in contact with this PC}
+        # address it was last seen with, "" for one that was only in contact with this PC. "nets": the networks it was
+        # seen on, "before": it was known, and then came to a network where it was not: "first" is when}
         self.devices: dict[str, dict] = {}
         self.began = 0.0                            # when the first device was seen
         # network -> {"joined": when it was new here (0: from the beginning), "seen", "known": its settings}, and while
@@ -161,6 +178,7 @@ class Mesh:
         self.networks: dict[str, dict] | None = None
         self._public: set[str] = set()              # networks that anybody may join, at the last look
         self._held: set[str] = set()                # the trusted addresses, at the last look
+        self._compared: set[str] = set()            # those of them that were compared over the networks, see there
         self._readable = self._dirty = False
         self._saved = 0.0
 
@@ -168,10 +186,25 @@ class Mesh:
         found, self._readable = core.read_kept(self.path, "what is known of ZeroTier")
         # Who was there first counts, and that is the one in the file.
         kept = found or {}
-        self.addresses |= _addresses(kept.get("addresses"))
-        self.devices |= _devices(kept.get("devices"))
-        self.began = float(kept["began"]) if _a_time(kept.get("began")) else self.began
-        networks = _networks(kept.get("networks"))
+        addresses = _addresses(kept.get("addresses"))
+        there = {name.partition("|")[2] for name in addresses}
+        # An address that the file has on another network is looked at once more: see _is_another()
+        self.addresses = {name: known for name, known in self.addresses.items()
+                          if "now" in known or name.partition("|")[2] not in there} | addresses
+        devices, networks = _devices(kept.get("devices"), addresses), _networks(kept.get("networks"))
+        began = float(kept["began"]) if _a_time(kept.get("began")) else 0.0
+        # A look before this one had to do without the file, and took all it saw for there from the beginning.
+        now, before = time.time(), self.networks or {}
+        for nwid in before.keys() - networks.keys() if networks is not None else ():
+            before[nwid]["joined"] = before[nwid]["joined"] or now
+        if began and not 0 <= now - began < DAY:
+            for device in self.devices.keys() - devices.keys():
+                self.devices[device]["first"] = self.devices[device]["first"] or now
+        self.devices |= devices
+        if found:                       # what was compared without the file was not compared with what is in it
+            compared = found.get("compared")
+            self._compared = {ip for ip in compared if isinstance(ip, str)} if isinstance(compared, list) else set()
+        self.began = began or self.began
         self.networks = self.networks if networks is None else {**(self.networks or {}), **networks}
 
     def save(self) -> None:
@@ -181,6 +214,7 @@ class Mesh:
         try:
             core._atomic_write(self.path, json.dumps({
                 "addresses": self.addresses, "began": self.began, "devices": self.devices,
+                "compared": sorted(self._compared),
                 **({} if self.networks is None else {"networks": self.networks})}))
             core._storage("cannot write what is known of ZeroTier", None)
             self._dirty, self._saved = False, time.time()
@@ -188,30 +222,79 @@ class Mesh:
             core._storage("cannot write what is known of ZeroTier", exc)
 
     # ------------------------------------------------- which device has which address
-    def look(self, snap: dict, mine: Collection[str], held: Collection[str]) -> None:
+    def look(self, snap: dict, mine: Collection[str], held: Collection[str], sure: bool = True) -> None:
         """Learn from one check. For an address in `held`, which is trusted, another device is never
-        taken for the right one by itself. For any other it is after a day: until then it was told."""
+        taken for the right one by itself. For any other it is after a day: until then it was told.
+        Not `sure`: who is trusted could not be read. Then any address may be a trusted one."""
         if not self._readable:
             self._load()
-        self._held = set(held)
+        self._held = set(held) if sure else self._held | set(held)
         now = time.time()
         found = snap.get("zt")
         zt: dict = found if isinstance(found, dict) else {}
         self._look_at_networks(zt, now)
         self._look_at_devices(snap, zt, mine, now)
+        networks = {name.partition("|")[0] for name in self.addresses}
         for row in snap.get("ztCards") or []:
             ip, network = norm_ip(row.get("ip")), clean_text(row.get("nwid") or "", 16).lower()
             device = device_of(row.get("mac"), network)
             if device and ip not in mine and _is_one_host(ip):
-                self._seen(f"{network}|{ip}", device, now)
-        for name, known in self.addresses.items():
+                name = f"{network}|{ip}"
+                if name in self.addresses or not self._is_another(name, device, networks, now, sure):
+                    self._seen(name, device, now)
+                networks.add(network)
+        if sure and self._compared != self._held:
+            self._compare_networks(now)
+        for name, known in list(self.addresses.items()):
             known["seen"] = min(known["seen"], now)             # the clock was ahead
             if "now" in known:
-                known["since"] = min(known["since"], now)
-                if name.partition("|")[2] not in self._held and now - known["since"] >= DAY:
+                known["since"], known["last"] = min(known["since"], now), min(known.get("last", now), now)
+                if sure and name.partition("|")[2] not in self._held and now - known["since"] >= DAY:
                     self.addresses[name] = {"device": known["now"], "seen": now}
                     self._dirty = True
-        self._prune(now)
+                elif self._is_over(name, known, networks, now):
+                    del self.addresses[name]            # should that one come back, it waits for the owner again
+                    self._dirty = True
+        self._prune(now, sure)
+
+    def _compare_networks(self, now: float) -> None:
+        """An address that is trusted since the last look can be that of two devices, on two networks, and the owner was
+        not asked about two. The one known here first counts as the right one, of those there within a day. For the
+        others trust waits. Once for each address: whom the owner accepted then is not asked about again."""
+        found: dict[str, list[dict]] = {}
+        for name, known in self.addresses.items():
+            if (ip := name.partition("|")[2]) in self._held and ip not in self._compared:
+                found.setdefault(ip, []).append(known)
+        for rows in found.values():
+            right = max(rows, key=lambda known: min(known["seen"], now - DAY))      # of equal ones it is the first
+            for known in rows:
+                if known["device"] != right["device"] and "now" not in known:
+                    known.update({"device": right["device"], "seen": right["seen"], "now": known["device"],
+                                  "since": now, "last": known["seen"]})
+        self._compared, self._dirty = set(self._held), True
+
+    def _is_over(self, name: str, known: dict, networks: set[str], now: float) -> bool:
+        """Whether the other device is gone from here, and the right one has this address on another network. That one
+        may never come to this network, so its return cannot be waited for."""
+        here, _, ip = name.partition("|")
+        left = now - (self.networks or {}).get(here, {}).get("gone", now) >= LEFT_AFTER
+        return (left or now - known["last"] >= DAY) and any(
+            self.addresses.get(f"{n}|{ip}", {}).get("device") == known["device"] for n in networks - {here})
+
+    def _is_another(self, name: str, device: str, networks: set[str], now: float, sure: bool) -> bool:
+        """Whether this address, new on its network, is a trusted one that another device has on another network.
+        Trust goes by the address alone, so it waits for the owner like any other device that takes the place."""
+        ip = name.partition("|")[2]
+        others = [self.addresses[f"{n}|{ip}"] for n in networks if f"{n}|{ip}" in self.addresses]
+        if not others or any(known["device"] == device for known in others):
+            return False
+        if ip in self._held:
+            last = max(others, key=lambda known: known["seen"])
+            self.addresses[name] = {"device": last["device"], "seen": last["seen"], "now": device, "since": now,
+                                    "last": now}
+            self._dirty = True
+            return True
+        return not sure             # looked at again when it is known who is trusted
 
     def _seen(self, name: str, device: str, now: float) -> None:
         known = self.addresses.get(name)
@@ -221,17 +304,19 @@ class Mesh:
             known["seen"] = now
             if "now" not in known:
                 return
-            del known["now"], known["since"]
+            for key in ("now", "since", "last"):
+                known.pop(key, None)
         elif known.get("now") != device:
-            known["now"], known["since"] = device, now
+            known["now"], known["since"], known["last"] = device, now, now
         else:
+            known["last"] = now
             return
         self._dirty = True
 
-    def _prune(self, now: float) -> None:
+    def _prune(self, now: float, sure: bool) -> None:
         def is_held(name: str) -> bool:
             return name.partition("|")[2] in self._held
-        for name in [n for n, k in self.addresses.items() if now - k["seen"] > KEPT and not is_held(n)
+        for name in [n for n, k in self.addresses.items() if sure and now - k["seen"] > KEPT and not is_held(n)
                      and "now" not in k]:
             del self.addresses[name]
             self._dirty = True
@@ -250,30 +335,29 @@ class Mesh:
         own = str(zt.get("address") or "").lower()
         # A network's number begins with that of its controller, which is in contact with everybody on it.
         controllers = {nwid[:10] for nwid in self.networks or {}}
-        here: dict[str, tuple[str, str]] = {}
+        here: dict[str, list[tuple[str, str]]] = {}
         for row in zt.get("peers") or []:
             device = str(row.get("address") or "").lower()
             if DEVICE.fullmatch(device) and row.get("role") not in ("PLANET", "MOON") and device not in controllers:
-                here[device] = "", ""
+                here[device] = []
         for row in snap.get("ztCards") or []:
             ip, network = norm_ip(row.get("ip")), clean_text(row.get("nwid") or "", 16).lower()
             device = device_of(row.get("mac"), network)
-            # of its addresses the one that says something to the owner
-            if DEVICE.fullmatch(device) and _is_one_host(ip) and ip not in mine \
-                    and (not here.get(device, ("", ""))[1] or here[device][1].startswith("fe80:")):
-                here[device] = network, ip
+            if DEVICE.fullmatch(device) and _is_one_host(ip) and ip not in mine:
+                here.setdefault(device, []).append((network, ip))
         here.pop(own, None)
         if (here and not self.began) or self.began > now:
             # From the future: the clock was ahead. Then the first day counts as over: better one too many is told.
             self.began, self._dirty = now if not self.began else now - DAY, True
-        for device, (network, ip) in here.items():
+        for device, cards in here.items():
             known = self.devices.get(device)
             if known is None:
-                known = self.devices[device] = {"first": 0.0 if now - self.began < DAY else now, "nwid": "", "ip": ""}
+                known = self.devices[device] = {"first": 0.0 if now - self.began < DAY else now, "nwid": "", "ip": "",
+                                                "nets": [], "before": False}
                 self._dirty = True
             known["seen"] = now
-            if ip:
-                known["nwid"], known["ip"] = network, ip
+            if cards:
+                self._is_on(known, cards, now)
         for known in self.devices.values():
             known["first"], known["seen"] = min(known["first"], now), min(known["seen"], now)
         for device in [d for d, k in self.devices.items() if now - k["seen"] > KEPT]:
@@ -284,10 +368,21 @@ class Mesh:
                              )[:max(0, len(self.devices) - MAX_DEVICES)]:
             del self.devices[device]
 
+    def _is_on(self, known: dict, cards: list[tuple[str, str]], now: float) -> None:
+        """Of its addresses the one that says something to the owner: on a network that not anybody may join, and
+        there first on one where it was not before. That is news also of a device that is known from elsewhere."""
+        network, ip = min(cards, key=lambda card: (card[0] in self._public, card[0] in known["nets"],
+                                                   card[0] != known["nwid"], card[1].startswith("fe80:")))
+        if network not in known["nets"] and now - known["first"] >= DAY and now - self.began >= DAY:
+            known["first"], known["before"] = now, True
+        known["nwid"], known["ip"] = network, ip
+        if came := {nwid for nwid, _ in cards} - set(known["nets"]):
+            known["nets"], self._dirty = [*known["nets"], *sorted(came)][-MAX_NETWORKS:], True
+
     def new_devices(self) -> list[dict]:
         """Those that came within a day, and whether that says little: on a network that anybody may join."""
         now = time.time()
-        return [{"device": device, "nwid": known["nwid"], "ip": known["ip"],
+        return [{"device": device, "nwid": known["nwid"], "ip": known["ip"], "before": known["before"],
                  "open": known["nwid"] in self._public if known["nwid"] else bool(self._public)}
                 for device, known in list(self.devices.items()) if known["first"] and now - known["first"] < DAY]
 
@@ -300,6 +395,8 @@ class Mesh:
 
     # ------------------------------------------------------- the settings of the networks
     def _look_at_networks(self, zt: dict, now: float) -> None:
+        if zt.get("installed") is False and self.networks is None:
+            self.networks, self._dirty = {}, True   # no ZeroTier, so this PC is on no network: the first will be new
         if zt.get("ok") is not True:                # not asked, or no answer: nothing is known, so nothing is learned
             return
         first = self.networks is None

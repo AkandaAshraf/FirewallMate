@@ -27,11 +27,20 @@ STAND_INS = r"""
 $ErrorActionPreference = 'Stop'
 function NewList { return ,(New-Object System.Collections.Generic.List[object]) }
 function Note($key, $msg) { [Console]::Out.WriteLine("NOTE $msg") }
+$elevated = $ELEVATED
+function Get-Item { param($LiteralPath, [switch]$Force, $EA) [PSCustomObject]@{ Length = LENGTH } }
 function Get-Content {
-  param($Path, [switch]$Raw, $EA)
-  if ("$Path" -like '*authtoken.secret') { 'TOKEN' } else { 'PORT' }
+  param($LiteralPath, [switch]$Raw, $EA)
+  [Console]::Out.WriteLine("READ $LiteralPath")
+  if ("$LiteralPath" -notlike '*authtoken.secret') { 'PORT' }
+  elseif ("$LiteralPath" -like '*One*authtoken.secret' -and $UNREADABLE) { throw 'not for this account' }
+  else { 'TOKEN' }
 }
-function Get-Service { param($Name, $EA) [PSCustomObject]@{ Status = 'Running' } }
+function Get-Service {
+  param($Name, $EA)
+  if ('STATUS') { [PSCustomObject]@{ Status = 'STATUS' } }
+  else { Microsoft.PowerShell.Management\Get-Service no-such-service-here -EA Stop }
+}
 function Get-CimInstance { param($Class, $Filter, $EA) [PSCustomObject]@{ ProcessId = SERVICE } }
 function Get-NetTCPConnection { param($State, $LocalPort, $EA) LISTENERS }
 """
@@ -72,14 +81,16 @@ def listener():
         yield port, heard
 
 
-def collect(tmp_path, port, service, listeners):
+def collect(tmp_path, port, service, listeners, status="Running", length=24, elevated=False, unreadable=False):
     """Run the section with a service of that process id and those (address, process id) listeners."""
     rows = ", ".join(f"[PSCustomObject]@{{ LocalAddress = '{a}'; OwningProcess = {pid} }}" for a, pid in listeners)
     section = COLLECT[COLLECT.index("ZeroTier API\n"):COLLECT.index("- sockets\n")]
     section = section[section.index("\n"):section.rindex("\n")]
     as_array = COLLECT[COLLECT.index("function AsArray("):]         # the collector's own
     stand_ins = as_array[:as_array.index("\n}\n") + 3] + STAND_INS
-    for word, value in (("TOKEN", TOKEN), ("PORT", str(port)), ("SERVICE", str(service)), ("LISTENERS", f"@({rows})")):
+    for word, value in (("TOKEN", TOKEN), ("PORT", str(port)), ("SERVICE", str(service)), ("LISTENERS", f"@({rows})"),
+                        ("STATUS", status), ("LENGTH", str(length)), ("ELEVATED", str(elevated)),
+                        ("UNREADABLE", str(unreadable))):
         stand_ins = stand_ins.replace(word, value)
     script = tmp_path / "section.ps1"
     script.write_text(stand_ins + section + "\n\"ok=$($zt.ok)\"\n", encoding="ascii")
@@ -124,6 +135,24 @@ def test_the_token_goes_to_no_other_address_that_an_answer_names(tmp_path, liste
         out = collect(tmp_path, port, 70, [("127.0.0.1", 70)])
     assert (there, here) == ([], [TOKEN] * asked), out
     assert "NOTE " in out and TOKEN not in out
+
+
+@needs_powershell
+@pytest.mark.parametrize("status, length", [("", 24), ("Stopped", 24), ("Running", 5000)])
+def test_no_file_is_read_without_the_service_or_when_it_is_too_long(tmp_path, listener, status, length):
+    port, heard = listener
+    out = collect(tmp_path, port, 70, [("127.0.0.1", 70)], status, length)
+    assert heard == [] and "ok=False" in out and "READ " not in out
+    assert ("NOTE " in out) == (status == "Running")        # a ZeroTier that is not there or stopped is no fault
+
+
+@needs_powershell
+@pytest.mark.parametrize("elevated", [True, False])
+def test_the_copy_in_the_folder_of_the_account_is_read_without_administrator_rights_only(tmp_path, listener, elevated):
+    port, heard = listener
+    out = collect(tmp_path, port, 70, [("127.0.0.1", 70)], elevated=elevated, unreadable=True)
+    assert out.count("authtoken.secret") == (1 if elevated else 2)
+    assert f"ok={not elevated}" in out and set(heard) == (set() if elevated else {TOKEN})
 
 
 def test_where_the_token_and_port_are_is_not_asked_of_a_variable():

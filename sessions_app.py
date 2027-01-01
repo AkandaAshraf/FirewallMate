@@ -22,11 +22,13 @@ from flask import Flask, jsonify, render_template
 from ztmon import __version__, core, faults, vpn, web
 from ztmon.core import Poller, norm_ip
 from ztmon.threat import (
+    DESKTOP_LOGON_TYPES,
     SENSITIVE_PORTS,
     Listeners,
     classify_connection,
     desktop_ports,
     dynamic_port_start,
+    is_live,
     service_at,
     zt_networks,
 )
@@ -47,6 +49,9 @@ def _rest() -> float:
     chosen = core.check_after()
     return chosen if time.monotonic() - _asked_at < OPEN_FOR else max(chosen, core.CHECK_AFTER_USUAL)
 
+
+# Over the network, with a password given to a server here, and over Remote Desktop in both its ways
+REMOTE_LOGON_TYPES = frozenset({"3", "8"}) | DESKTOP_LOGON_TYPES
 
 poller = Poller(interval=_rest, lookback_minutes=240, firewall_rules_seconds=0)
 
@@ -94,6 +99,9 @@ def api_sessions():
     established, listening = [], []
     by_scope: dict[str, int] = defaultdict(int)
     by_proc: dict[str, dict] = {}
+    # who came in from another machine; `warn` if it is more than a neighbour's Windows or a virtual machine
+    reaching: dict = {"in": 0, "zerotier": 0, "warn": False}
+    mine = {norm_ip(ip) for ip in snap.get("localIps") or []} | _build_nets(snap)[0]
     listeners = Listeners(snap)
     # which of this PC's doors each connection used: ZeroTier, another VPN,
     # the local network, or a virtual machine switch
@@ -116,7 +124,7 @@ def api_sessions():
             # every address but loopback is one another machine can try
             row["exposed"] = row["scope"] != "loopback"
             listening.append(row)
-        elif state == "Established":
+        elif is_live(c):        # also one that the other side has closed only for sending
             scope = _scope(remote or "", zt_nets, lan_nets)
             row["scope"] = scope
             how = classify_connection(c, listeners, classes, dynamic_start)
@@ -124,6 +132,12 @@ def api_sessions():
             row["via"] = "loopback" if scope == "loopback" else how["via"]
             row["unlistened"] = how["unlistened"]
             by_scope[scope] += 1
+            if row["direction"] == "inbound" and scope != "loopback" and not core.to_itself(local, remote, mine):
+                reaching["in"] += 1
+                reaching["zerotier"] += scope == "zerotier"
+                reaching["warn"] |= how["via"] != "virtual" and (
+                    scope in ("zerotier", "internet") or how["via"] in ("zt", "vpn")
+                    or service_at(c.get("lport"), c.get("proc"), desktop)[1])
             established.append(row)
             p = by_proc.setdefault(row["proc"], {"proc": row["proc"], "pid": row["pid"],
                                                  "count": 0, "scopes": defaultdict(int)})
@@ -148,10 +162,16 @@ def api_sessions():
         if key in seen_logons:
             continue
         seen_logons.add(key)
-        logons.append(s)
+        logons.append({**s, "remote": str(s.get("typeNum")) in REMOTE_LOGON_TYPES})
     logons.sort(key=lambda s: (s.get("typeNum") != 2, s.get("startTime") or ""))
 
     quser = snap.get("userSessions") or []
+
+    # The log of Remote Desktop also has the sign-ins at this PC's own screen, with a word in place of an address.
+    desktop_log = []
+    for row in (snap.get("rdpEvents") or [])[:25]:
+        there = norm_ip(row.get("address"))
+        desktop_log.append({**row, "here": bool(there) and _scope(there, [], []) == "unknown"})
 
     return jsonify({
         "ok": bool(snap.get("ok")),
@@ -174,6 +194,7 @@ def api_sessions():
             "logons": len(logons),
             "smb": len(snap.get("smbSessions") or []),
             "byScope": dict(by_scope),
+            "reaching": reaching,
         },
         "established": established,
         "listening": listening,
@@ -183,7 +204,7 @@ def api_sessions():
         "smbSessions": snap.get("smbSessions") or [],
         "smbOpenFiles": snap.get("smbOpenFiles") or [],
         "smbShares": snap.get("smbShares") or [],
-        "rdpEvents": (snap.get("rdpEvents") or [])[:25],
+        "rdpEvents": desktop_log,
         "ztInterfaces": snap.get("ztInterfaces") or [],
     })
 

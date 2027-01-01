@@ -256,6 +256,20 @@ def test_full_tunnel_means_a_connected_adapter_holding_the_default_route():
     assert only(found([adapter("Tailscale Tunnel", "Tailscale", default="yes")]))["fullTunnel"] is False
 
 
+@pytest.mark.parametrize("own, home, full", [
+    (5, 35, True), (-1, 5, True), (35, 35, True),
+    (9000, 35, False),          # Windows sends nothing there while the other one is up
+    (None, 35, False),          # IPv6 alone, while IPv4 leaves by the other one
+    (None, None, True), (9000, None, True)])
+def test_a_default_route_that_windows_does_not_use_is_no_full_tunnel(own, home, full):
+    def rows(status="Up"):
+        return [dict(adapter("Tailscale Tunnel", "Tailscale", default=True), defaultMetric=own),
+                dict(adapter("Generic Gigabit Ethernet", "Ethernet", status=status, ips=["192.168.50.20"],
+                             default=True), defaultMetric=home)]
+    assert only(found(rows()))["fullTunnel"] is full
+    assert only(found(rows("Disconnected")))["fullTunnel"] is True          # and that one is not in use
+
+
 def test_openvpn_adapters_left_installed_are_one_idle_row():
     rows = found([adapter("TAP-Windows Adapter V9", "Local Area Connection 3", status="Disconnected", ips=[]),
                   adapter("OpenVPN Data Channel Offload", "OpenVPN Data Channel Offload",
@@ -431,6 +445,24 @@ def test_an_idle_vpn_is_a_note(snap):
     snap["vpnConnections"] = [profile("Acme Corp VPN", "Disconnected")]
     event = only(vpn_events(snap))
     assert event["severity"] == "info" and 'Windows built-in VPN ("Acme Corp VPN")' in event["detail"]
+
+
+def test_many_saved_profiles_do_not_hide_the_one_that_is_connected():
+    saved = [profile(f"Saved {n}", "Disconnected") for n in range(vpn.MAX_CONNECTIONS)]
+    card = {"name": "Office", "description": "", "status": "Up", "ifIndex": 9, "ips": ["10.44.0.9"]}
+    snap = {"ok": True, "netAdapters": [card], "vpnConnections": [*saved, profile("Office", "Connected")]}
+    (row,) = [r for r in vpn.detect(snap) if r["status"] == "connected"]
+    assert row["name"] == "Office" and len(vpn._profiles(snap)) == vpn.MAX_CONNECTIONS
+    assert vpn.interface_classes(snap)["10.44.0.9"]["class"] == "vpn"
+
+
+@pytest.mark.parametrize("status, kind", [("Disconnected", "lan"), ("Connected", "vpn")])
+def test_a_saved_profile_with_the_name_of_a_card_makes_no_vpn_of_it(status, kind):
+    card = {"name": "Wi-Fi", "description": "Example Wireless Card", "status": "Up", "ifIndex": 9, "ips": ["192.0.2.7"]}
+    snap = {"ok": True, "netAdapters": [card], "vpnConnections": [profile("wi-fi", status)]}
+    assert vpn.interface_classes(snap)["192.0.2.7"]["class"] == kind
+    (row,) = vpn.detect(snap)
+    assert (row["status"] == "connected") is (kind == "vpn") is bool(row.get("ips"))
 
 
 def test_a_connected_profile_with_no_address_known_still_warns(snap):

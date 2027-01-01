@@ -1,6 +1,7 @@
 # Tests
 
 ```powershell
+$env:PIP_CONFIG_FILE = 'nul'                           # no settings of this PC: any account can write them
 .venv\Scripts\python.exe -m pip install --require-hashes -r requirements.txt
 .venv\Scripts\python.exe -m pip install --require-hashes --only-binary :all: -r requirements-dev.txt
 .venv\Scripts\python.exe -m pytest                          # everything, about an hour
@@ -51,6 +52,7 @@ belongs to nobody (192.0.2.7) for a moment.
 | `test_mesh.py`, `test_mesh_news.py` | unit + real PowerShell | what changes on ZeroTier: another device behind an address, new devices and networks, other settings; with made-up answers of ZeroTier, never a real network |
 | `test_nothing_real.py`, `nothing_real.py` | unit + child process | the guard of the tests themselves: none reaches a real notification, scheduled task, browser window or message box; a test that forgot to replace one fails |
 | `test_check_private.py` | unit | the check that keeps keys, private files and personal details out of commits and pushes, with a real git repository |
+| `test_hooks.py` | unit, real git repositories | switching the hooks on (`tools/hooks.py`): git runs our copies and none that another branch brings, a hook of your own stays, and a push says when the two differ |
 | `test_local_ci.py` | Windows, real git repositories | the tests that run by themselves after a commit (`tools/local_ci.py`): what is green and what never is (cut off, a file left out, changes not committed), a newer commit, two runs at once, little memory, and the hooks; that all tests run once more as on another PC (`another_pc.py`) |
 | `test_letters.py` | unit + Windows | names with any letter in them: every text that is read or written says in which code, no program stops at a letter its output does not have, and what Windows' own programs say is read in their code page |
 | `test_in_parts.py` | unit | the tests in two parts on GitHub (`tools/in_parts.py`): each file is in one part, and a part, a file or coverage that is missing afterwards is said |
@@ -100,6 +102,7 @@ belongs to nobody (192.0.2.7) for a moment.
 | `test_patterns.py` | unit, on a clock the test moves, keys made for the test | the pattern database: the form and everything that spoils it, signature before reading, one purpose for each key, the switch to a new key, no older version after a restart or a lost file, the end date, the largest file, a fault in one entry, what matches and what never does |
 | `test_patterns_dashboard.py` | unit | the card's requests and who may make them, a whole update from a pretend download, what a hostile hand-over tries, the finding and its limits, what an AI is told, no part in blocking |
 | `test_patterns_database.py` | unit | the database in `patterns/`: it is the one that comes with the program, every entry has a reason, and the clean PC of the tests gets no alarm from it |
+| `test_statefile.py` | unit, with a file that is really held | no file of the state folder that another program holds keeps the watch waiting; what was given up is not done later; nothing that watches opens its files in another way |
 | `test_sign_patterns.py` | unit, in a folder of the test, with Windows' own lock | `tools/sign_patterns.py`: no key inside the repository, the locked key file, the copy and its passphrase, no secret ever printed, the reserve key that only puts a new key in, new patterns only after a click and what the window says, a fresh date only for patterns that did not change by a byte, the numbers, the log, the steps of docs/patterns.md word for word |
 | `test_pattern_round.py` | unit, on real git repositories, with sources that are played | `tools/pattern_round.py`: which new pattern is doubted and why, a day without a good one, a batch that waits for its signature, and a whole round with the way back, up to a PC that takes it |
 | `test_patterns_only.py` | unit, on real git repositories | `tools/patterns_only.py` and the workflow: a push gets the short way only if it changes the pattern database alone, on a commit that passed its tests; what is wrong with a signature, number, date or record is said |
@@ -112,6 +115,10 @@ belongs to nobody (192.0.2.7) for a moment.
 | `test_page_faults.py` | integration, real browser | what both pages do when something fails: a card that cannot be drawn takes no finding with it, an old answer never replaces a newer one, a slow or faulty program is not called gone; and while nothing happens: text stays selected, a screen reader hears nothing, a page that nobody sees has no rules read |
 | `test_page_signin.py` | integration, real browser | what a signed-in window gives away to a program on another port of this PC: nothing that opens a dashboard; what a signed-out one says, how seldom it asks again, and its button |
 | `test_window.py` | unit, some on Windows only | one window for each dashboard: which windows on the screen count and which never do, what the shortcut and an update do with them, two clicks at once. The windows are made up (`pretend_windows.py`), or made by the test on a desktop that nobody sees |
+| `test_alive.py` | unit, on Windows with real child processes | the sign of life, and the guard that starts FirewallMate again: ended, standing still, stopped on purpose, a second copy, a key that others cannot change |
+| `test_about_itself.py` | unit | what FirewallMate says about itself: that it did not watch, that another program answers in its place, that others can change its files; also with notifications off |
+| `test_confirm.py` | unit | the window "Was that you?": what it says, that only a yes counts, each change that asks and what is written down; the real window is never shown |
+| `test_who_listens.py` | unit, on Windows with real listeners | whose program answers at the port of a dashboard, and that no other's page is opened |
 | `test_not_seeing.py` | unit | what used to be missed, or seen and not said: shared network cards, half-closed connections, one lost sense, muted notifications, a flood that pushes alerts out |
 | `test_outside_reviews.py`, `ps/harden_choice.ps1` | unit + Windows | faults found by outside reviews: which rules `harden.ps1` picks, short file names, an unsure answer, older history, addresses hidden from the AI |
 | `test_second_look.py`, `ps/no_events.ps1` | unit + Windows | faults found in the repairs themselves: an empty log on a Windows in another language, a finding that gets worse, going blind twice, an answer that is not plainly sure |
@@ -125,7 +132,7 @@ belongs to nobody (192.0.2.7) for a moment.
 | `test_install_steps.py` | unit, some on Windows only | what the installer's own Python does: folder rights, scheduled tasks, taking over from ZeroTier Sentinel, an interrupted copy, removal. Nothing on the machine is changed |
 | `test_installer.py` | unit | what goes into the one-file installer, its fixed downloads, that it is built only from what was tested, that it starts nothing but its own Python, and the program behind the shortcuts |
 | `ci_installer.ps1` | a throwaway machine only | the built installer for real: over 1.5.0, 1.6.0, 2.0.0, 2.0.1, 2.1.0, 2.1.1, 2.2.0 and 2.3.0, an update, one that is cut off, one that finds a file in use, one of a program that others can change, block rules as 2.2.0 and 2.3.0 make them, the way back, removal, planted files |
-| `test_powershell.py` | Windows | every script parses; the installer's permission code on a real folder; the real collector's output |
+| `test_powershell.py` | Windows | every script parses; the installer's permission code on a real folder; when the scripts do not ask for administrator rights; the real collector's output |
 | `test_integration.py` | Windows, end to end | both dashboards started as real processes, reached over real HTTP, rendered in a real browser |
 | `test_integration_update.py` | Windows, end to end | FirewallMate as a started process on a folder as 2.0.0, 2.1.0, 2.1.1 or 2.3.0 left it: nothing is lost, nothing is switched on. State files that are damaged, empty or held by another program; the pause between checks; ended in the middle of a write or of a check |
 | `test_integration_actions.py` | Windows, end to end | a block from the finding to the firewall, the history and the page; what Windows refuses; every address that changes something with every wrong key; what an AI is sent, bad answers and the spending limit, with a stand-in for the Claude API; alerts between two checks; remote-control programs |

@@ -77,7 +77,7 @@ def test_what_windows_starts_for_us_has_no_console():
     assert re.findall(r"<Command>.*</Command>", steps) == [
         '<Command>{escape(str(folder / "python" / "pythonw.exe"))}</Command>']
     setup = (ROOT / "setup.ps1").read_text(encoding="ascii")
-    assert re.findall(r"New-ScheduledTaskAction -Execute (\S+)", setup) == ["$pythonw"] * 3
+    assert re.findall(r"New-ScheduledTaskAction -Execute (\S+)", setup) == ["$pythonw"] * 4
     assert r"$pythonw = Join-Path $dest '.venv\Scripts\pythonw.exe'" in setup
 
 

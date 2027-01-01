@@ -30,7 +30,10 @@ from .threat import _LOOPBACK, _beyond_lan, _is_zt_subnet, _local_ips
 _KINDS = {"zt-inbound", "inbound", "failed-logon", "remote-logon", "smb-session",
           "exposure", "inbound-rule", "firewall", "other-vpn", "vpn-server", "vpn-config",
           "vpn-unread", "conn-flood", "log-limit", "audit-policy", "port-proxy", "sentinel-blind", "summary",
-          "unusual", "response", "remote-tool", "listed", "pattern", "zerotier"}
+          "not-watched", "port-taken", "no-key", "loose-files", "start-setting", "pressed", "no-history",
+          "no-notifications", "trust-unread", "choices-unread", "normal-unread", "ai-changed", "ai-unread",
+          "response-unread",
+          "response-lost", "auto-lost", "unusual", "response", "remote-tool", "listed", "pattern", "zerotier"}
 # Every kind above is written out field by field in _finding. A kind that is
 # not listed is sent as "other" with its severity and nothing else, so a new
 # finding cannot leak a field by being forgotten here.
@@ -101,6 +104,7 @@ class Redactor:
         self._counts: Counter = Counter()
         self.ordinary: set[str] = set()     # callers' names that are also words of our own
         self.speaking: set[str] = set()     # programs whose names are not passed on, see speaking()
+        self.mark = ""                      # of the picture this belongs to, see advisor._fingerprint
         ctx = snap_like or {}
         self._mine = _local_ips(ctx)
         self._ifaces = ctx.get("ztInterfaces") or []
@@ -319,7 +323,7 @@ def _finding(event: dict, red: Redactor) -> dict:
     if kind in ("vpn-server", "vpn-config", "vpn-unread"):
         # the config's name is chosen by whoever wrote it: only the product and settings
         row["product"] = vpn.product_name(meta.get("productId")) or "unknown"
-        row["running"] = meta.get("running") is True
+        row["running"] = None if meta.get("runningKnown") is False else meta.get("running") is True
         if kind == "vpn-unread":
             row["starts_with_windows"] = meta.get("autostart") is True
             row["why_not_checked"] = _vocab(meta.get("reason"), _UNREAD)
@@ -399,7 +403,7 @@ def _finding(event: dict, red: Redactor) -> dict:
                 and not identifying(meta["pattern"])):
             row["pattern"] = meta["pattern"]
         if meta.get("state"):
-            row["state_of_the_database"] = _vocab(meta.get("state"), {"expired", "failing"})
+            row["state_of_the_database"] = _vocab(meta.get("state"), {"expired", "failing", "not-used"})
         if meta.get("port") is not None:
             row["port"] = _num(meta.get("port"))
         if meta.get("direction"):
@@ -419,6 +423,11 @@ def _finding(event: dict, red: Redactor) -> dict:
     if kind == "sentinel-blind":
         row["state"] = _vocab(meta.get("state"), {"blind", "recovered"})
         row["failed_passes"] = _num(meta.get("failedPasses"))
+    if kind == "not-watched":
+        row["seconds"] = _num((_num(meta.get("until")) or 0) - (_num(meta.get("since")) or 0))
+        row["stood_still"] = meta.get("stood") is True
+    if kind == "port-taken":
+        row["by"] = _vocab(meta.get("there"), {"ours", "stranger", "free", "unknown"})
     if kind == "summary":
         row["notes"] = _num(meta.get("count"))
     return row
@@ -524,15 +533,19 @@ def _vpn_details(details, red: Redactor) -> dict:
         peers = [p for p in peers if isinstance(p, dict)] if isinstance(peers, list) else []
         for peer in peers:
             red.withhold(_host(peer.get("endpoint")))
-        return {"peers": _num(details.get("peerCount"), len(peers)),
-                "peers_that_may_send_from_any_address": sum(p.get("anyAddress") is True for p in peers),
-                "listen_port": _num(details.get("listenPort")),
-                "starts_with_windows": details.get("autostart") is True}
+        out = {"peers": _num(details.get("peerCount"), len(peers)),
+               "peers_that_may_send_from_any_address": sum(p.get("anyAddress") is True for p in peers),
+               "listen_port": _num(details.get("listenPort")),
+               "starts_with_windows": details.get("autostart") is True}
+        if details.get("peersKnown") is False:      # then none is not a number of them
+            out = {k: v for k, v in out.items() if v or not k.startswith("peers")}
+        return out
     if kind == "openvpn":
         configs = details.get("configs")
         configs = [c for c in configs if isinstance(c, dict)] if isinstance(configs, list) else []
         return {"configs": len(configs),
-                "configs_running": sum(c.get("running") is True for c in configs),
+                "configs_running": (None if any(c.get("runningKnown") is False for c in configs)
+                                    else sum(c.get("running") is True for c in configs)),
                 "configs_starting_with_windows": sum(c.get("autostart") is True for c in configs)}
     if kind == "openvpn-unread":
         return {"why_not_checked": _vocab(details.get("reason"), _UNREAD),
@@ -592,8 +605,10 @@ def speaking(*parts) -> set[str]:
             left += part
         elif isinstance(part, dict):
             left += [value for value in part.values() if isinstance(value, (list, dict))]
-            if process_name(part.get("proc")) == makers.ORDERS:
-                found.add(part["proc"])
+            # Several programs in one finding stand in a list. Only that one: another can hold what a stranger wrote
+            several = part.get("programs")
+            found.update(name for name in (part.get("proc"), *(several if isinstance(several, list) else ()))
+                         if process_name(name) == makers.ORDERS)
     return found
 
 

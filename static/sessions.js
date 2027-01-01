@@ -8,11 +8,13 @@
       ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
   // Until this PC was looked at once, an empty list says nothing, and 0 is no count.
-  let looked = true;
-  const none = (text) => (looked ? text : "Not known yet: this PC has not been looked at.");
-  const count = (n) => (looked ? n : "–");
+  // The same for a part of the look that failed. `part` is the name the collector reports it under.
+  let looked = true, latest = null;
+  const failed = (part) => Boolean(((latest || {}).errors || {})[part]);
+  const none = (text, part) => (!looked ? "Not known yet: this PC has not been looked at."
+    : failed(part) ? "Not known: this list could not be read." : text);
+  const count = (n, part) => (looked && (n || !failed(part)) ? n : "–");
 
-  let latest = null;
   let filter = "";
 
   // Every few seconds all tables are worked out again. One is put on the screen only
@@ -66,15 +68,14 @@
     const rows = d.logonSessions || [];
     draw($("logon-rows"), rows.length
       ? rows.map((s) => {
-          const remote = s.typeNum === 10 || s.typeNum === 3;
           return `<tr>
             <td><span class="ip">${esc(s.account || "?")}</span></td>
-            <td><span class="chip ${remote ? "c-warn" : "c-good"}">${esc(s.type)}</span></td>
+            <td><span class="chip ${s.remote ? "c-warn" : "c-good"}">${esc(s.type)}</span></td>
             <td class="dim">${esc(fmtTime(s.startTime))}</td>
             <td class="faint">${esc(s.logonId)}</td>
           </tr>`;
         }).join("")
-      : `<tr><td colspan="4"><div class="empty">${none("No sign-in sessions readable. That needs administrator rights: open this page from its shortcut.")}</div></td></tr>`);
+      : `<tr><td colspan="4"><div class="empty">${none("No sign-in sessions readable. That needs administrator rights: open this page from its shortcut.", "logonSessions")}</div></td></tr>`);
   }
 
   function renderProcs(d) {
@@ -86,7 +87,7 @@
             `<span class="chip ${k === "zerotier" ? "c-zt" : "c-net"}">${esc(k)} ${esc(v)}</span>`).join(" ")}</td>
           <td class="num">${esc(p.count)}</td>
         </tr>`).join("")
-      : `<tr><td colspan="3"><div class="empty">${none("No outbound connections.")}</div></td></tr>`);
+      : `<tr><td colspan="3"><div class="empty">${none("No outbound connections.", "tcp")}</div></td></tr>`);
   }
 
   // Which of this PC's interfaces a connection uses: the door it came through.
@@ -102,7 +103,7 @@
           r.unlistened ? "no listener" : ""]
           .some((v) => String(v || "").toLowerCase().includes(f)));
     }
-    $("c-conns").textContent = count((d.established || []).length);
+    $("c-conns").textContent = count((d.established || []).length, "tcp");
     if (rows.length > MOST_ROWS) {
       const first = (r) => (r.scope === "loopback" ? 2 : r.direction === "inbound" ? 0 : 1);
       rows = [...rows].sort((a, b) => first(a) - first(b));
@@ -122,12 +123,12 @@
           <td>${esc(r.proc)}</td>
           <td class="num faint">${esc(r.pid)}</td>
         </tr>`;
-        }, filter ? "Nothing matches that filter." : none("No established connections."));
+        }, filter && !failed("tcp") ? "Nothing matches that filter." : none("No established connections.", "tcp"));
   }
 
   function renderListen(d) {
     const rows = d.listening || [];
-    $("c-listen").textContent = count(rows.length);
+    $("c-listen").textContent = count(rows.length, "tcp");
     table($("listen-rows"), rows, 5, (r) => `<tr>
           <td><span class="addr-dim">${esc(r.local)}</span></td>
           <td class="num"><span class="port">${esc(r.lport)}</span></td>
@@ -136,26 +137,26 @@
           <td>${r.exposed
             ? `<span class="chip c-warn" title="Not only for this PC. Whether the firewall lets anyone in is on the FirewallMate page.">listening</span>`
             : `<span class="chip c-good">local only</span>`}</td>
-        </tr>`, none("Nothing is listening."));
+        </tr>`, none("Nothing is listening.", "tcp"));
   }
 
   function renderShares(d) {
     const s = d.smbSessions || [];
-    $("c-shares").textContent = count(s.length);
+    $("c-shares").textContent = count(s.length, "smbSessions");
     table($("smb-rows"), s, 4, (r) => `<tr>
           <td><span class="ip ${r.onZt ? "hot" : ""}">${esc(r.clientIp)}</span>
             ${r.onZt ? `<span class="chip c-crit">zerotier</span>` : ""}</td>
           <td class="dim">${esc(r.clientUser)}</td>
           <td class="num">${esc(r.numOpens)}</td>
           <td class="num dim">${esc(fmtIdle(r.secondsIdle))}</td>
-        </tr>`, none("Nobody has a file-share session open."));
+        </tr>`, none("Nobody has a file-share session open.", "smbSessions"));
 
     const f = d.smbOpenFiles || [];
     table($("smbfile-rows"), f, 3, (r) => `<tr>
           <td style="overflow-wrap:anywhere">${esc(r.path)}</td>
           <td class="dim">${esc(r.clientUser)}</td>
           <td class="dim">${esc(r.clientIp)}</td>
-        </tr>`, none("No files are held open remotely."));
+        </tr>`, none("No files are held open remotely.", "smbOpenFiles"));
 
     const sh = d.smbShares || [];
     draw($("share-rows"), sh.length
@@ -164,19 +165,20 @@
           <td class="dim" style="overflow-wrap:anywhere">${esc(r.path)}</td>
           <td class="faint">${esc(r.type)}</td>
         </tr>`).join("")
-      : `<tr><td colspan="3"><div class="empty">${none("This PC offers no shares (or needs admin to list them).")}</div></td></tr>`);
+      : `<tr><td colspan="3"><div class="empty">${none("This PC offers no shares (or needs admin to list them).", "smbShares")}</div></td></tr>`);
   }
 
   function renderRdp(d) {
     const rows = d.rdpEvents || [];
-    $("c-remote").textContent = count(rows.length);
+    $("c-remote").textContent = count(rows.filter((r) => !r.here).length, "rdpLog");
     draw($("rdp-rows"), rows.length
       ? rows.map((r) => `<tr>
           <td class="dim">${esc(fmtTime(r.time))}</td>
-          <td><span class="chip ${r.kind === "logon" || r.kind === "reconnect" ? "c-warn" : ""}">${esc(r.kind)}</span></td>
+          <td><span class="chip ${!r.here && (r.kind === "logon" || r.kind === "reconnect") ? "c-warn" : ""}">${esc(r.kind)}</span>${
+            r.here ? ` <span class="faint">at this PC</span>` : ""}</td>
           <td class="dim" style="overflow-wrap:anywhere">${esc(String(r.msg || "").slice(0, 220))}</td>
         </tr>`).join("")
-      : `<tr><td colspan="3"><div class="empty">${none("No remote desktop activity in the last 4 hours.")}</div></td></tr>`);
+      : `<tr><td colspan="3"><div class="empty">${none("No remote desktop activity in the last 4 hours.", "rdpLog")}</div></td></tr>`);
   }
 
   function renderBanners(d) {
@@ -287,15 +289,18 @@
     const logons = d.counts.logons || 0;
     // Only traffic someone else initiated warrants a warning tint; sessions we
     // opened ourselves (an outbound SSH, say) are normal.
-    const ztIn = (d.established || []).filter(
-      (c) => c.scope === "zerotier" && c.direction === "inbound").length;
+    const { in: into, zerotier: ztIn, warn } = d.counts.reaching;
+    // A list that could not be read is empty, and 0 would say that nobody is there.
+    const told = (n, what, part) => (failed(part) ? `${what}s could not be read` : `${n} ${what}${n === 1 ? "" : "s"}`);
 
     const unread = Boolean(!d.ok || (d.errors || {}).tcp || d.stale);
-    document.body.dataset.threat = d.starting ? "info" : ztIn > 0 || unread ? "warning" : "clear";
+    document.body.dataset.threat = d.starting ? "info" : warn || unread ? "warning" : "clear";
     $("headline").textContent = d.starting ? "Not checked yet"
       : !d.ok ? "The first look at this PC failed"
       : unread
       ? (d.stale ? "The last look at this PC failed" : "Could not read the network connections")
+      : into > ztIn
+      ? `${into} connection${into === 1 ? "" : "s"} in from other machines${ztIn ? `, ${ztIn} over ZeroTier` : ""}`
       : ztIn
       ? `${ztIn} ZeroTier peer${ztIn === 1 ? "" : "s"} connected in`
       : zt
@@ -303,18 +308,18 @@
         : `${d.counts.established} connections, none over ZeroTier`;
     $("note").textContent = !d.ok
       ? (d.starting ? "Waiting for the first look at this PC." : "Nothing is known about this PC yet. FirewallMate keeps trying.")
-      : `${logons} sign-in session${logons === 1 ? "" : "s"} · ${d.counts.listening} listening port${d.counts.listening === 1 ? "" : "s"} · ${d.counts.smb} share session${d.counts.smb === 1 ? "" : "s"}`;
+      : `${told(logons, "sign-in session", "logonSessions")} · ${told(d.counts.listening, "listening port", "tcp")} · ${told(d.counts.smb, "share session", "smbSessions")}`;
 
-    const set = (id, v, cls) => {
+    const set = (id, v, cls, part) => {
       const el = $(id);
-      el.textContent = count(v);
+      el.textContent = count(v, part);
       el.className = "readout-v " + (v ? cls : "is-zero");
     };
-    set("n-zt", zt, "is-good");
-    set("n-inet", inet, "is-warn");
-    set("n-logon", logons, "is-good");
+    set("n-zt", zt, "is-good", "tcp");
+    set("n-inet", inet, "is-warn", "tcp");
+    set("n-logon", logons, "is-good", "logonSessions");
 
-    $("c-logons").textContent = count(logons);
+    $("c-logons").textContent = count(logons, "logonSessions");
     $("mast-sub").textContent = d.consoleUser || "who is on this PC";
     $("foot-host").textContent =
       `${d.host || "?"} · ${d.elevated || !d.ok ? "" : "without administrator rights · "}one check takes ${Number.isFinite(d.pollDurationMs) ? (d.pollDurationMs / 1000).toFixed(1) : "?"} s, then ${d.checkAfter} s pause`;

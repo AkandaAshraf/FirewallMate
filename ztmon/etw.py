@@ -28,6 +28,7 @@ import functools
 import ipaddress
 import ntpath
 import os
+import re
 import struct
 import threading
 import time
@@ -53,6 +54,10 @@ _V6 = {28, 31, 32, 58, 59}
 PROCESSES = "22fb2cd6-0e7b-422b-a0c7-2fad1fd0e716"
 STARTED, OVER = 1, 2            # its events for a program that starts and one that ended
 ENDED = "Windows stopped the connection events"
+NO_RIGHTS = "connection events need administrator rights"
+NOT_HERE = "connection events need Windows"
+TOO_NARROW = "connection events need a 64-bit Python"
+NOT_TO_BE_HAD = (NO_RIGHTS, NOT_HERE, TOO_NARROW)       # trying again changes nothing about these
 REPEAT_SECONDS = 20.0           # the same flow again within this says nothing new
 MAX_RECENT = 20_000
 # Different flows looked at in one second; the rest are counted only. Of each
@@ -186,9 +191,9 @@ class _Enable(ctypes.Structure):                           # ENABLE_TRACE_PARAME
 def _library() -> Any:
     """advapi32.dll from the Windows folder, with its signatures declared."""
     if os.name != "nt":
-        raise OSError("connection events need Windows")
+        raise OSError(NOT_HERE)
     if ctypes.sizeof(ctypes.c_void_p) != 8:
-        raise OSError("connection events need a 64-bit Python")     # the structures above are laid out for it
+        raise OSError(TOO_NARROW)         # the structures above are laid out for it
     dll = ctypes.WinDLL("advapi32.dll", winmode=0x800)     # System32 only
     u32, u64, point = ctypes.c_uint32, ctypes.c_uint64, ctypes.POINTER
     for name, args, result in (
@@ -280,7 +285,7 @@ class Listener:
     @staticmethod
     def _check(code: int) -> None:
         if code == 5:
-            raise OSError("connection events need administrator rights")
+            raise OSError(NO_RIGHTS)
         if code:
             raise OSError(f"Windows did not start the connection events (error {code})")
 
@@ -635,13 +640,23 @@ class Programs:
             run = self._run(pid, getattr(self._when, "moment", 0) or self._latest)
             return list(run.by) if run else []
 
-    def call(self, pid: int) -> str:
-        """Its command line, as long as it runs and it is certain that the number is its own; '' otherwise."""
+    def call(self, pid: int, started: int = 0) -> str:
+        """Its command line, as long as it runs and it is certain that the number is its own; '' otherwise. If it
+        `started` another program: not where it is younger than that one, for then it only got the number since."""
         if pid in (0, 4):
             return ""
         with self._lock:                                    # while it is held here, the number stays with it
             known = self._who(pid)
+            if started and not known.born <= self._who(started).born:
+                return ""
             return _command(pid) if known.held and known.sure else ""
+
+    def owner(self, pid: int) -> int:
+        """Tells one program that has this number from another that had it. 0 where Windows did not say so by itself:
+        nobody is asked here, for this is wanted for every single event."""
+        with self._lock:
+            run = self._run(pid, getattr(self._when, "moment", 0) or self._latest)
+            return run.born if run else 0
 
     def sure(self, pid: int) -> bool:
         """Whether it is certain that the number was this program's own when the connection was made."""
@@ -714,7 +729,7 @@ def _dos(path: str) -> str:
 _OPEN_IN_WINDOWS = (
     "Temp", "Tasks", "Tracing", "Debug\\WIA", "Registration\\CRMLog",
     *(f"{system}\\{folder}" for system in ("System32", "SysWOW64") for folder in (
-        "Tasks", "FxsTmp", "Com\\dmp", "spool\\drivers\\color", "spool\\PRINTERS", "spool\\SERVERS",
+        "Tasks", "Tasks_Migrated", "FxsTmp", "Com\\dmp", "spool\\drivers\\color", "spool\\PRINTERS", "spool\\SERVERS",
         "Microsoft\\Crypto\\RSA\\MachineKeys")))
 
 
@@ -730,6 +745,9 @@ def _folders() -> tuple[str, tuple[str, ...], str]:
             str(core._known_folder("ProgramData") or "C:\\ProgramData"))
 
 
+_SHORT = re.compile(r"\\[^\\.~]{1,6}~[0-9]+(?:\.[^\\.]{1,3})?(?![^\\])")     # REGIST~1, MICROS~1.NET
+
+
 def describe(path: str) -> tuple[str, str]:
     """The name to show for a program's file, and what sort of folder holds it."""
     if not path:
@@ -741,10 +759,14 @@ def describe(path: str) -> tuple[str, str]:
     def inside(*folders: str) -> bool:
         return any(low.startswith(folder.lower().rstrip("\\") + "\\") for folder in folders if folder)
     windows, programs, data = _folders()
+    # With a colon in its name it is kept on a folder or on another file. No program is installed that way.
+    if ":" in low.rpartition("\\")[2]:
+        return name, "user-writable folder"
     if inside(*(windows + "\\" + folder for folder in _OPEN_IN_WINDOWS)):
         return name, "user-writable folder"
     if inside(windows):
-        return name, "windows"
+        # A short name that Windows did not say in full, or not in time: it can stand for one of those above
+        return name, "another folder" if _SHORT.search(low.rpartition("\\")[0]) else "windows"
     if inside(*programs):
         return name, "program files"
     if "\\users\\" in low or inside(data, os.environ.get("TEMP", "")):
@@ -796,11 +818,57 @@ def _command(pid: int) -> str:
         close(handle)
 
 
-def _long(path: str) -> str:
+class _InFull:
     """C:\\PROGRA~1\\... in full: a program started that way is in the same folder all the same. No other computer is
-    asked for this: a path that begins with its name says enough."""
-    if "~" not in path or path.startswith("\\") or not hasattr(ctypes, "windll"):
-        return path
+    asked for this: a path that begins with its name says enough.
+
+    Windows opens every folder on the way for that, and whoever holds one of them can let it wait without end. The
+    events and all other lookups would wait too. So a thread of its own asks; one answer that takes too long is waited
+    for a moment, and for a while after it none. What comes later is there when the same path is asked about again.
+    """
+
+    WAIT, REST, KEEP, MOST = 0.25, 10.0, 60.0, 8       # seconds; and how many may be waiting for Windows
+
+    def __init__(self) -> None:
+        self._asked: dict[str, tuple[float, list[str]]] = {}        # path -> when, and the answer once it is there
+        self._hurry = 0.0                                           # until then nothing is waited for
+        self._lock = threading.Lock()
+
+    def __call__(self, path: str) -> str:
+        if "~" not in path or path.startswith("\\") or not hasattr(ctypes, "windll"):
+            return path
+        with self._lock:
+            now = time.monotonic()
+            when, answer = self._asked.get(path, (now, None))
+            if answer and now - when > self.KEEP:
+                answer = None                                       # that folder may be another one by now
+            if answer is not None:
+                return answer[0] if answer else path
+            waiting = {short: row for short, row in self._asked.items() if not row[1]}
+            if len(waiting) >= self.MOST:
+                return path
+            if len(self._asked) > 500:
+                self._asked = waiting
+            thread, answer = self._ask(path)
+            self._asked[path] = now, answer
+        if now >= self._hurry:
+            thread.join(self.WAIT)
+            if not answer:
+                self._hurry = time.monotonic() + self.REST
+        return answer[0] if answer else path
+
+    @staticmethod
+    def _ask(path: str) -> tuple[threading.Thread, list[str]]:
+        answer = list[str]()
+        thread = threading.Thread(target=lambda: answer.append(_full(path)), name="long-path", daemon=True)
+        thread.start()
+        return thread, answer
+
+
+_long = _InFull()
+
+
+def _full(path: str) -> str:
     whole = ctypes.windll.kernel32["GetLongPathNameW"]
     whole.argtypes, whole.restype = [ctypes.c_wchar_p, ctypes.c_wchar_p, wintypes.DWORD], wintypes.DWORD
     text = ctypes.create_unicode_buffer(1024)

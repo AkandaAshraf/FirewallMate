@@ -74,11 +74,15 @@ def get_inno(work: Path) -> Path:
 
 
 def pip(what: str, *more: str) -> None:
-    """The packages in requirements.txt, for the bundled Python and by their SHA-256 wherever they come from."""
+    """The packages in requirements.txt, for the bundled Python and by their SHA-256 wherever they come from.
+
+    With no settings of this PC: --isolated leaves out those of the account, and every account can write the others.
+    Only this very name does it, an empty file of another name does not."""
     subprocess.run([sys.executable, "-I", "-m", "pip", what, "--isolated", "--require-hashes",
                     "--only-binary", ":all:", "--disable-pip-version-check", "--no-input", "--quiet",
                     "--python-version", PYTHON_SHORT, "--platform", "win_amd64", "--implementation", "cp",
-                    "-r", str(ROOT / "requirements.txt"), *more], check=True)
+                    "-r", str(ROOT / "requirements.txt"), *more], check=True,
+                   env={**os.environ, "PIP_CONFIG_FILE": os.devnull})
 
 
 def add_packages(site: Path, wheels: Path | None = None) -> None:

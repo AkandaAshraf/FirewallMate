@@ -64,7 +64,7 @@ class PC:
 
 def files_say(monkeypatch, stat):
     """What the look at a file finds. Only for that module: pathlib and pytest go on asking the real `os`."""
-    monkeypatch.setattr(makers, "os", types.SimpleNamespace(environ=os.environ, stat=stat))
+    monkeypatch.setattr(makers, "os", types.SimpleNamespace(**{**vars(os), "stat": stat}))
 
 
 @pytest.fixture
@@ -84,6 +84,7 @@ def rig(pc):
 
 def look(rig):
     rig.snapshot({})
+    rig.look_at_files()
 
 
 # ------------------------------------------------------------- what started a program
@@ -238,7 +239,7 @@ def test_both_questions_explain_what_is_told_of_the_program(lines, question):
 
 def test_how_a_program_was_called_is_neither_written_down_nor_told_to_an_ai(lines):
     said = {1: "curl --password hunter2 http://203.0.113.9/first", 2: "bash -c second", 3: ""}
-    lines.pc.call = said.get
+    lines.pc.call = lambda pid, *_: said.get(pid)
     lines.lines[1] = [(2, SHELL), (3, EDITOR)]
     call(lines, 1, 50001)
     look(lines)
@@ -256,7 +257,7 @@ def test_how_a_program_was_called_is_neither_written_down_nor_told_to_an_ai(line
 def test_how_a_program_was_called_is_that_of_the_latest_one_that_could_still_be_asked(lines):
     said = {1: "curl first", 11: "", 12: "curl third", 2: "bash one", 5: "bash two"}
     asked = []
-    lines.pc.call = lambda pid: asked.append(pid) or said[pid]
+    lines.pc.call = lambda pid, *started: asked.append((pid, *started)) or said[pid]
     seen = []
     for n, (pid, shell) in enumerate(((1, 2), (1, 2), (11, 2), (12, 5))):
         lines.lines[pid] = [(shell, SHELL)]
@@ -264,13 +265,45 @@ def test_how_a_program_was_called_is_that_of_the_latest_one_that_could_still_be_
         (row,) = lines.view()["groups"]
         seen.append((row["called"], row["starters"][0]["by"][0]["call"]))
     assert seen == [("curl first", "bash one")] * 3 + [("curl third", "bash two")]
-    assert asked == [1, 2, 11, 12, 5]                                   # each one once
+    assert asked == [(1,), (2, 1), (11,), (12,), (5, 12)]               # each one once
     look(lines)
     judge(lines, "safe")
     del asked[:]
     said[13] = "curl fourth"
     call(lines, 13, 50009)
-    assert asked == [] and lines.view()["groups"][0]["called"] == "curl third"      # nobody has to look at it
+    lines.lines.update({13: [(6, SHELL)], 14: [(3, EDITOR)]})
+    call(lines, 14, 50012)
+    call(lines, 13, 50013)
+    (row,) = lines.view()["groups"]
+    assert asked == [] and (row["called"], row["starters"][0]["by"][0]["call"]) == ("", "")     # nobody looks at it
+    assert row["starters"][0]["by"][0]["name"] == "bash"
+    with lines._lock:
+        lines._groups[row["id"]]["verdict"]["verdict"] = "unusual"
+    said[6] = "bash six"
+    call(lines, 13, 50010)
+    (row,) = lines.view()["groups"]
+    assert asked == [(13,), (6, 13)] and (row["called"], row["starters"][0]["by"][0]["call"]) == (
+        "curl fourth", "bash six")                                      # now somebody has to
+    call(lines, 13, 50011)
+    assert len(asked) == 2
+
+
+def test_a_group_called_safe_that_worries_all_the_same_keeps_its_command_line(lines):
+    def shown():
+        (row,) = lines.view()["groups"]
+        return row["called"], row["starters"][0]["by"][0]["call"]
+    lines.pc.call = lambda pid, *_: {1: "curl first", 2: "bash one"}[pid]
+    lines.lines[1] = [(2, SHELL)]
+    call(lines, 1, 50001)
+    look(lines)
+    assert shown() == ("curl first", "bash one")
+    judge(lines, "safe")
+    assert shown() == ("", "")
+    with lines._lock:
+        next(iter(lines._groups.values()))["crowded"] = True
+    call(lines, 1, 50002)
+    (row,) = lines.view()["groups"]
+    assert row["verdict"]["verdict"] == "unusual" and shown() == ("curl first", "bash one")
 
 
 def test_what_started_a_program_is_told_with_all_that_makes_it_odd():
@@ -323,6 +356,177 @@ def judge(rig, *words):
     batch = rig.next_batch()
     rig.answered(batch["id"], [{"n": n, "verdict": word, "why": "x"} for n, word in enumerate(words, 1)], "claude")
     return batch
+
+
+def test_a_start_that_the_verdict_does_not_know_is_told_to_the_ai_and_until_then_the_verdict_is_an_old_one(lines):
+    def start(line, port):
+        lines.lines[1] = line
+        lines.clock.now += flows.BATCH_EVERY + 1
+        call(lines, 1, port)
+        look(lines)
+        return rows(lines)[0]
+    start([(2, SHELL)], 50001)
+    judge(lines, "safe")
+    assert start([(2, SHELL)], 50002)["old"] is False and lines.next_batch() is None
+    row = start([(3, EDITOR)], 50003)
+    assert row["old"] is True and row["verdict"]["verdict"] == "safe" and "begun" not in row["verdict"]
+    # the known ones do not push it out before the AI has been told
+    for n, line in enumerate(([(2, SHELL)], [(4, HOST)], [(2, SHELL), (3, EDITOR)], [(3, EDITOR), (2, SHELL)])):
+        row = start(line, 50010 + n)
+        if n < 2:
+            assert "editor" in [s["by"][0]["name"] for s in row["starters"]]
+    lines.save(always=True)
+    again = flows.Flows(lines.pc, lines.clock, look=makers.Makers(lambda: lines.pc))
+    assert rows(again)[0]["old"] is True                                # also after a restart
+    judge(lines, "safe")
+    assert rows(lines)[0]["old"] is False
+    row = start([(2, SHELL)], 50020)                                    # one from before, which was judged
+    assert row["old"] is False and lines.next_batch() is None
+
+
+def exchanged(rig, path, *facts):
+    rig.pc.files[path] = (*facts, "")
+    rig._look._held.clear()                             # its time and size have changed
+
+
+def test_what_started_a_program_is_looked_at_again_when_it_is_another_process(lines):
+    exchanged(lines, EDITOR, Facts(signer="Example Editor"), makers.VALID)
+    lines.pc.pids.update({6: EDITOR, 7: EDITOR})
+
+    def start(pid, port):
+        lines.lines[1] = [(pid, EDITOR)]
+        lines.clock.now += flows.BATCH_EVERY / 2 + 1
+        call(lines, 1, port)
+        look(lines)
+        return rows(lines)[0]
+    start(3, 50001)
+    judge(lines, "safe")
+    assert start(6, 50002)["old"] is False                              # the same maker: nothing new
+    exchanged(lines, EDITOR, Facts(), makers.NONE)
+    seen = lines.pc.looked.count(EDITOR)
+    assert start(6, 50003)["old"] is False and lines.pc.looked.count(EDITOR) == seen    # the same process
+    row = start(7, 50004)
+    assert row["old"] is True and row["starters"][0]["by"][0]["signature"] == makers.NONE
+    exchanged(lines, EDITOR, Facts(signer="Example Editor"), makers.VALID)
+    assert start(3, 50005)["starters"][0]["by"][0]["signature"] == makers.NONE  # the AI was not told of that one yet
+    assert judge(lines, "safe")["groups"][0]["started_by"] == ["editor (user-writable folder, no signature)"]
+    row = start(3, 50006)
+    assert row["old"] is False and row["starters"][0]["by"][0]["signer"] == "Example Editor"
+
+
+def test_a_starter_in_the_windows_folder_is_looked_at_again_only_after_a_while(lines):
+    task = "C:\\Windows\\System32\\taskhostw.exe"
+    for pid in (6, 7, 8):
+        lines.pc.has(pid, task)
+    seen = []
+    for n, (pid, later) in enumerate(((6, 0), (7, 1), (8, flows.LOOK_AGAIN))):
+        lines.lines[1] = [(pid, task)]
+        lines.clock.now += later
+        lines._look._held.clear()
+        call(lines, 1, 50001 + n)
+        look(lines)
+        seen.append(lines.pc.looked.count(task))
+    assert seen == [1, 1, 2]
+
+
+def test_what_started_a_program_is_looked_at_also_when_the_files_took_all_the_time(lines, monkeypatch):
+    now, real = [0.0], lines._look
+
+    def slow(path, pid):
+        now[0] += flows.LOOK_SECONDS + 1
+        return real(path, pid)
+    monkeypatch.setattr(lines, "_look", slow)
+    monkeypatch.setattr(flows.time, "monotonic", lambda: now[0])
+    call(lines, 3, 50001)
+    lines.lines.update({1: [(2, SHELL)], 3: [(2, SHELL)]})
+    for pid in (1, 3):
+        call(lines, pid, 50002)
+        lines.clock.now += 1
+    looked = []
+    for _ in range(2):                                  # one at each check, the one that waits longest first
+        look(lines)
+        looked.append({r["program"] for r in rows(lines) if r["starters"][0]["by"][0]["signer"] == "Example Shell"})
+    assert looked == [{"curl"}, {"curl", "editor"}]
+
+
+def test_a_start_is_not_forgotten_because_another_program_was_started_in_thousands_of_ways(lines):
+    call(lines, 1, 50001)
+    look(lines)
+    judge(lines, "safe")
+    lines.lines[1] = [(2, SHELL)]
+    call(lines, 1, 50002)
+    for n in range(makers.KEPT + 5):
+        lines.pc.pids[1000 + n] = HOST
+        lines.lines[3] = [(1000 + n, HOST)]
+        call(lines, 3, 10000 + n)
+    look(lines)
+    row = next(r for r in rows(lines) if r["program"] == "curl")
+    assert row["starters"][0]["by"][0]["signer"] == "Example Shell" and row["old"] is True
+
+
+def test_a_safe_verdict_is_an_old_one_when_what_started_the_program_since_could_not_be_looked_at(lines, monkeypatch):
+    call(lines, 1, 50001)
+    look(lines)
+    judge(lines, "safe")
+    monkeypatch.setattr(lines, "_look_at_starters", lambda end: None)
+    lines.lines[1] = [(2, SHELL)]
+    call(lines, 1, 50002)
+    look(lines)
+    assert rows(lines)[0]["old"] is False                               # it is about to be looked at
+    lines.clock.now += flows.WAIT_FOR_FILES + 1
+    assert rows(lines)[0]["old"] is True and lines.next_batch() is None
+
+
+def test_a_judged_start_makes_room_before_one_that_nobody_judged(lines):
+    known = ([(2, SHELL)], [(4, HOST)], [(2, SHELL), (4, HOST)])
+    for n, line in enumerate((*known, [(3, EDITOR)], *known)):
+        if n == len(known):
+            judge(lines, "safe")
+        lines.lines[1] = line
+        lines.clock.now += 1
+        call(lines, 1, 50001 + n)
+        look(lines)
+    (row,) = rows(lines)
+    assert "editor" in [s["by"][0]["name"] for s in row["starters"]] and row["old"] is True
+
+
+def test_a_worse_word_about_one_start_is_not_lost_when_another_is_called_safe(lines):
+    # the first has made room for the others when the last is judged
+    for n, (line, word) in enumerate((
+            ([(3, EDITOR)], "suspicious"), ([(2, SHELL)], "suspicious"), ([(4, HOST)], "suspicious"),
+            ([(2, SHELL), (4, HOST)], "safe"))):
+        lines.lines[1] = line
+        lines.clock.now += flows.BATCH_EVERY + 1
+        call(lines, 1, 50001 + n)
+        look(lines)
+        judge(lines, word)
+    assert "editor" not in [s["by"][0]["name"] for s in rows(lines)[0]["starters"]]
+    assert rows(lines)[0]["verdict"]["verdict"] == "suspicious" and rows(lines)[0]["old"] is False
+
+
+@pytest.mark.parametrize("kept", [None, "x", [1]])
+def test_after_an_update_what_was_kept_of_the_starts_counts_as_judged_and_a_new_one_does_not(lines, kept):
+    lines.lines[1] = [(2, SHELL)]
+    call(lines, 1, 50001)
+    look(lines)
+    judge(lines, "safe")
+    lines.save(always=True)
+    data = json.loads(lines.path.read_text(encoding="utf-8"))
+    data["groups"][0]["verdict"]["begun"] = kept
+    if kept is None:                                                    # as an earlier version left it
+        del data["groups"][0]["verdict"]["begun"]
+    lines.path.write_text(json.dumps(data), encoding="utf-8")
+    again = flows.Flows(lines.pc, lines.clock, look=makers.Makers(lambda: lines.pc))
+    assert rows(again)[0]["old"] is False
+    lines.lines[1] = [(3, EDITOR)]
+    call(again, 1, 50002)
+    look(again)
+    assert rows(again)[0]["old"] is True
+
+
+def test_the_page_says_what_started_a_program_whose_safe_verdict_is_from_before():
+    page = (core.ROOT / "static" / "sentinel.js").read_text(encoding="utf-8")
+    assert 'if ((g.verdict.verdict === "safe" && !g.old) || (g.program === "System"' in page
 
 
 # ------------------------------------------------------------------ what Windows says
@@ -446,6 +650,126 @@ def test_a_program_that_cannot_be_compared_with_its_file_has_no_maker_and_is_nev
     (row,) = rows(rig)
     assert row["files"][0]["signature"] == makers.UNSURE and row["files"][0]["signer"] == ""
     assert row["verdict"]["verdict"] == "unusual" and "compared with the file" in row["verdict"]["why"]
+
+
+@pytest.mark.parametrize("since", ["another path", "the same path", "not looked at yet"])
+def test_what_speaks_against_a_file_is_not_lost_when_the_list_can_only_be_read_late(rig, monkeypatch, since):
+    """Another program holds the list over a restart: what was seen meanwhile must not take the place of the rest."""
+    bad, good = "C:\\Users\\x\\one\\tool.exe", "C:\\Users\\x\\two\\tool.exe"
+    rig.pc.has(7, good)
+    out(rig, pid=7)
+    look(rig)
+    judge(rig, "safe")
+    rig.pc.has(8, bad, signature=makers.BROKEN)
+    rig.clock.now += 60
+    out(rig, pid=8, lport=50002)
+    look(rig)
+    assert rows(rig)[0]["verdict"]["verdict"] == "unusual"
+    rig.save(always=True)
+    held, real = [True], core.read_kept
+    monkeypatch.setattr(core, "read_kept", lambda path, what: (None, False) if held[0] else real(path, what))
+    late = flows.Flows(rig.pc, rig.clock, look=makers.Makers(lambda: rig.pc))
+    rig.pc.has(9, bad if since == "the same path" else good)
+    out(late, pid=9, lport=50003)
+    if since == "not looked at yet":
+        late.snapshot({})
+    else:
+        look(late)
+    held[0] = False
+    late.snapshot({})
+    (row,) = rows(late)
+    assert row["verdict"]["verdict"] == "unusual"
+    assert {f["path"] for f in row["files"]} == {bad, good}
+    if since != "the same path":
+        assert makers.BROKEN in {f["signature"] for f in row["files"]}
+    assert not any(f["signature"] == makers.UNKNOWN for f in row["files"])
+
+
+@pytest.mark.parametrize("path", ["C:\\Users\\x\\tool.exe", "C:\\Windows\\tool.exe"])
+def test_a_file_that_finds_no_place_among_those_that_wait_for_a_look_is_not_passed_over_in_silence(
+        rig, monkeypatch, path):
+    rig.pc.has(7, path)
+    out(rig, pid=7)
+    look(rig)
+    judge(rig, "safe")
+    assert rows(rig)[0]["verdict"]["verdict"] == "safe"
+    monkeypatch.setattr(makers, "KEPT", 3)
+    for n in range(3):
+        rig.pc.has(20 + n, f"C:\\Users\\x\\other{n}.exe")
+        out(rig, pid=20 + n, lport=50020 + n)
+    rig.pc.has(8, path, ANYDESK, makers.BROKEN)
+    rig.clock.now += flows.LOOK_AGAIN + 1
+    out(rig, pid=8, lport=50008)
+    assert path not in rig._unread and len(rig._unread) == 3
+    # in the Windows folder nobody but an administrator exchanges a file
+    row = next(row for row in rows(rig) if row["program"] == "tool")
+    assert row["verdict"]["verdict"] == ("safe" if "Windows" in path else "unusual")
+
+
+@pytest.mark.parametrize("facts, says", [(ANYDESK, "unusual"), (SIGNED, "safe")])
+def test_a_remote_control_program_that_ended_too_soon_to_be_compared_leaves_its_mark(rig, facts, says):
+    path = "C:\\Users\\x\\tool.exe"
+    rig.pc.has(7, path, facts)
+    rig.pc.elsewhere.add(7)
+    out(rig, pid=7)
+    look(rig)
+    assert rows(rig)[0]["files"][0]["signature"] == makers.UNSURE
+    rig.clock.now += flows.OPEN_SECONDS + 1
+    rig.pc.has(8, path)                                     # another file is there now, and signed
+    rig._look._held.clear()
+    out(rig, pid=8, lport=50008)
+    look(rig)
+    assert rows(rig)[0]["files"][0]["tool"] == ""
+    judge(rig, "safe")
+    assert rows(rig)[0]["verdict"]["verdict"] == says
+
+
+def test_a_program_whose_file_is_not_known_is_not_called_safe_by_an_ai(rig):
+    """One that lets nobody ask for its path."""
+    rig.pc.has(7, "")
+    rig.pc.has(8, "")
+    names = {7: ("unknown", "unknown"), 8: ("System", "windows")}
+    closed = type("Closed", (), {"__call__": lambda self, pid: names[pid], "path": lambda self, pid: ""})
+    rig._programs = closed()
+    for pid in names:
+        rig.add("tcp", "out", pid, "192.168.50.20", 50000 + pid, "203.0.113.80", 443)
+    look(rig)
+    judge(rig, "safe", "safe")
+    found = {row["program"]: row["verdict"] for row in rows(rig)}
+    assert found["System"]["verdict"] == "safe"
+    assert found["unknown"]["verdict"] == "unusual" and "which file it runs from" in found["unknown"]["why"]
+
+
+def test_a_file_that_nobody_could_look_at_in_time_is_not_called_safe_until_it_was(rig):
+    rig.pc.has(7, "C:\\Users\\x\\tool.exe")
+    out(rig, pid=7)
+    rig.view()
+    rig.clock.now += flows.WAIT_FOR_FILES + 1
+    judge(rig, "safe")
+    (row,) = rows(rig)
+    assert row["verdict"]["verdict"] == "unusual" and "could not be looked at yet" in row["verdict"]["why"]
+    look(rig)
+    rig.clock.now += flows.BATCH_EVERY + 1
+    judge(rig, "safe")                                      # there is something new to tell: it is asked again
+    assert rows(rig)[0]["verdict"]["verdict"] == "safe"
+
+
+def test_what_an_ai_found_odd_is_not_forgotten_when_a_file_could_not_be_looked_at_in_time(rig):
+    rig.pc.has(7, "C:\\Users\\x\\tool.exe")
+    out(rig, pid=7)
+    look(rig)
+    judge(rig, "unusual")
+    rig.pc.has(8, "C:\\Users\\x\\other\\tool.exe", Facts("Notes", "Notes", "", "Other Maker Ltd"))
+    out(rig, pid=8, lport=50008)
+    rig.view()
+    rig.next_batch()
+    for wait in flows.WAIT_FOR_FILES, flows.BATCH_EVERY:
+        rig.clock.now += wait + 1
+    judge(rig, "safe")
+    look(rig)
+    rig.clock.now += flows.BATCH_EVERY + 1
+    judge(rig, "safe")
+    assert rows(rig)[0]["verdict"]["verdict"] == "unusual"
 
 
 def test_what_speaks_against_a_file_stays_also_when_the_program_has_ended(rig):
@@ -703,6 +1027,44 @@ def test_a_file_that_was_replaced_is_noticed(rig):
     assert rows(rig)[0]["old"] is True and rig.next_batch()
 
 
+@pytest.mark.parametrize("said, signature", [
+    (Facts(), makers.NONE), (Facts(), makers.BROKEN), (SIGNED, makers.LARGE), (ANYDESK, makers.VALID)])
+@pytest.mark.parametrize("judged_before", [False, True])
+def test_a_signed_file_does_not_speak_for_the_one_whose_place_it_took(rig, said, signature, judged_before):
+    def runs(facts, signed):
+        rig.pc.has(7, UPDATER, facts, signed)
+        rig._look._held.clear()                         # its time and size have changed
+        rig.clock.now += flows.OPEN_SECONDS + 1         # and what the one before had open is over
+        out(rig, pid=7, lport=int(rig.clock.now) % 10000 + 50000)
+        look(rig)
+    if judged_before:
+        runs(SIGNED, makers.VALID)
+        judge(rig, "safe")
+    runs(said, signature)
+    runs(SIGNED, makers.VALID)
+    if not judged_before:
+        judge(rig, "safe")
+    rig.save(always=True)
+    for made in (rig, flows.Flows(rig.pc, rig.clock, look=rig._look)):
+        (row,) = rows(made)
+        assert [f["signature"] for f in row["files"]] == [makers.VALID]
+        assert row["verdict"]["verdict"] == "unusual" and "took each other's place" in row["verdict"]["why"]
+
+
+def test_an_unsigned_file_that_was_judged_may_be_replaced_by_a_signed_one(rig):
+    rig.pc.has(7, UPDATER, Facts(), makers.NONE)
+    out(rig, pid=7)
+    look(rig)
+    judge(rig, "safe")
+    rig.pc.has(7, UPDATER)
+    rig._look._held.clear()
+    rig.clock.now += flows.OPEN_SECONDS + 1
+    out(rig, pid=7, lport=50002)
+    look(rig)
+    judge(rig, "safe")
+    assert rows(rig)[0]["verdict"]["verdict"] == "safe" and not rows(rig)[0]["old"]
+
+
 def test_what_nobody_judged_comes_first_and_then_old_worries(rig):
     for n in range(40):
         rig.pc.has(100 + n, f"{PROGRAM_FILES}\\P{n}\\p{n}.exe")
@@ -721,6 +1083,29 @@ def test_what_nobody_judged_comes_first_and_then_old_worries(rig):
     rig.clock.now += 3600
     left, first, *_ = rig.next_batch()["groups"]
     assert rig._groups[rig._batch["groups"][1]]["verdict"] is None and first["program"] == worried != left["program"]
+
+
+def test_an_unsigned_file_under_a_name_that_was_called_safe_comes_before_a_signed_one(rig):
+    for n in range(2):
+        rig.pc.has(100 + n, f"{PROGRAM_FILES}\\P{n}\\p{n}.exe")
+        out(rig, pid=100 + n, lport=50000 + n)
+    look(rig)
+    judge(rig, "safe", "safe")
+    rig.clock.now += 3600
+    rig.pc.has(200, f"{PROGRAM_FILES}\\Other\\p0.exe", Facts(), makers.NONE)
+    rig.pc.has(201, f"{PROGRAM_FILES}\\Other\\p1.exe", Facts(signer="Another Maker"))
+    for n in range(2):                                  # the signed one was seen last, which alone would put it first
+        out(rig, pid=200 + n, lport=51000 + n)
+        rig.clock.now += 1
+    look(rig)
+    assert all(r["old"] and r["verdict"]["verdict"] == "safe" for r in rows(rig))
+    assert [g["program"] for g in rig.next_batch()["groups"]] == ["p0", "p1"]
+
+
+def test_the_page_marks_every_verdict_from_before_and_shows_no_old_safe_in_green():
+    page = (core.ROOT / "static" / "sentinel.js").read_text(encoding="utf-8")
+    assert "${g.old ? ` <strong>From before.</strong> It was given without" in page
+    assert 'class="chip ${(g.old && v.verdict === "safe" ? "" : CX_CHIP[v.verdict]) || ""}"' in page
 
 
 def test_many_files_and_a_slow_one_do_not_hold_up_the_check(rig, monkeypatch):

@@ -10,6 +10,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,6 +18,10 @@ _TMP = tempfile.mkdtemp(prefix="ztsentinel-tests-")
 atexit.register(shutil.rmtree, _TMP, ignore_errors=True)
 os.environ["ZTSENTINEL_DATA"] = _TMP
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+# FirewallMate drops TZ. tools/local_ci.py runs the tests as in another time zone with it: Python keeps the one that is
+# set when it is first asked for the time.
+time.localtime()
+_ZONE = os.environ.get("TZ")
 
 import copy  # noqa: E402
 
@@ -28,6 +33,8 @@ from pretend_windows import PretendDesktop  # noqa: E402
 import advisor  # noqa: E402
 from ztmon import claude_api, core, firewall, remote, window  # noqa: E402
 
+if _ZONE:
+    os.environ["TZ"] = _ZONE            # for the programs that a test starts
 assert str(core.DATA) == _TMP, "tests must not touch real state"
 nothing_real.begin()
 
@@ -90,21 +97,44 @@ def clean_state():
     core._storage_problems.clear()
     core._storage_notes.clear()
     core._waiting.clear()
-    firewall._cache.update(at=0.0, rules=[], off=[], error=None, recordError=None)
+    core._lost.clear()
+    firewall._cache.update(at=0.0, read=0.0, rules=[], off=[], error=None, recordError=None)
+    if app := sys.modules.get("sentinel_app"):
+        app._own_events.clear()
+        app._in_window.clear()
+        app._hide_said.clear()
+        app._ai_told.clear()
+        app._reminded.clear()
+        app._ai_untold, app._ai_unread = 0, None
+        app._silent, app._notifications_were, app._history_shut, app._trust_unread = True, None, None, None
+        app._choices_unread = app._normal_unread = None
+        app._launcher_told = float("-inf")
     older = [log.with_name(log.name + ".1") for log in (core.EVENTS_LOG, core.ALERTS_LOG)]
     for path in (core.ALLOWLIST, core.EVENTS_LOG, core.ALERTS_LOG, *older,
                  core.DATA / "trusted_sources.json", core.DATA / "baseline.json",
                  core.DATA / "respond.json", core.DATA / "flows.json", core.DATA / "firewall-off.json", core.SETTINGS,
                  core.DATA / "respond-asked.json", core.DATA / "flows-asked.json",
                  core.DATA / "remote-tools.json", core.DATA / "lists.json", *core.DATA.glob("watching-*.json"),
+                 core.DATA / "advisor-used.json",
                  core.DATA / "patterns.signed", core.DATA / "patterns-state.json", core.DATA / "patterns-told.json",
-                 core.DATA / "own_addresses.json", core.DATA / "zerotier.json",
+                 core.DATA / "own_addresses.json", core.DATA / "zerotier.json", core.DATA / "stands-still.txt",
                  # a key left behind would let a test pass that forgot to make one
                  web.key_path(), web.helper_key_path(), web.lists_key_path()):
         try:
             path.unlink()
         except OSError:
             pass
+
+
+@pytest.fixture(autouse=True)
+def no_window_comes_up(monkeypatch):
+    """Not on the PC of whoever runs the tests. Those of the window itself keep the real one, and pretend Windows."""
+    from ztmon import confirm
+
+    def no(*_):
+        raise AssertionError("a test reached the real window")
+    monkeypatch.setattr(confirm, "window", no)
+    monkeypatch.setattr(confirm, "tell", lambda *_: True)           # read at once, else it comes again
 
 
 @pytest.fixture(autouse=True)
@@ -146,7 +176,7 @@ def screen(monkeypatch):
     desktop = PretendDesktop()
     monkeypatch.setattr(window, "Desktop", lambda: desktop)
     monkeypatch.setattr(window, "OPEN_SECONDS", 0.05)       # where nothing opens, nothing is waited for
-    monkeypatch.setattr("ztmon.open.forget", lambda: not desktop.did.append(("forget", None)))
+    monkeypatch.setattr("ztmon.open.folder_for", lambda desktop, board, *rest: Path("nowhere") / board)
     return desktop
 
 
@@ -203,6 +233,7 @@ def sentinel(monkeypatch):
     monkeypatch.setattr(sentinel_app, "responder", sentinel_app.respond.Responder(blocks=PretendBlocks()))
     monkeypatch.setattr(sentinel_app, "proof", sentinel_app.prove.Proof(
         sentinel_app.responder.blocks, sentinel_app._not_for_the_test, sentinel_app._tested))
+    monkeypatch.setattr(sentinel_app, "_beside_the_test", (False, ""))
     monkeypatch.setattr(sentinel_app, "_notifications_looked_at", float("inf"))
     monkeypatch.setattr(sentinel_app, "trial", None)
     monkeypatch.setattr(sentinel_app, "_blocks", [])
@@ -226,6 +257,9 @@ def sentinel(monkeypatch):
         lambda pid: ("unknown", "unknown")))
     monkeypatch.setattr(sentinel_app, "_patterns_last", {})
 
+    def no_window(title, text, seconds):
+        raise AssertionError("a test showed the real window that asks the owner")
+
     def no_download():
         raise AssertionError("a test started the real download")
     monkeypatch.setattr(sentinel_app, "_start_fetching", no_download)
@@ -234,6 +268,13 @@ def sentinel(monkeypatch):
     monkeypatch.setattr(sentinel_app, "_unanswered", {})
     monkeypatch.setattr(sentinel_app, "_advisor_wanted", None)
     monkeypatch.setattr(sentinel_app, "_advisor_backup", "none")
+    monkeypatch.setattr(sentinel_app, "_advisor_chosen", None)
+    monkeypatch.setattr(sentinel_app, "_advisor_was", None)
+    monkeypatch.setattr(sentinel_app, "_ai_telling", 0)
+    monkeypatch.setattr(sentinel_app, "_advisor_setup", "")
+    monkeypatch.setattr(sentinel_app, "_ai_kept", None)
+    monkeypatch.setattr(sentinel_app, "asker", sentinel_app.confirm.Asker(no_window))
+    monkeypatch.setattr(sentinel_app, "stop_asker", sentinel_app.confirm.Asker(no_window))
     monkeypatch.setattr(sentinel_app, "_latest_events", [])
     monkeypatch.setattr(sentinel_app, "_failed_at_once", {})
     monkeypatch.setattr(sentinel_app.detector, "baseline", sentinel_app.threat.Baseline())

@@ -58,7 +58,8 @@ def test_an_update_loses_nothing_and_switches_nothing_on(start, tmp_path, versio
     assert state["response"]["mode"] == mode and state["response"]["proven"] == old["respond.json"]["proven"]
     assert {k: state["allowlist"][k] for k in ("ips", "users", "vpns", "own")} == {
         k: old["allowlist.json"][k] for k in ("ips", "users", "vpns", "own")}
-    assert state["accountAddresses"] == [{"account": "desktop-demo\\sam", "ip": demo.LAN_PEER, "yours": True}]
+    assert state["accountAddresses"] == [{"account": "desktop-demo\\sam", "ip": demo.LAN_PEER, "yours": True,
+                                          "quiet": False}]
     assert state["hidden"] == [] and state["remote"]["running"] == []
     # what it had learned and written down
     assert state["response"]["baseline"] == {"learning": False, "secondsLeft": 0, "peers": 2}

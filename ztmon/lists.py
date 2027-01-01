@@ -15,6 +15,7 @@ Which addresses this PC talks to is compared here and told to nobody.
 from __future__ import annotations
 
 import calendar
+import contextlib
 import ipaddress
 import json
 import re
@@ -22,7 +23,7 @@ import secrets
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from typing import Any, NamedTuple
 
 from . import core, faults, plain
@@ -31,15 +32,19 @@ from .core import clean_text, norm_ip
 HOUR = 3600.0
 DAY = 24 * HOUR
 MAX_AGE = 14 * DAY              # addresses change hands: an older list accuses the wrong ones
+NONE_FOR = 3 * DAY              # a list of which no copy came at all since the first try so long ago: that is told
 COVERS = 12 * HOUR              # a list this fresh at the chosen time is fresh enough for that day
 BETWEEN = 65 * 60.0             # Spamhaus asks for at least an hour between two downloads
 TRIES = 4                       # for one day: after 65 minutes, then twice and four times that
 RUN_SECONDS = 600.0             # a download that has not ended by then has failed
 NO_START = 15 * 60.0            # after a download that could not be started
+NO_WORD = HOUR                  # so long after a start nobody is told that no copy came, unless a download ended
+AT_MOST = 0.3                   # seconds that the watch and the page wait for file work of the lists
 OFFLINE = 5 * 60.0              # after one that found no network: then twice that, and so on, up to BETWEEN
 OLDEST = 30 * DAY               # a list that says itself that it is older is an old copy
 AHEAD = 2 * DAY                 # one from further on than this is dated wrong, or this PC's clock is
 SPREAD_MINUTES = 15             # not every PC at the very same minute
+ENTRY_CHARS = 48                # of one entry: no network is written longer
 PART_BYTES = 12_000             # of entries in one message; web.MAX_BODY limits it
 KEEP_HITS = DAY
 TIDY_EVERY = 60.0
@@ -63,6 +68,7 @@ REASONS = {
     "form": "what came is not in the form this program knows, or not complete",
     "administrator": "Windows runs every program of this account as administrator, and what downloads the lists never "
                      "runs like that",
+    "here": "the download ended with an unexpected error on this PC, for example because a proxy setting is wrong",
 }
 
 _NOTE = re.compile(r"[\w .,:()/+©-]{0,120}")
@@ -189,6 +195,8 @@ def read_rules(text: str) -> tuple[list[str], str, int]:
         made = max(calendar.timegm((int(y), int(m), int(d), 0, 0, 0)) for y, m, d in dates)
     except (ValueError, OverflowError):
         raise ListError("it is not complete") from None
+    if not 0 < made < 2**33:
+        raise ListError("it is not complete")
     return found, f"{_date(made)} (c) Emerging Threats", made
 
 
@@ -323,17 +331,30 @@ class Lists:
         self._lock = threading.RLock()
         self._parts: dict[str, dict] = {}               # ident -> {"nets", "at", "made", "note"}
         self._refused: dict[str, str] = {}              # ident -> why its last download was not taken
+        self._without: dict[str, float] = {}            # ident -> since when it is tried and never came
         self._jumped: dict[str, list[float]] = {}       # ident -> how many entries it suddenly had, since when
         self._tries: list[float] = []
         self._release: dict = {}                        # {"version", "at", "told"}
         self._run: dict | None = None
         self._not_before = 0.0                          # after a download that did not even begin
         self._offline = 0                               # how many of those in a row
+        self._waits: float | None = clock()             # since when no download has ended, since the start or the yes
         self._spread = secrets.randbelow(SPREAD_MINUTES)
         self._table = _Table({})
         self._built: tuple[str, ...] = ()
         self.readable = False
         self._load()
+
+    @contextlib.contextmanager
+    def _soon(self) -> Iterator[bool]:
+        """The lock, for the watch and the page. It is held while the file is read or written, and that can wait
+        without end: see patterns.Patterns._soon. Says whether the lock was got. Without it nothing is changed."""
+        got = self._lock.acquire(timeout=AT_MOST)
+        try:
+            yield got
+        finally:
+            if got:
+                self._lock.release()
 
     # ------------------------------------------------------------ on the disk
     def _load(self) -> None:
@@ -341,6 +362,10 @@ class Lists:
         if data is None:
             return
         now = self._clock()
+        refused = data.get("refused")
+        for ident, why in refused.items() if isinstance(refused, dict) else ():
+            if (ident in SOURCES or ident == "release") and isinstance(why, str) and clean_text(why, 300):
+                self._refused[ident] = clean_text(why, 300)
         parts = data.get("parts")
         for ident, row in parts.items() if isinstance(parts, dict) else ():
             if ident not in SOURCES or not isinstance(row, dict) or not _past(row.get("at"), now):
@@ -354,6 +379,10 @@ class Lists:
             made = row.get("made")
             self._parts[ident] = {"nets": nets, "at": row["at"], "note": _said(ident, row.get("note")),
                                   "made": made if _past(made, now) else 0}
+        without = data.get("without")
+        for ident, since in without.items() if isinstance(without, dict) else ():
+            if ident in SOURCES and ident not in self._parts and _past(since, now):
+                self._without[ident] = since
         jumped = data.get("jumped")
         for ident, row in jumped.items() if isinstance(jumped, dict) else ():
             if (ident in SOURCES and isinstance(row, list) and len(row) == 2 and type(row[0]) is int
@@ -373,7 +402,8 @@ class Lists:
         try:
             core._atomic_write(self.path, json.dumps({
                 "parts": {i: {**p, "nets": [str(n) for n in p["nets"]]} for i, p in self._parts.items()},
-                "tries": self._tries, "release": self._release, "jumped": self._jumped}))
+                "tries": self._tries, "release": self._release, "jumped": self._jumped,
+                "refused": self._refused, "without": self._without}))
             core._storage("cannot write the threat lists", None)
         except OSError as exc:
             core._storage("cannot write the threat lists", exc)
@@ -391,11 +421,35 @@ class Lists:
 
     def too_old(self) -> list[str]:
         """The lists that were in use and are not compared any more, because no new copy came for too long."""
-        with self._lock:
+        with self._soon():
             now = self._clock()
+            if self._too_soon(now):
+                return []
             return [g.name for i, g in GROUPS.items() if self._chosen()[0] and any(
                 s.group == i and s.ident in self._parts and now - self._parts[s.ident]["at"] >= MAX_AGE
                 for s in SOURCES.values())]
+
+    def never_came(self) -> list[str]:
+        """The lists that are switched on and tried for days, and of which there was no whole copy so far."""
+        with self._soon():
+            now = self._clock()
+            if self._too_soon(now):
+                return []
+            return [g.name for i, g in GROUPS.items() if self._chosen()[0] and any(
+                s.group == i and now - self._without.get(s.ident, now) >= NONE_FOR for s in SOURCES.values())]
+
+    def _too_soon(self, now: float) -> bool:
+        """After a holiday, or a month without the lists, nobody has asked for a copy yet. Not for longer than
+        NO_WORD: whoever keeps the downloads from ending must not keep the owner from being told too."""
+        since = self._waits             # once: without the lock it can change meanwhile
+        return since is not None and 0 <= now - since < NO_WORD
+
+    def switched_on(self) -> None:
+        """The owner has just said yes: what is there may be old, and no download was wanted until now."""
+        with self._lock:
+            self._waits = self._clock()
+            self._without.clear()
+            self._save()
 
     # ----------------------------------------------------------------- when
     def _wanting(self, moment: float) -> list[str]:
@@ -437,14 +491,17 @@ class Lists:
 
     def wait(self) -> float:
         """Seconds until a download by hand is allowed; 0 for now."""
-        with self._lock:
-            self._no_future(self._clock())
-            return max(0.0, self._tries[-1] + BETWEEN - self._clock()) if self._tries else 0.0
+        with self._soon() as got:
+            if got:
+                self._no_future(self._clock())
+            tries = self._tries
+            return max(0.0, tries[-1] + BETWEEN - self._clock()) if tries else 0.0
 
     def _no_future(self, now: float) -> None:
         """A clock that was set back must not keep the lists from ever being renewed."""
         self._tries = [min(t, now) for t in self._tries]
         self._not_before = min(self._not_before, now + BETWEEN)
+        self._without = {i: min(t, now) for i, t in self._without.items()}
         for row in (*self._parts.values(), self._release):
             if row.get("at", 0.0) > now:
                 row["at"] = now
@@ -492,7 +549,7 @@ class Lists:
                 raise ListError("that is not a part of a list")
             got = held["got"].setdefault(ident, [])
             why = ("it is too long to be right" if len(got) + len(entries) > SOURCES[ident].most else
-                   "" if all(isinstance(e, str) and len(e) <= 48 for e in entries) else
+                   "" if all(isinstance(e, str) and len(e) <= ENTRY_CHARS for e in entries) else
                    "it holds something that is not an address")
             if why:
                 self._over(held, ident, why)
@@ -511,7 +568,7 @@ class Lists:
             try:
                 if type(count) is not int or count != len(got):
                     raise ListError("it did not arrive whole")
-                if type(made) is not int or made <= 0:
+                if type(made) is not int or not 0 < made < 2**33:
                     raise ListError("it does not say how old it is")
                 if made - now > AHEAD:                      # taken, it would keep the next ones out as older
                     raise ListError("its date is later than this PC's clock")
@@ -580,10 +637,11 @@ class Lists:
             held["offline"] = False
         if why is None:
             self._refused.pop(ident, None)
+            self._without.pop(ident, None)
         else:
-            self._refused[ident] = why
+            self._went_wrong(ident, why)
         if not held["wanted"]:
-            self._run = None
+            self._run = self._waits = None
             if held["offline"]:             # nobody was reached, so nobody was bothered: soon again
                 self._tries = self._tries[:-1]
                 self._offline += 1
@@ -592,15 +650,21 @@ class Lists:
                 self._offline = 0
         self._save()
 
+    def _went_wrong(self, ident: str, why: str) -> None:
+        self._refused[ident] = why
+        if ident in SOURCES and ident not in self._parts:
+            self._without.setdefault(ident, self._clock())
+
     def give_up(self, why: str) -> None:
         """The download could not be started, or never answered."""
         with self._lock:
             if self._run:
                 for ident in self._run["wanted"]:
-                    self._refused[ident] = why
+                    self._went_wrong(ident, why)
                 if not self._run["given"]:
                     self._not_before = self._clock() + NO_START
-                self._run = None
+                self._run = self._waits = None
+                self._save()
 
     def _end_late(self, now: float) -> None:
         if self._run and not 0 <= now - self._run["since"] < RUN_SECONDS:
@@ -610,9 +674,10 @@ class Lists:
     # ------------------------------------------------------------ for the page
     def view(self) -> dict:
         on, at = self._chosen()
-        with self._lock:
+        with self._soon() as got:
             now = self._clock()
-            self._end_late(now)
+            if got:
+                self._end_late(now)
             groups = []
             for ident, group in GROUPS.items():
                 mine = [s.ident for s in SOURCES.values() if s.group == ident]
@@ -624,7 +689,7 @@ class Lists:
                     "age": None if oldest is None else max(0, int(now - oldest)),
                     "inUse": all(i in self._built for i in mine),
                     "note": next((p["note"] or f"{_date(p['made'])} {group.credit}" for p in held if p["made"]), ""),
-                    "problem": next((self._refused[i] for i in mine if i in self._refused), "")})
+                    "problem": next((why for i in mine if (why := self._refused.get(i))), "")})
             latest = self._release.get("version")
             return {"on": on, "at": at, "groups": groups, "running": self._run is not None,
                     "wait": int(self.wait()), "tooOld": int(MAX_AGE),

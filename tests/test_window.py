@@ -16,12 +16,12 @@ from pathlib import Path
 import pytest
 from pretend_windows import BRAVE
 
+from ztmon import core, window
 from ztmon import open as opener
-from ztmon import window
 
 windows = pytest.mark.skipif(sys.platform != "win32", reason="asks Windows")
 REAL = window.Desktop               # conftest.py puts a stand-in in its place
-FORGET, SIGNED_IN = opener.forget, opener.web.signed_in     # and one for this; the board below has the last
+FOLDER_FOR, SIGNED_IN = opener.folder_for, opener.web.signed_in     # and for this; the board below has the last
 NUMBER, BEFORE = "0a1b2c3d", "ffffffff"
 IN, OLD_RUN = window.mark(NUMBER), window.mark(BEFORE)
 
@@ -30,27 +30,44 @@ class Board:
     """The shortcut on a pretend PC. A new window first has the plain title, and its mark after another look."""
 
     def __init__(self, screen, tmp_path):
-        self.screen, self.shown, self.marked = screen, [], True
-        self.exe, self.folder = tmp_path / "brave.exe", tmp_path / "Profile"
-        self.exe.write_text("x", encoding="ascii")
-        self.process = screen.browser(self.folder, str(self.exe))
+        self.screen, self.shown, self.where, self.marked, self.number = screen, [], [], True, NUMBER
         self.lock, self.loading = threading.Lock(), {}
-        looked = screen.windows
+        self.exe, self.home = tmp_path / "brave.exe", tmp_path / "home"
+        self.exe.write_text("x", encoding="ascii")
+        self.folder = self.profile("sentinel")
+        self.process = self.browser(self.folder)
+        looked, forget = screen.windows, opener.forget
 
         def look():
             with self.lock:
                 for handle in [h for h, looks in self.loading.items() if looks == 0]:
                     del self.loading[handle]
                     if handle in screen.shown:
-                        screen.shown[handle][1] += IN
+                        screen.shown[handle][1] += window.mark(self.number)
                 self.loading = {handle: looks - 1 for handle, looks in self.loading.items()}
             return looked()
         screen.windows = look
+        self.forget = lambda folder: forget(folder) and not screen.did.append(("forget", folder.name))
 
-    def show(self, url):
+    def spare(self):
+        """The folders for the main page beside its own."""
+        its = self.where[-1].parent.glob("browser-????????")
+        return [folder for folder in its if folder.name != "browser-sessions"]
+
+    def profile(self, board):
+        return self.home / window.PROFILES[board]
+
+    def browser(self, folder):
+        """The one browser that has this folder: a second start hands over to the first."""
+        with self.lock:
+            has = [process for process, (_, its) in self.screen.programs.items() if its == str(folder)]
+            return has[0] if has else self.screen.browser(folder, str(self.exe))
+
+    def show(self, url, folder):
         self.shown.append(url)
+        self.where.append(folder)
         self.screen.did.append(("new", url))
-        handle = self.screen.open(self.process, window.PAGES["sentinel" if ":5055/" in url else "sessions"])
+        handle = self.screen.open(self.browser(folder), window.PAGES["sentinel" if ":5055/" in url else "sessions"])
         if self.marked:
             self.loading[handle] = 2
 
@@ -60,13 +77,19 @@ def board(screen, monkeypatch, tmp_path):
     made = Board(screen, tmp_path)
     for name, stand_in in {"listening": lambda port, key: opener.web.OURS, "read_key": lambda: "k" * 43,
                            "lent": lambda: False, "show": made.show, "browsers": lambda: iter([made.exe]),
-                           "profile": lambda: made.folder}.items():
+                           "profile": made.profile, "folder_for": FOLDER_FOR, "forget": made.forget}.items():
         monkeypatch.setattr(opener, name, stand_in)
-    monkeypatch.setattr(opener.web, "signed_in", lambda port, key: NUMBER)
+    monkeypatch.setattr(opener.web, "signed_in", lambda port, key: made.number)
     monkeypatch.setattr(window, "OPEN_SECONDS", 120)        # the new window is there at once; this is never waited
+    naps = []
+
+    def nap(_seconds, real=time.sleep):
+        naps.append(1)
+        assert len(naps) < 5000, "it waits for a window that is there"
+        real(0.001)
     monkeypatch.setattr(window, "END_SECONDS", 0.05)        # nor this, by a browser that ends
     monkeypatch.setattr(window, "CLOSE_SECONDS", 0.05)
-    monkeypatch.setattr(window.time, "sleep", lambda seconds, real=time.sleep: real(0.001))
+    monkeypatch.setattr(window.time, "sleep", nap)
     return made
 
 
@@ -102,6 +125,13 @@ def test_a_page_that_only_knows_what_every_answer_says_is_not_the_one_to_show(bo
     assert screen.did == [("front", mine), ("close", strange)] and not board.shown
 
 
+def test_a_new_window_may_have_the_number_of_the_one_that_closed(board, screen, monkeypatch):
+    old = screen.open(board.process, "Signed out - FirewallMate")
+    monkeypatch.setattr(opener, "show", lambda url, folder: screen.shown.update(
+        {old: [board.browser(folder), "FirewallMate" + IN]}))
+    assert opener.open_board("sentinel") == "" and screen.did.count(("close", old)) == 1
+
+
 def test_of_several_windows_one_is_left(board, screen):
     for title in ("Signed out - FirewallMate", "FirewallMate", "FirewallMate - locked"):
         screen.open(board.process, title)
@@ -129,17 +159,17 @@ def test_a_window_of_a_strange_program_does_not_count(board, screen, folder, pro
 
 
 @pytest.mark.parametrize("title", ["FirewallMate - Brave", "How to use FirewallMate", "firewallmate", "", "New Tab",
-                                   "FirewallMate" + IN + "x", "Active Sessions" + IN])
+                                   "FirewallMate" + IN + "x"])
 def test_other_windows_of_the_same_browser_stay(board, screen, title):
     other = screen.open(board.process, title)
     opener.open_board("sentinel")
     assert len(board.shown) == 1 and other in screen.shown
     assert [what for what, _ in screen.did] == ["new"]      # and nothing is removed under a browser that runs
+    assert board.where[0] in board.spare()                  # what is stored there is not known, so not beside it
 
 
-@pytest.mark.parametrize("title", ["New Tab", "Active Sessions" + IN])
-def test_where_the_browser_goes_on_the_new_window_comes_first(board, screen, title):
-    old, other = screen.open(board.process, "Signed out - FirewallMate"), screen.open(board.process, title)
+def test_where_the_browser_goes_on_the_new_window_comes_first(board, screen):
+    old, other = screen.open(board.process, "Signed out - FirewallMate"), screen.open(board.process, "New Tab")
     opener.open_board("sentinel")
     assert [what for what, _ in screen.did] == ["new", "close"] and screen.did[1] == ("close", old)
     assert other in screen.shown and len(screen.shown) == 2
@@ -148,16 +178,94 @@ def test_where_the_browser_goes_on_the_new_window_comes_first(board, screen, tit
 # ---------------------------------------------- what the browser has stored
 def test_before_the_first_window_the_browser_forgets_the_pages_it_stored(board, screen):
     opener.open_board("sentinel")
-    assert [what for what, _ in screen.did] == ["forget", "new"]
-    opener.open_board("sessions")                           # the other one is signed in now, and the browser runs
+    assert screen.did == [("forget", "browser"), ("new", board.shown[0])]
+    opener.open_board("sessions")                           # while the other one is signed in and its browser runs
+    assert screen.did[2:] == [("forget", "browser-sessions"), ("new", board.shown[1])]
+    assert board.where == [board.folder, board.profile("sessions")] and not board.spare()
+
+
+@pytest.mark.parametrize("name", ["sentinel", "sessions"])
+def test_a_page_stored_before_this_start_of_the_dashboard_is_not_there_when_the_window_opens(board, screen, name):
+    """Whatever stands in the way, and whichever dashboard it is."""
+    for what in ("nothing", "a foreign window", "the browser stays", "nothing"):
+        kept = board.profile(name) / "Default" / "Service Worker" / "Database" / "LOG"
+        kept.parent.mkdir(parents=True, exist_ok=True)
+        kept.write_text("x", encoding="ascii")
+        board.number = secrets.token_hex(4)                 # the dashboard started again
+        screen.shown.clear()
+        screen.staying.clear()
+        process = board.browser(board.profile(name))
+        if what == "a foreign window":
+            screen.open(process, "New Tab")
+        elif what == "the browser stays":
+            screen.staying.add(process)
+        assert opener.open_board(name) == ""
+        assert not (board.where[-1] / "Default" / "Service Worker").exists()
+        assert (board.where[-1] == board.profile(name)) is (what == "nothing") is not kept.exists()
+
+
+def test_as_long_as_the_same_dashboard_runs_nothing_has_to_be_forgotten_again(board, screen):
+    opener.open_board("sentinel")
+    stored = board.folder / "Default" / "Cache"
+    stored.mkdir(parents=True)
+    screen.shown.clear()
+    other = screen.open(board.process, "New Tab")           # a link in the page was opened
+    opener.open_board("sentinel")
+    assert board.where == [board.folder] * 2 and stored.is_dir() and other in screen.shown
     assert [what for what, _ in screen.did] == ["forget", "new", "new"]
+    board.number = BEFORE                                   # and after a restart it is asked anew
+    screen.shown.clear()
+    opener.open_board("sentinel")
+    assert board.where[-1] == board.folder and not stored.exists()
+
+
+def test_a_folder_made_instead_is_used_until_the_next_start_and_then_removed(board, screen):
+    other = screen.open(board.process, "New Tab")
+    opener.open_board("sentinel")
+    spare = board.where[0]
+    screen.close(next(handle for handle in screen.shown if handle != other))
+    opener.open_board("sentinel")
+    assert board.where == [spare] * 2 and board.spare() == [spare]
+    not_ours = [board.folder.with_name(name) for name in ("browser-0123456", "browser-0123456g", "browser-sessions",
+                                                          "browser-sessions-01234567", "my browser-01234567")]
+    for folder in not_ours:
+        folder.mkdir()
+    board.number = BEFORE
+    held = board.folder.with_name("browser-89abcdef")       # a browser still has this one
+    (held / "lockfile").mkdir(parents=True)
+    opener.open_board("sentinel")                           # the other window is still there
+    assert not spare.exists() and board.where[-1] not in (spare, board.folder)
+    assert held.is_dir() and all(folder.is_dir() for folder in not_ours)
+    screen.shown.clear()
+    board.number = NUMBER
+    opener.open_board("sentinel")
+    assert board.where[-1] == board.folder and all(folder.is_dir() for folder in not_ours)
+    assert {folder.name for folder in board.spare()} == {held.name, "browser-0123456g"}
+
+
+def test_a_dashboard_that_does_not_say_which_start_it_is_has_nothing_stored_either(board, screen):
+    board.number, board.marked = "", False
+    for _ in range(2):
+        (board.folder / "Default" / "Cache").mkdir(parents=True)
+        screen.shown.clear()
+        opener.open_board("sentinel")
+        assert board.where[-1] == board.folder and not (board.folder / "Default" / "Cache").exists()
+
+
+def test_where_no_new_folder_can_be_made_it_says_so_and_opens_nothing(board, monkeypatch):
+    told = []
+    monkeypatch.setattr(opener, "tell", told.append)
+    monkeypatch.setattr(opener, "tidy_desktop", lambda: None)
+    monkeypatch.setattr(sys, "argv", ["open"])
+    board.home.write_text("a file", encoding="ascii")
+    assert opener.main() == 1 and not board.shown and told[0].startswith("The page could not be opened: ")
 
 
 @pytest.mark.parametrize("title", ["Signed out - Active Sessions", "Not connected - Active Sessions" + OLD_RUN])
 def test_a_window_of_the_other_dashboard_that_is_of_no_use_does_not_keep_them(board, screen, title):
     old = screen.open(board.process, title)
     opener.open_board("sentinel")
-    assert screen.did[:2] == [("close", old), ("forget", None)] and screen.titles() == ["FirewallMate" + IN]
+    assert screen.did[:2] == [("close", old), ("forget", "browser")] and screen.titles() == ["FirewallMate" + IN]
 
 
 @pytest.mark.parametrize("what", ["the browser stays", "a window does not close", "a window hangs", "not our turn",
@@ -175,20 +283,22 @@ def test_nothing_is_removed_while_the_browser_runs_and_the_window_opens_all_the_
     else:
         screen.staying.add(screen.browser(board.folder, r"C:\Temp\strange.exe"))
     assert opener.open_board("sentinel") == ""
-    assert len(board.shown) == 1 and ("forget", None) not in screen.did
+    assert len(board.shown) == 1 and "forget" not in [what for what, _ in screen.did]
+    assert board.spare() == board.where                     # but in a folder in which nothing is stored
 
 
 def test_what_cannot_be_removed_is_tried_again_and_does_not_keep_the_window_from_opening(board, screen, monkeypatch):
     tried = []
-    monkeypatch.setattr(opener, "forget", lambda: bool(tried.append(1)) or len(tried) == 3)
+    monkeypatch.setattr(opener, "forget", lambda folder: bool(tried.append(1)) or len(tried) == 3)
     monkeypatch.setattr(window, "CLOSE_SECONDS", 120)
     opener.open_board("sentinel")
-    assert len(tried) == 3 and len(board.shown) == 1
+    assert len(tried) == 3 and board.where == [board.folder]
     screen.shown.clear()
-    monkeypatch.setattr(opener, "forget", lambda: False)
+    board.number = BEFORE
+    monkeypatch.setattr(opener, "forget", lambda folder: False)
     monkeypatch.setattr(window, "CLOSE_SECONDS", 0.05)
     opener.open_board("sentinel")
-    assert len(board.shown) == 2
+    assert board.where[1:] == board.spare() and len(board.where) == 2
 
 
 def profile_folder(where):
@@ -207,25 +317,23 @@ def profile_folder(where):
 
 
 @pytest.fixture
-def stored(monkeypatch, tmp_path):
-    folder = tmp_path / "local" / "FirewallMate" / "browser"
-    monkeypatch.setattr(opener, "profile", lambda: folder)
-    return folder
+def stored(tmp_path):
+    return tmp_path / "local" / "FirewallMate" / "browser"
 
 
 def test_pages_the_browser_stored_are_removed_and_nothing_else(stored):
-    assert FORGET() is True and not stored.exists()         # the first time there is nothing
+    assert opener.forget(stored) is True and not stored.exists()            # the first time there is nothing
     goes, stays = profile_folder(stored)
-    assert FORGET() is True
+    assert opener.forget(stored) is True
     assert not [file for file in goes if file.exists()] and all(file.is_file() for file in stays)
-    assert not (stored / "Default" / "Service Worker").exists() and FORGET() is True
+    assert not (stored / "Default" / "Service Worker").exists() and opener.forget(stored) is True
 
 
 def test_it_is_done_before_the_new_window_is_asked_for(board, monkeypatch):
     goes, stays = profile_folder(board.folder)
     there, show = [], opener.show
-    monkeypatch.setattr(opener, "forget", FORGET)
-    monkeypatch.setattr(opener, "show", lambda url: there.extend(f for f in goes if f.exists()) or show(url))
+    monkeypatch.setattr(opener, "show", lambda url, folder: there.extend(f for f in goes if f.exists())
+                        or show(url, folder))
     assert opener.open_board("sentinel") == "" and len(board.shown) == 1
     assert not there and all(file.is_file() for file in stays)
 
@@ -246,7 +354,8 @@ def test_nothing_is_removed_through_a_link(stored, tmp_path, where):
     place.rename(real)
     link(place, real)
     behind = [file for file in goes + stays if file.is_relative_to(place)]
-    FORGET()
+    # what is there still has the browser too, so the folder is not one to use
+    assert opener.forget(stored) is (where == "Default/Cache/Cache_Data")
     assert behind and all(file.is_file() for file in (real / f.relative_to(place) for f in behind))
 
 
@@ -259,12 +368,12 @@ def test_nothing_is_removed_while_a_browser_has_the_folder(stored):
     held = kernel32.CreateFileW(str(stored / "lockfile"), 0x40000000, 1, None, 2, 0x04000080, None)
     assert held not in (None, ctypes.c_void_p(-1).value)
     try:
-        assert FORGET() is False and all(file.is_file() for file in goes)
+        assert opener.forget(stored) is False and all(file.is_file() for file in goes)
     finally:
         kernel32.CloseHandle(ctypes.c_void_p(held))
     with goes[0].open("rb"):                                # one that ends has a file open a little longer
-        assert FORGET() is False and goes[0].exists()
-    assert FORGET() is True and not [file for file in goes if file.exists()]
+        assert opener.forget(stored) is False and goes[0].exists()
+    assert opener.forget(stored) is True and not [file for file in goes if file.exists()]
 
 
 def test_each_dashboard_has_its_own_window(board, screen):
@@ -291,7 +400,7 @@ def test_a_window_that_hangs_is_not_the_one_to_show(board, screen):
 
 def test_an_old_window_beside_others_stays_until_there_is_a_new_one(board, screen, monkeypatch):
     monkeypatch.setattr(window, "OPEN_SECONDS", 0.05)
-    monkeypatch.setattr(opener, "show", board.shown.append)         # the browser does nothing
+    monkeypatch.setattr(opener, "show", lambda url, folder: board.shown.append(url))    # the browser does nothing
     both = [screen.open(board.process, title) for title in ("Signed out - FirewallMate", "New Tab")]
     assert opener.open_board("sentinel") == ""
     assert len(board.shown) == 1 and list(screen.shown) == both
@@ -335,13 +444,16 @@ def test_an_update_closes_the_windows_of_both_dashboards_and_no_other(screen):
     for title in ("FirewallMate", "Signed out - FirewallMate", "(1) ⚠ FirewallMate" + IN, "Active Sessions",
                   "FirewallMate - locked"):
         screen.open(mine, title)
+    for name in ("-sessions", "-0a1b2c3d", "-sessions-0a1b2c3d"):       # each has its own, or a new one instead
+        screen.open(screen.browser(folder + name, BRAVE), "Active Sessions" + IN)
     stay = [screen.open(mine, "New Tab - Google Chrome"),
             screen.open(screen.browser(r"D:\Users\sam\AppData\Local\Google\Chrome\User Data"), "FirewallMate"),
             screen.open(screen.browser(r"D:\Users\sam\AppData\Local\NotFirewallMate\browser"), "FirewallMate"),
+            screen.open(screen.browser(r"D:\Users\sam\AppData\Local\FirewallMate\browser-old"), "FirewallMate"),
             screen.open(screen.browser(None, r"C:\Windows\explorer.exe"), "FirewallMate"),
             screen.open(screen.browser(folder, r"C:\Temp\strange.exe"), "FirewallMate")]
     assert window.close_all() == 0
-    assert list(screen.shown) == stay and {what for what, _ in screen.did} == {"close"} and len(screen.did) == 5
+    assert list(screen.shown) == stay and {what for what, _ in screen.did} == {"close"} and len(screen.did) == 8
 
 
 def test_a_window_that_does_not_close_is_asked_once_and_not_waited_for_long(screen, monkeypatch):
@@ -352,7 +464,24 @@ def test_a_window_that_does_not_close_is_asked_once_and_not_waited_for_long(scre
 
 def test_the_installer_and_the_shortcut_mean_the_same_browsers():
     assert opener.BROWSERS is window.BROWSERS and all(window.ANYBODYS.program("X:\\" + b) for b in window.BROWSERS)
-    assert window.ANYBODYS.profile(str(Path("C:/x") / window.PROFILE)) or os.name != "nt"
+    for name in window.PAGES:
+        its = str(Path("C:/x") / window.PROFILES[name])
+        assert window.ANYBODYS.profile(its) or os.name != "nt"
+
+
+def test_only_a_folder_of_this_account_is_one_of_its_dashboards(monkeypatch):
+    monkeypatch.setattr(core, "_known_folder", lambda name: Path(r"C:\Users\sam\AppData\Local"))
+    each = {str(opener.profile(board)) for board in opener.BOARDS}
+    assert len(each) == 2 and (all(map(opener.OURS.profile, each)) or os.name != "nt")
+    for folder, ours in {r"C:\Users\sam\AppData\Local\FirewallMate\browser": True,
+                         r"c:\users\SAM\appdata\local\firewallmate\browser-sessions": True,
+                         r"C:\Users\sam\AppData\Local\FirewallMate\browser-0a1b2c3d": True,
+                         r"C:\Users\sam\AppData\Local\FirewallMate\browser-sessions-0a1b2c3d": True,
+                         r"C:\Users\sam\AppData\Local\FirewallMate\browser-0a1b2c3d\x": False,
+                         r"C:\Users\sam\AppData\Local\FirewallMate": False, "": False,
+                         r"C:\Users\eve\AppData\Local\FirewallMate\browser": False,
+                         r"D:\C:\Users\sam\AppData\Local\FirewallMate\browser": False}.items():
+        assert opener.OURS.profile(folder) is (ours and os.name == "nt"), folder
 
 
 # ------------------------------------------------------------ the real thing
@@ -447,7 +576,7 @@ def test_windows_answers_as_the_stand_in_does(tmp_path):
     def test(make, pump):
         user32, desktop, me = ctypes.WinDLL("user32"), REAL(), os.getpid()
         user32.IsWindow.argtypes = user32.IsIconic.argtypes = [ctypes.c_void_p]
-        folder = str(tmp_path / window.PROFILE)
+        folder = str(tmp_path / window.PROFILES["sentinel"])
         make("Chrome_MessageWindow", r"C:\somebody else", parent=-3)
         make("Chrome_MessageWindow", folder, parent=-3)
         visible, minimised = 0x10CF0000, 0x30CF0000

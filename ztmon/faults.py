@@ -9,14 +9,14 @@ from __future__ import annotations
 
 import contextlib
 import functools
-import os
+import re
 import sys
 import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
 
-from . import __version__
+from . import __version__, statefile
 
 ROOT = Path(__file__).resolve().parent.parent
 MAX_BYTES = 128 * 1024          # then it becomes faults.log.1, and the one before that goes
@@ -71,11 +71,23 @@ def note(exc: BaseException) -> str:
     return said
 
 
+def stood_still(text: str) -> None:
+    """Write down at which of our own lines each thread was when the program stood still, from Python's own list."""
+    at = []
+    for thread in text.split("Thread 0x")[1:]:
+        lines = re.findall(r'^  File "([^"\n]{1,400})", line ([0-9]{1,6}) in ', thread, re.MULTILINE)
+        at += [f"{_ours(file)}:{line}" for file, line in lines if _ours(file)][:1]
+    with _lock:
+        if _file:
+            _write(_file(), f"{time.strftime('%Y-%m-%d %H:%M:%S')} {__version__} {_program}: stood still at "
+                            f"{', '.join(at[:16]) or 'a place that is not known'}")
+
+
 def _write(file: Path, line: str) -> None:
     with contextlib.suppress(OSError):
         if file.stat().st_size > MAX_BYTES:
-            os.replace(file, file.with_name(file.name + ".1"))
-    with contextlib.suppress(OSError), file.open("a", encoding="utf-8", newline="\n") as out:
+            statefile.replace(file, file.with_name(file.name + ".1"))
+    with contextlib.suppress(OSError), statefile.opened(file, "a", encoding="utf-8", newline="\n") as out:
         out.write(line + "\n")
 
 

@@ -201,6 +201,69 @@ def test_each_port_a_server_waits_on_is_told_with_what_the_firewall_says(analyse
     assert len(configs(*many)) == vpn.MAX_CONFIGS
 
 
+def test_many_processes_and_files_of_one_name_cost_no_more_than_each_by_itself(monkeypatch):
+    """The regular check waits for this, and so does the page."""
+    asked, settled, looked, real = [], [], [], (vpn._settings, vpn._waiting)
+
+    def lookup(host, word, **kwargs):
+        asked.append(word)
+        raise OSError(10109, "no such service")
+    monkeypatch.setattr(vpn.socket, "getaddrinfo", lookup)
+    monkeypatch.setattr(vpn, "_settings", lambda lines: settled.append(1) or real[0](lines))
+    monkeypatch.setattr(vpn, "_waiting", lambda snap, pid: looked.append(pid) or real[1](snap, pid))
+    many = 12
+    files = [config(["dev tun"], name="x", file=f"d{n}\\x.ovpn") for n in range(many)]
+    procs = [process("x.ovpn", pid=5000 + n, extra=" ".join(f"--local h many-{n}-{i}" for i in range(60)))
+             for n in range(many)]
+    for _ in range(2):
+        assert all(c["running"] for c in configs(*files, procs=procs))
+    assert len(asked) == len(set(asked)) == many * vpn.MAX_LOCALS       # and the last ones count, as in a file
+    assert {word.rsplit("-", 1)[1] for word in asked} == {str(n) for n in range(52, 60)}
+    assert len(looked) == 2 * many and len(settled) == 2 * (many + 3 * many)
+
+
+@pytest.mark.parametrize("order", [1, -1])
+def test_of_one_file_started_twice_what_lets_in_the_most_is_told(order):
+    procs = [process("office.ovpn", pid=1, extra="--proto tcp-server"), process("office.ovpn", pid=2)]
+    assert one(configs(config(CLIENT), procs=procs[::order]))["role"] == "server"
+
+
+def test_the_last_eight_ports_count_wherever_they_are_named():
+    names = [f"local * {n} udp" for n in range(1, 11)]
+    assert {c["port"] for c in configs(config(["mode server", *names]))} == set(range(3, 11))
+    added = process("office.ovpn", extra=" ".join(f"--local * {n} udp" for n in range(20, 25)))
+    assert {c["port"] for c in configs(config(["mode server", *names]), procs=[added])} == {8, 9, 10, *range(20, 25)}
+
+
+def test_a_running_openvpn_is_told_however_many_config_files_there_are(analyse):
+    files = [config(CLIENT, name=f"c{n:02d}") for n in range(vpn.MAX_CONFIGS)]
+    snap = fw_snap(ok=True, openvpnConfigs=files, openvpnProcesses=[
+        process("D:\\vpn\\hidden.ovpn", extra="--management 0.0.0.0 7505")])
+    snap = core.normalise_snapshot(snap)
+    away = one([c for c in vpn.openvpn_configs(snap) if c["running"]])
+    assert (away["name"], away["role"], away["reason"]) == ("hidden", "unknown", "elsewhere")
+    events = analyse(snap)
+    assert 'Its config "hidden.ovpn"' in one(of(events, "vpn-unread"))["detail"]
+    assert one(of(events, "vpn-config"))["severity"] == "critical"
+    # and so is each port of a server that runs from one of the files
+    files[5] = config(["mode server", "local * 443 tcp-server", "local * 1194 udp"], name="c05")
+    rows = configs(*files, procs=[process("c05.ovpn")])
+    assert sorted(c["port"] for c in rows if c["running"]) == [443, 1194] and len(rows) == vpn.MAX_CONFIGS + 1
+
+
+def test_many_openvpn_configs_push_no_other_vpn_off_the_page(analyse):
+    lines = ["mode server", *(f"local * {n} udp" for n in range(1, 9))]
+    snap = fw_snap(ok=True, openvpnConfigs=[config(lines, name=f"c{n}") for n in range(20)],
+                   openvpnProcesses=[process(f"c{n}.ovpn", pid=n + 1) for n in range(20)],
+                   wireguardTunnels=[tunnel("home"), tunnel("spare", status="Stopped")])
+    snap = core.normalise_snapshot(snap)
+    rows = vpn.detect(snap)
+    assert {r["name"]: r["status"] for r in rows if r["productId"] == "wireguard"} == {
+        "home": "connected", "spare": "idle"}
+    assert sum(r["role"] == "server" for r in rows) == 2 * vpn.MAX_CONFIGS
+    assert "Another VPN is connected: WireGuard" in {e["title"] for e in analyse(snap)}
+
+
 def test_a_running_server_is_told_with_the_port_it_really_waits_on():
     def seen(*sockets, lines=("mode server", "management 127.0.0.1 7505")):
         cfg = one(configs(config(list(lines)), procs=[process("office.ovpn")],
@@ -343,14 +406,68 @@ def test_of_two_files_whose_names_look_the_same_the_one_that_lets_in_more_is_tol
     assert one(of(analyse(snap), "vpn-config"))["severity"] == "critical"
 
 
+CALLS = "--client --dev tun --remote vpn.example 1194"
+
+
+def without_a_file(*commands):
+    return core.normalise_snapshot(fw_snap(ok=True, openvpnProcesses=[
+        {"pid": 9 + n, "path": OPENVPN_EXE, "commandLine": f"openvpn {command}"}
+        for n, command in enumerate(commands)]))
+
+
+@pytest.mark.parametrize("server_first", [True, False])
+def test_what_the_owner_said_of_an_openvpn_without_a_file_does_not_hold_for_one_that_lets_others_in(
+        analyse, server_first):
+    alone = without_a_file(CALLS)
+    core.save_allowlist({"vpns": [one(of(analyse(alone), "vpn-unread"))["meta"]["vpn"]]})
+    assert not of(analyse(alone), "vpn-unread")
+    commands = [CALLS, "--dev tun"]
+    events = analyse(without_a_file(*commands[::-1] if server_first else commands))
+    assert one(of(events, "vpn-server"))["title"] == "This PC is running an OpenVPN server"
+    lets_in = one(of(events, "vpn-config"))
+    assert lets_in["severity"] == "critical" and lets_in["meta"]["problem"] == "no-client-auth"
+    assert not of(events, "vpn-unread")                                 # the client is still the one that was expected
+    core.save_allowlist({"vpns": [lets_in["meta"]["vpn"]]})
+    events = analyse(without_a_file("--dev tun"))
+    assert not of(events, "vpn-server") and one(of(events, "vpn-config"))["severity"] == "critical"
+
+
+@pytest.mark.parametrize("open_first", [True, False])
+def test_of_several_without_a_file_the_one_with_an_open_control_port_is_told(analyse, open_first):
+    commands = [f"{CALLS} --management 0.0.0.0 7505", CALLS]
+    snap = without_a_file(*commands if open_first else commands[::-1])
+    assert one(of(analyse(snap), "vpn-config"))["meta"]["problem"] == "management-exposed"
+
+
 def test_the_running_process_settings_override_the_file():
     # OpenVPN GUI adds its own control port, on loopback, after the config
     cfg = one(configs(config(["client", "management 0.0.0.0 7505"]),
                       procs=[process("office.ovpn", extra="--management 127.0.0.1 25340 stdin --management-hold")]))
     assert cfg["management"] == {"address": "127.0.0.1", "port": 25340, "password": True, "network": False}
+    # but what stands before the file is replaced by what the file says
+    row = {"pid": 4410, "path": OPENVPN_EXE,
+           "commandLine": f'"{OPENVPN_EXE}" --management 127.0.0.1 7505 --config office.ovpn'}
+    cfg = one(configs(config(["client", "management 0.0.0.0 7506"]), procs=[row]))
+    assert cfg["management"] == {"address": "0.0.0.0", "port": 7506, "password": False, "network": True}
+    assert one(configs(config(["client"]), procs=[row]))["management"]["port"] == 7505
+    # nobody knows which counts: then the one that others can reach
+    cfg = one(configs(dict(config(["client", "management 0.0.0.0 7506"]), unclear=True), procs=[row]))
+    assert cfg["management"]["network"] is True
+    row["commandLine"] = f'"{OPENVPN_EXE}" --management 0.0.0.0 7505 --config office.ovpn'
+    for unclear in (True, False):
+        cfg = one(configs(dict(config(["client", "management 127.0.0.1 7506"]), unclear=unclear), procs=[row]))
+        assert cfg["management"]["network"] is unclear
     # a process started with its control port on the network says so too
     cfg = one(configs(config(["client"]), procs=[process("office.ovpn", extra="--management 0.0.0.0 7505")]))
     assert cfg["management"]["network"] is True and cfg["management"]["password"] is False
+
+
+@pytest.mark.parametrize("many", [10, 300, 430])
+def test_no_number_of_settings_in_front_hides_one_on_the_command_line(many):
+    row = process("office.ovpn", extra="--x " * many + "--management 0.0.0.0 7505")
+    assert len(row["commandLine"]) < 2000           # a longer one is cut, and that is said
+    cfg = one(configs(config(["client"]), procs=[row]))
+    assert cfg["management"]["network"] is True and cfg["management"]["port"] == 7505
 
 
 def test_only_config_auto_with_the_service_starting_automatically_starts_with_windows():
@@ -459,6 +576,48 @@ def test_wg_show_gives_the_port_and_the_peers():
                  "anyAddress": False, "lastHandshake": None, "keepalive": None}
 
 
+FULL = {"listen_port": [["home", "51820"], ["bare", "51821"]], "endpoints": [["home", KEY_A, "203.0.113.20:51820"]],
+        "allowed_ips": [["home", KEY_A, "10.66.0.1/32"]], "latest_handshakes": [["home", KEY_A, "0"]],
+        "persistent_keepalive": [["home", KEY_A, "off"]]}
+
+
+def test_no_peers_and_peers_not_known_are_not_the_same():
+    tunnels = [tunnel("home"), tunnel("bare"), tunnel("office", "Stopped"), tunnel("starting")]
+
+    def known(**fields):
+        rows = vpn.wireguard_tunnels(core.normalise_snapshot(wg(tunnels, **fields)))
+        return {t["name"]: (t["peersKnown"], t["peerCount"]) for t in rows}
+    assert known(**FULL) == {"home": (True, 1), "bare": (True, 0), "office": (False, 0), "starting": (False, 0)}
+    assert known() == dict.fromkeys(("home", "bare", "office", "starting"), (False, 0))     # wg.exe did not answer
+    # nor when it stopped answering half way: what those peers may do is then not known
+    for field in FULL:
+        half = known(**{k: v for k, v in FULL.items() if k != field})
+        assert not any(sure for sure, _ in half.values()), field
+
+
+def test_a_tunnel_with_very_many_peers_does_not_make_the_next_one_look_empty():
+    collector = (ROOT / "ztmon" / "collect.ps1").read_text(encoding="utf-8")
+    assert f"Select-Object -First {vpn.MAX_WG})" in collector[collector.index("$wgShow = "):]
+    for many, known in ((vpn.MAX_WG - 1, True), (vpn.MAX_WG, False)):
+        crowd = [["home", KEY_A, "10.66.0.1/32"]] * many
+        rows = vpn.wireguard_tunnels(core.normalise_snapshot(wg([tunnel("home"), tunnel("bare")],
+                                                                **{**FULL, "allowed_ips": crowd})))
+        assert {t["name"]: t["peersKnown"] for t in rows} == {"home": known, "bare": known}
+
+
+def test_the_page_and_the_advisor_get_no_number_of_peers_that_is_not_known():
+    red = redact.Redactor()
+    idle, = vpn.detect(wg([tunnel("office", "Stopped")]))
+    assert "peers" not in redact._vpn_details(idle["details"], red)
+    rows = {r["name"]: r["details"] for r in vpn.detect(wg([tunnel("home"), tunnel("bare")], **FULL))}
+    assert [redact._vpn_details(rows[n], red)["peers"] for n in ("home", "bare")] == [1, 0]
+    page = (ROOT / "static" / "sentinel.js").read_text(encoding="utf-8")
+    drawn = page[page.index('if (d.kind === "wireguard") {'):page.index('} else if (d.kind === "openvpn-server") {')]
+    assert 'n || d.peersKnown ? `${n} peer' in drawn and "its peers are known only while it is up" in drawn
+    assert 'd.peersKnown ? `<span class="faint">never connected</span>`' in drawn
+    assert '(p.allowedIps || []).length || d.peersKnown ? `may send from' in drawn
+
+
 def test_a_tunnel_only_wg_show_knows_is_still_listed_and_names_match_whatever_the_case():
     rows = vpn.wireguard_tunnels(wg([tunnel("Home", "Stopped")], listen_port=[["home", "51820"], ["lab", "51821"]]))
     assert [(t["name"], t["running"], t["listenPort"]) for t in rows] == [("Home", True, 51820), ("lab", True, 51821)]
@@ -501,6 +660,14 @@ def test_a_stopped_tunnel_is_an_idle_row_and_a_running_one_shares_its_adapter_ro
 def test_a_tunnel_named_after_a_brand_belongs_to_that_brand():
     rows = vpn.detect(wg([tunnel("ProtonVPN", "Stopped")]))
     assert [(r["productId"], r["id"]) for r in rows] == [("protonvpn", "protonvpn")]
+
+
+def test_a_tunnel_that_is_up_is_not_hidden_by_one_that_is_not_on_the_same_row():
+    row = one(vpn.detect(wg([tunnel("ProtonVPN-travel", "Stopped"), tunnel("ProtonVPN-home", start="Automatic")],
+                            listen_port=[["ProtonVPN-home", "51820"]],
+                            endpoints=[["ProtonVPN-home", KEY_A, "203.0.113.20:51820"]])))
+    assert (row["status"], row["name"]) == ("connected", "ProtonVPN-home, ProtonVPN-travel")
+    assert (row["details"]["listenPort"], row["details"]["peerCount"], row["details"]["autostart"]) == (51820, 1, True)
 
 
 def test_an_openvpn_server_is_a_row_of_its_own_and_clients_sit_on_the_openvpn_row():
@@ -710,7 +877,7 @@ def test_a_running_openvpn_from_elsewhere_says_where_it_waits_and_can_be_marked_
     core.save_allowlist({"vpns": [event["meta"]["vpn"]]})
     assert not of(analyse(snap), "vpn-unread")
     # started with no config file at all, and listening on nothing
-    bare = fw_snap(openvpnProcesses=[{"pid": 9, "path": OPENVPN_EXE, "commandLine": "openvpn --dev tun"}])
+    bare = fw_snap(openvpnProcesses=[{"pid": 9, "path": OPENVPN_EXE, "commandLine": f"openvpn {CALLS}"}])
     bare["ok"] = True
     detail = one(of(analyse(core.normalise_snapshot(bare)), "vpn-unread"))["detail"]
     assert detail.startswith("It was started without a config file")
@@ -879,6 +1046,8 @@ def test_the_collector_keeps_only_named_directives_and_never_a_block():
     assert "-ccontains $name -and -not $block" in reader
     folder = COLLECTOR.split("function Read-OvpnFolder", 1)[1].split("\n}\n", 1)[0]
     assert folder.count("ReparsePoint") == 2 and "$extensions -notcontains $entry.Extension" in folder
+    # a config that is itself a link is not passed over in silence
+    assert "if ($link) { Note 'openvpnConfigs' " in folder
     # and every file is checked for links again right before it is opened, from the first folder the user can swap
     assert folder.index("Test-NoLinkBetween $top $entry.FullName") < folder.index("Read-OvpnFile $entry.FullName")
 
@@ -1118,14 +1287,70 @@ def test_a_running_openvpn_whose_config_was_not_read_is_reported_as_unknown():
     # the path can hold the account's name: the id shows only the file's
     assert "someone" not in away["id"] and core.VPN_ID.fullmatch(away["id"])
     bare = by_name["command line"]
-    assert bare["role"] == "unknown" and bare["file"] == "" and core.VPN_ID.fullmatch(bare["id"])
+    assert bare["role"] == "server" and bare["file"] == "" and core.VPN_ID.fullmatch(bare["id"])
     # not said to be elsewhere when some of the folders could not be read to the end
-    unsure, = vpn.openvpn_configs({"openvpnConfigs": [], "openvpnProcesses": [process(elsewhere)],
-                                   "errors": {"openvpnConfigs": "more than 64 config files"}})
-    assert unsure["reason"] == "missed"
+    for left_out in ({"errors": {"openvpnConfigs": "more than 64 config files"}}, {"openvpnSkipped": True}):
+        unsure, = vpn.openvpn_configs({"openvpnConfigs": [], "openvpnProcesses": [process(elsewhere)], **left_out})
+        assert unsure["reason"] == "missed"
+    assert "openvpnSkipped = [bool]$ovpnSkipped" in COLLECTOR
     # two different paths with the same file name stay two rows
     twins = configs(procs=[process("C:\\a\\x.ovpn", pid=1), process("C:\\b\\x.ovpn", pid=2)])
     assert len({r["id"] for r in twins}) == 2
+
+
+NOT_LISTED = {"errors": {"openvpnProcesses": "Access denied"}}
+NO_COMMAND = {"openvpnProcesses": [{"pid": 9, "path": "", "commandLine": ""}]}
+NO_FILE = {"openvpnProcesses": [{"pid": 9, "path": "", "cut": True, "commandLine": "openvpn --setenv A xxx"}]}
+
+
+# more than are looked at: what the others run is not known
+TOO_MANY = {"openvpnProcesses": [process(f"D:\\vpn\\{n}.ovpn", pid=n) for n in range(1, vpn.MAX_CONFIGS + 2)]}
+
+
+@pytest.mark.parametrize("seen", [NOT_LISTED, NO_COMMAND, NO_FILE, TOO_MANY])
+def test_whether_a_config_runs_is_not_said_when_it_is_not_known(analyse, seen):
+    lines = ("mode server", "verify-client-cert none", "management 0.0.0.0 7505")
+    snap = {**server_snap(lines=lines, running=False), **seen}
+    snap["openvpnConfigs"] += [config([], name="locked", unreadable=True), config(CLIENT, name="travel")]
+    events = analyse(snap)
+    server = one(of(events, "vpn-server"))
+    assert (server["severity"], server["title"]) == ("warning", "An OpenVPN server is set up on this PC")
+    assert [e["severity"] for e in of(events, "vpn-config")] == ["critical"] * 2
+    locked = one([e for e in of(events, "vpn-unread") if e["meta"]["name"] == "locked"])
+    assert locked["severity"] == "warning"
+    for event in (server, locked, *of(events, "vpn-config")):
+        assert "hether it is running now is not known" in event["detail"], event["title"]
+        assert "not running now" not in event["detail"] and redact.finding(event, redact.Redactor())["running"] is None
+    rows = {r["name"]: r for r in vpn.detect(snap)}
+    assert rows["home-server"]["status"] == "idle" and rows["home-server"]["details"]["runningKnown"] is False
+    client, = next(r["details"]["configs"] for r in rows.values() if (r["details"] or {}).get("kind") == "openvpn")
+    assert client["runningKnown"] is False
+    assert redact._vpn_details({"kind": "openvpn", "configs": [client]}, redact.Redactor())["configs_running"] is None
+    # that it is not known any more is news, and so is that it does run
+    detector = threat.Detector(notify=False)
+    for now in (server_snap(lines=lines, running=False), snap, server_snap(lines=lines)):
+        assert ["new" in e for e in of(detector.analyse(now), "vpn-config")] == [True, True]
+
+
+def test_a_running_openvpn_whose_command_is_not_known_is_said_to_be_so(analyse):
+    for seen in (NO_COMMAND, NO_FILE):
+        snap = core.normalise_snapshot(fw_snap(ok=True, **seen))
+        away = one(vpn.openvpn_configs(snap))
+        assert (away["reason"], away["running"], away["runningKnown"]) == ("no command", True, True)
+        detail = one(of(analyse(snap), "vpn-unread"))["detail"]
+        assert detail.startswith("The command it was started with could not be read, or not in full, so whether")
+        assert "without a config file" not in detail
+    # one mark is not for both: that no file was named, and that it is not known
+    bare = one(configs(procs=[{"pid": 9, "path": "", "commandLine": f"openvpn {CALLS}"}]))
+    assert bare["reason"] == "elsewhere" and bare["id"] != away["id"]
+
+
+def test_the_page_says_when_it_is_not_known_if_a_config_runs():
+    page = (ROOT / "static" / "sentinel.js").read_text(encoding="utf-8")
+    words = page[page.index("const UNREAD = {"):page.index("function vpnDetails")]
+    assert all(f"{reason}:" in words or f'"{reason}":' in words for reason in vpn.UNREAD_REASONS)
+    assert 'unsure(v) ? "not known if running" : "idle"' in page and "v.details.runningKnown === false" in page
+    assert "c.runningKnown === false ?" in page
 
 
 def test_a_blank_line_and_every_server_sentence_have_their_place(analyse):

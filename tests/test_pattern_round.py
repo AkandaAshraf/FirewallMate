@@ -189,6 +189,9 @@ def test_the_tools_of_attack_are_asked_one_by_one():
                 "external_references": [{"source_name": "mitre-attack", "external_id": "S9999"}], **more}
         return rounds.attack_named(one, lambda url: json.dumps({"objects": [held]}).encode())
     assert tool().title == "S9999 ExTool" and tool().url == "https://attack.mitre.org/software/S9999/"
+    assert one.stamp == "f" * 16                                        # as in the lists kept until now
+    listed[0]["sha"] = "\x1b[2J" + "f" * 40                            # goes to a console
+    assert rounds.attack(lambda url: json.dumps(listed).encode())[0].stamp == "[2J" + "f" * 12
     for more in ({"revoked": True}, {"x_mitre_deprecated": True}, {"x_mitre_platforms": ["Linux"]},
                  {"external_references": []},
                  {"external_references": [{"source_name": "mitre-attack", "external_id": "S1/../x"}]}):

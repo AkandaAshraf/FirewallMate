@@ -1,9 +1,16 @@
 #!/bin/sh
 # Stops keys, private files and this PC's own details from leaving it, and
 # commits whose tests did not pass on this PC (tools/local_ci.py).
-# On:  git config core.hooksPath .githooks
+# On:  python tools/hooks.py
 top=$(git rev-parse --show-toplevel) || exit 1
 refs=$(cat)     # git's list of what goes out; both checks read it
+if [ -n "$(git config core.hooksPath)" ]; then
+    echo "note: git runs the hooks of whatever branch you switch to. Change that:  python tools/hooks.py" >&2
+fi
+for hook in "$top"/.githooks/*; do
+    cmp -s "$hook" "$(dirname "$0")/${hook##*/}" ||
+        echo "note: .githooks/${hook##*/} is not what runs here. If you know the change:  python tools/hooks.py" >&2
+done
 for python in "$top/.venv/Scripts/python.exe" "$top/.venv/bin/python" python3 python; do
     if "$python" -c "" >/dev/null 2>&1; then
         printf '%s\n' "$refs" | "$python" "$top/tools/check_private.py" --push "$1" || exit 1

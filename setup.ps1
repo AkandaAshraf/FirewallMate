@@ -56,6 +56,18 @@ $env:PSModulePath = $PSHOME + '\Modules;' + [Environment]::GetFolderPath('Progra
 # the account, where a planted link could turn this write onto another file.
 $env:PSModuleAnalysisCachePath = 'nul'
 
+# Which file a command or a folder is hangs on these too, and an ordinary program can
+# set them for your account. .NET alone in here: a command would itself be looked for
+# on the path. Must stay before the first command.
+$usual = $env:Path, $env:PATHEXT
+$env:SystemRoot = $env:windir = [IO.Path]::GetDirectoryName([Environment]::SystemDirectory)
+$env:SystemDrive = $env:windir.Substring(0, 2)
+$env:Path = '{0};{1};{0}\Wbem;{0}\WindowsPowerShell\v1.0' -f [Environment]::SystemDirectory, $env:windir
+$env:PATHEXT = '.COM;.EXE;.BAT;.CMD'
+$env:ProgramData = $env:ALLUSERSPROFILE = [Environment]::GetFolderPath('CommonApplicationData')
+$env:PUBLIC = [string][Microsoft.Win32.Registry]::GetValue(
+    'HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList', 'Public', '')
+
 $ErrorActionPreference = 'Stop'
 
 # The elevated window closes the moment the script ends. If something fails,
@@ -67,7 +79,7 @@ trap {
     if ($script:loose) {
         # Nothing that ordinary programs can change may run as administrator, at the next
         # sign-in either. A setup that goes well registers the tasks anew, switched on.
-        $off = @(@($apps | ForEach-Object { $_.Task }) + $listsTask + $advisorTask | Where-Object {
+        $off = @(@($apps | ForEach-Object { $_.Task }) + $listsTask + $guardTask + $advisorTask | Where-Object {
             Get-ScheduledTask -TaskName $_ -TaskPath '\' -ErrorAction SilentlyContinue })
         if ($off.Count) { Write-Host '  FirewallMate was switched off. It does not watch this PC until setup has gone well.' }
         foreach ($t in $off) {
@@ -75,21 +87,39 @@ trap {
             catch { Write-Host "  NOT switched off: the task $t. Switch it off in Windows Task Scheduler." }
         }
     }
+    # The Python environment before goes back to its place, or what is started here could not run.
+    if ($script:rebuilding) {
+        try { Restore-Environment (Join-Path $dest '.venv') } catch { $script:noPython = $true }
+    }
     # What watched until now goes on watching, and only that: tasks of both the
     # old and the new program would start two copies at the next sign-in. The AI
     # helper was stopped too, and would be off until then; most have none.
-    try {
-        if ($script:oldInUse -or $script:oldAlone) {
-            foreach ($t in $script:registered) { Unregister-ScheduledTask -TaskName $t -TaskPath '\' -Confirm:$false }
-            Start-ScheduledTask -TaskName 'ZeroTier Sentinel' -ErrorAction Stop
-            Write-Host '  ZeroTier Sentinel was started again.'
-            Start-ScheduledTask -TaskName 'ZeroTier Sentinel Advisor' -ErrorAction Stop
-        } elseif ($script:updating -and -not $script:loose) {
-            Start-ScheduledTask -TaskName 'FirewallMate' -ErrorAction Stop
-            Write-Host '  FirewallMate was started again.'
-            Start-ScheduledTask -TaskName $advisorTask -ErrorAction Stop
+    $again = @()
+    $old = $script:oldInUse -or $script:oldAlone
+    if ($old) {
+        foreach ($t in $script:registered) {
+            try { Unregister-ScheduledTask -TaskName $t -TaskPath '\' -Confirm:$false -ErrorAction Stop }
+            catch { Write-Host "  NOT removed: the task $t. Delete it in Windows Task Scheduler, or two copies will start." }
         }
-    } catch { }
+        # Its folder can be there without its task, and then it is not what watched until now.
+        $old = Test-OurTask 'ZeroTier Sentinel'
+    }
+    if ($old) {
+        $again = 'ZeroTier Sentinel', 'ZeroTier Sentinel Advisor'
+    } elseif ($script:updating -and $script:noPython) {
+        Write-Host '  FirewallMate was not started: its Python environment is not complete.'
+        Write-Host '  It does not watch this PC until setup has gone well.'
+    } elseif ($script:updating -and -not $script:loose) {
+        $again = 'FirewallMate', $advisorTask
+    }
+    if ($again.Count) {
+        try {
+            Set-OnPurpose 'started'
+            Start-ScheduledTask -TaskName $again[0] -ErrorAction Stop
+            Write-Host "  $($again[0]) was started again."
+        } catch { Write-Host "  $($again[0]) could not be started again, so it does not watch this PC now." }
+        try { Start-ScheduledTask -TaskName $again[1] -ErrorAction Stop } catch { }
+    }
     Write-Host ''
     if (-not $NoPause) { try { Read-Host '  Press Enter to close' | Out-Null } catch { } }
     exit 1
@@ -129,6 +159,20 @@ if (-not $isAdmin -or $PSVersionTable.PSVersion.Major -gt 5) {
     if ($Advisor)         { $argList += '-Advisor' }
     if ($AllowUserPython) { $argList += '-AllowUserPython' }
     if ($NoPause)         { $argList += '-NoPause' }
+    # Any program running as you can set variables for your account, and Windows gives them to whatever you start as
+    # administrator. These make Windows PowerShell load code that they name or that lies where they say Windows is, before
+    # a script could do anything about it.
+    $places = 'HKCU:\Environment', 'HKCU:\Volatile Environment', 'HKCU:\Volatile Environment\*',
+                'HKCU:\Software\Microsoft\.NETFramework'
+    $planted = @((Get-Item $places -ErrorAction SilentlyContinue -ErrorVariable unread).Property) -match '^((COR|COMPlus|APPDOMAIN_MANAGER)_|(SystemRoot|windir|SystemDrive)$)'
+    $unread = @($unread | Where-Object { $_.CategoryInfo.Category -ne 'ObjectNotFound' } | ForEach-Object { "$($_.TargetObject)" } | Sort-Object -Unique)
+    $env:Path, $env:PATHEXT = $usual      # this window may be the owner's own
+    if ($planted.Count) {
+      throw "Nothing was started. Your Windows account has settings that make programs with administrator rights load other code: $($planted -join ', '). If you did not set them yourself, a program did, and this PC should be looked at. To go on, remove them under 'Edit environment variables for your account' or, if they are not there, with the Registry Editor in HKEY_CURRENT_USER\Software\Microsoft\.NETFramework."
+    }
+    if ($unread.Count) {
+      throw "Nothing was started. Settings of your Windows account can make programs with administrator rights load other code, and this script could not read them all: $($unread -join ', '). If you did not lock them yourself, a program did, and this PC should be looked at. To go on, let your account read them again, with the Registry Editor."
+    }
     Start-Process $psExe -Verb RunAs -ArgumentList $argList
     exit 0
 }
@@ -169,6 +213,7 @@ $apps = @(
 )
 $advisorTask = 'FirewallMate Advisor'
 $listsTask  = 'FirewallMate Lists'     # downloads the threat lists when the dashboard asks for them
+$guardTask  = 'FirewallMate Guard'     # starts FirewallMate again if it was ended or stands still
 
 # What the program was called up to version 1.6.0, and what it left on a PC.
 $oldDest    = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'ZeroTierSentinel'
@@ -178,9 +223,41 @@ $oldInUse   = $false      # Test-OldInUse; a folder it left behind does not coun
 $oldAlone   = $false      # its tasks are there and FirewallMate's is not: only for what is started after a failure
 $updating   = $false
 $loose      = $false      # ordinary programs can change the program folder
+$rebuilding = $false      # the Python environment is being made; the one before may be set aside
+$noPython   = $false      # and there is none that FirewallMate could run with
 $registered = @()         # tasks that this run added
 
 function Say($text, $colour = 'Gray') { Write-Host "  $text" -ForegroundColor $colour }
+
+function Test-OurTask([string]$Name) {
+    # True if there is such a task and an administrator made it (our_task in
+    # ztmon\install.py). Any account can make a task with one of our names and
+    # stays in charge of it. What it starts says nothing about that. Where Windows
+    # asks nobody for a yes, what an administrator makes can belong to the account.
+    if (-not (Get-ScheduledTask -TaskName $Name -TaskPath '\' -ErrorAction SilentlyContinue)) { return $false }
+    try {
+        $file = New-Object IO.FileInfo ([IO.Path]::Combine($sys32, 'Tasks', $Name))
+        $madeBy = $file.GetAccessControl('Owner').GetOwner([Security.Principal.SecurityIdentifier]).Value
+    } catch { return $false }
+    return $madeBy -in 'S-1-5-18', 'S-1-5-32-544', [Security.Principal.WindowsIdentity]::GetCurrent().Owner.Value
+}
+
+function Remove-ForeignTask([string]$Name) {
+    # Who made it could go on switching it off or deleting it. One of ours stays,
+    # for the way back after a failure.
+    if (-not (Get-ScheduledTask -TaskName $Name -TaskPath '\' -ErrorAction SilentlyContinue) -or (Test-OurTask $Name)) { return }
+    try { Unregister-ScheduledTask -TaskName $Name -TaskPath '\' -Confirm:$false -ErrorAction Stop } catch { }
+    if (Get-ScheduledTask -TaskName $Name -TaskPath '\' -ErrorAction SilentlyContinue) {
+        throw "another account on this PC made a task named $Name, and it could not be deleted. Delete it in Windows Task Scheduler."
+    }
+    Say "removed a task $Name that another account had made" 'Yellow'
+}
+
+function Assert-OurTask([string]$Name) {
+    if (Test-OurTask $Name) { return }
+    try { Unregister-ScheduledTask -TaskName $Name -TaskPath '\' -Confirm:$false -ErrorAction Stop } catch { }
+    throw "the task $Name does not belong to the administrators of this PC, so another account could switch FirewallMate off. Delete it in Windows Task Scheduler."
+}
 
 function Get-OldTasks {
     # The old program's tasks that are really its own: "Active Sessions Monitor"
@@ -238,11 +315,27 @@ function Get-OurChildren {
     return $found.ToArray()
 }
 
+function Set-OnPurpose([string]$Why = 'setup') {
+    # Else the guard would start it again in the middle of this, and the next
+    # start would say that something ended it (say_stopped in ztmon\alive.py).
+    # With 'started' this is over: what ends it from then on is told.
+    # No such key: no version with a guard ran since the PC started.
+    try {
+        $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\FirewallMate running', $true)
+        if (-not $key) { return }
+        $key.SetValue('why', $Why)
+        $key.SetValue('stopped', [string][DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
+        foreach ($name in 'tried', 'told') { $key.DeleteValue($name, $false) }
+        $key.Close()
+    } catch { }
+}
+
 function Close-Windows {
     # The windows of the dashboards: a restart signs them out for good, and nobody
     # wants to find them there after an update. ztmon\window.py knows which those
     # are; an older version does not have it. Nothing about this stops setup, and
     # no Python is started for it that an ordinary program could have changed.
+    Set-OnPurpose          # here, because what follows is left out where the Python is a user's own
     $python = Join-Path $dest '.venv\Scripts\python.exe'
     if (-not [IO.File]::Exists((Join-Path $dest 'ztmon\window.py')) -or -not [IO.File]::Exists($python) -or
         -not (Test-AdminOnlyPath $dest) -or
@@ -254,7 +347,7 @@ function Close-Windows {
 
 function Stop-Dashboards {
     $family = @(Get-OurChildren)       # known only while they all run
-    foreach ($t in @($apps | ForEach-Object { $_.Task }) + $listsTask + $advisorTask + @(Get-OldTasks)) {
+    foreach ($t in @($guardTask) + @($apps | ForEach-Object { $_.Task }) + $listsTask + $advisorTask + @(Get-OldTasks)) {
         if (Get-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue) {
             Stop-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue
         }
@@ -264,7 +357,7 @@ function Stop-Dashboards {
     # running out of the install folder before files are replaced. An earlier
     # version ran straight from the download folder; stop that copy too, or it
     # would keep the port and the new one would never take over.
-    $scripts = @($apps | ForEach-Object { $_.Script }) + 'fetch_lists.py' + 'advisor.py'
+    $scripts = @($apps | ForEach-Object { $_.Script }) + 'fetch_lists.py' + 'advisor.py' + 'guard.py'
     foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='python.exe'" -ErrorAction SilentlyContinue)) {
         $cmd = [string]$p.CommandLine
         if (-not $cmd) { continue }
@@ -348,10 +441,11 @@ function Test-AdminOnlyPath($path) {
 function Clear-PythonEnvironment {
     # Variables that change what Python or pip loads or where pip downloads
     # from. OpenSSL, which pip uses, reads its own: OPENSSL_CONF can name a
-    # library to load, and SSLKEYLOGFILE a file to write.
+    # library to load, and SSLKEYLOGFILE a file to write. LANGUAGE and the like
+    # name a file that no Python with options starts with if it is damaged.
     # Removed from this process only; nothing is written to the registry.
     foreach ($name in @([Environment]::GetEnvironmentVariables('Process').Keys)) {
-        if ($name -match '^(PYTHON|PIP_|PY_PYTHON|CONDA_|SSL_CERT_|VIRTUAL_ENV$|__PYVENV_LAUNCHER__$|REQUESTS_CA_BUNDLE$|CURL_CA_BUNDLE$|OPENSSL_|SSLKEYLOGFILE$)') {
+        if ($name -match '^(PYTHON|PIP_|PY_PYTHON|CONDA_|SSL_CERT_|VIRTUAL_ENV$|__PYVENV_LAUNCHER__$|REQUESTS_CA_BUNDLE$|CURL_CA_BUNDLE$|OPENSSL_|SSLKEYLOGFILE$|LANGUAGE$|LC_|LANG$|TZ$)') {
             [Environment]::SetEnvironmentVariable($name, $null, 'Process')
         }
     }
@@ -627,14 +721,21 @@ function Copy-History($fromDir, $toDir) {
     $line = '^\{(?=.*"ts": ?")(?=.*"kind": ?")(?=.*"severity": ?"(critical|warning|info)").*\}$'
     $utf8 = New-Object Text.UTF8Encoding $false
     $copied = $false
+    $most = 16MB                                            # the program caps it at 5 MB
     foreach ($name in 'events.jsonl', 'alerts.jsonl') {   # notes and alerts
         try {
             $from = New-Object IO.FileInfo (Join-Path $fromDir $name)
             $to = Join-Path $toDir $name
             if (-not $from.Exists -or [IO.File]::Exists($to)) { continue }
             if ($from.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }   # a link: not followed
-            if ($from.Length -gt 16MB) { continue }                                      # the program caps it at 5 MB
-            $kept = @(@([IO.File]::ReadAllLines($from.FullName, $utf8)) -cmatch $line |
+            # What is read counts: it can grow, or become another file, after somebody asked its size
+            $read = New-Object byte[] ($most + 1); $count = 0
+            $stream = $from.OpenRead()
+            try { while ($part = $stream.Read($read, $count, $read.Length - $count)) { $count += $part } }
+            finally { $stream.Dispose() }
+            if ($count -gt $most) { continue }
+            $lines = $utf8.GetString($read, 0, $count).TrimStart([char]0xFEFF) -split '\r\n|\r|\n'
+            $kept = @($lines -cmatch $line |
                 ForEach-Object { $_.Substring(0, $_.Length - 1) + ', "unverified": true}' })
             if (-not $kept.Count) { continue }
             [IO.File]::WriteAllLines($to, [string[]]$kept, $utf8)
@@ -677,16 +778,22 @@ function Remove-OldProgram {
     }
     if ([IO.Directory]::Exists($oldDest)) {
         if (Test-AdminOnlyPath $oldDest) {
-            # What the old program had started outlives it for a moment and keeps its folder open:
-            # ten seconds of patience. FirewallMate is in place, so a folder in use must not stop it.
-            for ($try = 1; $try -le 20; $try++) {
-                try { Remove-Tree $oldDest; Say "removed program   $oldDest" 'DarkGray'; break }
-                catch {
-                    if ($try -eq 20) { Say "NOT removed completely: $oldDest ($($_.Exception.Message)). Delete it yourself." 'Yellow' }
-                    else { Start-Sleep -Milliseconds 500 }
-                }
-            }
+            # FirewallMate is in place, so a folder in use must not stop it.
+            Remove-Soon $oldDest 'program'
         } else { Say "NOT removed: ordinary programs can change $oldDest. Delete it yourself." 'Yellow' }
+    }
+}
+
+function Remove-Soon($path, $what) {
+    # What a program had started outlives it for a moment and keeps its folder open, and
+    # any program can hold a file open that it may read: ten seconds of patience, and then
+    # it is said what stays. What comes after this must not be left out because of it.
+    for ($try = 1; $try -le 20; $try++) {
+        try { Remove-Tree $path; Say "removed $($what.PadRight(9)) $path" 'DarkGray'; return }
+        catch {
+            if ($try -eq 20) { Say "NOT removed completely: $path ($($_.Exception.Message)). Delete it yourself." 'Yellow' }
+            else { Start-Sleep -Milliseconds 500 }
+        }
     }
 }
 
@@ -714,6 +821,21 @@ function Move-Soon($from, $to) {
         try { [IO.Directory]::Move($from, $to); return } catch { if ($i -ge 40) { throw } }
         Start-Sleep -Milliseconds 250
     }
+}
+
+function Restore-Environment($venv) {
+    # A new Python environment is made while the one before is set aside, as
+    # .venv-old. It goes back if the new one was not finished, now or by a setup
+    # that was cut off. The new one says itself that it was finished: whether the
+    # old one could be deleted then says nothing, any program can hold a file open.
+    $old = "$venv-old"
+    if (-not [IO.Directory]::Exists($old)) { return }
+    if ([IO.File]::Exists((Join-Path $venv 'setup-done'))) { try { Remove-Tree $old } catch { }; return }
+    for ($i = 1; ; $i++) {
+        try { Remove-Tree $venv; break } catch { if ($i -ge 40) { throw } }
+        Start-Sleep -Milliseconds 250
+    }
+    Move-Soon $old $venv
 }
 
 function Install-Parts($src, $dest, [string[]]$parts) {
@@ -789,11 +911,13 @@ function Show-SwitchedOffRules {
         Say "  $label" 'Yellow'
     }
     Say 'Switch them back on in Windows Defender Firewall if you want them.' 'Yellow'
+    if (-not $Purge) { Say 'Or reinstall, and switch them on from the dashboard.' 'Yellow' }
 }
 
 function Show-HardenedRules {
     # The same for the rules harden.ps1 switched off. Its undo log is in the
     # state folder, so once that is gone "harden.ps1 -Undo" has nothing to go by.
+    # Without -Purge only the script is gone, and a new install brings it back.
     $entries = @(Get-OffRules 'harden-log.json' 'disabled')
     if (-not $entries.Count) { return }
     Say "$($entries.Count) firewall rule(s) switched off by harden.ps1 stay off:" 'Yellow'
@@ -802,7 +926,8 @@ function Show-HardenedRules {
         if ($label.Length -gt 100) { $label = $label.Substring(0, 100) }
         Say "  $label" 'Yellow'
     }
-    Say 'harden.ps1 -Undo cannot restore them after this; use Windows Defender Firewall.' 'Yellow'
+    if ($Purge) { Say 'harden.ps1 -Undo cannot restore them after this; use Windows Defender Firewall.' 'Yellow' }
+    else { Say 'Reinstall to restore them with harden.ps1 -Undo, or use Windows Defender Firewall.' 'Yellow' }
 }
 
 function Get-RoamingFolder($account) {
@@ -832,7 +957,11 @@ function Test-OurBlock($rule, $ip) {
 
 function Remove-OurBlocks {
     $removed = 0
-    foreach ($rule in @(Get-NetFirewallRule -DisplayName 'FirewallMate Block *', 'ZTSentinel Block *' -ErrorAction SilentlyContinue)) {
+    $found = @(Get-NetFirewallRule -DisplayName 'FirewallMate Block *', 'ZTSentinel Block *' -ErrorAction SilentlyContinue)
+    # and one of ours that somebody gave another name since: it still blocks
+    $known = @($found | ForEach-Object { [string]$_.Name })
+    $found += @(Get-NetFirewallRule -Name 'FirewallMate-Block-*' -ErrorAction SilentlyContinue | Where-Object { [string]$_.Name -notin $known })
+    foreach ($rule in $found) {
         $name = [string]$rule.DisplayName
         if (Test-OurBlock $rule ($name -split ' ')[-1]) {
             $rule | Remove-NetFirewallRule -Confirm:$false
@@ -873,38 +1002,42 @@ function Show-WhatStays {
 if ($Uninstall) {
     Write-Host ''
     Say 'FirewallMate - uninstall' 'Cyan'
+    # A folder that is a process's current one cannot be deleted, and this may have been started in the program's.
+    [Environment]::CurrentDirectory = $sys32
     $ownUninstaller = Join-Path $dest 'unins000.exe'
     if (Test-Path -LiteralPath $ownUninstaller) {
         # Installed with the one-file installer: its own uninstaller also removes
         # the entry in Windows' list of apps, and does what is below by itself.
+        # What it has to say goes to no window here, so that is said below too,
+        # and which rules stay off while their record is still there.
         $how = @('/SILENT', '/SUPPRESSMSGBOXES')
-        if ($Purge) { $how += '/PURGE' }
-        $run = Start-Process $ownUninstaller -ArgumentList $how -Wait -PassThru
+        if ($Purge) { $how += '/PURGE'; Show-SwitchedOffRules; Show-HardenedRules }
+        # -NoNewWindow so that Windows starts this very file: otherwise the account's settings can say what starts
+        # an .exe. -Wait also waits for the copy of itself that the uninstaller goes on in.
+        $run = Start-Process $ownUninstaller -ArgumentList $how -Wait -PassThru -NoNewWindow
         if ($run.ExitCode -ne 0) { throw "the uninstaller stopped with code $($run.ExitCode)" }
-        Say 'Uninstalled.' 'Green'
-        if (-not $NoPause) { Read-Host '  Press Enter to close' | Out-Null }
-        exit 0
-    }
-    Close-Windows
-    Stop-Dashboards
-    foreach ($t in @($apps | ForEach-Object { $_.Task }) + $listsTask + $advisorTask) {
-        if (Get-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue) {
-            Unregister-ScheduledTask -TaskName $t -Confirm:$false
-            Say "removed task      $t" 'DarkGray'
+        if ($Purge) { Remove-OurBlocks }
+    } else {
+        Close-Windows
+        Stop-Dashboards
+        foreach ($t in @($guardTask) + @($apps | ForEach-Object { $_.Task }) + $listsTask + $advisorTask) {
+            if (Get-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue) {
+                Unregister-ScheduledTask -TaskName $t -Confirm:$false
+                Say "removed task      $t" 'DarkGray'
+            }
         }
-    }
-    foreach ($a in $apps) {
-        $lnk = Join-Path $DesktopDir $a.Link
-        if (Test-Path -LiteralPath $lnk) { Remove-Item -LiteralPath $lnk -Force; Say "removed shortcut  $($a.Link)" 'DarkGray' }
-    }
-    Remove-Item -LiteralPath 'HKLM:\SOFTWARE\Classes\AppUserModelId\FirewallMate' -Recurse -Force -ErrorAction SilentlyContinue
-    if ((Test-Path -LiteralPath $menuDir) -and (Test-AdminOnlyPath $menuDir)) {
-        Remove-Tree $menuDir
-        Say 'removed the Start menu folder' 'DarkGray'
-    }
-    if (Test-Path -LiteralPath $dest) {
-        Remove-Tree $dest
-        Say "removed program   $dest" 'DarkGray'
+        foreach ($a in $apps) {
+            $lnk = Join-Path $DesktopDir $a.Link
+            if (-not (Test-Path -LiteralPath $lnk)) { continue }
+            try { Remove-Item -LiteralPath $lnk -Force -ErrorAction Stop; Say "removed shortcut  $($a.Link)" 'DarkGray' }
+            catch { Say "NOT removed: $lnk ($($_.Exception.Message)). Delete it yourself." 'Yellow' }
+        }
+        Remove-Item -LiteralPath 'HKLM:\SOFTWARE\Classes\AppUserModelId\FirewallMate' -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath 'HKLM:\SOFTWARE\FirewallMate running' -Recurse -Force -ErrorAction SilentlyContinue
+        if ((Test-Path -LiteralPath $menuDir) -and (Test-AdminOnlyPath $menuDir)) { Remove-Soon $menuDir 'menu' }
+        # The blocks before the program: if this fails, setup is still there to be run again.
+        if ($Purge) { Remove-OurBlocks }
+        if (Test-Path -LiteralPath $dest) { Remove-Soon $dest 'program' }
     }
     foreach ($name in 'FirewallMate', 'ZeroTierSentinel') {
         if (Test-Path -LiteralPath (Join-Path (Get-RoamingFolder $ForUser) "$name\claude-key.bin")) {
@@ -915,26 +1048,21 @@ if ($Uninstall) {
     if ($Purge) {
         Show-SwitchedOffRules
         Show-HardenedRules
-        if (Test-LockedDir $dataDir) { Remove-Tree $dataDir; Say "removed state     $dataDir" 'DarkGray' }
+        if (Test-LockedDir $dataDir) { Remove-Soon $dataDir 'state' }
         elseif (Test-Path -LiteralPath $dataDir) {
             Say "NOT removed: $dataDir is not locked down, so what is in it may be links. Delete it yourself." 'Yellow'
         }
         # what version 1.6.0 and older left behind, unless that program is still installed
         if (-not [IO.Directory]::Exists($oldDest) -and (Test-LockedDir $oldDataDir)) {
-            Remove-Tree $oldDataDir
-            Say "removed state     $oldDataDir" 'DarkGray'
+            Remove-Soon $oldDataDir 'state'
         }
         Show-WhatStays
-        Remove-OurBlocks
     } else {
         Say ''
         Say "Kept your alert history and trusted list in $dataDir"
         Say 'The firewall blocks you added stay ACTIVE. Use -Uninstall -Purge to remove those too.'
-        $off = @(Get-OffRules 'firewall-off.json' 'off').Count
-        if ($off) {
-            Say "$off firewall rule(s) you switched off on the dashboard stay off. Reinstall to"
-            Say 'switch them on from the dashboard, or use Windows Defender Firewall.'
-        }
+        Show-SwitchedOffRules
+        Show-HardenedRules
         Show-WhatStays
     }
     Write-Host ''
@@ -1017,7 +1145,7 @@ if ($userPython) {
 $oldInstalled = [IO.Directory]::Exists($oldDest) -or @(Get-OldTasks).Count -gt 0
 if ($oldInstalled) { Say 'ZeroTier Sentinel (the old name) is installed; it is being replaced.' 'Cyan' }
 $oldInUse = Test-OldInUse
-$updating = $null -ne (Get-ScheduledTask -TaskName 'FirewallMate' -TaskPath '\' -ErrorAction SilentlyContinue)
+$updating = Test-OurTask 'FirewallMate'
 $oldAlone = -not $updating -and @(Get-OldTasks).Count -gt 0
 Close-Windows
 # Whose it is. An update stays with whom the program belongs to, whoever runs it now.
@@ -1043,7 +1171,7 @@ if (-not (Test-AdminOnlyPath $dest)) {
     throw "$dest is writable by non-administrators; refusing to register an elevated task that runs from it."
 }
 if ((Resolve-Path $src).Path -ne (Resolve-Path $dest).Path) {
-    $files = 'sentinel_app.py', 'sessions_app.py', 'fetch_lists.py', 'advisor.py', 'launch.ps1',
+    $files = 'sentinel_app.py', 'sessions_app.py', 'fetch_lists.py', 'advisor.py', 'guard.py', 'launch.ps1',
              'restart.ps1', 'harden.ps1', 'setup.ps1', 'requirements.txt',
              'README.md', 'SECURITY.md', 'LICENSE' | Where-Object { Test-Path -LiteralPath (Join-Path $src $_) }
     Install-Parts $src $dest (@('ztmon', 'static', 'templates') + $files)
@@ -1064,13 +1192,17 @@ try {
     $venv = Join-Path $dest '.venv'
     $venvPython = Join-Path $venv 'Scripts\python.exe'
     $venvOk = $false
+    $rebuilding = $true
+    Restore-Environment $venv          # if a setup was cut off
+    $noPython = -not ([IO.File]::Exists("$(Get-VenvHome $venv)\python.exe") -and
+                      [IO.Directory]::Exists((Join-Path $venv 'Lib\site-packages\flask')))
     # An environment built from a different Python (an earlier install may
     # have used a per-user one) is rebuilt, not reused.
     $sameBase = [string]::Equals((Get-VenvHome $venv), (Split-Path -Parent $basePython).TrimEnd('\'),
                                  [StringComparison]::OrdinalIgnoreCase)
     if ($sameBase -and (Test-Path -LiteralPath $venvPython)) { $venvOk = Test-PythonRuns $venvPython }
     if (-not $venvOk) {
-        if (Test-Path -LiteralPath $venv) { Remove-Item -LiteralPath $venv -Recurse -Force }
+        if (Test-Path -LiteralPath $venv) { Move-Soon $venv "$venv-old" }
         & $basePython -I -m venv --without-pip $venv
         if ($LASTEXITCODE -ne 0) { throw 'could not create the Python environment' }
     }
@@ -1100,6 +1232,9 @@ try {
         --index-url https://pypi.org/simple --disable-pip-version-check --no-input --quiet `
         -r (Join-Path $dest 'requirements.txt')
     if ($LASTEXITCODE -ne 0) { throw 'pip could not install the dependencies - check your internet connection and run setup again' }
+    [IO.File]::WriteAllText((Join-Path $venv 'setup-done'), '')
+    $rebuilding = $noPython = $false
+    Restore-Environment $venv          # it is finished, so this deletes the one before
 } finally {
     $env:TEMP = $oldTemp[0]
     $env:TMP  = $oldTemp[1]
@@ -1147,7 +1282,8 @@ Protect-DataDir   # re-apply so carried-over files inherit the locked-down ACL
 
 # --- scheduled tasks and shortcuts ----------------------------------------
 # Whoever had the advisor task, the old one or this, gets it anew.
-if (Get-ScheduledTask -TaskName 'ZeroTier Sentinel Advisor', $advisorTask -ErrorAction SilentlyContinue) { $Advisor = $true }
+if ((Test-OurTask 'ZeroTier Sentinel Advisor') -or (Test-OurTask $advisorTask)) { $Advisor = $true }
+foreach ($t in @($apps | ForEach-Object { $_.Task }) + $listsTask + $guardTask + $advisorTask) { Remove-ForeignTask $t }
 $shell = New-Object -ComObject WScript.Shell
 [void][IO.Directory]::CreateDirectory($menuDir)
 foreach ($a in $apps) {
@@ -1173,6 +1309,7 @@ foreach ($a in $apps) {
     $new = -not (Get-ScheduledTask -TaskName $a.Task -TaskPath '\' -ErrorAction SilentlyContinue)
     Register-ScheduledTask @params | Out-Null
     if ($new) { $registered += $a.Task }
+    Assert-OurTask $a.Task
     $auto = 'on demand'
     if ($params.ContainsKey('Trigger')) { $auto = 'starts at sign-in' }
     Say "task      $($a.Task.PadRight(26)) port $($a.Port)  ($auto)" 'Green'
@@ -1190,9 +1327,9 @@ foreach ($a in $apps) {
     Say "shortcut  $($a.Link)" 'Green'
 }
 
-# --- the part that downloads the threat lists: unelevated, on demand -------
-# It does nothing until the dashboard starts it, and that only after the owner
-# answered the question on its page with yes.
+# --- the part that downloads patterns and threat lists: unelevated, on demand
+# It does nothing until the dashboard starts it: for the detection patterns once
+# a day unless the owner switched that off, for the lists only after a yes.
 $action = New-ScheduledTaskAction -Execute $pythonw `
     -Argument "$pythonFlags `"$(Join-Path $dest 'fetch_lists.py')`" --port $($apps[0].Port)" -WorkingDirectory $dest
 $principal = New-ScheduledTaskPrincipal -UserId $ForUser -LogonType Interactive -RunLevel Limited
@@ -1201,7 +1338,29 @@ $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoi
 if (-not (Get-ScheduledTask -TaskName $listsTask -TaskPath '\' -ErrorAction SilentlyContinue)) { $registered += $listsTask }
 Register-ScheduledTask -TaskName $listsTask -Action $action -Principal $principal -Settings $settings -Force `
     -Description 'Downloads the threat lists when FirewallMate asks for them (runs without admin rights)' | Out-Null
+Assert-OurTask $listsTask
 Say "task      $($listsTask.PadRight(26)) (unelevated, on demand)" 'Green'
+
+# --- the guard: starts FirewallMate again if it was ended or stands still ---
+# Not where FirewallMate is not to start by itself.
+if ($NoAutoStart) {
+    if (Get-ScheduledTask -TaskName $guardTask -TaskPath '\' -ErrorAction SilentlyContinue) {
+        Unregister-ScheduledTask -TaskName $guardTask -TaskPath '\' -Confirm:$false
+    }
+} else {
+    $action = New-ScheduledTaskAction -Execute $pythonw `
+        -Argument "$pythonFlags `"$(Join-Path $dest 'guard.py')`"" -WorkingDirectory $dest
+    $principal = New-ScheduledTaskPrincipal -UserId $ForUser -LogonType Interactive -RunLevel Highest
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+        -ExecutionTimeLimit (New-TimeSpan -Minutes 4) -MultipleInstances IgnoreNew -StartWhenAvailable
+    $trigger = New-ScheduledTaskTrigger -Once -At ([datetime]'2026-01-01') -RepetitionInterval (New-TimeSpan -Minutes 5)
+    if (-not (Get-ScheduledTask -TaskName $guardTask -TaskPath '\' -ErrorAction SilentlyContinue)) { $registered += $guardTask }
+    Register-ScheduledTask -TaskName $guardTask -Action $action -Principal $principal `
+        -Settings $settings -Trigger $trigger -Force `
+        -Description 'Starts FirewallMate again if it was ended or stands still, and does nothing else' | Out-Null
+    Assert-OurTask $guardTask
+    Say "task      $($guardTask.PadRight(26)) (every five minutes)" 'Green'
+}
 
 # --- optional AI advisor: an ordinary, unelevated task ---------------------
 if ($Advisor) {
@@ -1216,6 +1375,7 @@ if ($Advisor) {
     Register-ScheduledTask -TaskName $advisorTask -Action $action -Principal $principal `
         -Settings $settings -Trigger $trigger -Force `
         -Description 'Optional AI second opinion on FirewallMate findings (runs without admin rights)' | Out-Null
+    Assert-OurTask $advisorTask
     Say "task      $($advisorTask.PadRight(26)) (unelevated, starts at sign-in)" 'Green'
     Say '          choose an AI on the dashboard, under Set up the AI' 'DarkGray'
 }
@@ -1250,16 +1410,19 @@ if (-not $isAdminAccount) {
 }
 
 try {
-    Start-ScheduledTask -TaskName 'FirewallMate'
+    Set-OnPurpose 'started'
+    Start-ScheduledTask -TaskName 'FirewallMate' -ErrorAction Stop
+    # Windows says only that it was asked, not how the program fares, nor whether that account is signed in.
     Write-Host ''
-    Say 'FirewallMate started - it is watching now.' 'Cyan'
+    Say 'Windows was asked to start FirewallMate.' 'Cyan'
+    if ($ForUser -eq $askedFor) { Say 'Open it with its shortcut to see whether it watches this PC.' 'Cyan' }
 } catch {
     Write-Host ''
     Say "Could not start FirewallMate automatically: $($_.Exception.Message)" 'Yellow'
 }
 # Setup stopped the advisor along with everything else; start it again rather
 # than leave it off until the next sign-in. With no provider chosen it exits.
-if (Get-ScheduledTask -TaskName $advisorTask -ErrorAction SilentlyContinue) {
+if (Test-OurTask $advisorTask) {
     try { Start-ScheduledTask -TaskName $advisorTask } catch { }
 }
 

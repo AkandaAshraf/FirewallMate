@@ -26,7 +26,8 @@ section 5A of the [licence](LICENSE) has the exact rules. Companies ask first.
 |---|---|---|
 | `sentinel_app.py`, `sessions_app.py` | administrator (scheduled task, "highest privileges") | read the Security log, file-share sessions and firewall rules; add block rules; close a remote-control program when you ask for it |
 | `ztmon/collect.ps1` | administrator (started by the above) | the read-only collector |
-| `fetch_lists.py` (only if you switched the threat lists on) | ordinary user | downloads them once a day and ends |
+| `guard.py` | administrator (scheduled task, every five minutes) | starts `sentinel_app.py` again if it was ended; ends it first if it stands still; notifies you if that does not help. It reads nothing but the sign of life, and ends at once if all is well |
+| `fetch_lists.py` | ordinary user | downloads the detection patterns once a day unless you switched that off, and the threat lists if you switched them on; ends when that is done |
 | `advisor.py` (optional) | ordinary user | talks to a language model; deliberately not elevated |
 | `ztmon/open.py` or `launch.ps1`, the browser window | ordinary user | opens the dashboard |
 | the installer, `ztmon/install.py`, `setup.ps1` | administrator (after the Windows prompt) | copies the program, locks down the state folder, registers the tasks |
@@ -55,6 +56,9 @@ Windows Security log and from there in this program.
   through environment variables and the scripts themselves are constants
   (`ztmon/core.py: run_powershell`). An account name such as
   `$(Start-Process calc)` is displayed, not run.
+- In an alert a name that a caller chose stands in quotation marks. It has none itself, and is cut after 32
+  characters, so that it does not read as a sentence of FirewallMate. The name of a ZeroTier network is shown in the
+  same way, with a little more room.
 - In the page they are HTML-escaped, and a Content-Security-Policy forbids
   inline script, so a missed escape would still not execute.
 - Control and bidirectional-override characters are stripped and lengths
@@ -71,21 +75,25 @@ Windows Security log and from there in this program.
   already running under your own account" below.
 - OpenVPN config files are read by the elevated collector from folders an
   ordinary account can write (`%USERPROFILE%\OpenVPN\config`, OpenVPN
-  Connect's profiles). So a planted file or link cannot turn that into a way
-  to read something only administrators may: links are not followed, files
+  Connect's profiles). So that a planted file or link does not turn that into a way
+  to read something only administrators may, links are not followed, files
   over 256 KB are not read, at most 64 files are read, and only the
   settings on a fixed list leave the collector, each with at most six words of up
   to 96 characters (a port, a protocol, an address, a server name). Of eight
   others, such as `secret` and `plugin`, only the name does. What stands between
   tags (keys and certificates) is skipped, except the server lines of a
   `<connection>`; of each tag only the name is kept. Each file and every folder above it is
-  checked again for a link right before it is opened, since a folder can be
-  swapped for one after it was listed. A file is opened so that a program
+  checked again for a link right before it is opened, and once more when it is open, since a
+  folder can be swapped for one after it was listed. What remains is a very short moment: a program
+  that puts a link there after the first of these checks and takes it away before the second can have
+  a config file of the same name read elsewhere, and of that file too only those settings leave.
+  A file is opened so that a program
   writing to it does not stop the read; a program that locks it outright
   only makes it "could not be checked", which is itself a finding. Software
   running as you could still hold a config file in a way that makes the
-  collector wait on it (an opportunistic lock); the pass then times out and
-  FirewallMate's "not watching" alert fires, which is loud, not silent.
+  collector wait on it (an opportunistic lock); the pass then times out. After three
+  of those in a row FirewallMate's "not watching" alert comes. A program that lets each third pass through
+  avoids that, and FirewallMate then sees only what each third pass finds, beside the events that Windows sends.
   WireGuard is asked only through the
   `wg.exe` in Program Files, one field at a time (`wg show all <field>`), so
   its private keys are never printed, and each call is stopped after five
@@ -93,7 +101,7 @@ Windows Security log and from there in this program.
 
 *Also considered:* evading detection. Addresses are compared in canonical
 form (IPv4-mapped IPv6 and zone suffixes are normalised), ZeroTier membership
-is decided from the adapter's real prefix length, account names ending in `$`
+is decided from the adapter's real prefix length and the routes of the network, account names ending in `$`
 are not blanket-ignored, and a firewall rule's `RemoteAddress` scope is only
 treated as narrowing if it cannot include a ZeroTier subnet (anything
 unparseable counts as open) and lets in no more than 65,536 addresses on the internet. Each check runs on its own: if something it read
@@ -103,8 +111,9 @@ makes one fail, the others go on, and a finding says which one failed.
 service behind it) can let in a device, give it the address of another one, and change the routes
 and DNS servers this PC takes from the network. Trust by address would follow. So the number of the device
 behind each address is kept, trust stops when it is another one, and new devices, new networks and changed
-settings are told (`ztmon/mesh.py`). That number comes from the network card address that ZeroTier makes
-from it. ZeroTier drops what is sent with another one, unless the network allows that device to be a bridge,
+settings are told (`ztmon/mesh.py`). An address on the internet is compared with the threat lists and the
+detection patterns also if a route of the network leads to it.
+The number of a device comes from the network card address that ZeroTier makes from it. ZeroTier drops what is sent with another one, unless the network allows that device to be a bridge,
 so somebody who can change the network can also get round this. It is one more chance to notice, not
 a wall: what keeps a stranger out of this PC is still the firewall.
 
@@ -116,8 +125,9 @@ same-origin (DNS rebinding).
 
 *Defence* (`ztmon/web.py`):
 
-- requests whose `Host` header is not `127.0.0.1:<port>` or
-  `localhost:<port>` are refused, which defeats DNS rebinding;
+- requests whose `Host` header is not `127.0.0.1:<port>` are refused, which
+  defeats DNS rebinding. `localhost` is refused too: a browser can take that
+  name for `[::1]`, where another account on the PC may be listening;
 - requests that the browser marks as coming from another site are refused, and
   so is every request other than a reading one (GET) whose `Origin` or `Referer`
   names anything but the dashboard's own origin;
@@ -137,7 +147,8 @@ The card's full check looks at the programs that firewall rules name, with
 administrator rights. Any program can create a file that a rule names, so the
 check only reads permissions, only on this PC's own fixed drives, follows no
 links (a path could otherwise lead this elevated process to sign in to
-another PC), and runs in the background with a time limit. A program that
+another PC), and runs in the background with a time limit. It looks for a link once for each
+folder, so one that is put there later is followed until that check ends. A program that
 holds a file open to stall it gets "not known" for that file, never "fine",
 and delays neither the list nor a switch; files that stalled it are asked
 about last the next time.
@@ -162,8 +173,9 @@ made it, including a program running as you, is moved aside whole
 with its permissions and checked to be empty. An access key, trusted list or
 firewall undo log found in a folder that was not locked down is never used;
 only the alert history is copied across, as data to display, with each line
-marked as unverified. A link placed
-inside the folder is never followed.
+marked as unverified, and no file of more than 16 MB. A link that is found
+inside the folder is not followed. One that is put there in the moment of copying can be;
+of what is behind it, too, only lines that are alerts come over.
 Without the key the dashboards return 401 for every page and API call.
 
 The key is never sent to a listener that has not proved it holds the same
@@ -173,8 +185,10 @@ key, and never placed in an address or a cookie (`ztmon/web.py`):
   The shortcut, `restart.ps1`, the advisor and the dashboards' own
   "already running" check ask this first. If the answer is wrong they stop
   and say that another program is using the port; that program has been sent
-  a random number and nothing else. The port is part of the hash, so one
-  dashboard's answer cannot be passed off as the other's.
+  a random number and nothing else. If FirewallMate itself has the port and
+  does not answer, the shortcut says that instead; `restart.ps1` cannot tell
+  the two apart and names both. The port is part of the
+  hash, so one dashboard's answer cannot be passed off as the other's.
 - the browser is opened with a one-time ticket,
   `/?t=<ms>.<nonce>.<HMAC-SHA256(key, "zts-ticket|<port>|<ms>|<nonce>")>`. It
   works once, for one minute, on one port, and not on a dashboard that
@@ -187,11 +201,19 @@ key, and never placed in an address or a cookie (`ztmon/web.py`):
   without its contents. The second value is handed over after the `#` of the
   address, which a browser sends to nobody, and is kept in the window's
   `sessionStorage`, which browsers keep apart for each port.
+- a program that had a dashboard's port for a while can have left a page of its
+  own in the browser, stored under the same address. So each dashboard has a
+  browser profile of its own, and at the first opening after each start of the
+  dashboard the shortcut removes what the browser stored of pages there, before
+  any ticket is handed out. If that cannot be done, because another window of
+  that profile stays open or a file is held, the page opens in a new, empty
+  profile. This needs Brave, Chrome, Chromium or Edge: without one of them the
+  page opens in your everyday browser, where nothing is removed.
 - every answer carries a random number that is new at each start of the
   dashboard (`X-ZTS-Run`) and opens nothing. A signed-in page repeats it, unseen,
   at the end of its title. By that the shortcut knows a window that is still
-  signed in; it counts only in the browser that uses the dashboards' own
-  profile folder, so a page in your everyday browser with the same title is not
+  signed in; it counts only in a browser that uses the dashboards' own
+  profile folders, so a page in your everyday browser with the same title is not
   taken for it. A program running as you can start that browser with a page of
   its own, and the shortcut would then show that one; it can change that browser
   in other ways too. An update and the shortcut only ask the other windows of
@@ -230,7 +252,16 @@ administrator without a prompt.
 
 - **The program.** Setup installs to `C:\Program Files\FirewallMate` and
   refuses to register the elevated tasks if that folder, or any folder above
-  it, could be changed or swapped by anyone but administrators.
+  it, could be changed or swapped by anyone but administrators. That can
+  change later: so an installed FirewallMate looks again a minute after each start and once a day, at every
+  file of the program and of the Python that runs it. If others can change one, it says which, also with
+  the notifications switched off, and goes on watching.
+- **The tasks.** Any account on the PC can make a task in Windows' Task
+  Scheduler, also one with a name that FirewallMate uses. Setup takes an
+  existing task for its own only if Windows' record says that administrators
+  made it. One that another account made is removed, and after registering its
+  own tasks setup looks at the owner of each again, and stops if it is not
+  the administrators.
 - **The installer.** It loads no library that lies beside it, unpacks nothing it
   runs with administrator rights to a place ordinary programs can write (Inno
   Setup's own part goes to a new folder closed to them), and starts no
@@ -262,11 +293,14 @@ administrator without a prompt.
   folder first. Every script that runs elevated (the collector, setup, harden,
   restart, and every script the dashboards run) begins by setting the module
   path to the two folders only administrators can write, so a module planted
-  under your profile is never loaded. PowerShell is started from the system
+  under your profile is never loaded. The scripts that you start yourself also take
+  their commands from Windows' own folders only, whatever your `PATH` says, and
+  ask Windows where its folders are. PowerShell is started from the system
   folder Windows reports, not from `%SystemRoot%`. What the dashboards start
   (the collector and their other scripts) is given a short list of variables made
-  for it, without those that make the .NET runtime load a profiler. For setup,
-  harden and restart that is not so: see the residual risk below.
+  for it, without those that make the .NET runtime load a profiler, and with the
+  one that says no, so that .NET does not ask the settings of your account. For
+  setup, harden and restart that is not so: see the residual risk below.
 - **State.** An installed copy keeps its state in `C:\ProgramData\FirewallMate`
   whatever `ZTSENTINEL_DATA`, `%ProgramData%` or `%ProgramFiles%` say; those
   folders are asked of Windows. See threat 3 for how that folder is trusted.
@@ -274,7 +308,8 @@ administrator without a prompt.
   folder, creates that folder before it changes anything, and `-Undo` refuses
   a log in a folder that is not locked down. Even then `-Undo` does not take
   the log's word: a rule is switched back on only if it is still an inbound
-  Allow rule that is off, names no program and no port, and applies on the
+  Allow rule that is off, names no program and no port (or every port, as 1-65535),
+  and applies on the
   Public profile, which is exactly what `harden.ps1` switches off.
 - **The Firewall card's record.** Rules switched off from the dashboard are
   listed in `firewall-off.json` in that folder, written before the rule is
@@ -297,14 +332,23 @@ administrator without a prompt.
 people who cannot install Python for all users. A per-user Python lives in
 your profile, any program can modify it, and the elevated tasks load it. Setup
 prints a warning and continues. The files you run setup from are trusted as
-you downloaded them: check the release's checksum before installing.
+you downloaded them: check the release's checksum before installing. From the zip that is
+not enough by itself: any program of yours can change the unpacked files until setup has copied
+them, also after you agreed to Windows' question, and setup cannot tell. The one-file installer can
+be changed only until you start it, so prefer that one, and start it right after comparing its checksum.
 `setup.ps1`, `harden.ps1` and `restart.ps1`, which you start yourself, get the
 settings of your account from Windows, as does everything that you start as
-administrator, and they cannot leave them all out. The one-file installer starts
+administrator, and they cannot leave them all out. Before they ask for administrator rights they
+look among your variables, and in the account's settings for .NET, for those that make Windows PowerShell load
+other code or say that Windows is in another folder, and start nothing if there is one or if such a place cannot
+be read. A program that sets one after that look, also while Windows asks you, is not
+seen. The one-file installer starts
 no PowerShell, and the dashboards do not need these scripts to watch, warn or block.
 PowerShell, also when elevated, writes a small start-up cache
-(`StartupProfileData-NonInteractive`) in the account's own folder; no setting
-moves it. FirewallMate reads nothing from there. Temporary files of these
+(`StartupProfileData-NonInteractive`) in the account's own folder, or where the account's settings say that this
+folder is. A program running as you can put a link there, and PowerShell then writes over the start of another file,
+also one that only administrators can change. What it writes is its cache, not what that program
+would like. FirewallMate reads nothing from there. Temporary files of these
 scripts are in the same account's `Temp` folder. The shortcuts lie on the desktop
 all accounts share, where only administrators can change them.
 
@@ -459,6 +503,13 @@ the firewall's service is stopped, whether it is off for a network adapter
 is on (this does not name it), names
 of local processes that own a connection, and the product names of other VPNs
 with whether each is connected (never their names, servers or addresses).
+Also without a connection, the file name of a program that waits for connections, that a
+firewall rule lets in, that a detection pattern matches (with the id of the pattern), that has
+or resembles the name of one of Windows' own, or that is a browser behind a failed sign-in.
+For each ZeroTier network, under a label: its status, its type, whether it may route all
+traffic or global addresses and whether it is bridged, and which of its settings changed,
+never to what; and how many ZeroTier devices there are. How many addresses are blocked and how many entries are trusted,
+and which of FirewallMate's own checks failed.
 For a connection with a listed address: its direction and port, the program's file name, which
 kind of list it was, how many such addresses, and whether one is this PC's router or DNS
 server, never the address.
@@ -497,7 +548,8 @@ blocked; or blocks that were never made being believed.
   servers. An address such an account merely signed in from is not covered, or
   one sign-in with a stolen password would protect the thief. Not knowing is a no:
   a stale reading, a trusted list that cannot be read, or router and DNS
-  addresses that could not be read, means no block;
+  addresses that could not be read, means no block. If the trusted list cannot be read
+  for five minutes, you are told;
 - a blocked machine cannot free itself by announcing itself as a router or a DNS
   server. While a router from the time of the block is still there, the block stays
   and a warning says what the machine did. In another network, where the routers from
@@ -515,9 +567,10 @@ blocked; or blocks that were never made being believed.
   restart: a notification says so once, and the page until you choose again;
 - the block test (`ztmon/prove.py`) opens a port on one address you pick, for
   about five minutes at most. Its page has a random name; every other request
-  is closed without an answer. It reads one number, runs nothing and shows
-  nothing about this PC. Only the first device to open the page is blocked, for
-  ten seconds, after the same `refusal` check. A virtual machine on this PC is
+  is closed without an answer, and no address gets more than a quarter of its places. It reads one number, runs
+  nothing and shows nothing about this PC. Only the first device to open the page is blocked, for
+  ten seconds, after the same `refusal` check; if its page says nothing more for ten seconds, the next device
+  takes its place. A virtual machine on this PC is
   refused, because a block that stops it may not stop another device. The page
   travels unencrypted, so
   somebody on that network can see its name and spoil the test.
@@ -526,13 +579,14 @@ blocked; or blocks that were never made being believed.
 (behind the same router) is blocked along with them until the block ends. On a
 local network, or from a virtual machine on this PC, an attacker can borrow the address of a machine that is not
 trusted and get that one blocked. A machine that announces itself as a router or a
-DNS server before anybody blocks it cannot be blocked here, neither for a while nor
-with Block on the page, because this PC may depend on it by then. The alerts about
+DNS server before anybody blocks it gets no temporary block, because this PC may depend on it by then.
+With Block on the page you can block it all the same, with a second click. The alerts about
 it go on; the remedy is to take that machine off the network. Software running as you can use the access
 key to approve a suggestion or answer in the AI's place, within the same
 limits. The AI is asked about 6 threats an hour and 30 a day, all addresses
-together. The last 2 of an hour and 5 of a day are kept for critical alerts, so
-warnings alone cannot use them up. Somebody with many addresses that each cause a
+together, and about addresses close to each other (an IPv4 /24, an IPv6 /48) at most 5 an hour and 25 a day; that
+share is counted anew after a restart. The last 2 of an hour and 5 of a day are kept for critical alerts, so
+warnings alone cannot use them up. Somebody with many addresses in different places that each cause a
 critical alert can still use up all of them, and then the AI firewall
 judges and blocks nobody new until the page says it may ask again. The alerts do
 not depend on it. To fake the block test it would need a second device on the network
@@ -550,7 +604,8 @@ that starts or ends its number, time, path and what started it.
   each pass how much it dropped before handing it over; the page says "at least",
   because a lost buffer counts as one. Groups, addresses
   and open connections all have fixed limits, and a flood cannot push out a
-  group seen lately. One program has at most 100 groups in each direction, and
+  group seen lately. Of the others, one that is unusual or suspicious makes room last, and the page
+  says that it did. One program has at most 100 groups in each direction, and
   the last 100 places are kept for what comes in from another machine.
 - **A sender that picks its port.** Until 2.0.0 any UDP packet from a low port to a
   high one was listed as outgoing. Now that is a guess for the first two minutes
@@ -558,7 +613,8 @@ that starts or ends its number, time, path and what started it.
   as a guess and never called safe by a rule.
 - **Alerts made from it.** Who came in is kept for ten minutes, at most 1,000
   visitors over TCP and as many over UDP, so forged UDP packets cannot push out a
-  real connection. In a flood of ordinary ports a remote-control port still gets a
+  real connection. Nor can they take its place among the 40 that are listed, and they are not counted with what a
+  device did over TCP. In a flood of ordinary ports a remote-control port still gets a
   place. Of the visitors from the internet at an ordinary port only the last one is
   kept for each port. To count the ports one address tried, visits over TCP to any port are kept
   until the next check too, one for each address and port and at most 5,000. When there
@@ -573,11 +629,11 @@ that starts or ends its number, time, path and what started it.
   it is short and made of letters, digits, dots, dashes and underscores, and
   does not look like an address. The rules that skip the AI apply only to
   programs in the Windows folder, so a copy called `svchost` elsewhere is asked
-  about.
+  about. So is one in another place of the Windows folder than the real one, and it is never called safe.
 - **Whose connection it is, and what started the program.** Windows gives the number of a program that
   ended to another one, so the name is that of the program which had the number at the moment of
   the connection, and the row says where that is not certain. What started a program is noted at
-  the same moment, up to three steps back; the latest three different ways are kept for a group. The
+  the same moment, up to three steps back; the latest three different ways are kept for a group, and one that the AI has judged makes room first. The
   names of the starters reach the AI under the same rules as the others. *Residual risk:* a program
   may name another one as what started the next, and Windows reports what it named. So an ordinary
   starter is no proof, and no rule here takes it for one.
@@ -598,8 +654,9 @@ that starts or ends its number, time, path and what started it.
 - **Another file in its place.** What is at a program's path need not be what runs. So
   Windows is asked whether the program was started from the file that is there, and the file
   is held while it is read. If that is not so or cannot be told, no maker is named, and the
-  program is never called simply safe. That is also the case for a harmless program that had ended
-  before its file was looked at. Where only an administrator can exchange the file, it is
+  program is not called simply safe. That is also the case for a harmless program that had ended
+  before its file was looked at, and because there are many of those, it holds only until a file that is signed was
+  looked at under the same path. For a known remote-control program it stays. Where only an administrator can exchange the file, it is
   not asked. *Residual risk:* the question is one that Windows answers but Microsoft does not
   document. If a later Windows no longer answers it, no maker is named for programs outside such folders.
 - **What leaves the PC.** Fixed words, numbers, that file name, those names, and for
@@ -611,9 +668,9 @@ that starts or ends its number, time, path and what started it.
   connection suspicious, a notification says so too. The page calls a verdict an
   opinion that can be wrong. A known remote-control program, a file whose signature is not
   valid and a program that could not be compared with its file are never called safe, whatever
-  the AI says. A verdict given before the file
-  was looked at, or before another maker's file turned up under the same name, stays
-  on the page as an old one until the AI has answered again. *Residual risk:* an
+  the AI says. Nor is one whose file is not known when the AI answers. A verdict given before the file
+  was looked at, before another maker's file turned up under the same name, or before
+  the program was started in another way, stays on the page as an old one until the AI has answered again. *Residual risk:* an
   AI can call malware safe. A malicious program can use an ordinary name, port
   and folder, and a good signature says who made a file, not that it is harmless.
 
@@ -621,10 +678,13 @@ that starts or ends its number, time, path and what started it.
 
 `ztmon/remote.py` looks every two seconds at which programs run. For a new one it reads
 the publisher named in the file's signature and the details in the file, with Windows' own functions
-and never over the network. A file that cannot be read yet, because an antivirus is checking it,
-say, is tried three more times; until then its program is known by its name only.
-One that makes everybody wait who opens it holds up neither the page nor the look at the
-others for more than a few seconds: the page names it, and it is asked again at each look.
+and never over the network, unless a link leads there (see *What it does not see* below). A file that says nothing about itself is read three more times, in
+case it was not ready yet; until then its program is known by its name only.
+One that another program holds so that nobody can open it is named on the page and asked again at each
+look. So is one that makes everybody wait who opens it, and however many there are, they hold up neither the
+page nor the look at the others for more than a few seconds: the rest is read at the next looks, what was never
+read first. While there are 500 of them no further file is
+opened: a program that starts then is known by its name only, and the page says so.
 After a slow look the next one can come up to ten seconds later.
 
 - **What it can close.** Only what matches its fixed list, and only after a click on
@@ -636,20 +696,36 @@ After a slow look the next one can come up to ten seconds later.
   must say it too, in its signature, its product or its original name. "Stop" holds until
   you undo it, so a program with a similar name would be ended again and again. It is
   warned about, and the page says how to end it yourself.
+- **What it does not see.** It goes by the path that Windows gives for a running program. If the folder
+  of that program got another name after the start and a new folder was put in its place, the file that is there
+  now is read: a program of this list can pass for another one, and another one for it, which Stop would then end.
+  A program that gets the number of one with the same file name that ended since the last look
+  is not looked at anew. A link among the folders of a path is followed, here and in section 7. A symbolic link can lead to
+  another computer, which then gets a sign-in attempt of your account; without administrator rights somebody can make
+  one only in Windows' developer mode or with a right given for it. When a file was last changed is asked
+  without a time limit, so a file on a very slow disk can hold up the look at the others.
 - **A forged file.** The publisher is read, not proven. Whoever writes "AnyDesk" into
   their own program gets a warning more, and gets closed with it if you press Stop. Nobody
   can make FirewallMate close a program that does not call itself one of these.
 - **Locking you out.** If you work on this PC through such a program, closing it cuts
   you off, and you cannot undo it from there. So the server refuses the first click when
   a machine is connected to the program, when the program has reached the internet, or
-  when this is not known, and closes it only on a second yes. *Residual risk:* it cannot
-  see who is in, so it asks the same when it is a stranger.
-- **Turning it against you.** A program running as you could press the same button, give
-  the second yes, or say "I use this myself" for a program. With the button it can do more
+  when this is not known, and closes it only on a second yes: in the window
+  [Was that you?](#was-that-you), or on the page where that window cannot be shown.
+  *Residual risk:* it cannot see who is in, so it asks the same when it is a stranger.
+- **Turning it against you.** A program running as you could press the same button, or say
+  "I use this myself" for a program. With the button it could do more
   than by itself: many of these programs run as a Windows service, which normally only an
-  administrator can stop.
-- **What is kept.** `remote-tools.json` holds what you said about which program, with the
-  folder or file it is in. An AI is told the product's name, whether it is installed
+  administrator can stop. So both wait for your OK in that window. Where it cannot be shown, such
+  a program can also give the second yes.
+- **What is kept.** `remote-tools.json` holds what you said about which program. If another program
+  holds that file when FirewallMate starts, a program that you stopped can run again until the file can be
+  read; after five minutes a notification says so. The file has each program with the
+  folder or file it is in. For a file outside the folders for installed programs that is its
+  path, its number on the disk, its size and the time of its last change, so another file that
+  is saved there later is warned about again. *Residual risk:* a program running as you can
+  write into that file and set its time back. Where these are not known, as for a file on
+  another computer, the path alone counts. An AI is told the product's name, whether it is installed
   or a loose download, whether it has connected to the internet, and whether you said
   that you use it yourself. Where it is, is told only with its connections, as section 7
   says: the kind of folder, and under Program Files the folders it is in.
@@ -669,7 +745,8 @@ wrong addresses; somebody learns from the download what this PC does.
   Windows would run it as administrator, it stops.
 - **Fixed addresses.** It asks three addresses for lists and one of GitHub for the number of the
   newest release, all in `ztmon/lists.py`, over https with the certificate checked. It follows
-  no redirect, reads at most 1 MB of each, and ends after ten minutes whatever a server does.
+  no redirect, reads at most 1 MB of each, gives each 80 seconds, and ends after ten minutes
+  whatever a server does.
 - **Data only.** Networks, a date and a line of copyright are taken out of what came. Nothing in
   it is run. That line is shown only if it is in the words its owner uses; otherwise the page
   names the owner in its own words. No other text of it is shown.
@@ -680,15 +757,16 @@ wrong addresses; somebody learns from the download what this PC does.
   is still so much longer or shorter two days later is taken.
 - **It only warns.** A listed address gets a finding. Nothing is blocked because of it.
   The AI firewall may be asked about a connection like that, and is not told that it is listed.
-- **A key of its own** (`lists.key`). It opens three requests: asking whether something is
-  wanted, handing over entries, and saying that a list is complete. The dashboard refuses it
-  everywhere else.
+- **A key of its own** (`lists.key`). It opens five requests: asking whether something is
+  wanted, handing over entries, saying that a list is complete, and the same two for the file with
+  the detection patterns. The dashboard refuses it everywhere else.
 - **What the other side learns.** The internet address of your PC, the time, and "FirewallMate"
   as the name of the program, without a version. Which addresses this PC talks to is compared
   here and sent to nobody.
 
-*Residual risk:* the download runs under your own Windows account. A program running as you
-could read `lists.key` and hand over a list of its own, within the same checks: to hide an
+*Residual risk:* the owners of these lists do not sign them. Whoever controls one of their
+servers decides what is in its list, within the checks above. The download runs under your
+own Windows account. A program running as you could read `lists.key` and hand over a list of its own, within the same checks: to hide an
 address, or to accuse one. It could also make the page say that there is a newer FirewallMate
 when there is none, so take updates only from the project's page on GitHub. While a hit only warns, that gains it little. Blocking because of a
 list would need a separate account first.
@@ -746,22 +824,134 @@ shows as a database that grows old.
 ## Not defended against
 
 - **Software already running under your own account.** It can read the access
-  key and call the API, as it can read your other files. It could add or
-  remove this app's own block rules, switch off inbound Allow rules of Windows
-  Firewall (or switch those back on), change the AI firewall's mode, edit the
-  trusted list, close a remote-control program or silence its warning, take a sign-in
-  off the page, read sign-in history, switch off the notifications or the threat lists,
-  or choose another AI, so that the summary goes to that AI's company. It cannot use the
+  key and call the API, as it can read your other files. FirewallMate therefore asks you, in a
+  window of its own, before anything that makes it watch less or lets something in:
+  [Was that you?](#was-that-you) below. Without that question such software can still
+  read everything on the page, the sign-in history too; add this app's own block rules and switch
+  off inbound Allow rules of Windows Firewall; take away trust; click a block that the AI
+  firewall suggests; take a sign-in off the page; put away the steps for after a remote-control program
+  was closed; and say no to the offer of the threat lists. All of that is
+  in the history, though not each time if the same is done again within the hour. It can answer in the place of the AI helper, so that an attack is called
+  harmless, or that on Automatic an address is blocked for a day at most; the limits and
+  refusals of section 6 hold for that too. On the page, another AI needs your OK in that window. But the
+  helper keeps the choice in a file of your account, so such software can change it there, and the
+  summary then goes to that AI's company. A notification says so (after three
+  within an hour the others are told together), unless the helper itself was replaced. If FirewallMate
+  cannot read which AI was used before it started, a notification says that after a few minutes. It cannot use the
   API to run commands, add an Allow rule, or switch the firewall off. It can take the dashboard's port
   first and show a page of its own there; FirewallMate then goes on watching, and a
-  notification says not to trust the page, unless that program switched the
-  notifications off before. Whether it can end FirewallMate's
-  scheduled task, and the watch with it, was not tested.
+  notification says not to trust the page.
+  The shortcut opens nothing then: it compares which process listens on the port
+  with the one that FirewallMate wrote down, where only administrators can write. `restart.ps1`
+  compares the same before it says that FirewallMate is healthy.
+  It compares at that moment only. A window that is open already can show another
+  program's page later.
+  It can end FirewallMate. A second task starts it again within five minutes (just
+  after you signed in: within eight minutes of that), and
+  the page, the history and a notification say from when to when nobody watched. A
+  program that ends both again and again keeps the watch off for as long as it runs;
+  what is left then are those messages, or that none come and the page does not open.
+  It can also set a variable for your account with which the installer's Python does not start any more. Then neither
+  the watch nor that second task nor the shortcut runs, also after a restart of the PC, and no message comes. A
+  FirewallMate that still runs looks for that variable at each check and tells you of it; one that was ended
+  before the next check cannot. An install from the zip is not affected.
+  A new program or address whose notification was only on its way then is told again by the next start, if it is
+  still there.
+  It can keep a file open that FirewallMate has its settings, its history or its lists in, so that nobody else can
+  use it. Then FirewallMate waits for a few seconds and goes on with what it knows; the page says which file it is, and
+  a notification comes if that is the history, the trusted list, the settings for blocking or what is normal on this PC.
+  While that last one cannot be read, nothing is learned as normal, and what is new is told once it can. What cannot be
+  written meanwhile is kept in memory, and is lost if FirewallMate is ended too. A change that you were told could not be
+  saved can still come when the file is let go. If the other program lets go just in time and takes the file again, over
+  and over, the page does not name it, and each check takes longer. It can hold the files of the program itself in
+  the same way: a FirewallMate that runs goes on, but one that was ended may not start again before the PC restarts.
+  It can hold up an update or the uninstall by keeping a file of FirewallMate open, or by
+  starting FirewallMate's Python again and again. The installer then stops after a while and says so, and names the
+  file or what still runs. That is not so yet for two steps: the one in which the new version takes the place of the
+  one before, and the one in which the uninstaller deletes the program. They can stand still for as long as the other
+  program keeps the file, and so can `setup.ps1` of the zip. FirewallMate does not watch meanwhile. Restart the PC
+  then, and run it again.
+  If another program has the port meanwhile, the shortcut says whether FirewallMate runs, as far as
+  its signs of life tell; they are kept where only administrators can write.
+  If FirewallMate does not run and cannot be started again, a notification says so once a day, except in the case of
+  that variable.
+  It can also switch off FirewallMate's notifications, in Windows or on the page (there only with your OK).
+  [What you are then still told](#if-notifications-are-switched-off) is below.
 - **An administrator or anything already elevated.** They own the machine.
 - **Tampering with the Windows logs** this tool reads.
 - **Attacks that leave no trace in what is collected**: see *Known limits* in
   the README (most UDP, what happens between two checks if Windows reports no
   connections, no inspection of session content).
+
+### Was that you?
+
+The page cannot tell who presses its buttons. So before some changes the elevated
+program shows a message box of Windows, titled "FirewallMate: was that you?", that says
+what is about to change and what comes of it. The change is made only after OK.
+
+- **Why another program cannot press OK.** The window belongs to a program with administrator
+  rights. Windows does not pass on clicks and keys from programs with fewer rights to it.
+- **What it asks before.** Trusting an address, an account name, a VPN or an account's address; saying that
+  another ZeroTier device or a remote-control program is yours; undoing a lasting block or ending
+  a temporary one; blocking this PC's own router, DNS or DHCP server; switching a firewall rule on again; closing a
+  remote-control program, or letting it run again; letting the AI firewall block by itself, or
+  do less than now, or than you may have chosen if that is not known; closing a block that it suggests; another AI, or none; switching off the notifications, the threat lists or the daily look for detection
+  patterns; a longer rest between two checks; and taking a warning about FirewallMate itself off the page.
+- **No is the answer unless you say yes.** Cancel is chosen beforehand. Closing the window, 45 seconds
+  without an answer, and an OK within the first second all change nothing. The history
+  says "Asked, not confirmed". A yes counts for that one change.
+- **Each of these changes gets a line in the history.** Right before it makes one, FirewallMate looks whether the
+  history can be written. If not, because the disk is full or another program holds the file, the change is not made,
+  also not after OK, and after about a minute you are told. If that begins only in the moment after the look, the
+  change is made and its line waits in memory. It is written as soon as that is possible, and lost if FirewallMate is
+  ended before.
+- **What you type elsewhere is no yes.** The window can come up while you type in another program, and take the
+  keyboard. After a letter or a digit, or any key within two seconds after it took the keyboard, no OK counts.
+- **It cannot be used to wear you out.** There is one question at a time; a warning with nothing but an OK can
+  stand beside it. After three questions without a yes within ten minutes none
+  is shown for a quarter of an hour, nothing that needs one is changed, and a
+  notification tells you. Whether to close a remote-control program is counted on its own, for all such
+  programs together: other questions must not keep you from throwing somebody out. If that is not asked either, the
+  page says how to close the program without FirewallMate.
+
+Where it does not help:
+
+- where Windows' question before an administrator program starts (User Account Control) is switched off
+  or set to "never notify": any program can then get the same rights without asking you;
+- against a program that already has administrator rights, and against one that Windows lets
+  control such windows, as it does with some signed programs for accessibility and remote support;
+- if you press OK without reading. A program can press a button on the page and hope for that, or draw
+  something beside or over the window;
+- where FirewallMate is not installed under Program Files or runs without administrator rights,
+  as from a copy of the source: it does not ask there, since the window would be worth nothing.
+
+### If notifications are switched off
+
+What FirewallMate has to say about itself is told in any case: that it did not watch, cannot see or check something,
+does not run or cannot write its history, that it cannot read who is trusted, which AI was used before or
+which remote-control programs to keep closed, or what is normal on this PC, that your response settings cannot be read or are lost or Automatic is
+off because its limits are, that it cannot show its page or another program answers in its place, that others can
+change its files, that a setting can keep it from starting again, that something presses the buttons of its page, or
+that the AI was changed.
+
+- **Switched off on the page:** these still come as notifications.
+- **Switched off in Windows,** which any program of your account can do: each of them is told once a day in a window
+  with an OK, which other programs cannot press or close, though they can draw over it. If nobody read it, because it was typed away or stood there
+  for twelve hours, it comes again. That Windows shows none is itself told in this way if it
+  happens while FirewallMate runs. If it was so before, the page and the history say it.
+- **Everything else,** such as a new sign-in, is then only on the page and in the history.
+- **Do Not Disturb** is something FirewallMate cannot see. Windows then keeps the notifications in its list, and no
+  window comes.
+- FirewallMate asks Windows once an hour, and each time it has something to tell. What is switched off and on again
+  between two of these moments is not noticed.
+
+## What was checked for 2.3.1, and what was not
+
+Nobody outside this project has reviewed it. AI sessions read the whole program, and later its repairs. Scanners for
+code, for the packages that come along and for secrets looked at the source, and on GitHub the installer installs,
+updates and uninstalls on two Windows servers. **Two checks were not done for 2.3.1:** a deep security scan of the code
+after the last repairs, and a list of tries by hand on a Windows test machine, among them the uninstall.
+The README has more [known limits](README.md#known-limits).
 
 ## Supply chain
 
@@ -796,20 +986,31 @@ and refuses a file with another SHA-256, and so does the workflow for Inno
 Setup, which makes the installer. The zip holds source files only. The job that
 publishes only uploads what was built and tested; it compares the files with the
 SHA-256 that the building job itself reported, not only with the list beside
-them. The installer is not signed. The actions the workflows use are pinned to
+them, and the report of the antivirus scan with what the scanning job reported.
+It publishes these five files and stops if there is another one. The installer is not signed. The actions the workflows use are pinned to
 exact commits.
 
 The installer and the zip each come with their SHA-256 and a signed build provenance
-statement. The report of the antivirus scan beside them has neither. The
-`.sha256` file shows a damaged download, nothing more: whoever could replace the
-installer on the release page could replace that file too. The statement is the
-stronger check, and strongest when it also has to name the workflow and the tag:
+statement. The report of the antivirus scan beside them has neither of its own;
+it names the SHA-256 of the two files it is about. The
+`.sha256` file shows a damaged download, nothing more: it comes from the same page,
+so whoever could put another installer there could put another sum beside it. The
+statement is the stronger check, and strongest when it also has to name the
+workflow and the tag:
 
 ```powershell
 gh attestation verify FirewallMate-Setup-2.3.1.exe --repo AkandaAshraf/FirewallMate `
   --signer-workflow AkandaAshraf/FirewallMate/.github/workflows/release.yml `
   --source-ref refs/tags/v2.3.1
 ```
+
+Since 31 December 2026 GitHub keeps what is published here as it is: the files of a
+new release cannot be replaced, the tag of a version cannot be moved or deleted, and
+the history of `main` cannot be rewritten. The files of 2.3.0 and older releases were
+published before that and are not kept in this way. These are settings of the
+repository. They do not stop somebody who has the sign-in of its owner: that person
+can switch them off, delete a release, or publish a new one. The title and the
+text of a release can still be changed.
 
 **FirewallMate never updates itself.** If you switched the threat lists on, it asks GitHub
 with each download, so usually once a day, for the number of the newest release and tells you

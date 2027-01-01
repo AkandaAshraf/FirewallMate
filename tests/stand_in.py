@@ -5,6 +5,7 @@ sent, so a test can show what a client did and did not hand over. Used by
 test_web_server.py (the Python clients) and test_handshake_scripts.py (the
 PowerShell ones).
 """
+import contextlib
 import socket
 import threading
 import time
@@ -13,6 +14,15 @@ from ztmon import again, web
 
 KEY = "live-server-test-key-" + "q" * 30
 HELPER_KEY = "helper-of-the-test-key-" + "w" * 30
+
+
+def theirs_to_close(conn: socket.socket) -> None:
+    """After a large answer. Some security programs pass its last part on late, and Windows throws that away if this
+    side has closed by then (ztmon/web.py)."""
+    with contextlib.suppress(OSError):
+        conn.settimeout(20)
+        while conn.recv(65536):
+            pass
 
 
 class Stranger:

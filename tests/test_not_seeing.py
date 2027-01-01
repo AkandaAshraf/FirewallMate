@@ -82,7 +82,9 @@ def test_an_account_trusted_by_typing_its_name_is_not_quiet_from_everywhere(snap
     snap["netLogons"] = [logon(INTERNET, user="sam")]
     [event] = kinds(analyse(snap), "remote-logon")
     assert event["title"] == "Trusted account sam signed in from a new address"
-    assert not kinds(analyse(snap), "remote-logon")                 # said once, then remembered
+    assert kinds(analyse(snap), "remote-logon")                     # until the owner says that it is theirs
+    core.save_allowlist({"users": ["sam"], "own": [f"sam|{INTERNET}"]})
+    assert not kinds(analyse(snap), "remote-logon")
 
 
 def test_the_sign_ins_on_the_page_when_an_account_is_trusted_are_the_known_ones(sentinel, snap, monkeypatch, analyse):
@@ -97,13 +99,13 @@ def test_the_sign_ins_on_the_page_when_an_account_is_trusted_are_the_known_ones(
     assert [e["source"] for e in kinds(analyse(snap), "remote-logon")] == [INTERNET]
 
 
-def test_after_the_file_was_lost_each_address_is_reported_once_more(snap, analyse):
-    core.save_allowlist({"users": ["sam"]})
-    snap["netLogons"] = [logon("192.168.50.9", user="sam")]
-    analyse(snap)
+def test_after_the_file_was_lost_each_address_that_is_not_confirmed_is_reported_again(snap, analyse):
+    core.save_allowlist({"users": ["sam"], "own": ["sam|192.168.50.10"]})
+    snap["netLogons"] = [logon("192.168.50.9", user="sam"), logon("192.168.50.10", user="sam")]
+    threat.remember_sources("sam", snap)
     assert not kinds(analyse(snap), "remote-logon")
     (core.DATA / "trusted_sources.json").unlink()
-    assert len(kinds(analyse(snap), "remote-logon")) == 1
+    assert [e["source"] for e in kinds(analyse(snap), "remote-logon")] == ["192.168.50.9"]
 
 
 # ------------------------------------------------------------------ floods
@@ -280,8 +282,7 @@ def test_a_notification_does_not_wait_for_the_disk(snap, sent, monkeypatch, act)
     monkeypatch.setattr(sentinel_app, "_health_event", None)
     peer = {**conn(ZT_IP, 3389, PEER, onZt=True), "heard": True, "at": 0.0}
     responder = respond.Responder(blocks=None, tell=lambda title, text: sent.append((title, text)))
-    responder.blocks, responder._routers = SimpleNamespace(
-        active=lambda: {PEER: 60.0}, waiting=dict, remove=lambda ip: None), frozenset()
+    responder.blocks = SimpleNamespace(active=lambda: {PEER: 60.0}, waiting=dict, remove=lambda ip: None)
     for name, kind in (("_remote_tools", "remote-tool"), ("_on_a_list", "listed")):
         monkeypatch.setattr(Detector, *finding_of(name, kind))
     does, says = {
@@ -290,8 +291,9 @@ def test_a_notification_does_not_wait_for_the_disk(snap, sent, monkeypatch, act)
         "tools": (lambda: det.tools(snap, []), "somebody is here"),
         "listed": (lambda: det.listed(snap, []), "somebody is here"),
         "health": (lambda: sentinel_app._on_health("blind", {"failedPasses": 3}), "cannot see"),
-        "page": (lambda: sentinel_app._report_no_page("port-taken", "No page", "d", {"port": 1}), "No page"),
+        "page": (lambda: sentinel_app._about_itself("port-taken", "No page", "d", {"port": 1}), "No page"),
         "response": (lambda: responder.release(lambda ip: respond.A_LIFELINE), "check your network")}[act]
+    monkeypatch.setattr(sentinel_app, "_silent", False)
     disk = Disk(monkeypatch)
     assert any(says in title for title in disk.told_by_then(sent, does))
 
@@ -445,10 +447,10 @@ def test_notifications_switched_off_in_windows_are_not_counted_as_shown(monkeypa
 
 def test_notifications_are_checked_without_waiting_for_an_alert(monkeypatch):
     calls = answering(monkeypatch, 3, "DisabledForUser")
-    threat.check_notifications()
+    assert not threat.check_notifications()
     assert calls[0]["ZTS_TOAST_CHECK"] == "1" and "your account" in threat.toast_problem()
     answering(monkeypatch, 0)
-    threat.check_notifications()
+    assert threat.check_notifications()
     assert threat.toast_problem() is None
 
 

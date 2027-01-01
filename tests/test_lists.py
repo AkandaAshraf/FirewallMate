@@ -6,6 +6,7 @@ are reserved for documents. They were taken at random and stand for nobody.
 """
 import itertools
 import json
+import threading
 import time
 
 import pytest
@@ -132,7 +133,8 @@ def test_a_drop_file_that_is_not_whole_is_not_read(text):
     "", "# only words\n", rules(["30.1.2.3"]).replace("alert ip", "pass ip"),
     rules(["30.1.2.3"]).replace("ET COMPROMISED", "ET POLICY"), rules(["30.1.2.3"], "2026_13_99"),
     rules(["30.1.2.3"]).replace("updated_at", "created_at"), rules(["30.1.2.3"]) + "drop everything\n",
-    rules(["!30.1.2.3"]), rules(["30.1.2.3"])[:120]])
+    rules(["!30.1.2.3"]), rules(["30.1.2.3"])[:120],
+    rules(["30.1.2.3"], "9999_01_01"), rules(["30.1.2.3"], "1969_01_01"), rules(["30.1.2.3"], "1600_01_01")])
 def test_rules_of_another_form_are_not_read(text):
     with pytest.raises(ListError):
         lists.read_rules(text)
@@ -559,8 +561,38 @@ def test_the_lists_are_there_after_a_restart_and_checked_again(held, owner, cloc
     assert "not on the internet" in other.view()["groups"][0]["problem"]
 
 
+def test_why_the_last_download_failed_is_known_after_a_restart(held, owner, clock):
+    whole(held)
+    clock.now += DAY
+    held.begin()
+    job = held.job()
+    held.failed(job["run"], "drop4", "proof")
+    fetch(held, "drop6")
+    held.failed(job["run"], "release", "refused")
+    clock.now += lists.RUN_SECONDS                                  # and the last one never ends
+    held.due()
+    before = held.view()
+    assert [g["problem"] for g in before["groups"]] == [lists.REASONS["proof"], "the download did not finish in time"]
+    after = fresh(owner, clock).view()
+    assert after["groups"] == before["groups"] and after["release"] == before["release"]
+    assert after["release"]["problem"] == lists.REASONS["refused"]
+    clock.now += BETWEEN
+    whole(fresh(owner, clock), by_hand=True)                        # a good one takes it away for good
+    assert [g["problem"] for g in fresh(owner, clock).view()["groups"]] == ["", ""]
+
+
+def test_a_reason_that_is_none_is_not_shown(owner, clock):
+    kept = {"refused": {"drop4": "a\u202eb\n" + "c" * 400, "drop6": 7, "hosts": " \n", "else": "x", "release": ["x"]}}
+    (core.DATA / "lists.json").write_text(json.dumps(kept), encoding="utf-8")
+    held = fresh(owner, clock)
+    assert set(held._refused) == {"drop4"} and len(held._refused["drop4"]) == 300
+    assert held._refused["drop4"].startswith("abc") and held.view()["release"]["problem"] == ""
+
+
 @pytest.mark.parametrize("data", [
-    [], {}, {"parts": []}, {"parts": {"drop4": []}, "tries": "x", "release": 7}, {"tries": [True, "x", -1, 1e300]},
+    [], {}, {"parts": []}, {"refused": "x", "without": ["drop4"]},
+    {"without": {"drop4": "x", "else": 5}}, {"parts": {"drop4": []}, "tries": "x", "release": 7},
+    {"tries": [True, "x", -1, 1e300]},
     {"parts": {"drop4": {"at": NOON * 9, "nets": GOOD["drop4"]}}},
     {"parts": {"drop4": {"at": "now", "nets": GOOD["drop4"]}}},
     {"release": {"version": "9.9.9<b>", "at": 5}}])
@@ -615,6 +647,113 @@ def test_a_list_that_is_two_weeks_old_accuses_nobody(held, clock):
     held.due()                                                      # looks every half minute
     row = held.view()["groups"][0]
     assert held.find("20.5.8.77") is None and row["inUse"] is False and row["entries"] == 0 and row["age"]
+
+
+def test_that_no_new_copy_came_is_not_said_before_one_was_asked_for(held, owner, clock):
+    whole(held)
+    names = [g.name for g in lists.GROUPS.values()]
+    clock.now += lists.MAX_AGE + DAY                                # a holiday
+    after = fresh(owner, clock)
+    assert after.find("20.5.8.77") is None and after.too_old() == []
+    assert after.begin() and after.too_old() == []
+    job = after.job()
+    for ident in job["fetch"]:
+        assert after.too_old() == []
+        after.failed(job["run"], ident, "refused")
+    assert after.too_old() == names                                 # it was, and none came
+    after.switched_on()                                             # it had been off, and now it is asked for again
+    assert after.too_old() == [] and after.begin(by_hand=True) is False
+    clock.now += BETWEEN
+    assert after.begin(by_hand=True)
+    after.give_up("it could not be started")
+    assert after.too_old() == names
+
+
+def test_a_download_that_never_ends_does_not_keep_that_back(held, owner, clock):
+    whole(held)
+    clock.now += lists.MAX_AGE + DAY
+    after = fresh(owner, clock)
+    clock.now += lists.NO_WORD - 1
+    assert after.too_old() == []
+    clock.now += 1
+    assert len(after.too_old()) == 2
+    after.switched_on()
+    clock.now -= DAY                                                # nor does a clock that was set back
+    after._parts["drop4"]["at"] = after._parts["hosts"]["at"] = clock.now - lists.MAX_AGE
+    assert len(after.too_old()) == 2
+
+
+def test_a_list_that_never_came_is_told_after_days_also_over_restarts(held, owner, clock):
+    names = [g.name for g in lists.GROUPS.values()]
+    for day in range(5):
+        held = fresh(owner, clock)                                  # a home PC is switched off every night
+        assert held.never_came() == []                              # and nothing was tried yet on this day
+        assert held.begin()
+        job = held.job()
+        for ident in job["fetch"]:
+            if ident == "release":
+                held.release(job["run"], "2.0.1")
+            elif ident == "drop6":
+                held.failed(job["run"], ident, "refused")
+            elif day < 4:
+                with pytest.raises(ListError):
+                    held.done(job["run"], ident, 1, int(clock.now))
+            else:
+                fetch(held, ident)
+        assert held.never_came() == ([] if day < 3 else names if day == 3 else names[:1]), day
+        assert held.too_old() == []
+        clock.now += DAY
+    owner.on = False
+    assert held.never_came() == []                                  # the owner's choice, so nothing to say
+    owner.on = True
+    held.switched_on()
+    clock.now += lists.NO_WORD
+    assert held.never_came() == [] and fresh(owner, clock)._without == {}   # from here on it counts anew
+
+
+def test_a_start_that_never_works_counts_as_a_list_that_never_came(held, owner, clock):
+    for _ in range(2):
+        assert held.begin(by_hand=True)
+        held.give_up("it could not be started")
+        clock.now += lists.NONE_FOR
+    assert len(held.never_came()) == 2
+    clock.now -= 9 * DAY                                            # the clock was wrong, and was put right
+    held.due()
+    assert held.never_came() == []
+    clock.now += lists.NONE_FOR
+    assert len(held.never_came()) == 2
+    whole(held, by_hand=True)
+    clock.now += lists.NONE_FOR
+    assert held.never_came() == []
+
+
+def test_file_work_of_the_lists_that_does_not_come_back_keeps_nobody_waiting(held, owner, clock, monkeypatch):
+    whole(held)
+    clock.now += lists.MAX_AGE + DAY
+    new, inside, go_on, answers = fresh(owner, clock), threading.Event(), threading.Event(), []
+
+    def never_comes_back():
+        inside.set()
+        assert go_on.wait(120)
+    monkeypatch.setattr(new, "_save", never_comes_back)
+    assert new.begin()
+    keeper = threading.Thread(target=new.job, daemon=True)
+    looks = threading.Thread(target=lambda: answers.extend((new.too_old(), new.never_came(), new.view())), daemon=True)
+    keeper.start()
+    try:
+        assert inside.wait(60)
+        clock.now += lists.NO_WORD                                  # to end the download would be file work too
+        looks.start()
+        looks.join(60)
+        assert not looks.is_alive() and len(answers) == 3 and keeper.is_alive()
+        too_old, never_came, view = answers
+        assert too_old == [g.name for g in lists.GROUPS.values()] and never_came == []
+        assert view["running"] is True and view["wait"] == BETWEEN - lists.NO_WORD
+        assert [g["inUse"] for g in view["groups"]] == [False, False]
+    finally:
+        go_on.set()
+        keeper.join(60)
+    assert not keeper.is_alive() and new.view()["running"] is False
 
 
 # ------------------------------------------------------------- a newer version

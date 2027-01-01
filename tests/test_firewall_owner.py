@@ -478,6 +478,40 @@ def test_a_finding_still_points_at_its_rule(page, analyse, monkeypatch, name):
     assert page.get("/api/firewall")["rules"][0]["concerns"] == [title]
 
 
+@pytest.mark.parametrize("by_program", [False, True])
+def test_a_finding_stands_next_to_the_rule_it_is_about_and_not_next_to_its_namesake(
+        page, analyse, monkeypatch, by_program):
+    """Two rules with one display name: only the one on public networks lets the port in."""
+    listen(page.snapshot)
+    [listener] = page.snapshot["tcp"]
+    listener["path"] = "C:\\Demo\\server.exe"
+    rows = [{"rule": "Demo", "name": name, "profiles": [where], "remoteAddresses": remote, "service": "Any",
+             "program": listener["path"] if by_program else "",
+             **({} if by_program else {"lo": listener["lport"], "hi": listener["lport"]})}
+            for name, where, remote in (("Home-In", "Private", ["Any"]), ("Few-In", "Public", ["192.0.2.7"]),
+                                        ("Away-In", "Public", ["Any"]))]
+    page.snapshot["firewallAllowPrograms" if by_program else "firewallAllowPorts"] = rows
+    found = exposure(analyse(page.snapshot))
+    assert found["meta"]["reachable"] == "open" and found["meta"]["ruleNames"] == ["Away-In"]
+    monkeypatch.setattr(page.app, "_latest_events", [found])
+    listed = [{**page.get("/api/firewall")["rules"][0], "name": r["name"], "displayName": "Demo"} for r in rows]
+    monkeypatch.setattr(page.app.firewall, "snapshot", lambda force=False: {
+        "rules": listed, "off": [], "error": None, "recordError": None, "readAt": 1.0, "busy": False,
+        "checking": False})
+    assert [(r["name"], r["concerns"]) for r in page.get("/api/firewall")["rules"]] == [
+        ("Away-In", [found["title"]]), ("Home-In", []), ("Few-In", [])]
+    # the first of those that are limited to some addresses, if no other lets it in
+    page.snapshot["firewallAllowPrograms" if by_program else "firewallAllowPorts"] = rows[:2]
+    assert exposure(analyse(page.snapshot))["meta"]["ruleNames"] == ["Few-In"]
+    # without its name nobody can tell which one it is: then it stands next to both
+    for row in rows:
+        row["name"] = None
+    found = exposure(analyse(page.snapshot))
+    assert found["meta"]["ruleNames"] == [None]
+    monkeypatch.setattr(page.app, "_latest_events", [found])
+    assert [r["concerns"] for r in page.get("/api/firewall")["rules"]] == [[found["title"]]] * 3
+
+
 # ------------------------------------------------------ what the advisor may send
 CANARY = "CANARY-PRODUCT Security"
 

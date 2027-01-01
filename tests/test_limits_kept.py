@@ -104,7 +104,7 @@ def test_once_it_can_be_saved_again_automatic_goes_on_and_still_counts(auto):
     auto.r.consider([], lambda ip: "")                              # the next pass saves what could not be
     assert core.storage_error() is None and restarted(auto).mode == "auto"
     for n in range(respond.AUTO_BLOCKS_PER_HOUR):
-        assert auto.decide("block_hour", finding(f"203.0.113.{n + 1}"))["state"] == "blocked"
+        assert auto.decide("block_hour", finding(f"198.18.{n + 1}.9"))["state"] == "blocked"
     assert "limit" in auto.r._why_not_auto({"source": "203.0.113.9"}, "")
     assert len(restarted(auto)._auto) == respond.AUTO_BLOCKS_PER_HOUR
 
@@ -121,7 +121,7 @@ def asked(rig, r, most=99):
     done = 0
     for _ in range(min(most, respond.ASKS_PER_HOUR + 2)):
         rig.others = getattr(rig, "others", 0) + 1
-        r.consider([finding(f"198.51.100.{rig.others}", key=f"q{rig.others}")], lambda ip: "")
+        r.consider([finding(f"198.18.{rig.others}.9", key=f"q{rig.others}")], lambda ip: "")
         case = r.next_case()
         if case:
             r.taken(case["id"])
@@ -459,6 +459,24 @@ def test_lost_settings_are_told_once_and_stay_on_the_page_until_a_mode_is_chosen
     assert "what you had chosen is not known" in now.view(GOOD_LAYER)["settingsLost"]
     now.set_mode(mode, GOOD_LAYER)                                  # the owner has decided, also for the one in use
     assert now.view(GOOD_LAYER)["settingsLost"] == "" == restarted(auto).view(GOOD_LAYER)["settingsLost"]
+
+
+@pytest.mark.parametrize("told", [False, True])
+def test_that_the_settings_are_lost_is_not_put_away_without_a_yes(auto, no_leftover, told):
+    auto.r.path.write_text("junk", encoding="utf-8")
+    now = restarted(auto)
+    if told:
+        now.consider([], lambda ip: "")
+    assert now.does_less("advise") and now.busy()                   # so the owner is asked
+    for do in (lambda: now.set_mode("advise", GOOD_LAYER, asked=False), lambda: now.stop(asked=False)):
+        with pytest.raises(respond.RespondError) as refused:
+            do()
+        assert str(refused.value) == respond.CHANGED
+    now.consider([], lambda ip: "")
+    assert auto.told.count(LOST) == 1 and now.view(GOOD_LAYER)["settingsLost"]
+    now.set_mode("advise", GOOD_LAYER)                              # after a yes, and with a line about it
+    assert not now.view(GOOD_LAYER)["settingsLost"] and not now.does_less("advise") and not now.busy()
+    assert "Response mode set to advise" in [e["title"] for e in core.read_events()]
 
 
 def test_nothing_is_said_to_be_lost_on_a_new_pc_or_after_an_ordinary_start(usual):

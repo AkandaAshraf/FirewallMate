@@ -81,7 +81,7 @@ def test_powershell_treats_values_as_data_for_real(tmp_path, payload):
 
 def test_events_fire_toasts_through_the_safe_path(captured, snap, monkeypatch):
     # run the toast inline instead of on a thread so the call is observable
-    monkeypatch.setattr(threat, "_toast_async", threat.toast)
+    monkeypatch.setattr(threat, "_toast_async", threat._toast_report)
     snap["failedLogons"] = [{"srcIp": "10.10.10.55", "user": PAYLOADS[0],
                              "logonType": "3", "time": "2030-01-01T12:00:00"}] * 2
     threat.Detector(notify=True).analyse(snap)

@@ -25,6 +25,22 @@ param(
 
 $env:PSModulePath = $PSHOME + '\Modules;' + [Environment]::GetFolderPath('ProgramFiles') + '\WindowsPowerShell\Modules'
 
+# Where PowerShell keeps its list of modules. By default that is a folder of
+# the account, where a planted link could turn this write onto another file.
+$env:PSModuleAnalysisCachePath = 'nul'
+
+# Which file a command or a folder is hangs on these too, and an ordinary program can
+# set them for your account. .NET alone in here: a command would itself be looked for
+# on the path. Must stay before the first command.
+$usual = $env:Path, $env:PATHEXT
+$env:SystemRoot = $env:windir = [IO.Path]::GetDirectoryName([Environment]::SystemDirectory)
+$env:SystemDrive = $env:windir.Substring(0, 2)
+$env:Path = '{0};{1};{0}\Wbem;{0}\WindowsPowerShell\v1.0' -f [Environment]::SystemDirectory, $env:windir
+$env:PATHEXT = '.COM;.EXE;.BAT;.CMD'
+$env:ProgramData = $env:ALLUSERSPROFILE = [Environment]::GetFolderPath('CommonApplicationData')
+$env:PUBLIC = [string][Microsoft.Win32.Registry]::GetValue(
+    'HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList', 'Public', '')
+
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 
@@ -193,14 +209,33 @@ if ($state -ne 'ours' -and -not $key) {
     exit 1
 }
 
+$isAdmin = (New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole(
+    [Security.Principal.WindowsBuiltInRole]::Administrator)
+# Whether somebody gave them to this script alone ("Run as administrator"), so that the account's
+# other programs do not have them. Not so without Windows' prompts, nor for the built-in Administrator,
+# who gets prompts only if a second setting says so.
+$prompts = 'HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+$builtIn = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value -like '*-500'
+$lent = $isAdmin -and (0 -ne [Microsoft.Win32.Registry]::GetValue($prompts, 'EnableLUA', 1)) -and
+    (-not $builtIn -or (1 -eq [Microsoft.Win32.Registry]::GetValue($prompts, 'FilterAdministratorToken', 0)))
+
 # 2. never hand anything to a listener that could not prove it is the dashboard
 if ($state -ne 'ours') {
-    Show-Message ("Another program is using port $port.`n`n" +
-        "Something is listening on 127.0.0.1:$port, but it is not this copy of $($cfg.Title): " +
-        "it could not prove that it holds the access key. The dashboard was not opened and " +
-        "nothing was sent to that program.`n`n" +
-        "Close the program that is using the port (netstat -ano | findstr :$port shows its " +
-        "process id), then use this shortcut again. Alerts are not affected.") `
+    # ztmon/open.py asks again, and can tell whether it is another program or
+    # FirewallMate that does not answer, and whether alerts still come.
+    $teller = Join-Path $root '.venv\Scripts\pythonw.exe'
+    # Not with rights of its own: what starts an .exe can be said in the account's settings
+    if (-not $NoBrowser -and -not $lent -and [IO.File]::Exists($teller)) {
+        try {
+            Start-Process -FilePath $teller -ArgumentList "-E -s -m ztmon.open $App" -WorkingDirectory $root
+            exit 0
+        } catch { }
+    }
+    Show-Message ("The dashboard was not opened.`n`n" +
+        "Something is listening on 127.0.0.1:$port that could not prove that it holds the access key: " +
+        "another program, or $($cfg.Title) itself, if it does not answer now.`n`n" +
+        "Use this shortcut again in a minute. If this comes again, look which program has the port " +
+        "(netstat -ano | findstr :$port shows its process id) and close it, or restart the PC.") `
         'FirewallMate - port in use' 'Error'
     exit 1
 }
@@ -211,15 +246,6 @@ if ($NoBrowser) { exit 0 }
 # not in setup.ps1: that has administrator rights, and any program of the account
 # can say where its desktop is. Only once the ones on the shared desktop are
 # there, and only those that start this script. (ztmon/open.py: tidy_desktop.)
-$isAdmin = (New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole(
-    [Security.Principal.WindowsBuiltInRole]::Administrator)
-# Whether somebody gave them to this script alone ("Run as administrator"), so that the account's
-# other programs do not have them. Not so without Windows' prompts, nor for the built-in Administrator,
-# who gets prompts only if a second setting says so.
-$prompts = 'HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
-$builtIn = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value -like '*-500'
-$lent = $isAdmin -and (0 -ne [Microsoft.Win32.Registry]::GetValue($prompts, 'EnableLUA', 1)) -and
-    (-not $builtIn -or (1 -eq [Microsoft.Win32.Registry]::GetValue($prompts, 'FilterAdministratorToken', 0)))
 $shared = [Environment]::GetFolderPath('CommonDesktopDirectory')
 if (-not $isAdmin -and [IO.File]::Exists((Join-Path $shared 'FirewallMate.lnk'))) {
     foreach ($name in 'ZeroTier Sentinel.lnk', 'Active Sessions.lnk', 'FirewallMate.lnk') {
@@ -241,6 +267,7 @@ if (-not $isAdmin -and [IO.File]::Exists((Join-Path $shared 'FirewallMate.lnk'))
 $pythonw = Join-Path $root '.venv\Scripts\pythonw.exe'
 if (-not $lent -and [IO.File]::Exists($pythonw)) {
     try {
+        $env:Path, $env:PATHEXT = $usual        # for the browser, and what the owner opens from it
         Start-Process -FilePath $pythonw -ArgumentList "-E -s -m ztmon.open $App" -WorkingDirectory $root
         exit 0
     } catch { }
@@ -254,7 +281,10 @@ $url = "http://127.0.0.1:$port/?t=" + (New-Ticket -Port $port -Key $key)
 # Somebody may start the shortcut as administrator: then a browser in the
 # account's own folder, which any program of theirs can replace, is not used.
 $own = [Environment]::GetFolderPath('LocalApplicationData')
-$profileDir = Join-Path $own 'FirewallMate\browser'
+# A new folder each time: in an old one the browser may have stored pages of another program that had the port
+# for a while. ztmon/open.py removes the ones that are left.
+$profileDir = Join-Path $own ('FirewallMate\' + @{ sentinel = 'browser-'; sessions = 'browser-sessions-' }[$App] +
+    [Guid]::NewGuid().ToString('N').Substring(0, 8))
 $places = @([Environment]::GetFolderPath('ProgramFiles'), [Environment]::GetFolderPath('ProgramFilesX86'))
 if (-not $isAdmin) { $places += $own }
 $browsers = foreach ($program in 'BraveSoftware\Brave-Browser\Application\brave.exe', 'Google\Chrome\Application\chrome.exe',
@@ -278,6 +308,7 @@ if (-not $exe -and $isAdmin) {
     exit 1
 }
 
+$env:Path, $env:PATHEXT = $usual
 if ($exe) {
     Start-Process -FilePath $exe -ArgumentList @(
         "--user-data-dir=`"$profileDir`"",

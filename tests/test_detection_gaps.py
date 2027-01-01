@@ -177,6 +177,86 @@ def test_a_session_from_elsewhere_is_told_once_from_the_security_log(snap, analy
     assert event["source"] == FRIEND and event["meta"]["tunnel"] is False
 
 
+def test_a_session_from_elsewhere_that_the_security_log_lacks_is_told_from_the_other_log(snap, days):
+    def moment(ago):
+        return datetime.fromtimestamp(days.now - ago, timezone.utc).isoformat()
+
+    def said(detector):
+        return [(e["key"], bool(e.get("new"))) for e in detector.analyse(snap) if e["kind"] == "remote-logon"]
+    core.save_allowlist({"ips": [FRIEND], "users": ["alex"]})
+    pc, key = threat.Detector(notify=False), f"logon:{FRIEND}:alex:session"
+    snap["rdpEvents"] = [_session(FRIEND, when=moment(5))]
+    assert said(pc) == []                                   # it may have begun after the Security log was read
+    days.now += 120
+    (event,) = [e for e in pc.analyse(snap) if e["kind"] == "remote-logon"]
+    assert (event["key"], event["severity"], event["source"]) == (key, "critical", FRIEND) and event.get("new")
+    assert event["title"] == "Remote sign-in SUCCEEDED as alex" and "does not cover Remote Desktop" in event["detail"]
+    assert event["detail"].startswith(f"RemoteInteractive (RDP) logon from {FRIEND} at ")
+    assert said(pc) == [(key, False)]                       # once
+    # where Windows does not record sign-ins, or its log cannot be read, there is nothing to wait for
+    snap["rdpEvents"] = [_session(FRIEND, when=moment(5))]
+    for more in ({"auditPolicy": {"logonSuccess": False, "logonFailure": True}}, {"errors": {"securityLog": "busy"}}):
+        assert [e["key"] for e in threat.Detector(notify=False).analyse({**snap, **more})
+                if e["kind"] == "remote-logon"] == [key]
+    # and a sign-in over the network from there, which can come first, does not say that it was Remote Desktop
+    days.now += 120
+    snap["netLogons"] = [_row(FRIEND, when=moment(125), logonType="3")]
+    assert said(threat.Detector(notify=False)) == [(key, True)]
+
+
+def test_a_security_log_that_is_busy_for_once_tells_no_sign_in_again_from_the_other_log(snap):
+    pc = threat.Detector(notify=False)
+    snap["netLogons"], snap["rdpEvents"] = [_row(FRIEND)], [_session(FRIEND)]
+    assert [e["key"] for e in pc.analyse(snap) if e["kind"] == "remote-logon"] == [f"logon:{FRIEND}:alex:7"]
+    snap.update(netLogons=[], errors={"securityLog": "busy"})
+    found = [e for e in pc.analyse(snap) if e["kind"] == "remote-logon"]
+    assert [e["key"] for e in found] == [f"logon:{FRIEND}:alex:7"] and not found[0].get("new")
+
+
+def test_a_tunnel_is_not_told_again_from_the_other_log_when_the_security_log_is_busy_for_once(snap):
+    pc, key = threat.Detector(notify=False), "logon:tunnel:alex:10"
+    snap["netLogons"] = [{**_row("127.0.0.1"), "logonType": "10"}]
+    snap["rdpEvents"] = [_session("127.0.0.1", kind="logon")]
+    assert [e["key"] for e in pc.analyse(snap) if e["kind"] == "remote-logon"] == [key]
+    snap.update(netLogons=[], errors={"securityLog": "busy"})
+    for _ in range(2):
+        found = [e for e in pc.analyse(snap) if e["kind"] == "remote-logon"]
+        assert [e["key"] for e in found] == [key] and not found[0].get("new")
+    snap["rdpEvents"] = [_session("127.0.0.1", user="TESTPC\\sam")]                 # somebody else is told all the same
+    assert "logon:tunnel:sam:session" in [e["key"] for e in pc.analyse(snap) if e.get("new")]
+
+
+@pytest.mark.parametrize("source, ltype", [(FRIEND, "10"), (FRIEND, "7"), ("127.0.0.1", "10")])
+@pytest.mark.parametrize("hours", [5, 24])
+def test_a_sign_in_that_the_security_log_drops_first_is_not_told_again(snap, days, source, ltype, hours):
+    def moment(at):
+        return datetime.fromtimestamp(at, timezone.utc).isoformat()
+
+    def fresh():
+        return [e["key"] for e in pc.analyse(snap) if e["kind"] == "remote-logon" and e.get("new")]
+    pc, began = threat.Detector(notify=False), days.now
+    place = "tunnel" if source == "127.0.0.1" else source
+    snap["netLogons"] = [_row(source, when=moment(began - 4), logonType=ltype)]
+    snap["rdpEvents"] = [_session(source, when=moment(began - 2))]
+    assert fresh() == [f"logon:{place}:alex:{ltype}"]
+    days.now = began + hours * 3600 - 3                 # full, or a day later: the other log still has it
+    snap["netLogons"] = []
+    for _ in range(3):
+        assert fresh() == []
+        days.now += 30
+    # one that only the other log has is told as before
+    snap["rdpEvents"] += [_session(source, when=moment(days.now - 600))]
+    assert fresh() == [f"logon:{place}:alex:session"]
+
+
+def test_what_is_remembered_of_the_sign_ins_over_remote_desktop_has_an_end(snap, days):
+    pc = threat.Detector(notify=False)
+    old = [("192.0.2.1", days.now - 2 * DAY)]
+    many = [("192.0.2.2", days.now - n) for n in range(pc.SIGN_INS_KEPT + 50)]
+    assert pc._remembered(old, many[:1]) == many[:1]
+    assert pc._remembered(many, many) == sorted(many[:pc.SIGN_INS_KEPT], key=lambda one: one[1])
+
+
 def test_trust_does_not_cover_a_session_taken_up_through_a_tunnel(snap, analyse):
     core.save_allowlist({"ips": ["127.0.0.1"], "users": ["alex"]})
     snap["rdpEvents"] = [_session("127.0.0.1")]
@@ -689,6 +769,19 @@ def test_only_addresses_this_pc_really_has_are_its_own():
     assert not snap["errors"]
 
 
+@windows_only
+def test_a_zerotier_address_that_another_machine_has_is_not_this_pcs():
+    rows = ";".join(f"[pscustomobject]@{{ IPAddress = '10.10.10.{n}'; PrefixLength = 24; AddressState = '{state}' }}"
+                    for n, state in enumerate(("Preferred", "Deprecated", "Tentative", "Duplicate", "Invalid"), 1))
+    snap = collected("$ztInterfaces = NewList", "# " + "-" * 49 + " other VPNs and overlays",
+                     "ztInterfaces = AsArray $ztInterfaces",
+                     f"$profileByIf = @{{}}; function Get-NetIPAddress {{ {rows} }}\n"
+                     "function Get-NetAdapter { [pscustomobject]@{ Name = 'ZeroTier One [1234567890abcdef]'\n"
+                     "  ifIndex = 7; InterfaceDescription = 'ZeroTier Virtual Port'; Status = 'Up' } }\n")
+    (card,) = snap["ztInterfaces"]
+    assert card["ips"] == ["10.10.10.1", "10.10.10.2"] and len(card["nets"]) == 5 and not snap["errors"]
+
+
 CARDS = """
 $allAddrs = @([pscustomobject]@{ IPAddress = '192.168.50.20'; InterfaceIndex = [uint32]11 },
   [pscustomobject]@{ IPAddress = 'fe80::20%11'; InterfaceIndex = [uint32]11 },
@@ -736,6 +829,37 @@ function Get-NetTCPConnection { Conn 'TimeWait' '203.0.113.1'; Conn 'Established
     assert [r["remote"] for r in snap["tcp"] if r["state"] != "Listen"][:2] == ["203.0.113.9", "203.0.113.8"]
     assert sorted(r["state"] == "Listen" for r in snap["tcp"]) == [False, False, False, True]
     assert not snap["errors"]
+
+
+@windows_only
+def test_the_collector_sends_how_good_each_default_route_is():
+    fakes = """
+$allAddrs = @(); $vpnConnections = @()
+function Route($prefix, $i, $own, $card) { [pscustomobject]@{ DestinationPrefix = $prefix; ifIndex = [uint32]$i
+  RouteMetric = [uint16]$own; InterfaceMetric = [uint32]$card } }
+function Get-NetRoute { Route '0.0.0.0/0' 1 9000 25; Route '0.0.0.0/0' 1 0 25; Route '0.0.0.0/0' 1 256 25
+  Route '::/0' 2 1 1; Route '0.0.0.0/1' 3 0 5; Route '128.0.0.0/1' 3 0 5; Route '0.0.0.0/0' 3 0 5
+  Route '0.0.0.0/1' 4 0 5; Route '192.0.2.0/24' 5 0 5 }
+function Get-NetAdapter { foreach ($n in 1..5) {
+  [pscustomobject]@{ Name = "a$n"; InterfaceDescription = 'x'; Status = 'Up'; ifIndex = [uint32]$n } } }
+"""
+    snap = collected("$defaultRouteIf = @{}", "$runningServices = NewList", "netAdapters = AsArray $netAdapters", fakes)
+    assert [(a["defaultRoute"], a["defaultMetric"]) for a in snap["netAdapters"]] == [
+        (True, 25), (True, None), (True, -1), (False, None), (False, None)]
+    assert not snap["errors"]
+
+
+@windows_only
+@pytest.mark.parametrize("answer, installed, noted", [
+    # Windows' own answer for a service that is not there, in whatever language
+    ("Microsoft.PowerShell.Management\\Get-Service no-such-service-here -EA Stop", False, False),
+    ("throw 'the RPC server is unavailable'", True, True), ("[pscustomobject]@{ Status = '' }", True, True),
+    ("[pscustomobject]@{ Status = 'Stopped' }", True, False)])
+def test_a_zerotier_that_windows_says_nothing_of_is_not_called_absent(answer, installed, noted):
+    snap = collected("$zt = [ordered]@{", "# " + "-" * 67 + " sockets", "zt = $zt",
+                     f"function Get-Service {{ {answer} }}\n")
+    assert snap["zt"]["installed"] is installed and ("zt" in snap["errors"]) is noted
+    assert not noted or "could not be read" in snap["errors"]["zt"]
 
 
 @windows_only
@@ -824,6 +948,39 @@ function Get-WinEvent($LogName, $FilterXPath, $MaxEvents, $ErrorAction) {
     assert snap["logonEventsCapped"] == {"failed": False, "succeeded": True, "cap": 5}
 
 
+@windows_only
+def test_sign_ins_with_a_key_are_read_and_not_the_tasks_that_look_like_them():
+    ours = collected("$windowsDir = ", "function Test-OutsideWindows", "own = $windowsDir", "")["own"]
+    rows = [(9, 4, "S-1-5-18", "-", f"{ours}\\System32\\svchost.exe"), (8, 3, "S-1-5-18", "-", "C:\\a\\other.exe"),
+            (7, 3, "S-1-5-18", "-", f"{ours.upper()}\\System32\\OpenSSH\\sshd.exe"),
+            (6, 4, "S-1-5-18", "-", "D:\\Tools\\sshd-session.exe"), (5, 3, "S-1-5-18", FRIEND, "C:\\a\\sshd.exe"),
+            (4, 5, "S-1-5-18", "-", "C:\\a\\sshd.exe"), (3, 3, "S-1-5-21-1", "-", "C:\\a\\sshd.exe")]
+    log = "".join(
+        f"<Event><System><EventID>4624</EventID><Nr>{n}</Nr></System><EventData>"
+        f"<Data Name='SubjectUserSid'>{who}</Data>"
+        f"<Data Name='TargetUserSid'>S-1-5-21-1</Data><Data Name='LogonType'>{kind}</Data>"
+        f"<Data Name='ProcessName'>{path}</Data><Data Name='IpAddress'>{source}</Data></EventData></Event>"
+        for n, kind, who, source, path in rows)
+    fakes = f"$LogonLookbackMinutes = 1440; $MaxEvents = 3; $elevated = $true\n$rows = \"<Log>{log}</Log>\"" + r"""
+$log = New-Object Xml.XmlDocument
+$log.LoadXml($rows)
+function Get-WinEvent($LogName, $FilterXPath, $MaxEvents, $ErrorAction) {
+  $asked = $FilterXPath -replace ' and TimeCreated\[[^\]]*\]'
+  foreach ($e in @($log.DocumentElement.SelectNodes($asked) | Select-Object -First $MaxEvents)) {
+    $values = @(0..20 | ForEach-Object { [pscustomobject]@{ Value = '-' } })
+    $values[0].Value, $values[4].Value, $values[8].Value, $values[17].Value, $values[18].Value =
+      @($e.EventData.Data | ForEach-Object { $_.'#text' })
+    [pscustomobject]@{ RecordId = $e.System.Nr; TimeCreated = Get-Date; Properties = $values }
+  }
+}
+"""
+    snap = collected("$failedLogons = NewList", "# " + "-" * 65 + " RDP log",
+                     "netLogons = AsArray $netLogons; logonEventsCapped = $logonEventsCapped", fakes)
+    assert not snap["errors"] and snap["logonEventsCapped"]["succeeded"] is False
+    assert [(r["id"], r["logonType"], r["process"], r["remoteCaller"]) for r in snap["netLogons"]] == [
+        (5, "3", "sshd.exe", False), (7, "3", "sshd.exe", False), (6, "4", "sshd-session.exe", False)]
+
+
 # ------------------------------------------------- sign-ins that no check has read
 def test_sign_ins_that_no_check_has_read_are_said_to_be_missing(snap):
     core.save_allowlist({"ips": [FRIEND]})
@@ -849,6 +1006,38 @@ def test_sign_ins_that_no_check_has_read_are_said_to_be_missing(snap):
     quiet = threat.Detector(notify=False)
     assert check(quiet, 1, 0) == []
     assert check(quiet, 1, 9) == [True]             # there were none before: 1 to 4 were never read
+
+
+def test_a_sign_in_with_a_key_hides_no_others_that_were_not_read(snap):
+    core.save_allowlist({"ips": [FRIEND], "users": ["sam"]})
+    when, detector = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime()), threat.Detector(notify=False)
+    keyed = {"id": 9, "srcIp": "-", "user": "sam", "logonType": "3", "time": when, "process": "sshd.exe",
+             "remoteCaller": False}
+    said = []
+    for first in (1, 20):                           # it is read by itself, so it is there both times
+        snap.update(netLogons=[*({"id": n, "srcIp": FRIEND, "user": "sam", "logonType": "3", "time": when}
+                                 for n in range(first, first + 5)), keyed],
+                    logonEventsCapped={"failed": False, "succeeded": True, "cap": 5})
+        said.append([e["severity"] for e in detector.analyse(snap) if e["kind"] == "log-limit"])
+    assert "warning" not in said[0] and "warning" in said[1]
+
+
+def test_sign_ins_with_a_key_that_no_check_has_read_are_said_to_be_missing(snap):
+    core.save_allowlist({"ips": [], "users": ["sam"]})
+
+    def check(detector, keyed, others=()):
+        when = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())
+        rows = [{"id": n, "srcIp": "-", "user": "sam", "logonType": "3", "time": when, "process": "sshd.exe",
+                 "remoteCaller": False} for n in keyed]
+        rows += [{"id": n, "srcIp": FRIEND, "user": "sam", "logonType": "3", "time": when} for n in others]
+        snap.update(netLogons=rows, logonEventsCapped={"failed": False, "succeeded": False, "cap": 5})
+        return [e["meta"]["which"] for e in detector.analyse(snap) if e["kind"] == "log-limit"]
+
+    detector = threat.Detector(notify=False)
+    assert check(detector, range(1, 6), [30]) == []
+    assert check(detector, range(3, 8), [30]) == []                     # 5 was read before
+    assert check(detector, range(8, 12), [30]) == []                    # four: that was all there is
+    assert check(detector, range(20, 25), [30]) == ["missed"]
 
 
 def test_sessions_without_an_account_are_counted_by_themselves_when_some_were_not_read(snap):

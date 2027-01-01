@@ -24,10 +24,14 @@ $new    = @{ Program = "$pf\FirewallMate";     State = "$pd\FirewallMate" }
 $old    = @{ Program = "$pf\ZeroTierSentinel"; State = "$pd\ZeroTierSentinel" }
 $tasks  = 'FirewallMate', 'FirewallMate Active Sessions'
 $atSignIn = $tasks + 'FirewallMate Advisor'      # Windows starts these again a minute after they were killed, but not if ended
+$guard  = 'FirewallMate Guard'                   # starts it again every five minutes, if it does not run
+$signs  = 'HKLM:\SOFTWARE\FirewallMate running'  # what that one goes by
 $oldTasks = 'ZeroTier Sentinel', 'Active Sessions Monitor'
 $psExe  = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
 $work   = Join-Path $env:TEMP 'fm-ci'
 $port   = 5155
+$versionFile = Join-Path $new.Program 'ztmon\__init__.py'
+$mine   = (Get-Content (Join-Path $repo 'ztmon\__init__.py') | Select-String '^__version__').Line
 $failed = @()
 New-Item -ItemType Directory -Force $work | Out-Null
 
@@ -42,10 +46,10 @@ function Get-Ours {
     return @(Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' or Name='python.exe'" | Where-Object {
         $_.CommandLine -match 'Program Files\\(FirewallMate|ZeroTierSentinel)\\' })
 }
-function Test-Started($what, $script, $since) {
+function Test-Started($what, $script, $since, $seconds = 20) {
     # By the program that runs, not by the time that the task tells: Windows Server 2022 puts the minute in the place
     # of its seconds, so two starts in one minute look the same there.
-    for ($i = 0; $i -lt 40; $i++) {
+    for ($i = 0; $i -lt 2 * $seconds; $i++) {
         $runs = @(Get-Ours | Where-Object { $_.CommandLine -match "\\$([regex]::Escape($script))" -and $_.CreationDate -gt $since })
         if ($runs.Count) { break }
         Start-Sleep -Milliseconds 500
@@ -62,6 +66,13 @@ function Stop-Ours {
         $left | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
         Start-Sleep -Milliseconds 500
     }
+}
+function Stop-Watch {
+    # The guard first, and switched off, or it would start the rest again in the middle of what follows.
+    # Each run of the installer registers it anew, switched on.
+    Disable-ScheduledTask -TaskName $guard -ErrorAction SilentlyContinue | Out-Null
+    foreach ($name in @($guard) + $atSignIn) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
+    Stop-Ours
 }
 function Remove-Soon($path) {
     # A scanner, or a program that is just ending, can have it open for a moment.
@@ -194,13 +205,22 @@ while time.time() < end:
         state = json.load(urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=30))
         if state.get('ok'): break
     time.sleep(2)
-print(json.dumps({'data': str(core.DATA), 'verdict': verdict, 'ok': bool(state.get('ok')),
+try:
+    from ztmon import loopback
+    other = loopback.other_at($port)        # None: the one that listens wrote itself down as administrator
+except (ImportError, AttributeError):
+    other = 'an old version'
+print(json.dumps({'data': str(core.DATA), 'verdict': verdict, 'ok': bool(state.get('ok')), 'other': other,
                   'elevated': bool(state.get('elevated')), 'errors': state.get('errors')}))
 "@
     $r = & $python -E -s $probe | Select-Object -Last 1
     Write-Host "    | $r"
     $r = $r | ConvertFrom-Json
     Check "it runs and proves it holds the key (state in $state)" ($r.verdict -eq 'ours' -and $r.ok -and $r.elevated -and $r.data -eq $state)
+    if ($program -eq $new.Program) {
+        $known = -not $r.other -or ($r.other -eq 'an old version' -and (Get-Content $versionFile) -notcontains $mine)
+        Check 'the shortcut would know it from another program with the key' $known
+    }
     if (-not $r.ok) { Get-Content $out, "$out.err" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "    | $_" } }
     if (Test-Path "$program\fetch_lists.py") {
         # Nobody answered the question on the page, so it is told that nothing is wanted, and goes nowhere.
@@ -247,6 +267,10 @@ function Test-Replaced($before) {
     Check 'the part that downloads lists runs without administrator rights, and only when asked to' ($lists -and
         $lists.Principal.RunLevel -eq 'Limited' -and -not @($lists.Triggers | Where-Object { $_ }).Count -and
         $lists.Actions[0].Execute -like "$($new.Program)\*" -and $lists.Actions[0].Arguments -match '^-E -s ')
+    $again = Get-ScheduledTask -TaskName $guard -ErrorAction SilentlyContinue
+    Check 'the guard runs the installed Python, elevated, every five minutes' ($again -and $again.Principal.RunLevel -eq 'Highest' -and
+        $again.Actions[0].Execute -like "$($new.Program)\*" -and $again.Actions[0].Arguments -match '^-E -s .*\\guard\.py' -and
+        @($again.Triggers).Count -eq 1 -and $again.Triggers[0].Repetition.Interval -eq 'PT5M' -and -not $again.Triggers[0].Repetition.Duration)
     Check 'no old copy is running' (@(Get-Ours | Where-Object { $_.CommandLine -match 'ZeroTierSentinel' }).Count -eq 0)
     # With administrator rights nothing is touched there: ztmon.open tidies it up without them.
     Check "the account's own desktop was left alone" (Test-Path (Join-Path ([Environment]::GetFolderPath('Desktop')) 'ZeroTier Sentinel.lnk'))
@@ -286,8 +310,7 @@ Check 'the old program is running before the change' (@(Get-Ours).Count -gt 0)
 $code = Invoke-Installer @()
 Check 'the installer exits 0' ($code -eq 0)
 Check 'the old program was stopped' $running.HasExited
-foreach ($name in $atSignIn) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
-Stop-Ours
+Stop-Watch
 Test-Replaced $before
 Test-Running "$($new.Program)\python\python.exe" $new.Program $new.State
 Check 'nothing planted was loaded by the dashboard' (-not (Test-Path $marker))
@@ -314,8 +337,7 @@ $advisor = Get-ScheduledTask -TaskName 'FirewallMate Advisor' -ErrorAction Silen
 Check 'the AI helper runs without administrator rights' ($advisor -and $advisor.Principal.RunLevel -eq 'Limited')
 
 Write-Host '== an update that was cut off, and run again'
-foreach ($name in $atSignIn) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
-Stop-Ours
+Stop-Watch
 Remove-Soon (Join-Path $new.Program 'ztmon')
 Remove-Soon (Join-Path $new.Program 'python\python314.zip')             # this Python cannot start any more
 Remove-Soon (Join-Path $new.State 'api.key')
@@ -323,8 +345,7 @@ Set-Content (Join-Path $new.State 'api.key.copying') 'half'
 $code = Invoke-Installer @()
 Check 'the installer repairs it' ($code -eq 0)
 Check 'the interrupted copy of the state was finished' ((Get-FileHash (Join-Path $new.State 'api.key')).Hash -eq $before['api.key'])
-foreach ($name in $atSignIn) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
-Stop-Ours
+Stop-Watch
 Test-Running "$($new.Program)\python\python.exe" $new.Program $new.State
 
 Write-Host '== the zip refuses to install over it'
@@ -339,7 +360,8 @@ function Uninstall-New([string[]]$more) {
     for ($i = 0; $i -lt 60 -and (Test-Path $new.Program); $i++) { Start-Sleep -Milliseconds 500 }
     Check 'the program folder is gone' (-not (Test-Path $new.Program))
     Check 'the name for its notifications is gone' (-not (Test-Path $toast))
-    foreach ($name in $tasks + 'FirewallMate Advisor' + 'FirewallMate Lists') { Check "task '$name' is gone" (-not (Test-Task $name)) }
+    foreach ($name in $tasks + 'FirewallMate Advisor' + 'FirewallMate Lists' + $guard) { Check "task '$name' is gone" (-not (Test-Task $name)) }
+    Check 'the sign that it runs is gone' (-not (Test-Path $signs))
     Check 'nothing of it is running' (@(Get-Ours).Count -eq 0)
     Check 'the shortcuts are gone' (-not (Test-Path (Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) 'FirewallMate.lnk')))
 }
@@ -371,11 +393,10 @@ $held.Dispose()
 Check 'a failed install does not exit 0' ($code -ne 0)
 Check 'the old program was started again' ((Get-Content (Join-Path $work 'setup.log') -Raw) -match 'ZeroTier Sentinel was started again')
 Check 'the old program is still there' ((Test-Path "$($old.Program)\sentinel_app.py") -and (Test-Task $oldTasks[0]))
-foreach ($name in $tasks + 'FirewallMate Lists') { Check "no task '$name' was left" (-not (Test-Task $name)) }
+foreach ($name in $tasks + 'FirewallMate Lists' + $guard) { Check "no task '$name' was left" (-not (Test-Task $name)) }
 $code = Invoke-Installer @()
 Check 'the installer exits 0' ($code -eq 0)
-foreach ($name in $atSignIn) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
-Stop-Ours
+Stop-Watch
 Test-Replaced $before
 Check 'the state of the first time was set aside, not lost' (@(Get-ChildItem $pd -Directory -Filter 'FirewallMate.set-aside-*').Count -eq 1)
 
@@ -393,15 +414,12 @@ $before = Write-OldState
 Write-Host '== setup.ps1 from the zip over 1.6.0'
 & $psExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repo 'setup.ps1') -NoPause | ForEach-Object { Write-Host "    | $_" }
 Check 'setup.ps1 exits 0' ($LASTEXITCODE -eq 0)
-foreach ($name in $atSignIn) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
-Stop-Ours
+Stop-Watch
 Test-Replaced $before
 & $psExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repo 'setup.ps1') -Uninstall -Purge -NoPause | ForEach-Object { Write-Host "    | $_" }
 Check 'everything is gone' (-not (Test-Path $new.Program) -and -not (Test-Path $new.State) -and -not (Test-Path $old.State))
 
 # ------------------------------------- the published FirewallMate 2.0.0, updated
-$versionFile = Join-Path $new.Program 'ztmon\__init__.py'
-$mine = (Get-Content (Join-Path $repo 'ztmon\__init__.py') | Select-String '^__version__').Line
 function Install-Published($version, $hash, [string[]]$more = @()) {
     Write-Host "== FirewallMate $version as it was published"
     $published = Join-Path $work "FirewallMate-Setup-$version.exe"
@@ -418,8 +436,7 @@ function Install-Published($version, $hash, [string[]]$more = @()) {
     for ($i = 0; $i -lt 40 -and -not @(Get-Ours).Count; $i++) { Start-Sleep -Milliseconds 500 }
     $script:tasksRun = [bool]@(Get-Ours).Count
     if (-not $script:tasksRun) { Write-Host '  NOT TRIED: this machine runs no task of ours, so no start by one is looked for' -ForegroundColor Yellow }
-    foreach ($name in $atSignIn) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
-    Start-Sleep 2; Stop-Ours
+    Start-Sleep 2; Stop-Watch
     Check "it is $version" ((Get-Content $versionFile -Raw) -match [regex]::Escape($version))
 }
 Install-Published '2.0.0' 'C8C50C796926604E3F43D57C3DE2329202FFED2812DB1074DC3D1C4F67D272BB'
@@ -433,8 +450,7 @@ $before = Get-Hashes $new.State
 Check '2.0.0 had no key for the AI helper' (-not (Test-Path (Join-Path $new.State 'helper.key')))
 $code = Invoke-Installer @()
 Check 'the update from 2.0.0 exits 0' ($code -eq 0)
-foreach ($name in $atSignIn) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
-Stop-Ours
+Stop-Watch
 foreach ($name in 'api.key', 'allowlist.json', 'firewall-off.json', 'respond.json', 'settings.json') {
     Check "$name is as it was in 2.0.0" ((Get-FileHash (Join-Path $new.State $name)).Hash -eq $before[$name])
 }
@@ -521,8 +537,7 @@ function Test-BrokenUpdates($version) {
         Test-Started 'the version before was started again' 'sentinel_app.py' $began
         Test-Started 'and its AI helper too' 'advisor.py' $began
     }
-    foreach ($name in $atSignIn) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
-    Stop-Ours
+    Stop-Watch
 }
 function Invoke-Blocks($code) {
     # The installed program's own functions for its block rules, on the rules of this Windows.
@@ -564,7 +579,7 @@ print(json.dumps({'before': before, 'gone': gone, 'after': after, 'new': on(), '
 }
 function Test-LooseFile {
     Write-Host '== an update of a program that somebody let others change'
-    $all = $tasks + 'FirewallMate Lists' + 'FirewallMate Advisor'
+    $all = $tasks + 'FirewallMate Lists' + 'FirewallMate Advisor' + $guard
     $extra = Join-Path $new.Program 'added.py'
     Set-Content -Encoding ascii $extra 'x = 1'
     & icacls $extra /grant '*S-1-5-32-545:(M)' /Q | Out-Null
@@ -578,8 +593,106 @@ function Test-LooseFile {
     $code = Invoke-Installer @()
     Check 'without that file it installs' ($code -eq 0)
     foreach ($name in $all) { Check "task '$name' is switched on again" ((Get-ScheduledTask -TaskName $name).State -ne 'Disabled') }
-    foreach ($name in $atSignIn) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
+    Stop-Watch
+}
+function Read-Gaps { return @(Get-Content (Join-Path $new.State 'alerts.jsonl') | Where-Object { $_ -match '"kind": ?"not-watched"' }) }
+function Wait-Sign($not) {
+    # The number of the FirewallMate that gives signs of life now, once it is another one.
+    for ($i = 0; $i -lt 120; $i++) {
+        $now = [string](Get-ItemProperty $signs -ErrorAction SilentlyContinue).pid
+        if ($now -and $now -ne $not) { return $now }
+        Start-Sleep -Milliseconds 500
+    }
+    return ''
+}
+function Test-Guard {
+    Write-Host '== it is ended, and later it stands still'
+    if (-not $script:tasksRun) { Write-Host '  NOT TRIED: this machine runs no task of ours' -ForegroundColor Yellow; return }
+    Add-Type -Namespace Ci -Name Halt -MemberDefinition '[DllImport("ntdll")] public static extern int NtSuspendProcess(IntPtr h);'
+    $first = Wait-Sign ''
+    Check 'the installed one gives signs of life' ($first -and (Get-CimInstance Win32_Process -Filter "ProcessId=$first").CommandLine -match '\\sentinel_app\.py')
+    $acl = Get-Acl $signs
+    $others = @($acl.Access | Where-Object { $_.AccessControlType -eq 'Allow' -and ([int]$_.RegistryRights -band 0x500D0026) -and
+        $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -notin 'S-1-5-32-544', 'S-1-5-18' })
+    Check 'only administrators can write them' ($acl.AreAccessRulesProtected -and -not $others.Count)
+    Check 'nothing is said about an update' (-not (Read-Gaps).Count)
+    Start-ScheduledTask -TaskName $guard
+    Start-Sleep 10
+    Check 'the guard leaves one that runs alone' ([string](Get-ItemProperty $signs).pid -eq $first -and (Get-Process -Id $first -ErrorAction SilentlyContinue))
+
+    $began = Get-Date
+    Stop-ScheduledTask -TaskName 'FirewallMate'
     Stop-Ours
+    Start-ScheduledTask -TaskName $guard
+    Test-Started 'the guard starts one that was ended again' 'sentinel_app.py' $began 60
+    $second = Wait-Sign $first
+    Start-Sleep 5
+    $said = @(Read-Gaps)
+    $said | ForEach-Object { Write-Host "    | $_" }
+    Check 'and it says from when to when nobody watched' ($said.Count -eq 1 -and $said[0] -match 'did not watch from \d\d:\d\d to \d\d:\d\d' -and $said[0] -match '"stood": ?false')
+
+    $still = Get-Process -Id $second
+    [void][Ci.Halt]::NtSuspendProcess($still.Handle)
+    Set-ItemProperty $signs seen ([string]([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - 900))      # as if for a quarter of an hour
+    $began = Get-Date
+    Start-ScheduledTask -TaskName $guard
+    Test-Started 'one that stands still is replaced' 'sentinel_app.py' $began 200
+    Check 'after a second look' (((Get-Date) - $began).TotalSeconds -gt 90)
+    Check 'and was ended first' $still.HasExited
+    $third = Wait-Sign $second
+    Start-Sleep 5
+    $said = @(Read-Gaps)
+    Check 'it says so' ($third -and $said.Count -eq 2 -and $said[1] -match 'stood still' -and $said[1] -match '"stood": ?true')
+
+    # its own five minutes must not come between these two looks
+    foreach ($name in $guard, 'FirewallMate') {
+        [void](Disable-ScheduledTask -TaskName $name)
+        Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+    }
+    Stop-Ours
+    foreach ($code in 0, 1) {
+        $look = Start-Process "$($new.Program)\python\python.exe" '-E', '-s', "`"$($new.Program)\guard.py`"" -Wait -PassThru -WindowStyle Hidden
+        Check "look $(1 + $code) at one that cannot be started ends with $code, $($look.ExitCode)" ($look.ExitCode -eq $code)
+    }
+    $words = Get-ItemProperty $signs
+    Check 'it wrote down that it tried' ($words.PSObject.Properties.Name -contains 'tried')
+    # it notes that only if Windows took the notification. Whether anybody saw one, no machine can say
+    Write-Host "    | Windows took the guard's notification: $($words.PSObject.Properties.Name -contains 'told')"
+    'FirewallMate', $guard | ForEach-Object { [void](Enable-ScheduledTask -TaskName $_) }
+    $began = Get-Date
+    Start-ScheduledTask -TaskName $guard
+    Test-Started 'and it starts one as soon as that is possible' 'sentinel_app.py' $began 60
+    [void](Wait-Sign $third)
+    Start-Sleep 30                              # its second sign of life takes the note away
+    Check 'then nothing of that is left' (-not ((Get-ItemProperty $signs).PSObject.Properties.Name -match '^(tried|told)$'))
+}
+function Test-Question {
+    Write-Host '== it asks in a window of its own before it watches less'
+    if (-not $script:tasksRun) { Write-Host '  NOT TRIED: this machine runs no task of ours' -ForegroundColor Yellow; return }
+    $said = & "$($new.Program)\python\python.exe" -E -s (Join-Path $PSScriptRoot 'ci_question.py') | Select-Object -Last 1
+    Write-Host "    | $said"
+    $said = $said | ConvertFrom-Json
+    if ($said.apart) { Check 'a program with fewer rights cannot press OK' ($said.below[1] -eq 'refused') }
+    else { Write-Host '  NOT TRIED: this Windows keeps no rights apart, so nothing is below' -ForegroundColor Yellow }
+    if ($said.apart) { Check 'nor in one that only tells something' ($said.told[1][0] -eq 'refused') }
+    Check 'OK there counts as read' ($said.told[0] -eq $true -and $said.told[1][1] -eq 'sent')
+    Check 'and nobody there does not' ($said.'told nobody'[0] -eq $false)
+    Write-Host "    | closed with its X it counts as read: $($said.'told and closed'[0]). This machine shows notifications: $($said.'shows notifications')"
+    $temporary = Join-Path $new.State 'temp'
+    Check 'PowerShell writes for a moment only below the state folder' ((Test-Path -LiteralPath $temporary -PathType Container) -and
+        -not @((Get-Acl -LiteralPath $temporary).Access | Where-Object { -not $_.IsInherited }).Count)
+    Check 'no answer is a no' ($said.below[0] -eq 409 -and $said.'still on')
+    Check 'OK in the window does it' ($said.yes[0] -eq 200 -and $said.yes[1] -eq 'sent' -and $said.off)
+    Check 'switching on again needs no question' ($said.'on again' -eq 200)
+    Write-Host "    | the window took the keyboard by itself: $($said.'in front'[1][0])"
+    if ($said.keys[1] -eq 'typed' -and $said.'in front'[1][1] -eq 'typed') {
+        Check 'typing that was meant for another program is no yes' ($said.'in front'[0] -eq 409 -and $said.'on after typing')
+        Check 'an arrow and Enter are one' ($said.keys[0] -eq 200 -and $said.'off by keys')
+    } else { Write-Host '  NOT TRIED: this machine gave the window no keyboard' -ForegroundColor Yellow }
+    # not a promise, only so that SECURITY.md says what is so
+    Write-Host "    | an ordinary program ended the watch: $($said.'ended from below' | ConvertTo-Json -Compress)"
+    Check 'the history has the question and what was done' (($said.history -contains 'Asked, not confirmed: Switch the notifications off?') -and
+        ($said.history -contains 'Notifications switched off'))
 }
 foreach ($version in $later.Keys) {
     $all = $version -in $whole
@@ -591,8 +704,8 @@ foreach ($version in $later.Keys) {
     & icacls (Join-Path $new.Program 'sentinel_app.py') /grant '*S-1-5-32-545:(M)' /Q | Out-Null
     $code = Invoke-Installer @()
     Check "the update from $version exits 0" ($code -eq 0)
-    foreach ($name in $atSignIn) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
-    Stop-Ours
+    if ($version -eq $whole[-1]) { Test-Guard; Test-Question }
+    Stop-Watch
     # not while it runs: Python then writes files beside the program, under names that are gone a moment later
     Check 'no file of the program has permissions of its own' (-not @(Get-ChildItem $new.Program -Recurse -File | Where-Object {
         @((Get-Acl -LiteralPath $_.FullName).Access | Where-Object { -not $_.IsInherited }).Count }).Count)

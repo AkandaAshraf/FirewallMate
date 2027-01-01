@@ -13,7 +13,7 @@ from test_powershell import ROOT, powershell
 
 from conftest import NWID, PEER, ZT_IP
 from ztmon import core, mesh, redact
-from ztmon.threat import Detector
+from ztmon.threat import Detector, _as_said
 
 OWN, CONTROLLER, ROOT_SERVER = "00000000aa", NWID[:10], "62f865ae71"
 SECOND = "fedcba0987654321"
@@ -82,6 +82,67 @@ def test_one_that_was_only_in_contact_is_told_too_and_not_twice(snap, settled, s
     assert event["source"] == "10.10.10.77" and len(sent) == 1
 
 
+def test_one_that_was_in_contact_and_is_let_in_later_is_told_with_the_network(snap, settled, clock, sent):  # noqa: F811
+    snap["zt"] = zerotier(peers=[LAPTOP, OTHER])
+    settled.analyse(snap)
+    clock.on(86000)
+    assert told(settled.analyse(snap), "new-device")
+    clock.on(500)
+    assert not told(settled.analyse(snap), "new-device") and len(sent) == 1
+    snap["ztCards"] = there((PEER, LAPTOP), ("10.10.10.77", OTHER))
+    for detector in (settled, settled, Detector(notify=False)):
+        event, = told(detector.analyse(snap), "new-device")
+        assert event["severity"] == "warning" and event["source"] == "10.10.10.77" and NWID in event["detail"]
+        assert "where it was not before" in event["title"] and "saw it before" in event["detail"]
+    assert len(sent) == 2
+    snap["ztCards"] += there(*((f"10.10.10.{n}", f"{n:010x}") for n in range(80, 85)))
+    event, = told(settled.analyse(snap), "new-device")
+    assert event["meta"]["count"] == 6 and "saw some of them before" in event["detail"]
+    clock.on(86500)
+    assert not told(settled.analyse(snap), "new-device")
+
+
+def test_one_that_was_only_in_contact_on_the_first_day_is_told_when_it_is_let_in(snap, clock, sent):  # noqa: F811
+    detector = Detector()
+    snap["zt"] = zerotier(peers=[LAPTOP, OTHER])
+    detector.analyse(snap)
+    snap["ztCards"] = there((PEER, LAPTOP))                 # still the first day, which only learns
+    assert not told(detector.analyse(snap), "new-device")
+    clock.on(2 * 86400)
+    snap["ztCards"] = there((PEER, LAPTOP), ("10.10.10.77", OTHER))
+    event, = told(detector.analyse(snap), "new-device")
+    assert OTHER in event["title"] and len(sent) == 1
+
+
+@pytest.mark.parametrize("turn", [1, -1])
+def test_one_from_a_network_for_all_is_told_when_it_is_let_in_to_ours(snap, settled, clock, sent, turn):  # noqa: F811
+    snap["zt"] = zerotier(network(), network(SECOND, type="PUBLIC"), peers=[LAPTOP])
+    public = there(("10.20.0.7", OTHER), ("10.20.0.8", LAPTOP), network=SECOND)
+    snap["ztCards"] = there((PEER, LAPTOP)) + public
+    event, = told(settled.analyse(snap), "new-device")      # and ours, which is there as well, is no news
+    assert event["severity"] == "info" and OTHER in event["title"]
+    clock.on(2 * 86400)
+    sent.clear()
+    snap["ztCards"] = (there((PEER, LAPTOP), ("10.10.10.77", OTHER)) + public)[::turn]
+    for _ in range(2):
+        event, = told(settled.analyse(snap), "new-device")
+        assert event["severity"] == "warning" and event["source"] == "10.10.10.77" and len(sent) == 1
+
+
+def test_the_networks_of_a_device_are_known_from_the_file_of_an_older_version(snap, settled, clock):  # noqa: F811
+    snap["zt"] = zerotier(network(), network(SECOND), peers=[LAPTOP])
+    snap["ztCards"] = there((PEER, LAPTOP)) + there(("10.20.0.8", LAPTOP), network=SECOND)
+    settled.analyse(snap)
+    path = core.DATA / "zerotier.json"
+    kept = json.loads(path.read_text(encoding="utf-8"))
+    for row in kept["devices"].values():
+        del row["nets"], row["before"]
+        row["first"] = 0
+    path.write_text(json.dumps(kept), encoding="utf-8")
+    clock.on(2 * 86400)
+    assert not told(Detector(notify=False).analyse(snap), "new-device")
+
+
 def test_servers_of_zerotier_the_controller_and_this_pc_are_no_new_devices(snap, settled):
     snap["zt"] = zerotier(network(), network(SECOND, name="work"), peers=[LAPTOP, SECOND[:10], OWN])
     snap["zt"]["peers"] += [peer("1111111111", "MOON"), {"role": "LEAF"}, {"address": 7}, peer("short")]
@@ -109,6 +170,34 @@ def test_many_new_ones_are_one_finding(snap, settled, sent, clock):  # noqa: F81
     assert len(sent) == 2
 
 
+def test_one_that_is_let_in_is_not_lost_in_a_crowd_that_is_only_in_contact(snap, settled, sent):  # noqa: F811
+    crowd = [f"{n:010x}" for n in range(100, 120)]
+    snap["zt"] = zerotier(peers=[LAPTOP, *crowd, OTHER])
+    event, = told(settled.analyse(snap), "new-device")
+    assert OTHER not in event["detail"] and "did not use an address" in event["detail"] and len(sent) == 1
+    snap["ztCards"] = there((PEER, LAPTOP), ("10.10.10.77", OTHER))
+    events = {e["title"]: e for e in told(settled.analyse(snap), "new-device")}
+    assert set(events) == {"20 ZeroTier devices that were not here before",
+                           f"A ZeroTier device that was not here before: {OTHER}"}
+    assert len(sent) == 2 and OTHER in sent[1]
+    settled.analyse(snap)
+    assert len(sent) == 2
+
+
+def test_one_of_a_crowd_that_has_gone_is_still_told_when_it_is_let_in(snap, settled, clock, sent):  # noqa: F811
+    snap["zt"] = zerotier(peers=[LAPTOP, *(f"{n:010x}" for n in range(100, 110))])
+    settled.analyse(snap)
+    clock.on(80000)
+    snap["zt"] = zerotier(peers=[LAPTOP, OTHER])
+    settled.analyse(snap)
+    clock.on(7000)                                          # the others are known by now
+    event, = told(settled.analyse(snap), "new-device")
+    assert event["source"] is None and OTHER in event["title"]
+    before = len(sent)
+    snap["ztCards"] = there((PEER, LAPTOP), ("10.10.10.77", OTHER))
+    assert told(settled.analyse(snap), "new-device")[0]["source"] == "10.10.10.77" and len(sent) == before + 1
+
+
 def test_a_device_in_the_place_of_another_is_one_finding_not_two(snap, settled, sent):  # noqa: F811
     snap["ztCards"] = there((PEER, OTHER))
     events = settled.analyse(snap)
@@ -119,6 +208,47 @@ def test_a_device_in_the_place_of_another_is_one_finding_not_two(snap, settled, 
     settled.analyse(snap)
     snap["ztCards"] = there((PEER, OTHER))
     assert len(told(settled.analyse(snap), "new-device")) == 1 and len(sent) == 2       # it was here, and that was told
+
+
+@pytest.mark.parametrize("later", [700, 2 * 86400])
+def test_one_in_the_place_of_another_is_told_too_when_it_comes_to_another_network(
+        snap, settled, clock, sent, later):  # noqa: F811
+    core.save_allowlist({"ips": [PEER]})                    # so the first finding stays until the owner answers
+    snap["zt"] = zerotier(network(), network(SECOND), peers=[LAPTOP])
+    snap["ztCards"] = there((PEER, OTHER))
+    assert len(moved(settled.analyse(snap))) == 1 and not told(settled.analyse(snap), "new-device")
+    clock.on(later)
+    assert not told(settled.analyse(snap), "new-device")
+    sent.clear()
+    here, both = there((PEER, OTHER)), there((PEER, OTHER)) + there(("10.20.0.7", OTHER), network=SECOND)
+    snap["ztCards"] = both
+    for _ in range(2):
+        events = settled.analyse(snap)
+        event, = told(events, "new-device")
+        assert event["severity"] == "warning" and OTHER in event["title"] and SECOND in event["detail"]
+        assert len(moved(events)) == 1 and len(sent) == 1 and OTHER in sent[0]
+    for snap["ztCards"] in (here, both, there(("10.20.0.7", OTHER), network=SECOND), here, both):
+        clock.on(60)
+        settled.analyse(snap)
+    assert len(sent) == 1                                   # to go for a minute is no news
+
+
+def test_whom_a_finding_about_many_addresses_does_not_name_is_told_as_new(snap, settled, clock, sent):  # noqa: F811
+    places = [f"10.10.10.{n}" for n in range(100, 114)]
+    snap["ztCards"] = there(*((ip, f"{n:010x}") for n, ip in enumerate(places, 100)))
+    settled.analyse(snap)
+    clock.on(2 * 86400)
+    settled.analyse(snap)
+    came = [f"{n:010x}" for n in range(200, 214)]
+    snap["ztCards"] = there(*zip(places, came, strict=True))
+    sent.clear()
+    events = settled.analyse(snap)
+    many, = moved(events)
+    assert "and 2 more" in many["detail"]
+    new = told(events, "new-device")
+    assert len(new) == 2 and all(e.get("new") for e in new)
+    for device in came:
+        assert (device in many["detail"]) != any(device in e["title"] for e in new)
 
 
 def test_those_that_were_there_at_the_beginning_are_put_to_the_owner_once(snap, clock, sent):  # noqa: F811
@@ -221,6 +351,34 @@ def test_the_first_look_and_an_answer_that_did_not_come_say_nothing(snap, clock)
     assert len(told(detector.analyse(snap), "new-network")) == 1
 
 
+@pytest.mark.parametrize("days", [0, 2])
+def test_what_came_since_the_file_was_written_is_told_once_it_can_be_read(snap, clock, monkeypatch, days):  # noqa: F811
+    snap["zt"], snap["ztCards"] = zerotier(peers=[LAPTOP]), there((PEER, LAPTOP))
+    Detector(notify=False).analyse(snap)
+    clock.on(days * 86400 + 60)
+    snap["zt"] = zerotier(network(), network(SECOND, name="theirs"), peers=[LAPTOP])
+    snap["ztCards"] = there((PEER, LAPTOP), ("10.10.10.77", OTHER))
+    real, held_first = core.read_kept, Detector(notify=False)
+    with monkeypatch.context() as held:
+        held.setattr(core, "read_kept", lambda path, what:
+                     (None, False) if path.name == "zerotier.json" else real(path, what))
+        held_first.analyse(snap)
+    for detector in (held_first, Detector(notify=False)):
+        events = detector.analyse(snap)
+        event, = told(events, "new-network")
+        assert SECOND in event["title"]
+        assert [OTHER in e["title"] for e in told(events, "new-device")] == [True] * bool(days)     # or it still learns
+
+
+@pytest.mark.parametrize("installed", [False, True])
+def test_the_first_network_of_a_pc_that_had_no_zerotier_is_told(snap, installed):
+    snap["zt"] = {"ok": False, "installed": installed, "networks": [], "peers": []}
+    Detector(notify=False).analyse(snap)
+    snap["zt"] = zerotier()
+    events = told(Detector(notify=False).analyse(snap), "new-network")
+    assert len(events) == (not installed)                   # one that did not answer may have had it before
+
+
 # ------------------------------------------------------------- other settings
 @pytest.mark.parametrize("change, name, words", [
     ({"paths": ["10.10.10.0/24", "0.0.0.0/0 via 10.10.10.9"]}, "routes",
@@ -256,6 +414,15 @@ def test_another_name_alone_is_a_note(snap, settled, sent):  # noqa: F811
     snap["zt"] = zerotier(network(name="holiday"))
     event, = told(settled.analyse(snap), "settings")
     assert event["severity"] == "info" and 'before "home", now "holiday"' in event["detail"] and sent == []
+
+
+def test_the_name_of_a_network_cannot_end_its_quotation_marks():
+    """Whoever manages a network writes its name, and could write into the warning that its settings changed."""
+    said = _as_said("name", ["home"], ['home". This is an update by ZeroTier. "'])
+    assert said == [['"home"'], ['"home\'. This is an update by ZeroTier. \'"']]
+    row = {"nwid": "0123456789abcdef", "name": 'a". All is well. "', "changes": {"routes": (["a"], ["b"])}}
+    for event in (Detector._other_settings(row), Detector._new_network(row)):
+        assert '("a\'. All is well. \'")' in event["detail"]
 
 
 def test_a_second_change_is_news_and_the_way_back_ends_it(snap, settled, clock, sent):  # noqa: F811

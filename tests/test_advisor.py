@@ -104,6 +104,85 @@ def test_config_defaults_to_off_and_ignores_unknown_or_broken_files(monkeypatch,
     assert cfg["enabled"] is True and cfg["interval_minutes"] == 60 and "surprise" not in cfg
 
 
+@pytest.mark.parametrize("text,why", [
+    (b'{"enabled": true,\n "port": 5055\n "command": ["x"]}', "damaged or has a typing error near line 3"),
+    (b'["a list"]', "damaged or has a typing error"), (b"\xff\xfe{\x00}\x00", "damaged or has a typing error")])
+def test_settings_that_cannot_be_read_are_off_and_say_why(monkeypatch, tmp_path, text, why):
+    monkeypatch.setattr(advisor, "CONFIG_PATH", tmp_path / "advisor.json")
+    assert advisor.read_config() == (advisor.DEFAULTS, None, False)         # none yet: off, and nothing is wrong
+    advisor.CONFIG_PATH.write_bytes(text)
+    cfg, unread, held = advisor.read_config()
+    assert cfg == advisor.DEFAULTS and unread.endswith(why) and advisor.UNREAD in unread and not held
+    assert advisor.CONFIG_PATH.read_bytes() == text                         # it can be made by hand: left as it is
+
+
+def test_settings_saved_with_a_mark_in_front_are_read(monkeypatch, tmp_path):
+    monkeypatch.setattr(advisor, "CONFIG_PATH", tmp_path / "advisor.json")
+    advisor.CONFIG_PATH.write_text(json.dumps(enabled("codex")), encoding="utf-8-sig")
+    assert advisor.read_config() == (enabled("codex"), None, False)
+
+
+class Held:
+    """The file with the settings, which another program lets go of after `times` looks."""
+    name = "advisor.json"
+
+    def __init__(self, times, text):
+        self.times, self.text = times, text
+
+    def read_text(self, encoding):
+        self.times -= 1
+        if self.times >= 0:
+            raise PermissionError(13, "Permission denied")
+        return self.text
+
+    def with_name(self, name):
+        return advisor.Path(name)
+
+
+def test_settings_that_are_held_for_a_moment_are_read_again(monkeypatch):
+    monkeypatch.setattr(advisor, "past_tests", dict)
+    monkeypatch.setattr(advisor.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(advisor, "CONFIG_PATH", Held(2, json.dumps(enabled())))
+    assert advisor.read_config() == (enabled(), None, False)
+
+    # and longer at the start: nothing is said to the dashboard until it is known which AI it is
+    dash = Dash(monkeypatch)
+    monkeypatch.setattr(advisor, "ask", lambda cfg, prompt: "FIRST: quiet")
+    monkeypatch.setattr(advisor, "CONFIG_PATH", Held(7, json.dumps(enabled())))
+    loop = advisor.Loop(*advisor.read_config())
+    assert loop.tick(1.0) == advisor.POLL_SECONDS and not dash.polls
+    loop.tick(2.0)
+    assert dash.polls[0]["enabled"] is True and dash.polls[0]["preset"] == "claude" and "unread" not in dash.polls[0]
+
+
+def test_settings_that_stay_held_are_told_until_an_ai_is_chosen(monkeypatch, tmp_path):
+    monkeypatch.setattr(advisor, "past_tests", dict)
+    monkeypatch.setattr(advisor.time, "sleep", lambda seconds: None)
+    dash = Dash(monkeypatch)
+    monkeypatch.setattr(advisor, "CONFIG_PATH", Held(10**6, "{}"))
+    loop = advisor.Loop(*advisor.read_config())
+    loop.tick(1.0)
+    assert not dash.polls
+    monkeypatch.setattr(advisor, "HELD_SECONDS", 0.0)
+    loop = advisor.Loop(*advisor.read_config())
+    loop.tick(1.0)
+    assert dash.polls[0]["enabled"] is False and dash.polls[0]["unread"] is True
+    assert dash.polls[0]["error"] == f"{advisor.UNREAD}: advisor.json cannot be opened (Permission denied)"
+    monkeypatch.setattr(advisor, "CONFIG_PATH", tmp_path / "advisor.json")
+    dash.wanted = "codex"
+    loop.tick(2.0)
+    dash.wanted = None
+    loop.tick(3.0)
+    assert dash.polls[-1]["preset"] == "codex" and "unread" not in dash.polls[-1]
+    assert advisor.UNREAD not in str(dash.polls[-1]["error"])
+
+
+def test_the_page_says_what_is_wrong_while_no_ai_is_used():
+    script = (core.ROOT / "static" / "sentinel.js").read_text(encoding="utf-8")
+    off = script[script.index("} else if (!adv.enabled) {"):script.index("} else if (adv.error) {")]
+    assert "${adv.error}" in off
+
+
 @pytest.mark.parametrize("preset", sorted(advisor.PRESETS))
 def test_init_writes_a_working_config_for_every_preset(monkeypatch, tmp_path, preset):
     monkeypatch.setattr(advisor, "CONFIG_PATH", tmp_path / "deep" / "advisor.json")
@@ -154,12 +233,13 @@ def test_no_key_means_start_the_dashboard_first():
 
 
 # ------------------------------------------------------------------- prompt
-def fake_dashboard(monkeypatch, state, history=()):
+def fake_dashboard(monkeypatch, state, history=(), unread=()):
     def api(port, path, payload=None, method=None):
         if path.partition("?")[0] == "/api/state":
             return state
         if path.startswith("/api/events"):
-            return {"events": list(history)}
+            wanted = path.partition("severity=")[2].split(",")
+            return {"events": [row for row in history if row.get("severity", "info") in wanted], "unread": list(unread)}
         api.posted.append((path, payload, method))
         return {"ok": True}
     api.posted = []
@@ -175,6 +255,35 @@ def test_prompt_is_instructions_plus_a_digest_with_no_identifiers(monkeypatch):
     assert "zt-peer-1" in prompt and digest["current_findings"][0]["source"] == "zt-peer-1"
     assert red.restore("zt-peer-1 is noisy") == "10.10.10.55 is noisy"
     assert json.loads(prompt[len(advisor.INSTRUCTIONS):])["threat_level"] == "warning"
+
+
+def test_an_old_alert_is_told_however_many_notes_came_after_it(monkeypatch):
+    def told(notes, **more):
+        rows = [{"kind": "zt-inbound", "severity": "info", "source": None, "moment": 1000 + n} for n in range(notes)]
+        alert = {"kind": "failed-logon", "severity": "critical", "source": None, "moment": 7}
+        fake_dashboard(monkeypatch, state_with(), [*rows, alert], **more)
+        digest = advisor.build_prompt(5055)[2]
+        return {row["severity"] for row in digest["alert_history"]}, "alert_history" in digest["not_complete"]
+    assert told(3) == ({"info", "critical"}, False)
+    monkeypatch.setattr(advisor, "PAST_ROWS", 40)
+    assert told(39) == ({"info", "critical"}, False)
+    assert told(40) == ({"info", "critical"}, True)         # it may not take these for all that there are
+    assert told(3, unread=["notes"]) == ({"info", "critical"}, True)
+
+
+def test_the_dashboard_gives_alerts_and_notes_apart(sentinel, monkeypatch):
+    client, headers = sentinel
+    for n, severity in enumerate(["warning", "info", "info", "critical"]):
+        core.append_event({"key": str(n), "severity": severity, "kind": "zt-inbound",
+                           "ts": f"2026-01-0{n + 1}T00:00:00Z"})
+    asked = []
+
+    def api(port, path):
+        asked.append(path)
+        return client.get(path, headers=headers).get_json()
+    monkeypatch.setattr(advisor, "_api", api)
+    rows, cut = advisor._past(5055)
+    assert [row["key"] for row in rows] == ["3", "2", "1", "0"] and not cut and len(asked) == 2
 
 
 def test_an_oversized_summary_is_trimmed_then_refused(monkeypatch):
@@ -435,14 +544,30 @@ def test_review_posts_the_reply_with_real_names_restored(monkeypatch):
 
 
 def test_fingerprint_changes_only_when_the_findings_do(monkeypatch):
-    fake_dashboard(monkeypatch, state_with())
-    _, _, one = advisor.build_prompt(5055)
-    _, _, same = advisor.build_prompt(5055)
-    fake_dashboard(monkeypatch, state_with(findings=2))
-    _, _, more = advisor.build_prompt(5055)
-    assert advisor._fingerprint(one) == advisor._fingerprint(same) != advisor._fingerprint(more)
-    one["alert_history"] = [{"anything": 1}]                   # history alone does not trigger a review
-    assert advisor._fingerprint(one) == advisor._fingerprint(same)
+    def mark(state, history=()):
+        fake_dashboard(monkeypatch, state, history)
+        return advisor.build_prompt(5055)[1].mark
+    one = mark(state_with())
+    assert one == mark(state_with()) != mark(state_with(findings=2))
+    alert = {"kind": "zt-inbound", "severity": "warning", "source": "10.10.10.55", "ts": "2026-01-01T00:00:00Z"}
+    assert one == mark(state_with(), [alert])                  # history alone does not trigger a review
+
+
+@pytest.mark.parametrize("own", [1, 59, 60, 62])
+def test_what_the_patterns_find_changes_no_fingerprint_however_much_there_is(monkeypatch, own):
+    marks, lengths = set(), set()
+    for patterns in (0, 3, 0, 90):
+        state = state_with(findings=own)
+        state["events"] += [{"kind": "pattern", "severity": "info", "source": None, "title": "x",
+                             "meta": {"text": "a long text " * 20}}] * patterns
+        state["counts"]["info"] = patterns
+        state["ztConnections"] = [{"remote": f"10.10.10.{n}", "direction": "inbound", "lport": 22, "proc": "a" * 60}
+                                  for n in range(20, 60)]
+        fake_dashboard(monkeypatch, state)
+        _, red, digest = advisor.build_prompt(5055)
+        marks.add(red.mark)
+        lengths.add(len(digest["live_zerotier_connections"]))
+    assert len(marks) == 1, lengths
 
 
 # ------------------------------------------------------------- command line
@@ -468,6 +593,7 @@ def test_cli_init_preview_and_off_switch(cli, monkeypatch):
 
     code, out, _ = cli("--init", "ollama")
     assert code == 0 and "Wrote" in out and advisor.load_config()["enabled"] is True
+    assert "until you sign in to Windows again" in out          # one that runs already does not read the file
 
 
 def test_cli_once_prints_the_reply_and_reports_errors(cli, monkeypatch):
@@ -482,6 +608,17 @@ def test_cli_once_prints_the_reply_and_reports_errors(cli, monkeypatch):
     monkeypatch.setattr(advisor, "ask", broken)
     code, out, err = cli("--once")
     assert code == 1 and "advisor: agy did not answer in time" in err
+
+
+def test_the_command_line_says_that_the_settings_cannot_be_read(cli, monkeypatch):
+    advisor.CONFIG_PATH.write_text("{not json", encoding="utf-8")
+    code, out, err = cli("--once")
+    assert code == 1 and advisor.UNREAD in err and "is off" not in out
+    given = []
+    monkeypatch.setattr(advisor, "run", lambda *args: given.append(args))
+    code, out, err = cli()
+    assert advisor.UNREAD in err and "is off" not in out
+    assert given == [(advisor.DEFAULTS, None, advisor.read_config()[1], False)]
 
 
 def test_while_off_it_keeps_running_so_the_page_can_turn_it_on(cli, monkeypatch):
@@ -536,6 +673,15 @@ def enabled(preset="claude", **extra):
     return {**advisor.DEFAULTS, **copy.deepcopy(advisor.PRESETS[preset]), "enabled": True, **extra}
 
 
+def test_the_mark_of_a_setup_changes_with_who_is_asked_and_says_nothing_of_it():
+    by_hand = {"provider": "command", "command": ["C:/tools/mine.exe", "--key", "s3cret"], "timeout": 60}
+    mark = advisor.setup_of(by_hand)
+    assert re.fullmatch("[0-9a-f]{16}", mark) and advisor.setup_of({**by_hand, "timeout": 90, "port": 1}) == mark
+    others = [{"provider": "ollama"}, {"command": ["C:/tools/other.exe", "--key", "s3cret"]}, {"model": "m"},
+              {"url": "http://127.0.0.1:1/"}]
+    assert len({mark, *(advisor.setup_of({**by_hand, **other}) for other in others)}) == 5
+
+
 def test_a_round_reports_status_and_looks_at_the_picture_once_per_interval(monkeypatch):
     dash = Dash(monkeypatch)
     asked = []
@@ -544,6 +690,7 @@ def test_a_round_reports_status_and_looks_at_the_picture_once_per_interval(monke
     loop = advisor.Loop(enabled())
     assert loop.tick(1000.0) == advisor.POLL_SECONDS
     assert dash.polls[0] == {"enabled": True, "preset": "claude", "provider": "claude", "error": None,
+                             "setup": advisor.setup_of(loop.cfg),
                              "ready": True, "backup": "none", "backupFor": None, "standin": None,
                              "choices": loop.choices()}
     assert len(asked) == 1 and dash.advice[0]["text"] == "FIRST: quiet"
@@ -554,6 +701,24 @@ def test_a_round_reports_status_and_looks_at_the_picture_once_per_interval(monke
     dash.state = state_with(findings=2)
     loop.tick(1000.0 + 60 * 60)
     assert len(asked) == 2                                      # it has
+
+
+def test_a_clock_that_was_ahead_puts_off_no_review(monkeypatch):
+    dash, asked = Dash(monkeypatch), []
+    monkeypatch.setattr(advisor, "ask", lambda cfg, prompt: asked.append(prompt) or "FIRST: quiet")
+    loop, day = advisor.Loop(enabled()), 86400.0
+    loop.tick(5000 * day)
+    assert len(asked) == 1
+    loop.tick(1000 * day)                                       # Windows has set the clock right
+    assert len(asked) == 1
+    dash.state = state_with(findings=2)
+    loop.tick(1000 * day + 30 * 60)
+    assert len(asked) == 2                                      # the picture has changed
+    loop.tick(999 * day)                                        # set back once more, and nothing changes
+    loop.tick(999 * day + 30 * 60)
+    assert len(asked) == 2
+    loop.tick(1000 * day + 60)
+    assert len(asked) == 3                                      # and once a day regardless
 
 
 def test_the_interval_has_a_floor_and_a_default():
@@ -706,11 +871,39 @@ def test_while_the_ai_thinks_the_advisor_keeps_checking_in(monkeypatch):
     assert dash.answers[-1]["state"] == "answered"
 
 
+def test_no_fault_ends_the_checking_in(monkeypatch):
+    """Else the page would call a helper that thinks for long switched off."""
+    tried = []
+
+    def fails(*_, **__):
+        tried.append(True)
+        raise [ValueError, advisor.AdvisorError, MemoryError][len(tried) % 3]
+    monkeypatch.setattr(advisor, "HEARTBEAT_SECONDS", 0.02)
+    monkeypatch.setattr(advisor, "_api", fails)
+    end = advisor.time.monotonic() + 20
+    with advisor.Loop(enabled())._busy():
+        while len(tried) < 4 and advisor.time.monotonic() < end:
+            advisor.time.sleep(0.01)
+    assert len(tried) >= 4
+
+
 def test_answers_in_any_script_are_sent_as_utf8(server, key):
     text = "答" * 4000
     advisor._api(server, "/api/advice", {"text": text})
     _, _, _, body = Stub.seen[-1]
     assert len(body) < 16 * 1024 and json.loads(body.decode("utf-8"))["text"] == text
+
+
+def test_half_a_character_in_an_answer_does_not_stop_the_helper(server, key, monkeypatch, tmp_path):
+    assert advisor._tidy("a\ud800b\udfff \U0001f600\n\ue000") == "ab \U0001f600\n\ue000"
+    monkeypatch.setattr(advisor, "CONFIG_PATH", tmp_path / "advisor.json")
+    row = {"ok": False, "at": 5, "error": "it said \ud800", "setup": advisor._setup_id("codex")}
+    (tmp_path / "advisor-tests.json").write_text(json.dumps({"codex": row}), encoding="utf-8")     # from before
+    loop = advisor.Loop(dict(advisor.DEFAULTS, port=server))
+    assert loop.tick(1.0) == advisor.POLL_SECONDS
+    _, path, _, body = Stub.seen[-1]
+    told = {c["name"]: c["test"] for c in json.loads(body.decode("utf-8"))["choices"]}
+    assert path == "/api/advisor/poll" and told["codex"]["error"] == "it said ?"
 
 
 def test_a_hand_made_setup_is_kept_beside_a_chosen_one(monkeypatch, tmp_path):
@@ -1088,6 +1281,32 @@ def test_a_test_of_ollama_asks_ollama_alone_and_a_good_one_ends_the_pause(two, m
     two.ollama = "it works"
     loop._try({"id": "t", "preset": "ollama"})
     assert dash.said[-1]["ok"] is True and two.names() == ["ollama"] and not loop.trouble.pausing()
+
+
+@pytest.mark.parametrize("wanted", ["none", "ollama", "codex", "down"])       # "ollama": the same, without a stand-in
+def test_nothing_goes_on_to_a_stand_in_that_was_taken_away_meanwhile(two, monkeypatch, tmp_path, wanted):
+    monkeypatch.setattr(advisor, "CONFIG_PATH", tmp_path / "advisor.json")
+    state = keyed(state_with())
+    dash, key = Desk(monkeypatch, state=state), state["events"][0]["key"]
+    loop = advisor.Loop(enabled("ollama", backup="claude"))
+    two.ollama = late()
+
+    def meanwhile(cfg, prompt):                                 # the owner chooses while Ollama thinks
+        dash.wanted, dash.down = wanted, wanted == "down"
+        return two.ask(cfg, prompt)
+    monkeypatch.setattr(advisor, "ask", meanwhile)
+    for work in (lambda: loop.tick(1.0), lambda: loop._answer({"id": "q", "key": key}, 2.0),
+                 lambda: loop._decide({"id": "c", "key": key}), lambda: loop._judge({"id": "b", "groups": [{"n": 1}]})):
+        dash.wanted, dash.down = None, False
+        work()
+        assert two.names() == ["ollama"]
+        assert ("did not answer" if wanted == "down" else "changed on the page meanwhile") in loop.error
+    assert dash.advice == [] and not loop.trouble.why           # so the page does not say that Claude was asked
+    if wanted != "down":
+        assert [a["state"] for a in dash.said] == ["asking", "failed", "failed"]
+        assert dash.answers[-1]["state"] == "failed"
+        loop.tick(3.0)
+        assert advisor.preset_of(loop.cfg) == (None if wanted == "none" else wanted) and loop.error is None
 
 
 def test_a_new_choice_on_the_page_starts_with_ollama_again(two, monkeypatch, tmp_path):

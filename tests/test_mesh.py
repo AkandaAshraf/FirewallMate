@@ -132,6 +132,41 @@ def test_it_is_never_taken_for_the_right_one_by_itself(snap, clock):
     assert not moved(detector.analyse(snap))
 
 
+@pytest.mark.parametrize("unread", ["allowlist.json", "trusted_sources.json"])
+def test_while_it_cannot_be_read_who_is_trusted_nothing_is_settled(snap, clock, monkeypatch, unread):
+    core.save_allowlist({"ips": [PEER]} if unread == "allowlist.json" else {"users": ["dana"]})
+    (core.DATA / "trusted_sources.json").write_text(json.dumps({"accounts": {"dana": [PEER]}}), encoding="utf-8")
+    detector = Detector(notify=False)
+    snap["ztCards"] = there((PEER, LAPTOP))
+    detector.analyse(snap)
+    snap["ztCards"] = there((PEER, OTHER))
+    detector.analyse(snap)
+    clock.on(2 * 86400)
+    with monkeypatch.context() as held:
+        if unread == "allowlist.json":
+            held.setattr(threat, "read_allowlist", lambda: None)
+        else:
+            held.setattr(threat.KnownSources, "_read", lambda self: None)
+        detector = Detector(notify=False)                   # a new start, so nothing is known from the look before
+        assert len(moved(detector.analyse(snap))) == 1
+    told, = moved(detector.analyse(snap))
+    assert told["meta"]["trusted"] is True and told["meta"]["before"] == LAPTOP
+    if unread == "allowlist.json":                          # and what was trusted at the last look is shown as that
+        detector.forget(PEER)
+        with monkeypatch.context() as held:
+            held.setattr(threat, "read_allowlist", lambda: None)
+            assert moved(detector.analyse(snap))[0]["meta"]["trusted"] is True
+    snap["ztCards"] = there((PEER, LAPTOP))
+    detector.analyse(snap)
+    clock.on(100 * 86400)
+    snap["ztCards"] = []
+    with monkeypatch.context() as held:
+        held.setattr(threat, "read_allowlist", lambda: None)
+        Detector(notify=False).analyse(snap)
+    snap["ztCards"] = there((PEER, OTHER))                  # who was there is still known, though long ago
+    assert len(moved(Detector(notify=False).analyse(snap))) == 1
+
+
 def test_the_owner_says_that_the_new_one_is_theirs(snap):
     core.save_allowlist({"ips": [PEER]})
     detector = Detector(notify=False)
@@ -307,6 +342,154 @@ def test_two_networks_with_the_same_addresses_are_two(snap):
     detector.analyse(snap)
     snap["ztCards"].reverse()
     assert alarms(detector.analyse(snap)) == []
+
+
+def test_a_trusted_address_on_another_network_is_trusted_only_for_the_same_device(snap):
+    core.save_allowlist({"ips": [PEER]})
+    detector = Detector(notify=False)
+    second, third = "fedcba0987654321", "0123456789abcdef"
+    snap["tcp"] = [listen(3389), conn(ZT_IP, 3389, PEER, onZt=True)]
+    snap["ztCards"] = home = there((PEER, LAPTOP))
+    assert alarms(detector.analyse(snap)) == []
+    snap["ztCards"] = home + there((PEER, LAPTOP), network=third)       # the same device there: nothing to say
+    assert not moved(detector.analyse(snap))
+    snap["ztCards"] = home + there((PEER, OTHER), network=second)
+    for _ in range(2):
+        events = detector.analyse(snap)
+        told, = moved(events)
+        assert told["meta"]["trusted"] is True and told["meta"]["nwid"] == second
+        assert LAPTOP in told["detail"] and f"{second} it is device {OTHER} now" in told["detail"]
+        assert kinds(events, "zt-inbound")                  # trust is on hold
+    assert detector.mesh.accept(PEER, second, OTHER)
+    assert not moved(detector.analyse(snap))
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_trust_in_an_address_that_two_devices_have_waits_for_the_owner(snap, clock, restart):
+    detector, second = Detector(notify=False), "fedcba0987654321"
+    snap["tcp"] = [listen(3389), conn(ZT_IP, 3389, PEER, onZt=True)]
+    snap["ztCards"] = there((PEER, LAPTOP)) + there((PEER, OTHER), network=second)
+    clock.on(601)
+
+    def look():
+        nonlocal detector
+        if restart:
+            detector = Detector(notify=False)
+        return detector.analyse(snap)
+    assert not moved(look())
+    core.save_allowlist({"ips": [PEER]})
+    del snap["ztCards"][0]                                  # the one known longer is silent just now
+    clock.on(300)
+    for _ in range(2):
+        events = look()
+        told, = moved(events)
+        assert (told["meta"]["nwid"], told["meta"]["before"], told["meta"]["trusted"]) == (second, LAPTOP, True)
+        assert kinds(events, "zt-inbound")
+    assert detector.mesh.accept(PEER, second, OTHER)
+    detector.mesh.save()
+    for _ in range(2):
+        assert alarms(look()) == []                         # both are the owner's, and that is not asked again
+        core.save_allowlist({"ips": [PEER, SECOND]})        # nor when another address is trusted
+    core.save_allowlist({})
+    look()
+    core.save_allowlist({"ips": [PEER]})
+    assert len(moved(look())) == 1                          # trusted anew, it is
+
+
+def test_a_device_that_is_long_gone_does_not_put_trust_in_its_address_on_hold(snap, clock):
+    detector, second = Detector(notify=False), "fedcba0987654321"
+    home = there((PEER, LAPTOP))
+    snap["ztCards"] = home
+    detector.analyse(snap)
+    clock.on(3 * 86400)
+    snap["ztCards"] = there((PEER, OTHER), network=second)
+    detector.analyse(snap)
+    core.save_allowlist({"ips": [PEER]})
+    assert not moved(detector.analyse(snap))                # the one that is there now is the one that is trusted
+    snap["ztCards"] = snap["ztCards"] + home
+    told, = moved(detector.analyse(snap))
+    assert (told["meta"]["nwid"], told["meta"]["before"], told["meta"]["device"]) == (NWID, OTHER, LAPTOP)
+
+
+def test_whom_the_owner_accepted_is_not_asked_about_again_after_a_look_without_the_trusted_list(snap, monkeypatch):
+    core.save_allowlist({"ips": [PEER]})
+    detector, second = Detector(notify=False), "fedcba0987654321"
+    snap["ztCards"] = there((PEER, LAPTOP)) + there((PEER, OTHER), network=second)
+    assert len(moved(detector.analyse(snap))) == 1 and detector.mesh.accept(PEER, second, OTHER)
+    detector.analyse(snap)
+    with monkeypatch.context() as held:
+        held.setattr(threat, "read_allowlist", lambda: None)
+        detector = Detector(notify=False)
+        detector.analyse(snap)
+    assert not moved(detector.analyse(snap)) and not moved(Detector(notify=False).analyse(snap))
+
+
+@pytest.fixture
+def two_networks(snap, clock):
+    """The trusted device is on one network, and on a second one another device got its address."""
+    core.save_allowlist({"ips": [PEER]})
+    detector, second = Detector(notify=False), "fedcba0987654321"
+    home, other = there((PEER, LAPTOP)), there((PEER, OTHER), network=second)
+
+    def look(on_second, joined=True, seconds=0, detector=detector):
+        clock.on(seconds)
+        snap["zt"] = {"ok": True, "networks": [{"nwid": n} for n in (NWID, second)[:1 + joined]]}
+        snap["ztCards"] = home + (other if on_second else [])
+        return moved(detector.analyse(snap))
+    assert look(False) == [] and len(look(True)) == 1
+    return look
+
+
+def test_trust_comes_back_when_the_other_device_was_taken_out_of_its_network(two_networks):
+    look = two_networks
+    assert len(look(True, seconds=3 * 86400)) == 1                      # it stays for as long as that one is there
+    assert len(look(False, seconds=86000)) == 1
+    assert look(False, seconds=500, detector=Detector(notify=False)) == []      # also after a restart
+    told, = look(True)                                                  # and it waits again if that one comes back
+    assert told["meta"]["before"] == LAPTOP and told["meta"]["trusted"] is True
+
+
+def test_trust_comes_back_when_this_pc_left_the_other_network(two_networks):
+    look = two_networks
+    assert len(look(False, joined=False)) == len(look(False, joined=False, seconds=mesh.LEFT_AFTER - 1)) == 1
+    assert look(False, joined=False, seconds=1) == [] and len(look(True)) == 1
+
+
+def test_a_hold_that_an_older_version_wrote_down_ends_a_day_from_now_at_the_soonest(two_networks):
+    look, path = two_networks, core.DATA / "zerotier.json"
+    look(True, seconds=5 * 86400)
+    kept = json.loads(path.read_text(encoding="utf-8"))
+    held, = [row for row in kept["addresses"].values() if "now" in row]
+    del held["last"]
+    path.write_text(json.dumps(kept), encoding="utf-8")
+    detector = Detector(notify=False)
+    assert len(look(False, detector=detector)) == len(look(False, seconds=86000, detector=detector)) == 1
+    assert look(False, seconds=500, detector=detector) == []
+
+
+def test_a_new_network_waits_until_it_is_known_who_is_trusted(snap, monkeypatch):
+    core.save_allowlist({"ips": [PEER]})
+    snap["ztCards"] = there((PEER, LAPTOP))
+    Detector(notify=False).analyse(snap)
+    snap["ztCards"] += there((PEER, OTHER), network="fedcba0987654321")
+    detector = Detector(notify=False)
+    with monkeypatch.context() as held:
+        held.setattr(threat, "read_allowlist", lambda: None)
+        assert not moved(detector.analyse(snap))
+    assert len(moved(detector.analyse(snap))) == 1
+
+
+def test_a_new_network_is_looked_at_once_more_when_the_file_can_be_read(snap, monkeypatch):
+    core.save_allowlist({"ips": [PEER]})
+    snap["ztCards"] = there((PEER, LAPTOP))
+    Detector(notify=False).analyse(snap)
+    snap["ztCards"] = there((PEER, OTHER), network="fedcba0987654321")
+    real, detector = core.read_kept, Detector(notify=False)
+    with monkeypatch.context() as held:
+        held.setattr(core, "read_kept", lambda path, what:
+                     (None, False) if path.name == "zerotier.json" else real(path, what))
+        assert not moved(detector.analyse(snap))
+    assert len(moved(detector.analyse(snap))) == 1
 
 
 # ------------------------------------------------------------- from one start to the next

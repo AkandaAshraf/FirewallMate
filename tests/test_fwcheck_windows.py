@@ -356,8 +356,9 @@ def test_a_drive_is_not_a_program():
     assert states([WINDOWS[:3]]) == ["unknown"]
 
 
-def hold(path: Path):
-    """Hold a file the way that makes others wait for it to be let go."""
+def hold(path: Path, only_reads: bool = False):
+    """Hold a file the way that makes others wait for it to be let go. `only_reads`: as a program that may only read it.
+    Then nobody waits who opens it, but whoever puts it in another place, or another file in its place."""
     api = ctypes.WinDLL("kernel32", use_last_error=True)
     api.CreateFileW.restype = ctypes.c_void_p
     api.CreateFileW.argtypes = [ctypes.c_wchar_p, *[ctypes.c_uint32] * 2, ctypes.c_void_p,
@@ -372,14 +373,17 @@ def hold(path: Path):
                     ("offset", ctypes.c_uint64), ("event", ctypes.c_void_p)]
 
     # read and write, shared with everyone, overlapped
-    handle = api.CreateFileW(str(path), 0xC0000000, 7, None, 3, 0x40000000, None)
+    handle = api.CreateFileW(str(path), 0x80000000 if only_reads else 0xC0000000, 7, None, 3, 0x40000000, None)
     assert handle not in (None, ctypes.c_void_p(-1).value), ctypes.get_last_error()
     waiting = Overlapped(event=api.CreateEventW(None, 1, 0, None))
-    done = api.DeviceIoControl(handle, 0x00090008, None, 0, None, 0, None, ctypes.byref(waiting))  # batch oplock
+    asked = (ctypes.c_uint32 * 3)(12 << 16 | 1, 3, 1)       # version 1, 12 bytes; read and handle; a request
+    answer = ctypes.create_string_buffer(24)
+    done = (api.DeviceIoControl(handle, 0x00090240, asked, 12, answer, 24, None, ctypes.byref(waiting)) if only_reads
+            else api.DeviceIoControl(handle, 0x00090008, None, 0, None, 0, None, ctypes.byref(waiting)))  # batch oplock
     if done or ctypes.get_last_error() != 997:      # ERROR_IO_PENDING: it is held
         api.CloseHandle(handle)
         pytest.skip("this drive does not let a file be held like that")
-    return lambda: (api.CloseHandle(handle), waiting)
+    return lambda: (api.CloseHandle(handle), waiting, answer)
 
 
 def test_a_file_held_by_another_program_costs_only_itself(mine, monkeypatch):

@@ -73,8 +73,9 @@ def test_not_knowing_our_own_addresses_from_the_start_is_said(snap, monkeypatch)
 
 @pytest.mark.parametrize("row", [{"srcIp": "-", "logonType": "3", "remoteCaller": True},
                                  {"srcIp": "-", "logonType": "8", "process": "sshd.exe"}])
-def test_trusting_an_account_covers_the_sign_in_on_the_page_without_an_address(snap, row):
+def test_trusting_an_account_covers_the_sign_in_on_the_page_without_an_address(snap, row, monkeypatch):
     snap["netLogons"] = [dict(logon("-", "sam"), **row)]
+    monkeypatch.setattr(threat.time, "time", lambda: threat.event_epoch(snap["netLogons"][0]["time"]) + 60)
     core.save_allowlist({"ips": [], "users": ["sam"], "vpns": [], "own": []})
     threat.remember_sources("sam", snap)
     assert [e for e in threat.Detector(notify=False).analyse(snap) if e["kind"] == "remote-logon"] == []
@@ -103,6 +104,36 @@ def test_an_older_history_that_cannot_be_read_does_not_hide_the_newer(monkeypatc
         assert [e["title"] for e in core.read_events()] == ["newer"]
         assert "cannot read the alert history" in core.storage_error()
     core.read_events()
+
+
+def test_alerts_that_cannot_be_read_are_told_also_when_the_notes_can_be(sentinel, monkeypatch):
+    client, headers = sentinel
+    for severity in ("critical", "info"):
+        core.append_event({"key": severity, "severity": severity, "kind": "x", "title": severity, "detail": "",
+                           "ts": "2026"})
+    tail = core._tail
+
+    def held(path, limit):
+        if path == core.ALERTS_LOG:
+            raise PermissionError(13, "in use")
+        return tail(path, limit)
+
+    def asked(which):
+        got = client.get(f"/api/events?severity={which}", headers=headers).get_json()
+        return [e["title"] for e in got["events"]], got["unread"]
+
+    def told():
+        return client.get("/api/state", headers=headers).get_json()["errors"].get("storage", "")
+    with monkeypatch.context() as today:
+        today.setattr(core, "_tail", held)
+        assert asked("critical,warning") == ([], ["alerts"])
+        assert asked("info") == (["info"], [])                  # as the page asks: one after the other
+        assert "cannot read the alert history (alerts.jsonl)" in told()
+    assert asked("info") == (["info"], []) and "cannot read" in told()      # nobody has looked at that file again
+    assert asked("critical,warning") == (["critical"], []) and "cannot read" not in told()
+    page = (core.ROOT / "static" / "sentinel.js").read_text(encoding="utf-8")
+    assert "got.unread.forEach((what) => unread.add(what));" in page
+    assert '(unread.size ? PAST_UNREAD : `<div class="empty">Nothing was found in the last 7 days.' in page
 
 
 # -------------------------------------------------------------- the AI's one word

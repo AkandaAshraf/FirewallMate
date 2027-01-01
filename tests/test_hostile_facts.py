@@ -695,6 +695,7 @@ def test_every_question_says_that_a_name_is_no_instruction():
 # ------------------------------------------------------- the names of this PC and its account
 @pytest.fixture
 def named(monkeypatch):
+    monkeypatch.setattr(makers, "_windows_says", dict)
     for name, value in (("USERNAME", "dana"), ("COMPUTERNAME", "CANARY-PC"), ("USERDOMAIN", "CANARY-PC"),
                         ("USERPROFILE", "C:\\Users\\dana.example")):
         monkeypatch.setenv(name, value)
@@ -716,6 +717,7 @@ def test_a_good_signature_does_not_carry_the_name_of_the_account_or_the_pc_out(r
 
 
 def as_account(monkeypatch, account, pc="CANARY-PC"):
+    monkeypatch.setattr(makers, "_windows_says", dict)
     for name, value in (("USERNAME", account), ("COMPUTERNAME", pc), ("USERDOMAIN", pc),
                         ("USERPROFILE", f"C:\\Users\\{account}")):
         monkeypatch.setenv(name, value)

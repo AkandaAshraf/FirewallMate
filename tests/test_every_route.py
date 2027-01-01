@@ -136,6 +136,7 @@ class Door:
         assert "frame-ancestors 'none'" in got.headers["Content-Security-Policy"], (method, path)
         assert got.headers["X-Content-Type-Options"] == "nosniff", (method, path)
         assert got.headers["Cross-Origin-Resource-Policy"] == "same-origin", (method, path)
+        assert got.headers["Cross-Origin-Opener-Policy"] == "same-origin", (method, path)
         assert not [name for name, _ in got.headers if name.lower().startswith("access-control")], (method, path)
         return got.status_code, len(self.reached) - before, got
 
@@ -261,6 +262,7 @@ def foreign(port: int) -> dict[str, dict]:
         **{f"Origin: {origin}": {"Origin": origin} for origin in (
             "http://attacker.example", "https://attacker.example", "null", "file://", f"https://127.0.0.1:{port}",
             "http://127.0.0.1", f"http://127.0.0.1:{port + 1}", f"http://127.0.0.1:{port}0", f"http://[::1]:{port}",
+            f"http://localhost:{port}",
             f"http://localhost.attacker.example:{port}", f"{here}.attacker.example", f"{here}@attacker.example",
             f"http://attacker.example/{here}", f"http://attacker.example#{here}", f"{here}, http://attacker.example")},
         "Referer": {"Referer": "http://attacker.example/page"},

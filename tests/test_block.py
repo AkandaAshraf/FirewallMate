@@ -160,7 +160,8 @@ def test_listing_tolerates_whatever_powershell_prints(powershell, stdout, expect
     from ztmon import block
     powershell.reply = Result(stdout)
     assert block.list_blocks() == expected
-    assert powershell.calls[0][1] == {"ZTS_PREFIX": RULE_PREFIX, "ZTS_OLD_PREFIX": "ZTSentinel Block"}
+    assert powershell.calls[0][1] == {"ZTS_PREFIX": RULE_PREFIX, "ZTS_OLD_PREFIX": "ZTSentinel Block",
+                                      "ZTS_MARK": block.MARK}
 
 
 def test_firewall_scripts_only_touch_prefixed_inbound_rules():

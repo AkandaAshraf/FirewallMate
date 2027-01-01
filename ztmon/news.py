@@ -8,6 +8,20 @@ from __future__ import annotations
 
 NEWS: dict[str, tuple[str, ...]] = {
     "2.3.1": (
+        "\"Was that you?\" Before a change that makes FirewallMate watch less or lets something in, it asks you in a "
+        "window of its own, which ordinary programs cannot press.",
+        "FirewallMate is started again if it is ended or stands still, and tells you from when to when nobody watched.",
+        "If another program holds one of FirewallMate's own files, the watch goes on after a few seconds, and the page "
+        "says which file it is.",
+        "If your settings for blocking are lost or cannot be read, you are told even with the notifications off. What "
+        "was put aside by Stop or in Advice only is looked at again when you choose Ask first or Automatic.",
+        "The pages say so when something could not be read, and no longer that nobody is there.",
+        "A sign-in with a key at Windows' SSH server is told, with the account.",
+        "Its shortcuts open a page only if it comes from the FirewallMate that runs with administrator rights.",
+        "If a setting of your account can keep FirewallMate from starting again, you are told while it still runs.",
+        "A remote-control program that runs under the name of another one is told as the one that it is.",
+        "When a trusted account signs in from a new address, you are told each day until you say, under Trusted, that "
+        "the address is yours.",
         "In a network that Windows has as a public one, such as in a cafe, the other devices count as strangers: you "
         "are told when one opens a session here without an account, and sooner when several guess passwords.",
         "When this PC may have opened a connection itself, the AI firewall on Automatic asks you first, now also after "

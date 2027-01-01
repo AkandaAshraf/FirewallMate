@@ -9,6 +9,9 @@ on:
       built:
         description: The SHA-256 of the installer and the zip, as build-installer made them
         value: ${{ jobs.build-installer.outputs.built }}
+      scanned:
+        description: The SHA-256 of the report of the antivirus scan, as antivirus-scan wrote it
+        value: ${{ jobs.antivirus-scan.outputs.scanned }}
 
 permissions:
   contents: read
@@ -283,6 +286,8 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
+    outputs:
+      scanned: ${{ steps.scanned.outputs.sum }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -302,6 +307,9 @@ jobs:
           sudo systemctl stop clamav-freshclam      # it holds the lock while it runs by itself
           sudo freshclam --stdout
       - run: python3 tools/clamav_scan.py --packages dist --contents contents --out scan
+      - name: Note the SHA-256 of the report, as build-installer does with its files
+        id: scanned
+        run: echo "sum=$(sha256sum scan/*-clamav.txt | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: antivirus-scan

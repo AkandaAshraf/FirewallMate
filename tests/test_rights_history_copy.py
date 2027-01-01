@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from ztmon import core
+from ztmon import core, install
 
 ROOT = Path(__file__).resolve().parent.parent
 SHELL = core.POWERSHELL if os.name == "nt" else shutil.which("pwsh")
@@ -59,6 +59,27 @@ def test_a_second_name_for_another_file_does_not_either(folders):
     os.link(secret / "events.jsonl", download / "events.jsonl")       # a hard link does not look like a link
     assert copy_history(download, state) is False
     assert list(state.iterdir()) == []
+
+
+def by_the_installer(source, target):
+    return install.copy_history(source, target)
+
+
+@pytest.mark.parametrize("copies", [copy_history, by_the_installer])
+@pytest.mark.parametrize("more, comes", [(0, True), (1, False)])
+def test_no_more_is_read_than_a_history_can_be_long(folders, copies, more, comes):
+    """What is read counts, not the size that was asked for before: that can change in between."""
+    _, download, state = folders
+    alert = '{"ts": "1", "kind": "x", "severity": "info", "title": "Zo\u00eb"}\r\n'.encode()
+    with (download / "events.jsonl").open("wb") as log:
+        log.write(alert)
+        log.seek(install.MOST_COPIED - len(alert) + more)
+        log.write(alert)
+    assert (download / "events.jsonl").stat().st_size == install.MOST_COPIED + more
+    assert copies(download, state) is comes
+    kept = (state / "events.jsonl").read_text(encoding="utf-8").splitlines() if comes else []
+    assert [json.loads(line)["title"] for line in kept] == ["Zo\u00eb"] * comes       # the other ends a line of zeros
+    assert (state / "events.jsonl").exists() is comes
 
 
 def test_real_history_is_carried_over_as_the_program_wrote_it(folders, monkeypatch):

@@ -63,8 +63,42 @@ def test_setup_puts_it_there_before_the_tasks_and_ships_it():
     assert SETUP.index("zts_clean_start.pth'") < SETUP.index("Register-ScheduledTask @params")
 
 
-@pytest.mark.parametrize("name", ["OPENSSL_CONF", "OPENSSL_MODULES", "OPENSSL_ENGINES", "SSLKEYLOGFILE"])
+@pytest.mark.parametrize("name", ["LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"])
+def test_a_damaged_language_file_keeps_no_program_from_starting(tmp_path, name):
+    """Python looks for its own words there as soon as a program takes options, and reads the file without a check."""
+    if sys.platform != "win32":
+        pytest.skip("only Windows is meant")
+    messages = tmp_path / "share" / "locale" / "xx" / "LC_MESSAGES"
+    messages.mkdir(parents=True)
+    (messages / "messages.mo").write_bytes(b"")
+    begin = (f"import sys; sys.path.insert(0, {str(ROOT)!r}); "
+             "import gettext; gettext._default_localedir = " + repr(str(tmp_path / "share" / "locale")) + "; {}"
+             "import argparse; argparse.ArgumentParser(description='x').parse_args([]); print('started')")
+    env = {key: value for key, value in os.environ.items() if key not in ("LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG")}
+    env[name] = "xx"
+    ran = [subprocess.run([sys.executable, "-E", "-s", "-c", begin.replace("{}", clean)], env=env, capture_output=True,
+                          encoding="utf-8", errors="replace", timeout=60, check=False)
+           for clean in ("", "from ztmon import clean_start; ")]
+    assert "struct.error" in ran[0].stderr, "this Python is not harmed by it: " + ran[0].stderr
+    assert ran[1].stdout == "started\n", ran[1].stderr
+
+
+def test_a_setting_of_the_account_does_not_move_the_clock():
+    if sys.platform != "win32":
+        pytest.skip("elsewhere TZ says which time zone the PC is in")
+    ask = "import time; print(time.mktime(time.gmtime(10 ** 9)) - 10 ** 9)"
+    env = {key: value for key, value in os.environ.items() if key != "TZ"}
+    clean = f"import sys; sys.path.insert(0, {str(ROOT)!r}); from ztmon import clean_start; "
+
+    def told(code, **more):
+        return subprocess.run([sys.executable, "-E", "-s", "-c", code], env=dict(env, **more), capture_output=True,
+                              encoding="utf-8", errors="replace", timeout=60, check=False).stdout
+    assert told(ask, TZ="XXX-7") != told(ask) == told(clean + ask, TZ="XXX-7") != ""
+
+
+@pytest.mark.parametrize("name", ["OPENSSL_CONF", "OPENSSL_MODULES", "OPENSSL_ENGINES", "SSLKEYLOGFILE",
+                                  "LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG", "TZ"])
 def test_setup_drops_the_same_variables_before_it_runs_pip(name):
     pattern = re.search(r"\$name -match '([^']+)'", SETUP[SETUP.index("function Clear-PythonEnvironment"):])[1]
     assert re.match(pattern, name, re.I)
-    assert not re.match(pattern, "PATH", re.I)
+    assert not [other for other in ("PATH", "LANGUAGES", "TZX") if re.match(pattern, other, re.I)]

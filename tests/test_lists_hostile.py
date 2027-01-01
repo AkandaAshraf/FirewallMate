@@ -525,6 +525,19 @@ def test_spoiled_files_leave_the_old_lists_in_use_and_only_our_own_words_on_the_
     assert other.received == [] and WORDS not in text and "<" not in json.dumps(view) and pc.told == []
 
 
+@pytest.mark.parametrize("ident", ["drop4", "hosts"])
+def test_one_entry_that_is_far_too_long_harms_no_other_list(pc, online, monkeypatch, ident):
+    long, mine = "1" * (web.MAX_BODY + 1), path_of(SOURCES[ident].url)
+    spoiled = {"drop4": drop([long, *GOOD["drop4"]]), "hosts": rules([long, "30.0.7.1"])}[ident]
+    for host in HOSTS:
+        online(host, the_files(lambda path, text: page(spoiled if path == mine else text)))
+    through = download(pc, monkeypatch)
+    view = pc.state()["lists"]
+    assert {i for i in SOURCES if i not in pc.held._parts} == {ident} and view["release"]["latest"] == "2.0.1"
+    assert [g["problem"] for g in view["groups"] if g["problem"]] == [lists.REASONS["form"]]
+    assert view["running"] is False and all(len(json.dumps(p)) < web.MAX_BODY for _, p in through.said)
+
+
 JOBS = [["drop4", "release"], ["drop4", "http://elsewhere.example/x", "https://elsewhere.example/x", "release"],
         ["DROP4", "drop4 ", "../drop4", "drop5", "", 7, None, ["drop4"], {"drop4": 1}, "drop4", "release", "release\n"]]
 
@@ -575,6 +588,41 @@ def test_an_answer_about_the_newest_version_that_is_no_version(answer):
     dashboard = SimpleNamespace(tell=lambda path, payload: said.append((path, payload)))
     fetch_lists.bring(dashboard, "r", "release", lambda url, limit: answer)       # type: ignore[arg-type]
     assert said == [("/api/lists/done", {"run": "r", "list": "release", "error": "form"})]
+
+
+@pytest.mark.parametrize("odd", ["\x00", "\x1b[2J", "\x7f", "\t", "é"])
+def test_a_pattern_file_that_is_not_plain_text_is_not_even_handed_over(odd):
+    said: list = []
+    dashboard = SimpleNamespace(tell=lambda path, payload: said.append(payload))
+    fetch_lists.bring_patterns(dashboard, "r", lambda url, limit: "{}\n" + odd)   # type: ignore[arg-type]
+    assert said == [{"run": "r", "error": "form"}]
+    fetch_lists.bring_patterns(dashboard, "r", lambda url, limit: "{}\r\n{ }\n")  # type: ignore[arg-type]
+    assert said[1:] == [{"run": "r", "text": "{}\r\n{ }\n"}, {"run": "r", "size": 8}]
+
+
+def test_whatever_is_wrong_with_one_file_the_next_is_still_fetched(monkeypatch):
+    said: list = []
+    dashboard = SimpleNamespace(tell=lambda path, payload: said.append(payload))
+
+    def odd(text):
+        raise OSError(22, "Invalid argument")
+    monkeypatch.setitem(lists.READERS, "hosts", odd)
+    fetch_lists.bring(dashboard, "r", "hosts", lambda url, limit: "x")            # type: ignore[arg-type]
+    assert said == [{"run": "r", "list": "hosts", "error": "form"}]
+
+
+@pytest.mark.parametrize("ident", ["drop4", "release"])
+def test_a_server_that_sends_its_head_for_ever_keeps_nobody_from_the_next_file(ident):
+    said, over = [], threading.Event()
+    dashboard = SimpleNamespace(tell=lambda path, payload: said.append(payload))
+    try:
+        fetch_lists.bring(dashboard, "r", ident, lambda url, limit: over.wait(60) and "", 0.1)  # type: ignore[arg-type]
+    finally:
+        over.set()
+    assert said == [{"run": "r", "list": ident, "error": "slow"}]
+    # twice the patterns, every list and the release: all of it is over before this process ends itself
+    whole = 2 * fetch_lists.PATTERN_SECONDS + (len(lists.SOURCES) + 1) * fetch_lists.LIST_SECONDS
+    assert whole < fetch_lists.WHOLE_SECONDS and fetch_lists.LIST_SECONDS > fetch_lists.SECONDS
 
 
 # -------------------------------------- what answers on the dashboard's port
@@ -987,6 +1035,14 @@ def test_many_listed_addresses_do_not_weigh_in_on_a_question_that_can_block(pc, 
     assert seen["counts"]["warning"] == 39 and "lists" in seen["collector"]["failed_probes"]
     assert "summary" in {row["kind"] for row in seen["alert_history"]}
     assert question(advisor.DECIDE) == before
+
+
+@pytest.mark.parametrize("made", [0, -1, 2**33, 10**400, 1.5, True, "1", None])
+def test_a_date_that_is_none_is_refused_like_any_other_fault(pc, made):
+    run = pc.begin()
+    assert hand(pc, run, "drop4", made=made).status_code == 409
+    assert "does not say how old it is" in json.dumps(pc.state()["lists"])
+    assert hand(pc, run, "drop6").status_code == 200            # and the next one is taken
 
 
 def test_a_list_from_the_future_does_not_keep_the_next_ones_out(pc):

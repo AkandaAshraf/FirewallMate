@@ -22,6 +22,7 @@ import sentinel_app as app
 from conftest import LAN_IP, PEER, ZT_IP
 from ztmon import core, makers, redact, remote
 from ztmon.remote import Facts, RemoteTools, recognise
+from ztmon.threat import Detector
 
 DOWNLOADS = "C:\\Users\\someone\\Downloads\\"
 INSTALLED = "C:\\Program Files\\"
@@ -266,6 +267,71 @@ def test_the_regular_look_finds_the_connection_out_when_the_events_are_missing(p
     assert page.state()["remote"]["running"][0]["out"] is True
 
 
+# ------------------------------------------------------------- copies by the hundred
+@pytest.fixture
+def clock(page, monkeypatch):
+    at = [1_900_000_000.0]
+    monkeypatch.setattr(app.threat.time, "time", lambda: at[0])
+    monkeypatch.setattr(page.tools, "_clock", lambda: at[0])
+    return at
+
+
+def copies(page, clock, looks, each, seconds=2.0):
+    """So many new copies at each look, every one in a folder of its own, and gone at the next."""
+    for n in range(looks):
+        for pid in [p for p in page.pc.programs if p >= 1000]:
+            del page.pc.programs[pid]
+        for i in range(each):
+            page.pc.start(1000 + n * each + i, f"{DOWNLOADS}{n}-{i}\\AnyDesk.exe", Facts())
+        clock[0] += seconds
+        page.look()
+
+
+def test_copies_by_the_hundred_hide_no_visitor_and_fill_neither_the_history_nor_the_notifications(page, snap, clock):
+    snap["tcp"] = [{"state": state, "local": local, "lport": 3389, "remote": far, "rport": port, "pid": 9,
+                    "proc": "svchost"} for state, local, far, port in (
+        ("Listen", "0.0.0.0", "0.0.0.0", 0), ("Established", LAN_IP, "203.0.113.9", 50000))]
+    copies(page, clock, 20, 40)
+    assert [title for title, _ in page.told[:1]] == ["🚨 AnyDesk has just started"]     # at once
+    assert len([1 for title, _ in page.told if "just started" in title]) == Detector.TOOL_STARTS
+    assert len([1 for title, _ in page.told if "more starts of remote-control programs" in title]) == 1
+    assert len(page.told) == Detector.TOOL_STARTS + 1
+    app._on_snapshot(snap)
+    rows = page.state()["events"]
+    assert len([e for e in rows if e["kind"] == "remote-tool"]) <= Detector.TOOL_STARTS + Detector.TOOLS_LISTED
+    assert any(e["source"] == "203.0.113.9" and e["severity"] == "critical" for e in rows)
+    (rest,) = [e for e in rows if e["key"] == "remote-more"]
+    assert f"{40 - Detector.TOOLS_LISTED} more remote-control programs" in rest["title"]
+    lines = core.read_events(5000)
+    assert len([e for e in lines if e["kind"] == "remote-tool"]) == Detector.TOOL_STARTS + Detector.FLOOD_LIMIT
+    # another program of that kind is told at once, as ever
+    page.pc.start(5, DOWNLOADS + "TeamViewer.exe", Facts())
+    page.look()
+    assert "TeamViewer has just started" in page.told[-1][0]
+    copies(page, clock, 5, 40, seconds=Detector.TOOLS_TOGETHER / 4)                     # and the rest is not forgotten
+    assert [title for title, _ in page.told if " more starts" in title][1:]
+    clock[0] += Detector.FLOOD_WINDOW + Detector.REARM_AFTER
+    before = len(page.told)
+    copies(page, clock, 1, 1)
+    assert "AnyDesk has just started" in "".join(title for title, _ in page.told[before:])
+
+
+def test_what_is_listed_of_many_copies_does_not_change_by_itself(page, clock):
+    for i in range(30):
+        page.pc.start(1000 + i, f"{DOWNLOADS}{i}\\AnyDesk.exe", Facts())
+    page.look()
+    listed = {e["key"] for e in page.found()}
+    assert len(listed) == Detector.TOOL_STARTS + Detector.TOOLS_LISTED
+    clock[0] += 2
+    page.pc.start(2000, DOWNLOADS + "one-more\\AnyDesk.exe", Facts())
+    page.look()
+    assert {e["key"] for e in page.found()} == listed
+    for pid in [p for p in page.pc.programs if p >= 1000]:
+        del page.pc.programs[pid]
+    page.look()
+    assert page.found() == [] and "remote-more" not in {e["key"] for e in page.state()["events"]}
+
+
 # --------------------------------------------------------------- honest use
 def test_i_use_this_myself_ends_the_warning_for_that_program_only(page):
     page.pc.start(10, INSTALLED + "AnyDesk\\AnyDesk.exe")
@@ -288,6 +354,59 @@ def test_i_use_this_myself_ends_the_warning_for_that_program_only(page):
     assert "info" not in {e["severity"] for e in page.found()}
 
 
+@pytest.mark.skipif(os.name != "nt", reason="asks Windows")
+def test_i_use_this_myself_is_said_about_one_file_and_not_about_the_next_one_of_that_name(page, tmp_path):
+    path = tmp_path / "AnyDesk.exe"
+    path.write_bytes(b"the first")
+    page.pc.start(10, str(path))
+    page.look()
+    assert page.say("mine", place=page.state()["remote"]["running"][0]["place"])[0] == 200
+    del page.pc.programs[10]
+    page.look()
+    page.pc.start(11, str(path))                                    # the same file again, also after a restart
+    page.look()
+    assert [e["severity"] for e in page.found()] == ["info"] and len(page.told) == 1
+    assert watched(page.pc).view()["running"][0]["mine"] is True
+    path.unlink()
+    path.write_bytes(b"the next download")
+    page.pc.start(12, str(path))                                    # while the first one still runs
+    page.look()
+    assert {e["severity"] for e in page.found()} == {"info", "critical"} and len(page.told) == 2
+    page.pc.programs.pop(11)
+    page.look()
+    assert [r["mine"] for r in page.state()["remote"]["running"]] == [False] and len(page.told) == 2
+
+
+@pytest.mark.skipif(os.name != "nt", reason="asks Windows")
+def test_a_yes_from_before_files_were_told_apart_is_asked_for_once_more(pc, tmp_path):
+    path = tmp_path / "AnyDesk.exe"
+    path.write_bytes(b"a download")
+    (core.DATA / "remote-tools.json").write_text(json.dumps({"mine": [["anydesk", str(path).casefold()]]}),
+                                                 encoding="utf-8")
+    pc.start(10, str(path))
+    assert watched(pc).view()["running"][0]["mine"] is False
+
+
+def test_a_click_that_changes_nothing_does_not_warn_again(page):
+    page.pc.start(10, DOWNLOADS + "AnyDesk.exe")
+    page.look()
+    lines = [(e["title"], e["ts"]) for e in core.read_events()]
+    for action, place in (("notmine", "x"), ("undo", None), ("read", None)) * 3:
+        assert page.say(action, place=place)[0] == 200
+    assert len(page.told) == 1 and [(e["title"], e["ts"]) for e in core.read_events()] == lines
+    assert [e["severity"] for e in page.found()] == ["critical"]
+
+
+@pytest.mark.parametrize("folder,installed", [
+    ("Temp", False), ("Tasks", False), ("System32\\spool\\drivers\\color", False), ("System32", True),
+    ("Temporary", True)])
+def test_a_copy_in_a_folder_of_windows_that_is_open_to_all_is_not_an_installed_one(pc, monkeypatch, folder, installed):
+    monkeypatch.setattr(remote.etw, "_folders", lambda: ("C:\\Windows", ("C:\\Program Files",), "C:\\ProgramData"))
+    path = f"C:\\Windows\\{folder}\\AnyDesk.exe"
+    place = path.rsplit("\\", 1)[0] if installed else path
+    assert watched(pc)._place(path) == (place.casefold(), installed)
+
+
 def test_an_update_of_a_store_program_is_still_the_same_one(pc):
     tools = watched(pc)
     where = INSTALLED + "WindowsApps\\MicrosoftCorporationII.QuickAssist_{}_x64__8wekyb3d8bbwe\\QuickAssist.exe"
@@ -307,13 +426,29 @@ def test_stop_closes_it_keeps_it_closed_and_undo_ends_that(page):
     page.pc.start(12, DOWNLOADS + "another-name.exe")               # "download it again", says the voice
     page.look()
     assert 12 not in page.pc.programs
-    assert [e["title"] for e in page.found()] == ["AnyDesk started again and was closed"]
+    [event] = page.found()
+    assert event["title"] == "AnyDesk started again and was closed"
+    assert "To uninstall it, press Undo" in event["detail"]         # its uninstaller can be closed like the program
     assert watched(page.pc).view()["stopped"][0]["tool"] == "anydesk"       # also after a restart
-    assert page.say("read")[0] == 200 and page.state()["remote"]["stopped"][0]["read"] is True
+    before = len(core.read_events())
+    for _ in range(2):
+        assert page.say("read")[0] == 200 and page.state()["remote"]["stopped"][0]["read"] is True
+        assert [e["title"] for e in core.read_events()][:-before] == [
+            "The steps for after AnyDesk was closed were marked as read"]           # once
     assert page.say("undo")[0] == 200 and page.state()["remote"]["stopped"] == []
     page.pc.start(13, DOWNLOADS + "AnyDesk.exe")
     page.look()
     assert 13 in page.pc.programs and "AnyDesk has just started" in page.told[-1][0]
+
+
+def test_what_to_do_now_stays_while_the_program_could_not_be_closed(page, monkeypatch):
+    page.pc.start(10, DOWNLOADS + "AnyDesk.exe")
+    page.look()
+    monkeypatch.setattr(page.tools, "_end", lambda ident: (0, 2))
+    assert page.say("stop")[1]["left"] == 2
+    code, said = page.say("read")
+    assert code == 409 and "could not be closed" in said["error"] and page.tools.read("anydesk") is False
+    assert page.state()["remote"]["stopped"][0]["read"] is False
 
 
 def test_other_programs_are_left_alone_and_so_is_one_that_took_over_the_number(page):
@@ -342,6 +477,26 @@ def test_what_cannot_be_closed_is_said(page):
     assert page.say("stop")[1]["left"] == 1
     assert page.state()["remote"]["stopped"][0]["left"] == 1
     assert ("AnyDesk could not be closed", "critical") in [(e["title"], e["severity"]) for e in page.found()]
+
+
+def test_could_not_be_closed_is_said_until_it_has_ended_and_told_again_the_next_time(page, monkeypatch):
+    def left():
+        return [e["severity"] for e in page.found() if e["title"] == "AnyDesk could not be closed"]
+    monkeypatch.setattr(app.detector, "TOOL_AGAIN_SECONDS", 0.0)
+    page.pc.start(10, DOWNLOADS + "AnyDesk.exe")
+    page.pc.holds |= {10, 11}
+    page.look()
+    page.say("stop")
+    page.look()
+    assert left() == ["critical"]
+    del page.pc.programs[10]                                        # by itself, or in Task Manager
+    page.look()
+    assert left() == [] and page.state()["remote"]["stopped"][0]["left"] == 0
+    assert page.tools.scan() is False                               # and that is news once
+    told = len(page.told)
+    page.pc.start(11, DOWNLOADS + "AnyDesk.exe")
+    page.look()
+    assert left() == ["critical"] and ["could not be closed" in title for title, _ in page.told[told:]] == [True]
 
 
 def test_a_program_whose_file_cannot_be_named_is_warned_about_but_not_closed(page, monkeypatch):
@@ -587,6 +742,31 @@ def test_a_file_held_at_the_start_is_neither_forgotten_nor_overwritten(pc, monke
     assert set(json.loads(path.read_text(encoding="utf-8"))["stopped"]) == {"teamviewer", "rustdesk"}
 
 
+def test_what_could_not_be_saved_is_tried_again_now_and_then(pc, monkeypatch):
+    clock, tries, write = [5000.0], [], core._atomic_write
+
+    def full(*args):
+        tries.append(clock[0])
+        raise OSError(28, "No space left on device")
+    pc.start(10, DOWNLOADS + "AnyDesk.exe")
+    tools = remote.RemoteTools(pc, clock=lambda: clock[0], folders=watched(pc)._folders)
+    tools.scan()
+    monkeypatch.setattr(core, "_atomic_write", full)
+    tools.stop("anydesk")
+    tries.clear()
+    for _ in range(100):
+        clock[0] += 1
+        assert tools.scan() is False
+    assert 3 <= len(tries) <= 4 and tools.view()["unsaved"] is True
+    clock[0] -= 86400                                           # the clock was put right
+    tools.scan()
+    assert tries[-1] == clock[0]
+    monkeypatch.setattr(core, "_atomic_write", write)
+    clock[0] += 31
+    assert tools.scan() is True and tools.view()["unsaved"] is False and tools.scan() is False
+    assert set(watched(pc)._stopped) == {"anydesk"}
+
+
 def test_what_was_chosen_while_the_file_was_held_outweighs_what_it_says(pc, monkeypatch):
     path, read = core.DATA / "remote-tools.json", core.read_kept
     path.write_text(KEPT, encoding="utf-8")
@@ -704,6 +884,69 @@ def test_what_the_file_says_later_corrects_the_entry(pc, name, says, left):
     assert tools.scan() is bool(left) and tools.view()["running"] == []
 
 
+@pytest.mark.parametrize("name", ["AnyDesk.exe", "TeamViewer.exe", "rustdesk.exe", "notes.exe"])
+def test_a_remote_control_program_under_the_name_of_another_is_the_one_that_it_is(name):
+    """Else it was told by its name only, which is not enough to close it or to keep it closed."""
+    named = remote.recognise(name, Facts())
+    for tool in remote.TOOLS:
+        for signer in sorted(tool.signers):
+            facts = Facts(signer=signer)
+            found = remote.recognise(name, facts)
+            assert found is not None and remote.certain(found, facts) and signer in found.signers
+    assert remote.recognise(name, Facts(signer="somebody else")) == named and (named is None) == (name == "notes.exe")
+
+
+@pytest.mark.parametrize("answers", [True, False])
+def test_many_slow_files_do_not_put_off_the_look_at_a_new_program(pc, monkeypatch, answers):
+    """Each of them took nearly all the time it has, and all of them were waited for before the next program."""
+    tools, asked = watched(pc), []
+    clock = SimpleNamespace(now=1000.0)
+    monkeypatch.setattr(remote.time, "monotonic", lambda: clock.now)
+    real = pc.facts
+
+    def slowly(path):
+        asked.append(path)
+        clock.now += 2.9 if "slow" in path else 0.01
+        if "slow" in path and not answers:
+            raise TimeoutError("its file does not open")
+        return real(path)
+    pc.facts = slowly
+    for n in range(100):
+        pc.start(5000 + n, f"{DOWNLOADS}slow{n}.exe", Facts("Tool", "Tool", "", "Example"))
+    tools.scan()
+    assert len(asked) <= 4 and "many files take long to open" in tools.view()["problem"]
+    pc.start(6000, DOWNLOADS + "TeamViewer.exe", Facts("TeamViewer", "TeamViewer", "", "TeamViewer Germany GmbH"))
+    pc.start(6001, DOWNLOADS + "help.exe")                  # started meanwhile too, and not under its own name
+    first, before = set(asked), len(asked)
+    assert tools.scan() and [row["tool"] for row in tools.view()["running"]] == ["teamviewer"]
+    assert len(asked) - before <= 4 and not first & set(asked[before:])     # who had a turn is not before the others
+    for _ in range(60):
+        tools.scan()
+    assert len(set(asked)) == 102                           # and in the end each one had its turn
+    assert {row["tool"] for row in tools.view()["running"]} == {"anydesk", "teamviewer"}
+    assert bool(tools.view()["problem"]) is not answers
+    before = len(asked)
+    tools.scan()
+    assert (len(asked) == before) is answers
+
+
+def test_many_files_that_are_read_at_once_are_all_read_in_one_look(pc, monkeypatch):
+    """The first look at a PC with hundreds of programs, also on a slow disk."""
+    tools, clock = watched(pc), SimpleNamespace(now=1000.0)
+    monkeypatch.setattr(remote.time, "monotonic", lambda: clock.now)
+    real = pc.facts
+
+    def reads(path):
+        clock.now += 0.1
+        return real(path)
+    pc.facts = reads
+    for n in range(300):
+        pc.start(5000 + n, f"{DOWNLOADS}tool{n}.exe", Facts("Tool", "Tool", "", "Example"))
+    pc.start(9000, DOWNLOADS + "help.exe")
+    tools.scan()
+    assert [row["tool"] for row in tools.view()["running"]] == ["anydesk"] and not tools.view()["problem"]
+
+
 def test_a_slow_look_does_not_put_off_the_next_one_for_long():
     looks, over = [], threading.Event()
 
@@ -773,6 +1016,97 @@ def test_a_file_nobody_can_open_does_not_keep_the_others_from_being_looked_at(pc
     reading.let_go.set()
     found = running_after(tools)                                    # and it is not forgotten
     assert found["anydesk"]["pids"] == [5000] and not found["anydesk"]["byName"] and found["anydesk"]["fresh"]
+
+
+@pytest.fixture
+def waiting(tmp_path):
+    """Files that make everybody wait who reads them until `let_go`, and who does so."""
+    def at_work():
+        return [t for t in threading.enumerate() if t.name == "reads-a-file" and t not in before]
+
+    def details(path):
+        if "held" in path:
+            let_go.wait(120)
+        return ("Read", "", "", "")
+
+    def file(name):
+        (tmp_path / name).write_bytes(b"MZ")
+        return str(tmp_path / name)
+    if os.name != "nt":
+        pytest.skip("asks Windows")
+    before, let_go, windows = set(threading.enumerate()), threading.Event(), remote.Windows()
+    windows._details, windows._signer = details, lambda path: ""
+    yield SimpleNamespace(windows=windows, at_work=at_work, file=file, let_go=let_go)
+    let_go.set()
+
+
+def test_a_file_that_makes_everybody_wait_has_one_reader_whatever_its_times_are(waiting):
+    waiting.windows.WAIT, path = 0.05, waiting.file("held.exe")
+    for n in range(20):
+        os.utime(path, ns=(n * 10**9, n * 10**9))
+        with pytest.raises(TimeoutError, match="has to wait"):
+            waiting.windows.facts(path)
+    assert len(waiting.at_work()) == 1
+    waiting.let_go.set()
+    for thread in waiting.at_work():
+        thread.join(30)
+    waiting.windows.WAIT, seen = 30, []
+    waiting.windows._details = lambda path: seen.append(path) or ("New", "", "", "")
+    assert waiting.windows.facts(path).product == "New" and seen == [path]      # not what it said at an earlier time
+
+
+def test_an_answer_about_an_earlier_file_that_comes_at_the_last_moment_is_not_taken(waiting):
+    class Late(list):
+        looks = 0
+
+        def __bool__(self):                                 # there only when it is looked at for the third time
+            self.looks += 1
+            return self.looks > 2
+    path, waiting.windows.WAIT = waiting.file("good.exe"), 30
+    waiting.windows._reading["_facts", path] = (1, 2, 3, 4, 5), Late([(Facts("Old"), None)])
+    with pytest.raises(TimeoutError):
+        waiting.windows.facts(path)
+    assert waiting.windows.facts(path).product == "Read"
+
+
+def test_an_answer_that_comes_late_is_not_taken_for_a_file_with_the_same_times_that_was_written_since(waiting):
+    path, waiting.windows.WAIT = waiting.file("held.exe"), 0.05
+    before = os.stat(path)
+    with pytest.raises(TimeoutError):
+        waiting.windows.facts(path)
+    waiting.let_go.set()
+    for thread in waiting.at_work():
+        thread.join(30)
+    Path(path).write_bytes(b"ZM")                                   # as long as it was
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    waiting.windows._details, waiting.windows.WAIT = lambda path: ("Another", "", "", ""), 30
+    assert waiting.windows.facts(path).product == "Another"
+
+
+def test_many_files_that_make_everybody_wait_take_no_longer_than_a_few(waiting, monkeypatch):
+    waited, real = [], threading.Thread.join
+
+    def join(self, timeout=None):
+        if self.name == "reads-a-file" and not waiting.let_go.is_set():
+            waited.append(timeout)
+        else:
+            real(self, timeout)
+    monkeypatch.setattr(threading.Thread, "join", join)
+    windows = waiting.windows
+    windows.MOST = 60
+    paths = [waiting.file(f"held{n}.exe") for n in range(windows.MOST + 5)]
+    for _ in range(3):
+        for path in paths:
+            with pytest.raises(TimeoutError):
+                windows.facts(path)
+    assert len(waiting.at_work()) == len(waited) == windows.MOST
+    assert waited[0] == windows.WAIT and sum(waited) < 2 * windows.WAIT
+    with pytest.raises(TimeoutError, match="60 files make whoever opens them wait"):
+        windows.facts(waiting.file("good.exe"))
+    waiting.let_go.set()
+    for thread in waiting.at_work():
+        thread.join(30)
+    assert windows.facts(waiting.file("good.exe")).product == "Read"
 
 
 def test_what_is_known_can_be_asked_for_while_a_file_is_read(pc, reading):
@@ -852,22 +1186,87 @@ def test_a_real_file_that_lets_everybody_wait_is_neither_waited_for_nor_kept_ope
             hold()
     assert finishes(try_it, 60) and said[1:] == []
     everybody_waits.let_go()
-    end = time.monotonic() + 60
-    while time.monotonic() < end:                                   # those who waited come now, and close it again
-        try:
-            path.rename(path.with_name("free.exe"))
-            break
-        except OSError:
-            time.sleep(0.05)
-    assert path.with_name("free.exe").exists()
-    path.with_name("free.exe").rename(path)
+
+    def soon(work):
+        """Those who waited come now, and close it again. A virus scanner may look at it for a moment too."""
+        end = time.monotonic() + 60
+        while True:
+            try:
+                return work()
+            except OSError:
+                assert time.monotonic() < end, "somebody keeps the file open"
+                time.sleep(0.05)
+    soon(lambda: path.rename(path.with_name("free.exe")))
+    soon(lambda: path.with_name("free.exe").rename(path))
     deadline = time.monotonic() + 60
     while said[-1] != "held" and time.monotonic() < deadline:       # and it can be held like any other
         with contextlib.suppress(OSError):
             hold()
         time.sleep(0.05)
     assert said[-1] == "held"
-    path.unlink()
+    soon(path.unlink)
+
+
+@pytest.fixture
+def held_alone(tmp_path):
+    """Copies of one of Windows' own programs that nobody else can open until `let_go`."""
+    if os.name != "nt":
+        pytest.skip("asks Windows")
+    kernel, held = ctypes.WinDLL("kernel32", use_last_error=True), []
+    kernel.CreateFileW.restype = wintypes.HANDLE
+
+    def hold(name):
+        path = tmp_path / name
+        shutil.copyfile(core._system_directory() / "where.exe", path)
+        for _ in range(200):                                        # an antivirus can be looking at the new file
+            file = kernel.CreateFileW(str(path), 0x80000000, 0, None, 3, 0, None)
+            if file != wintypes.HANDLE(-1).value:
+                held.append(file)
+                return str(path)
+            time.sleep(0.05)
+        raise AssertionError(f"error {ctypes.get_last_error()}")
+
+    def let_go():
+        while held:
+            kernel.CloseHandle(wintypes.HANDLE(held.pop()))
+    yield SimpleNamespace(hold=hold, let_go=let_go)
+    let_go()
+
+
+def test_a_file_that_another_program_holds_is_named_and_read_once_it_can_be(pc, monkeypatch, held_alone):
+    monkeypatch.setattr(remote, "TOOLS", (remote.Tool("anydesk", "AnyDesk", "where"),))     # what the file says it is
+    tools, real, windows, path = watched(pc), pc.facts, remote.Windows(), held_alone.hold("svc.exe")
+    monkeypatch.setattr(pc, "facts", lambda asked: windows.facts(asked) if asked == path else real(asked))
+    pc.start(10, path)
+    for _ in range(6):                                              # however long it lasts
+        tools.scan()
+        assert "svc.exe cannot be read" in tools.view()["problem"] and tools.view()["running"] == []
+    held_alone.let_go()
+    row = running_after(tools)["anydesk"]
+    assert row["pids"] == [10] and not row["byName"] and not tools.view()["problem"]
+
+
+def test_the_facts_beside_a_connection_still_name_a_remote_control_program_whose_file_is_held(held_alone):
+    said = makers.Makers(remote.Windows)(held_alone.hold("AnyDesk.exe"), 0)
+    assert said["tool"] == "AnyDesk" and said["signature"] == makers.UNSURE
+
+
+@pytest.mark.parametrize("held_from", ["the start", "between its names and its signature"])
+def test_a_file_that_is_held_for_a_moment_is_not_called_changed_and_is_read_again(held_alone, held_from):
+    windows = remote.Windows()
+    path = held_alone.hold("tool.exe")
+    if held_from != "the start":                                    # what it says of itself could still be read
+        windows.facts = lambda path: Facts("AnyDesk", signer="Example Security Ltd.")
+    ask = makers.Makers(lambda: windows)
+    said = ask(path, 0)
+    assert said["signature"] == makers.UNSURE and not said["signer"] and not said["product"]
+    assert said["tool"] == ("" if held_from == "the start" else "AnyDesk")      # what speaks against it stays
+    held_alone.let_go()
+    deadline = time.monotonic() + 20                                # an antivirus can hold it for a moment too
+    while said["signature"] == makers.UNSURE and time.monotonic() < deadline:
+        said = ask(path, 0)
+        time.sleep(0.05)
+    assert said["signature"] == makers.NONE
 
 
 @pytest.mark.parametrize("name", ["AnyDesk.exe", "help.exe"])

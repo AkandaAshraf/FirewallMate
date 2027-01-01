@@ -14,11 +14,11 @@ import time
 from collections import Counter
 from collections.abc import Callable
 from datetime import datetime, timezone
-from itertools import pairwise
+from itertools import pairwise, product
 from typing import Any
 
-from . import core, etw, faults, lists, mesh, novelty, patterns, plain, vpn
-from .core import append_event, clean_text, event_epoch, norm_ip, read_allowlist, run_powershell, to_itself
+from . import core, etw, faults, lists, mesh, novelty, patterns, plain, statefile, vpn
+from .core import append_event, clean_text, event_epoch, norm_ip, quoted, read_allowlist, run_powershell, to_itself
 from .names import MISPLACED, false_name, has_the_name
 from .novelty import Baseline
 
@@ -192,9 +192,12 @@ def _record_id(row: dict) -> int | None:
 
 
 def _newest(rows: list[dict]) -> tuple[int | None, float | None, str]:
-    """(highest record id, latest time, that time as shown) across `rows`."""
+    """(highest record id, latest time, that time as shown) across `rows`. A time still
+    to come was written while the clock was wrong, and counts only if there is no other."""
     ids = [i for i in (_record_id(r) for r in rows) if i is not None]
     times = [(at, str(r["time"])) for r in rows if (at := event_epoch(r.get("time"))) is not None]
+    now = time.time()
+    times = [t for t in times if t[0] <= now] or times
     at, shown = max(times, key=lambda t: t[0], default=(None, "a time that is not known"))
     return (max(ids) if ids else None), at, shown if at is None else shown[:19].replace("T", " ")
 
@@ -289,17 +292,29 @@ def notifications_off() -> str:
     return _toast_state["off"]
 
 
-def check_notifications() -> None:
-    """Find out before the first alert whether one would be shown."""
-    toast("check", "check", check=True)
+def check_notifications() -> bool:
+    """Find out, without showing one, whether an alert would be shown."""
+    return toast("check", "check", check=True)
 
 
-def _toast_report(title: str, message: str) -> None:
-    _toast_state["failed"] = 0 if toast(title, message) else _toast_state["failed"] + 1
+class Sent:
+    """A notification on its way. `shown` is None until it is known whether Windows showed it."""
+
+    def __init__(self) -> None:
+        self.shown: bool | None = None
 
 
-def _toast_async(title: str, message: str) -> None:
-    threading.Thread(target=_toast_report, args=(title, message), daemon=True).start()
+def _toast_report(title: str, message: str, sent: Sent | None = None) -> None:
+    shown = toast(title, message)
+    _toast_state["failed"] = 0 if shown else _toast_state["failed"] + 1
+    if sent:
+        sent.shown = shown
+
+
+def _toast_async(title: str, message: str) -> Sent | None:
+    sent = Sent()
+    threading.Thread(target=_toast_report, args=(title, message, sent), daemon=True).start()
+    return sent
 
 
 def toast_problem() -> str | None:
@@ -771,11 +786,12 @@ def _door(rule: dict, snap: dict, control: frozenset[int] | set[int], every: boo
                         f"{'of that account' if rule.get('owned') else 'that runs here'} can take connections there. ")
     elif opens != "program" and not service and proc.lower() in _FOR_OTHERS:
         serious, note = True, f"{named} does what other programs and files hand it, so any of them is let in. "
-    # An address limit counts by the addresses it names. ZeroTier's own networks are known only while it runs, so
+    # An address limit counts by what it names, also where that is a word of Windows (LocalSubnet) that lets in a
+    # whole network: without the limit it is everybody. ZeroTier's own networks are known only while it runs, so
     # whether they are among them says something about now, and not about the rule. How many strangers are too many
     # is no part of it either: that has changed once, and a rule known from before is not a new one.
     limit = "r" + _short(",".join(sorted({str(a).strip().lower() for a in rule.get("remoteAddresses") or []})))[:8] \
-        if _scope_kind(rule, {})[0] in ("only", "many") else ""
+        if _scope_kind(rule, {})[0] not in ("any", "most") else ""
     return {"mark": (_short(own), public, home, limit), "what": what, "opens": opens, "serious": serious, "note": note,
             "loose": folder == "user-writable folder" and opens == "program",
             "where": (", also on public networks" if public else " on home and work networks" if home else
@@ -800,23 +816,32 @@ def own_files(listener: dict | None) -> list[str]:
     return list(dict.fromkeys(_program(file) for file in said if file and isinstance(file, str))) or [""]
 
 
-def _profile_verdict(port: int, profile: str, snap: dict,
-                     listener: dict | None) -> tuple[str | None, list[str]]:
+def _profile_verdict(port: int, profile: str, snap: dict, listener: dict | None,
+                     by: list | None = None) -> tuple[str | None, list[str]]:
     """What the allow rules on one profile say about one listener.
 
     Returns (why it is open, or None; reasons it cannot be called closed).
+    `by` gets the Name of the rule that opens it, or None where the collector
+    had no name: several rules can have the same display name.
     """
-    found = [_verdict_for(port, profile, snap, owner) for owner in own_files(listener)]
-    return next((why for why, _ in found if why), None), list(dict.fromkeys(text for _, more in found for text in more))
+    names: dict[str, object] = {}
+    found = [_verdict_for(port, profile, snap, owner, names) for owner in own_files(listener)]
+    hit = next((why for why, _ in found if why), None)
+    if hit and by is not None:
+        name = names.get(hit)
+        by.append(name if name and isinstance(name, str) else None)
+    return hit, list(dict.fromkeys(text for _, more in found for text in more))
 
 
-def _verdict_for(port: int, profile: str, snap: dict, owner: str) -> tuple[str | None, list[str]]:
+def _verdict_for(port: int, profile: str, snap: dict, owner: str,
+                 names: dict[str, object]) -> tuple[str | None, list[str]]:
     """The same for one listener whose program is `owner`, a path from `_program` ("" where it is not known).
 
     A rule can admit traffic by port, by program, or by a keyword Windows
     resolves at run time. Only the first can be matched to a listener with
     certainty; the others are matched when the program that owns the listener
     is known and otherwise leave the answer open, never "blocked".
+    `names` gets the Name of the rule behind each reason why it is open.
     """
     doubts: list[str] = []
     narrow: str | None = None       # open, but only to certain addresses: another rule may open it to all
@@ -852,9 +877,11 @@ def _verdict_for(port: int, profile: str, snap: dict, owner: str) -> tuple[str |
                   "Windows does not say which service owns the listener")
             continue
         restricted, who = remote_scope(r, snap)
+        why = f"{label} ({who})" if restricted else label
+        names.setdefault(why, r.get("name"))
         if not restricted:
-            return label, doubts
-        narrow = narrow or f"{label} ({who})"
+            return why, doubts
+        narrow = narrow or why
 
     for r in snap.get("firewallAllowPrograms") or []:
         if not _on_profile(r, profile):
@@ -875,9 +902,11 @@ def _verdict_for(port: int, profile: str, snap: dict, owner: str) -> tuple[str |
                 continue
             restricted, who = remote_scope(r, snap)
             label = f'{profile}: "{_rule_name(r)}" allows the program that owns the listener'
+            why = f"{label} ({who})" if restricted else label
+            names.setdefault(why, r.get("name"))
             if not restricted:
-                return label, doubts
-            narrow = narrow or f"{label} ({who})"
+                return why, doubts
+            narrow = narrow or why
 
     if profile in (snap.get("firewallOwnedProfiles") or []) and (
             not owner or "\\windowsapps\\" in owner):
@@ -937,14 +966,14 @@ def firewall_services_down(snap: dict) -> list[str]:
 
 
 def port_reachable(port: int, profiles: set[str], snap: dict,
-                   listener: dict | None = None, proto: str = "tcp") -> tuple[str, str]:
-    """Would a peer get through to `port`? See _windows_verdict for the rules.
+                   listener: dict | None = None, proto: str = "tcp", by: list | None = None) -> tuple[str, str]:
+    """Would a peer get through to `port`? See _windows_verdict for the rules, and _profile_verdict for `by`.
 
     Windows Firewall's rules only settle it while Windows Firewall is the one
     filtering. When another product has taken over, nothing can be called
     blocked; "open" stays (the less safe answer) and says who decides.
     """
-    status, why = _windows_verdict(port, profiles, snap, listener, proto)
+    status, why = _windows_verdict(port, profiles, snap, listener, proto, by)
     owner = firewall_owner(snap)
     if owner:
         if status == "open":
@@ -986,7 +1015,7 @@ def adapters_left_out(profile: dict) -> list[str]:
 
 
 def _windows_verdict(port: int, profiles: set[str], snap: dict,
-                     listener: dict | None, proto: str) -> tuple[str, str]:
+                     listener: dict | None, proto: str, by: list | None = None) -> tuple[str, str]:
     """What Windows Firewall's own settings and rules say about `port`.
 
     A socket bound to a ZeroTier address is not an exposure on its own: the
@@ -1030,7 +1059,7 @@ def _windows_verdict(port: int, profiles: set[str], snap: dict,
         if not action.startswith("block"):
             unread.append(f"the {name} profile reports inbound policy '{action or 'unset'}'")
             continue
-        hit, why_not = _profile_verdict(port, name, snap, listener)
+        hit, why_not = _profile_verdict(port, name, snap, listener, by)
         if hit:
             open_on.append(hit)
         doubts.extend(d for d in why_not if d not in doubts)
@@ -1194,14 +1223,24 @@ def _through_a_tunnel(logon: dict, ltype: str, ctx: _Context) -> bool:
         ltype in DESKTOP_LOGON_TYPES or (ltype in KEYBOARD_LOGON_TYPES and port.isdecimal() and int(port) > 0))
 
 
+KEYED = "key"                   # the type of a sign-in by an SSH server that gave Windows no password
+
+
+def _by_key(logon: dict) -> bool:
+    """Whether an SSH server here signed somebody in by itself, as it does once it has checked a key."""
+    return (clean_text(logon.get("logonType"), 8) in ("3", "4") and logon.get("remoteCaller") is not True
+            and norm_ip(logon.get("srcIp")) in ("", "-")
+            and _by_program(clean_text(logon.get("process") or "", 48)) == "SSH")
+
+
 def _sign_in_place(logon: dict, ctx: _Context) -> str | None:
     """Where a sign-in came from: an address, "tunnel", "local:" and a program, or
     "unrecorded". None if it is nothing to report."""
     src = norm_ip(logon.get("srcIp"))
     ltype = clean_text(logon.get("logonType"), 8)
     upper = clean_text(logon.get("user") or "", 64).upper()
-    if ltype == SESSION:        # one from elsewhere is in the Security log, with its address
-        return "tunnel" if _through_a_tunnel(logon, ltype, ctx) else None
+    if ltype == SESSION:        # for this PC's own screen it has a word there and no address
+        return "tunnel" if _through_a_tunnel(logon, ltype, ctx) else clean_text(src, 64) if _is_address(src) else None
     if _nameless(logon):
         # Windows does that by itself with every neighbour whose shared folders it looks for
         return (clean_text(src, 64) if _is_address(src) and not ctx.from_here(logon)
@@ -1217,7 +1256,7 @@ def _sign_in_place(logon: dict, ctx: _Context) -> str | None:
     # manager's accounts sign in this way all day.
     if upper == ctx.machine_account or _WINDOW_MANAGER.fullmatch(upper):
         return None
-    if ltype == "8":
+    if ltype == "8" or _by_key(logon):
         return "local:" + (clean_text(logon.get("process") or "", 48) or "an unnamed program")
     return "unrecorded" if ltype == "3" and logon.get("remoteCaller") is True else None
 
@@ -1236,7 +1275,7 @@ def remember_sources(account: str, snap: dict) -> None:
     """
     ctx = _Context(snap)
     account = account.lower()
-    ctx.known.accounts.setdefault(account, [])
+    ctx.known.begin(account)
     for logon in snap.get("netLogons") or []:
         place, user = _sign_in_place(logon, ctx), clean_text(logon.get("user") or "", 64)
         if place and _without_address(place):
@@ -1249,14 +1288,29 @@ def remember_sources(account: str, snap: dict) -> None:
     ctx.known.save(ctx.allow_users)
 
 
+def not_yours(account: str, source: str, confirmed: bool = False) -> bool | None:
+    """The owner says that an address is not theirs, or took back that it is. Known it stays, so it must not be a
+    quiet one. Whether it was one until now, or None if that could not be read or written down."""
+    known, account = KnownSources(), account.lower()
+    if not known.readable:
+        return None
+    quiet = known.quiet(account, source)
+    if not (quiet or confirmed):
+        return False
+    known.doubt(account, source)
+    return quiet if known.save({*known.accounts}) else None
+
+
 class KnownSources:
     """Where each trusted account has signed in from before.
 
     Trusting an account used to silence it from every address, so a stolen
     password for a trusted account was the quietest way in. Trust now covers
     the addresses the account has already used; a sign-in from a new one is
-    reported once and then remembered. The trusted list itself keeps its
-    format - this is a separate file beside it.
+    reported, and again each day that it is used, until the owner says that it is
+    theirs. Otherwise one hour in which nobody looked would make a thief's
+    address a quiet one. The trusted list itself keeps its format - this is a
+    separate file beside it.
 
     Remembered means quiet, no more. Whether such an address may be blocked is
     not decided by this file: only one the owner confirmed (`own` in the
@@ -1266,26 +1320,39 @@ class KnownSources:
 
     MAX_PER_ACCOUNT = 64
 
-    def __init__(self, own: list[str] | tuple = (), last: dict[str, list[str]] | None = None) -> None:
-        """`own` is the owner's confirmed "account|address" list, `last` what was read before."""
+    def __init__(self, own: list[str] | tuple = (), last: KnownSources | None = None) -> None:
+        """`own` is the owner's confirmed "account|address" list, `last` what was known before."""
         self.path = core.DATA / "trusted_sources.json"
         self.own = {(account.lower(), ip) for account, _, ip in (entry.rpartition("|") for entry in own)}
         self._dirty = False
+        self._unsure: set[tuple[str, str]] = set()      # came by itself, and the owner did not say yet whose it is
         found = self._read()
         # A file that is busy or damaged is not an empty one. Taking it for one
         # would make every address of the last day a known one, and save that.
         self.readable = found is not None
-        self.accounts: dict[str, list[str]] = (found if found is not None
-                                               else {k: list(v) for k, v in (last or {}).items()})
+        if found is None and last:
+            found, self._unsure = {k: list(v) for k, v in last.accounts.items()}, set(last._unsure)
+        self.accounts: dict[str, list[str]] = found or {}
+        # Until when a place without an address is known (see cover): a time still to come was written while the
+        # clock was wrong, and would keep every sign-in there quiet until then.
+        latest = time.time() + 1
+        for account, sources in self.accounts.items():
+            kept = [s for s, until in ((s, s.rpartition("@")[2]) for s in sources)
+                    if not (until.isdecimal() and float(until) > latest)]
+            if len(kept) != len(sources):
+                self.accounts[account], self._dirty = kept, True
 
     def _read(self) -> dict[str, list[str]] | None:
         for wait in (0.05, 0.2, 0.0):
             try:
-                loaded = plain.loads(self.path.read_text(encoding="utf-8"))
+                loaded = plain.loads(statefile.read_text(self.path))
                 found = loaded.get("accounts") if isinstance(loaded, dict) else None
                 if not isinstance(found, dict) or not all(isinstance(v, list) for v in found.values()):
                     raise ValueError("not a list of accounts")
                 core._storage("cannot read the trusted-addresses file", None)
+                rows = loaded.get("unconfirmed")
+                self._unsure = {(row[0], row[1]) for row in rows if isinstance(row, list) and len(row) == 2
+                                and all(isinstance(part, str) for part in row)} if isinstance(rows, list) else set()
                 return {k: [s for s in v if isinstance(s, str)] for k, v in found.items()}
             except FileNotFoundError:
                 core._storage("cannot read the trusted-addresses file", None)
@@ -1308,13 +1375,40 @@ class KnownSources:
         """
         return (account, source) in self.own or source in self.accounts.get(account, ())
 
+    def unsure(self, account: str, source: str) -> bool:
+        """It came by itself, and the owner did not confirm it."""
+        return (account, source) in self._unsure and (account, source) not in self.own
+
+    def quiet(self, account: str, source: str) -> bool:
+        """It was there when the account was trusted, so it is not told, and the owner did not confirm it."""
+        return (source in self.accounts.get(account, ()) and (account, source) not in self._unsure
+                and (account, source) not in self.own)
+
+    def begin(self, account: str) -> None:
+        """It is trusted anew: what was quiet under the trust before is not. Only then: `save` forgets it, but the trust
+        can come back before that."""
+        self.accounts[account], self._dirty = [], True
+        self._unsure = {row for row in self._unsure if row[0] != account}
+
+    def met(self, account: str, source: str) -> None:
+        """A sign-in from an address that is new for this account. Known from now on, and not quiet."""
+        if not self.known(account, source):
+            self.doubt(account, source)
+
+    def doubt(self, account: str, source: str) -> None:
+        self.learn(account, source)
+        if (account, source) not in self._unsure:
+            self._unsure.add((account, source))
+            self._dirty = True
+
     def learn(self, account: str, source: str) -> None:
         sources = self.accounts.setdefault(account, [])
         if source in sources:
             return
         sources.append(source)
-        while len(sources) > self.MAX_PER_ACCOUNT:      # new ones never push out a confirmed one
-            sources.remove(next((s for s in sources if (account, s) not in self.own), sources[0]))
+        while len(sources) > self.MAX_PER_ACCOUNT:      # new ones never push out a confirmed one, or one that is
+            open_ones = [s for s in sources if (account, s) not in self.own]                 # known for longer
+            sources.remove(next((s for s in open_ones if (account, s) in self._unsure), (open_ones or sources)[0]))
         self._dirty = True
 
     def covered(self, account: str, place: str) -> float:
@@ -1324,25 +1418,31 @@ class KnownSources:
         return max(map(float, times), default=0.0)
 
     def cover(self, account: str, place: str, until: float) -> None:
-        if until <= self.covered(account, place):
+        if until > time.time() or until <= self.covered(account, place):        # still to come: from a wrong clock
             return
         self.accounts[account] = [s for s in self.accounts.get(account, []) if s.rpartition("@")[0] != place]
         self.learn(account, f"{place}@{int(until) + 1}")
 
-    def save(self, trusted: set[str]) -> None:
-        """Write changes; forget accounts that are no longer trusted."""
+    def save(self, trusted: set[str]) -> bool:
+        """Write changes; forget accounts that are no longer trusted. Whether the file now says what is known here."""
         if not self.readable:
-            return
+            return False
         for account in [a for a in self.accounts if a not in trusted]:
             del self.accounts[account]
             self._dirty = True
+        unsure = sorted([account, source] for account, source in self._unsure
+                        if source in self.accounts.get(account, ()))
+        if len(unsure) != len(self._unsure):
+            self._unsure, self._dirty = {(account, source) for account, source in unsure}, True
         if not self._dirty:
-            return
+            return True
         try:
-            core._atomic_write(self.path, json.dumps({"accounts": self.accounts}, indent=2))
+            core._atomic_write(self.path, json.dumps({"accounts": self.accounts, "unconfirmed": unsure}, indent=2))
             core._storage("cannot write the trusted-addresses file", None)
+            return True
         except OSError as exc:
             core._storage("cannot write the trusted-addresses file", exc)
+            return False
 
 
 class OwnBefore:
@@ -1453,7 +1553,7 @@ def is_loopback(address) -> bool:
 class _Context:
     """What every rule needs to know about one snapshot."""
 
-    def __init__(self, snap: dict, last_sources: dict[str, list[str]] | None = None,
+    def __init__(self, snap: dict, last_sources: KnownSources | None = None,
                  last_allow: dict | None = None, public: OwnBefore | None = None):
         self.snap = snap
         allow = read_allowlist()
@@ -1478,7 +1578,8 @@ class _Context:
         self._chatter: dict[tuple, set[str]] = {}
         for c in snap.get("tcp") or []:
             if c.get("state") == "Listen" and isinstance(c.get("lport"), int) and c["lport"] in CHATTER_PORTS:
-                self._chatter.setdefault((c["lport"], str(c.get("pid"))), set()).add(self._folder(c.get("path")))
+                there = self._chatter.setdefault((c["lport"], str(c.get("pid"))), set())
+                there.update(map(self._folder, novelty.files_of(c) or [""]))
             service, control = service_at(c.get("lport"), c.get("proc"), self._desktop)
             if control and service and c.get("state") == "Listen" and not is_loopback(c.get("local")):
                 self.control[c["lport"]] = service
@@ -1562,6 +1663,11 @@ class _Context:
         """The ZeroTier network `ip` arrives over, if it is a ZeroTier peer."""
         return self._zt_neighbours.get(ip) or _is_zt_subnet(ip, self._zt_scope)
 
+    def zt_neighbour(self, ip: str) -> bool:
+        """Whether `ip` is a ZeroTier peer and not an address on the internet. Whoever manages a network says what its
+        routes lead to, and must not take addresses out of the threat lists and the patterns with that."""
+        return bool(self.zt_network(ip)) and not _beyond_lan(ip, self.mine)
+
     def _networks(self) -> list[tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, bool, str]]:
         """The networks this PC is on, or was on lately, each with whether it is one of a VPN, and with the address
         that this PC has or had there."""
@@ -1635,6 +1741,8 @@ _WHY_NEW = ("If you have just added a device, or set ZeroTier up anew on one, th
             "not yours: FirewallMate can keep an address away from this PC, but cannot take a device out of a network. "
             "One that was not here for 90 days counts as new.")
 _ANYBODY = "Anybody may join that network, so this is ordinary there. "
+_BEFORE = "FirewallMate saw it before, but not on that network. "
+_SOME_BEFORE = "FirewallMate saw some of them before, but not on the network where they are now. "
 _SETTING = {"routes": "Routes", "addresses": "Addresses of this PC", "dns": "DNS servers", "domain": "DNS domain",
             "type": "Who may join", "bridge": "Bridging by this PC", "name": "Name",
             "managed": "This PC takes addresses and routes from it",
@@ -1649,9 +1757,15 @@ def _some_devices(rows: list[dict], most: int) -> str:
             + (f"; and {more} more" if more > 0 else ""))
 
 
+def _some_names(names: list[str], most: int, nameless: bool = False) -> str:
+    """Names that a caller chose, for a sentence. `nameless`: some gave none."""
+    said = ["an unknown account"] * nameless + [quoted(name) for name in names]
+    return ", ".join(said[:most]) + ("…" if len(said) > most else "")
+
+
 def _as_said(name: str, *values: list[str]) -> list[list[str]]:
     """What somebody else can write as they like stands in quotation marks."""
-    return [[f'"{v}"' for v in found] if name in ("name", "domain") else found for found in values]
+    return [[quoted(v, 96) for v in found] if name in ("name", "domain") else found for found in values]
 
 
 def _before_and_now(before: list[str], now: list[str]) -> str:
@@ -1673,7 +1787,10 @@ _UNREAD_WORDS = {
     "missed": "was not found, and not everything in OpenVPN's config folders could be looked at",
     "command line": ("was started with a command that is too long to read in full or can be read in two ways, "
                      "and which can add settings of its own"),
+    # a sentence of its own: which config it runs is not known
+    "no command": "The command it was started with could not be read, or not in full",
 }
+_RUNNING_UNKNOWN = " Whether it is running now is not known."
 # These come and go from check to check, with the time it takes. That is no news.
 _UNREAD_SAME = {"late": "unreadable", "missed": "elsewhere"}
 
@@ -1697,10 +1814,17 @@ class Detector:
     # Never raise more than this many toasts in one pass; a burst of findings
     # is one incident, and the dashboard lists them all.
     MAX_TOASTS_PER_PASS = 4
+    # What was told is written down once Windows answered for the notification, or after this long: see _all_shown
+    SHOWN_WITHIN = 60.0
     # Notes written to the history one by one in a pass. More than this is a
     # flood, and a flood is recorded as a single line: notes are cheap for a
     # peer to cause, and thousands of them bury the alerts that matter.
     MAX_NOTES_PER_PASS = 5
+    # Any program can start copies with the name of a remote-control program, each from a new folder. So many starts of
+    # one such program within the window are told one by one, and at once. What comes on top counts as cheap to cause
+    # (see _cheap): a few of those are listed, the rest is one line, and one notification now and then names them all.
+    TOOL_STARTS, TOOLS_LISTED = 3, 10
+    TOOLS_TOGETHER = 600.0
     # Warnings and critical findings of these kinds are cheap to cause by the
     # thousand: a peer needs only many addresses or ports. So many of one kind
     # and severity are written one by one within the window; the rest are
@@ -1767,8 +1891,10 @@ class Detector:
     SLOW_SOURCES, SLOW_SOURCES_AWAY = 8, 3
     # Of a sign-in over Remote Desktop two logs tell. So close together they mean the same one.
     SAME_SIGN_IN = 120.0
-    # A trusted account's sign-in from a new address stays on the page this long.
-    NEW_SOURCE_SHOWN = 3600.0
+    # Both go a day back, but not to the same moment, and one can be full or busy. So what the Security
+    # log told of is remembered until the other log has surely dropped it too, and at most so many.
+    SIGN_IN_MEMORY, SIGN_INS_KEPT = DAILY + 3600.0, 1000
+    MISSED_SHOWN = 3600.0       # that sign-ins were missed stays on the page this long
 
     def __init__(self, notify: bool = True):
         self.notify = notify
@@ -1787,9 +1913,8 @@ class Detector:
         self._in_part_since: float | None = None                # since when some of those are missing
         self._new_serious: set[str] = set()                     # what new rules let in, at the last look
         self._came_in: set[tuple[str, int]] = set()         # who is here, and at which port, that Windows saw come in
-        self._introduced: dict[tuple[str, str], float] = {}
         self._last_notes: str | None = None         # which notes the history last counted
-        self._sources: dict[str, list[str]] = {}        # where trusted accounts were known from, last time
+        self._sources: KnownSources | None = None       # where trusted accounts were known from, last time
         self._allow: dict | None = None                 # and the trusted list as it was read last
         self.baseline = Baseline(later=True)
         self.own_before = OwnBefore()
@@ -1801,19 +1926,32 @@ class Detector:
         self._dark_said: set[str] = set()               # and whether that was reported
         self._saw: set[str] = set()                     # senses that worked at least once
         self._sign_in_findings: list[dict] = []         # from the last pass that could read them
+        # what the Security log told of Remote Desktop: from where and when, and through a tunnel: account and when
+        self._over_desktop: list[tuple[str, float]] = []
+        self._tunnels: list[tuple[str, float]] = []
         self._toasted: list[tuple[float, str]] = []     # notifications between two passes: when, how severe
         self._untold: list[dict] = []                   # findings waiting for the next, when there were too many
-        self._told_tools: dict[str, tuple[float, float]] = {}       # remote-control program -> (since, told at)
+        # one that runs -> (since, told at, whether it was one start of that program too many)
+        self._told_tools: dict[str, tuple[float, float, bool]] = {}
+        self._tool_starts: dict[str, list[float]] = {}      # which program -> when its last few starts were told
+        self._tools_untold: Counter[str] = Counter()        # starts on top of those, for the next notification
+        self._tools_told = float("-inf")                    # when that went out last
         # finding about more than one thing -> (when it was told, what of it was told so far), see _again()
         self._told_with: dict[str, tuple[float, set[str]]] = {}
         # finding about many listed addresses -> (when it was told, those met since, its notifications)
         self._met_since: dict[str, tuple[float, set[str], list[float]]] = {}
+        self._on_way: list[Sent] = []                   # notifications that Windows has not answered yet
+        self._waits_since: float | None = None          # since when the baseline is not saved because of those
         self._pattern: dict | None = None               # what the pattern database told and wrote: _pattern_state
         self._pattern_writes = False
         self._pattern_changed = False
-        self.said_expired = False                       # the notification that the patterns are old went out
+        # its notifications on their way: (each, what it tells, whether it is one for many, the expired version)
+        self._pattern_sent: list[tuple[Sent | None, list[list], bool, int]] = []
+        self._pattern_tried: dict[str, float] = {}      # entry -> when Windows did not show its notification
+        self._expired_version = 0
+        self.said_expired = 0           # the version of which it was shown that it is out of date
         # the newest network sign-in the last pass read, 0 for none: of those with and without an account
-        self._last_sign_in: dict[bool, int] = {}
+        self._last_sign_in: dict[str, int] = {}
         self._missed_at = float("-inf")                 # when some were last found missing
         self._found: dict[str, list[dict]] = {}         # rule -> its findings, from the last pass it did not fail in
 
@@ -1850,18 +1988,19 @@ class Detector:
         newest_id, newest_time, _ = _newest(rows)
         order = newest_id if newest_id is not None else newest_time
         now = time.time()
+        happened = min(newest_time or now, now)
         mark = self._marks.get(key) if key in self.seen else None
         if mark is None:
-            self._marks[key] = [order, newest_time or now, now, rank]
+            self._marks[key] = [order, happened, now, rank]
             return False            # new to us: _emit alerts for it anyway
         again = rank > mark[3]
         newer = (order is not None and mark[0] is not None
                  and type(order) is type(mark[0]) and order > mark[0])
         if newer and not again:
-            gap = ((newest_time or now) - mark[1]) if quiet and not daily else (now - mark[2])
+            gap = (happened - mark[1]) if quiet and not daily else (now - mark[2])
             again = gap >= (self.DAILY if daily else self.REALERT_AFTER)
         if newer or mark[0] is None:
-            mark[0], mark[1] = order, newest_time or now
+            mark[0], mark[1] = order, happened
         mark[3] = max(mark[3], rank)
         if again:
             mark[2] = now
@@ -1873,16 +2012,17 @@ class Detector:
         Only the whole of it: 10.0.0.1 is not 10.0.0.10. The colon stands
         between the parts of a key and inside an IPv6 address; where the two
         cannot be told apart, one alert too many is the better mistake.
+        The first part is the kind of finding and never what is meant.
         """
         self._allow = None              # who is trusted has just changed: go by the file only
         text = re.escape(value.lower())
         whole = re.compile(rf"(?<![\w.-]){text}(?![\w.-])")
         if ":" in value:        # after the address: a port or an account, and for a sign-in its type
-            whole = re.compile(rf"(?:^logon:(?:.*\W)?{text}(?::[^:]*){{0,2}}$)|(?:^|\W){text}(?::[^:]*)?$")
+            whole = re.compile(rf"(?:^logon:(?:.*\W)?{text}(?::[^:]*){{0,2}}$)|\W{text}(?::[^:]*)?$")
         if self._before is None:
             self._before = self._told_before()
         for held in (self.seen, self._before):
-            for key in [k for k in list(held) if whole.search(k.lower())]:
+            for key in [k for k in list(held) if whole.search(k.lower(), 0 if ":" in value else k.find(":") + 1)]:
                 held.pop(key, None)
 
     def forget_all(self) -> None:
@@ -1897,7 +2037,7 @@ class Detector:
         for key in [k for k, last in list(self.seen.items()) if last > now]:
             self.seen[key] = now
         for mark in list(self._marks.values()):
-            mark[2] = min(mark[2], now)
+            mark[1], mark[2] = min(mark[1], now), min(mark[2], now)
         cutoff = now - self.REARM_AFTER
         for key in [k for k, last in list(self.seen.items()) if last < cutoff]:
             self.seen.pop(key, None)
@@ -1911,11 +2051,8 @@ class Detector:
             del self._met_since[key]
         for key in [k for k in self._told_with if k not in self.seen]:
             del self._told_with[key]
-        for pair in [p for p, since in self._introduced.items() if since > now]:
-            self._introduced[pair] = now
-        shown = now - self.NEW_SOURCE_SHOWN
-        for pair in [p for p, since in self._introduced.items() if since < shown]:
-            del self._introduced[pair]
+        for key in [k for k in self._told_tools if k not in self.seen]:
+            del self._told_tools[key]
 
     def _tell(self, notify: Callable[[list[dict]], object], fresh: list[dict]) -> None:
         """Notify, and only then write it all down. A file that another program holds, or a disk that does not
@@ -1924,7 +2061,24 @@ class Detector:
             notify(fresh)
         finally:
             self._record(self._fresh)
-            self.baseline.save()                    # what was just told is not told again after a restart
+            if self._all_shown():
+                self.baseline.save()                # what was just told is not told again after a restart
+
+    def _all_shown(self) -> bool:
+        """Whether Windows has answered for every notification so far. What it is still about to show is told again
+        by the next start if FirewallMate ends before. New ones can put that off for SHOWN_WITHIN, not for good."""
+        now, self._on_way = time.time(), [sent for sent in self._on_way if sent.shown is None]
+        if self._on_way and self._waits_since is None:
+            self._waits_since = now
+        if self._on_way and 0 <= now - (self._waits_since or 0.0) < self.SHOWN_WITHIN:
+            return False
+        self._waits_since = None
+        return True
+
+    def _send(self, title: str, text: str) -> None:
+        sent = _toast_async(title, text)
+        if sent:
+            self._on_way.append(sent)
 
     def _record(self, fresh: list[dict]) -> None:
         """Write this pass's new findings to the history, after those that could not be written before."""
@@ -2040,41 +2194,58 @@ class Detector:
         A few in a day get a notification each. When more wait than that, or than there is room for, one
         notification names them together, at most once in PATTERN_TOGETHER. Whatever waits is told in the
         end, also after a restart. That the patterns are old is told by itself and uses none of the few.
+        A warning waits until its notification was shown: see _pattern_shown.
         """
         state, now = self._pattern_state(), time.time()
-        waiting = state["waiting"]
-        if not waiting:
-            return
-        if not self.notify:
+        self._pattern_shown(now)
+        if not self.notify and state["waiting"]:
             state["waiting"], self._pattern_changed = [], True
-        if not self.notify or room <= 0:
+        on_way = {row[0] for _, rows, _, _ in self._pattern_sent for row in rows}
+        waiting = [row for row in state["waiting"] if row[0] not in on_way
+                   and not 0 <= now - self._pattern_tried.get(row[0], float("-inf")) < self.PATTERN_TOGETHER]
+        if not waiting or room <= 0:
             self._pattern_keep()
             return
         state["loud"] = [t for t in state["loud"] if 0 <= now - t < self.DAILY]
-        counted = [row for row in waiting if row[0] != "expired"]
-        alone: list[list] = []
-        if len(waiting) <= room and len(counted) <= self.PATTERN_LOUD - len(state["loud"]):
-            alone = list(waiting)
-        elif not 0 <= now - state["together"] < self.PATTERN_TOGETHER:
-            _toast_async(f"⚠️ {len(waiting)} warnings of the detection patterns",
-                         "; ".join(title for _, title, _ in waiting[:5]) + ("; …" if len(waiting) > 5 else "")
-                         + ". So many do not get a notification each. Open the dashboard to see them all.")
-            for ident, _, _ in waiting:
-                state["told"][ident] = now
-            self.said_expired |= any(row[0] == "expired" for row in waiting)
-            state["waiting"], state["together"], self._pattern_changed = [], now, True
-        else:
-            alone = [row for row in waiting if row[0] == "expired"]
-        for ident, title, detail in alone:
-            _toast_async(f"⚠️ {title}", detail)
-            state["told"][ident] = now
-            if ident == "expired":
-                self.said_expired = True
-            else:
-                state["loud"].append(now)
-            state["waiting"] = [row for row in state["waiting"] if row[0] != ident]
-            self._pattern_changed = True
+        loud = len(state["loud"]) + sum(1 for _, rows, many, _ in self._pattern_sent
+                                        if not many and rows[0][0] != "expired")
+        single = [row for row in waiting if row[0] == "expired"]
+        if len(waiting) <= room and len(waiting) - len(single) <= self.PATTERN_LOUD - loud:
+            single = waiting                # each by itself
+        elif (not 0 <= now - state["together"] < self.PATTERN_TOGETHER
+                and not any(many for _, _, many, _ in self._pattern_sent)):
+            single = []
+            self._pattern_sent.append((_toast_async(
+                f"⚠️ {len(waiting)} warnings of the detection patterns",
+                "; ".join(title for _, title, _ in waiting[:5]) + ("; …" if len(waiting) > 5 else "")
+                + ". So many do not get a notification each. Open the dashboard to see them all."),
+                waiting, True, self._expired_version))
+        for row in single:
+            self._pattern_sent.append((_toast_async(f"⚠️ {row[1]}", row[2]), [row], False, self._expired_version))
+        self._pattern_shown(now)
         self._pattern_keep()
+
+    def _pattern_shown(self, now: float) -> None:
+        """A warning counts as told once its notification was shown. If it was not, it goes on waiting and is tried
+        again after PATTERN_TOGETHER. If FirewallMate ends before that is known, the next start tells it."""
+        state, on_way, self._pattern_sent = self._pattern_state(), self._pattern_sent, []
+        for one in on_way:
+            sent, rows, many, version = one
+            names = {row[0] for row in rows}
+            if sent and sent.shown is None:
+                self._pattern_sent.append(one)
+            elif sent and not sent.shown:
+                self._pattern_tried.update(dict.fromkeys(names, now))
+            else:
+                state["told"].update(dict.fromkeys(names, now))
+                state["waiting"] = [row for row in state["waiting"] if row[0] not in names]
+                if many:
+                    state["together"] = now
+                elif "expired" not in names:
+                    state["loud"].append(now)
+                if "expired" in names:
+                    self.said_expired = version
+                self._pattern_changed = True
 
     def _same_notes(self, kinds: dict[str, int], keys: list[str]) -> bool:
         """Whether the last such line in the history is about the same: after each start all notes are new
@@ -2097,6 +2268,7 @@ class Detector:
         """Whether anybody who reaches this PC can cause as many of these as they like."""
         kind, meta = event["kind"], event.get("meta") or {}
         return (kind in self.FLOOD_KINDS or (kind == "failed-logon" and meta.get("origin") == "remote")
+                or (kind == "remote-tool" and meta.get("many") is True)
                 or (kind == "remote-logon" and meta.get("nameless") is True))
 
     def _order(self, event: dict) -> tuple[int, int]:
@@ -2149,6 +2321,7 @@ class Detector:
         """
         if not self.notify:
             return 0
+        fresh = self._few_tools(fresh)
         # What the pattern database found waits in _tell_patterns for the places that are left.
         fresh = sorted((e for e in fresh if not (e.get("meta") or {}).get("quiet") and e["kind"] != "pattern"),
                        key=self._order)
@@ -2169,14 +2342,32 @@ class Detector:
             rest = group[len(single):]
             for event in single:
                 asks = event["kind"] == "remote-tool" and "installed" in event["meta"]
-                _toast_async(f"{mark} {event['title']}", TOOL_TOAST if asks else event["detail"])
+                self._send(f"{mark} {event['title']}", TOOL_TOAST if asks else event["detail"])
             if rest:
-                _toast_async(f"{mark} {len(rest)} more {what}",
-                             "; ".join(e["title"] for e in rest[:5])
-                             + ("; …" if len(rest) > 5 else "")
-                             + ". Open the dashboard to see them all.")
+                self._send(f"{mark} {len(rest)} more {what}",
+                           "; ".join(e["title"] for e in rest[:5])
+                           + ("; …" if len(rest) > 5 else "")
+                           + ". Open the dashboard to see them all.")
             budget -= len(single) + (1 if rest else 0)
         return max(0, budget)
+
+    def _few_tools(self, fresh: list[dict]) -> list[dict]:
+        """`fresh`, with one now and then for all the starts of remote-control programs that were too many."""
+        def many(event: dict) -> bool:
+            return event["kind"] == "remote-tool" and event["meta"].get("many") is True
+        now = time.time()
+        self._tools_untold.update(e["meta"]["name"] for e in fresh if many(e))
+        fresh = [e for e in fresh if not many(e)]
+        if self._tools_untold and not 0 <= now - self._tools_told < self.TOOLS_TOGETHER:
+            count = sum(self._tools_untold.values())
+            fresh.append({"key": "remote-more", "severity": "critical", "kind": "remote-tool", "source": None,
+                          "meta": {},
+                          "title": f"At least {count} more start{'' if count == 1 else 's'} of remote-control programs",
+                          "detail": ", ".join(f"{name}: {n}" for name, n in self._tools_untold.most_common(4))
+                                    + ". " + self.TOO_MANY_TOOLS})
+            self._tools_untold.clear()
+            self._tools_told = now
+        return fresh
 
     def _notify_all(self, fresh: list[dict]) -> None:
         """For a whole pass: the program's own findings first, the pattern database gets the places that are left."""
@@ -2280,7 +2471,7 @@ class Detector:
                 self._remote_tools(out, snap)
             finally:
                 self._tell(self._notify, self._fresh)
-        both = [*(e for e in before if e["kind"] != "remote-tool"), *out]
+        both = [*(e for e in before if e["kind"] != "remote-tool" and e["key"] != "remote-more"), *out]
         both.sort(key=self._order)
         return both
 
@@ -2308,17 +2499,44 @@ class Detector:
 
     # A program that starts again and again is told about once in this time.
     TOOL_AGAIN_SECONDS = 60.0
+    TOO_MANY_TOOLS = ("Nobody opens so many by hand. If somebody on the phone is guiding you, hang up. If not, a "
+                      "program on this PC starts them, perhaps so that you overlook something else: disconnect this "
+                      "PC from the internet and scan it with your antivirus.")
+
+    def _one_too_many(self, tool: str, now: float) -> bool:
+        """Whether so many starts of this program were told lately that this one is only counted. If not, it is told."""
+        told = [t for t in self._tool_starts.get(tool, []) if 0 <= now - t < self.FLOOD_WINDOW]
+        self._tool_starts[tool] = told
+        if len(told) >= self.TOOL_STARTS:
+            return True
+        told.append(now)
+        return False
 
     def _remote_tools(self, out: list[dict], snap: dict) -> None:
         """Programs that let somebody else see and control this PC (see remote.py)."""
-        view, now = snap.get("remoteTools") or {}, time.time()
-        for row in view.get("running") or []:
-            if row["stopped"]:
-                continue
-            name, key = row["name"], f"remote:{row['tool']}:{row['place']}"
+        view, now, listed, more = snap.get("remoteTools") or {}, time.time(), 0, 0
+
+        def key_of(row: dict) -> str:
+            return f"remote:{row['tool']}:{row['place']}"
+        # those that were told already first, so that the list does not change by itself
+        for row in sorted((r for r in view.get("running") or [] if not r["stopped"]),
+                          key=lambda r: key_of(r) not in self._told_tools):
+            name, key = row["name"], key_of(row)
+            told = self._told_tools.get(key)
+            again = told is not None and told[0] != row["since"] and now - told[1] >= self.TOOL_AGAIN_SECONDS
+            many = told is not None and told[2]
+            if told is None or again:
+                many = not row["mine"] and self._one_too_many(row["tool"], now)
+            if many:
+                listed += 1
+                if listed > self.TOOLS_LISTED:
+                    more += 1
+                    continue
+            if told is None or again:
+                self._told_tools[key] = (row["since"], now, many)
             waits = tool_ports(snap, row["pids"])
             meta = {"tool": row["tool"], "name": name, "installed": row["installed"], "ports": waits[:20],
-                    "connectedOut": row["out"], "mine": row["mine"]}
+                    "connectedOut": row["out"], "mine": row["mine"], **({"many": True} if many else {})}
             if row["mine"]:
                 severity, title = "info", f"{name} is running"
                 detail = "You said that you use it yourself. It lets somebody else see and control this PC."
@@ -2332,16 +2550,20 @@ class Detector:
                 detail += " It is waiting for other computers to connect."
             if row["byName"]:
                 detail += " Only the name of its file says that it is this program."
-            told = self._told_tools.get(key)
-            again = told is not None and told[0] != row["since"] and now - told[1] >= self.TOOL_AGAIN_SECONDS
-            if told is None or again:
-                self._told_tools[key] = (row["since"], now)
             self._emit(out, key=key, severity=severity, kind="remote-tool", title=title, detail=detail, meta=meta,
                        again=again)
+        if more:
+            # without a notification of its own: _few_tools names them
+            self._emit(out, key="remote-more", severity="critical", kind="summary", meta={"count": more, "quiet": True},
+                       title=f"{more} more remote-control program{'' if more == 1 else 's'} running than are listed "
+                             "here",
+                       detail=self.TOO_MANY_TOOLS)
         for row in view.get("stopped") or []:
-            name = row["name"]
+            name, key = row["name"], f"remote-left:{row['tool']}"
+            if not row["left"] and now - self.seen.get(key, now) >= self.TOOL_AGAIN_SECONDS:
+                self.seen.pop(key, None)            # that is over: if it cannot be closed later, that is news again
             if row["left"]:
-                self._emit(out, key=f"remote-left:{row['tool']}", severity="critical", kind="remote-tool",
+                self._emit(out, key=key, severity="critical", kind="remote-tool",
                            title=f"{name} could not be closed", meta={"tool": row["tool"], "name": name},
                            detail="Disconnect this PC from the internet: switch off the Wi-Fi or pull out the cable. "
                                   "Then restart the PC.")
@@ -2349,7 +2571,7 @@ class Detector:
                 self._emit(out, key=f"remote-again:{row['tool']}", severity="warning", kind="remote-tool",
                            title=f"{name} started again and was closed", meta={"tool": row["tool"], "name": name},
                            detail="You asked for it to be kept closed. If somebody on the phone tells you to open it, "
-                                  "hang up.")
+                                  "hang up. To uninstall it, press Undo on FirewallMate's page first.")
 
     def _context(self, snap: dict) -> _Context:
         ctx = _Context(snap, self._sources, self._allow, self.own_before)
@@ -2372,7 +2594,7 @@ class Detector:
         for rule in self.RULES:
             self._one_rule(out, ctx, *rule)
 
-        self._sources = ctx.known.accounts
+        self._sources = ctx.known
         self._forget_stale()
         untold, self._untold = self._untold, []
         self._tell(self._notify_all, [*untold, *self._fresh])
@@ -2420,23 +2642,35 @@ class Detector:
         """
         held = ctx.trusted_ips | {ip for _, ip in ctx.known.own}
         held |= {ip for account in ctx.allow_users for ip in ctx.known.accounts.get(account, ())}
-        self.mesh.look(ctx.snap, ctx.mine, held)
+        self.mesh.look(ctx.snap, ctx.mine, held, ctx.known.readable)
         moved = self.mesh.moved()
         ctx.not_the_same(moved)
+        there = set()       # which device on which network those findings name
         for trusted in (True, False):
             rows = [row for row in moved if row["held"] is trusted]
+            there |= {(row["device"], row["nwid"])
+                      for row in rows[:self.MOVED_NAMED if len(rows) > self.MOVED_EACH else None]}
             self._a_few(out, [self._another_device(row, trusted) for row in rows],
                         functools.partial(self._other_devices, rows, trusted))
-        there = {row["device"] for row in moved}
         new = []
         for row in self.mesh.new_devices():
-            if row["device"] in there:                  # that finding says more
-                self._told_already(f"zt:new:{row['device']}", "warning")
-            else:
-                new.append(row)
-        for anybody in (False, True):
-            rows = [row for row in new if row["open"] is anybody]
+            key = self._new_key(row, not row["ip"])
+            again = self._again(key, {row["nwid"]})     # it came to another network since it was told
+            if (row["device"], row["nwid"]) in there:   # that finding says more
+                self._told_already(key, "warning")
+                continue
+            if again:
+                self.seen.pop(key, None)
+            new.append(row)
+        # Anybody can be in contact with this PC. However many are, one that is on a network is not lost among them.
+        for anybody, contact in product((False, True), (False, True)):
+            rows = [row for row in new if row["open"] is anybody and bool(row["ip"]) is not contact]
+            # What is told by itself is not told again when it has an address. One of a crowd is.
+            alone = [self._new_key(row) for row in rows if contact and len(rows) <= self.MOVED_EACH
+                     and (self._new_key(row, True) not in self.seen or self._new_key(row) in self.seen)]
             self._a_few(out, [self._new_device(row) for row in rows], functools.partial(self._new_devices, rows))
+            for key in alone:
+                self._told_already(key, "info" if anybody else "warning")
         self._first_devices(out)
         for row in self.mesh.new_networks():
             event = self._new_network(row)
@@ -2480,8 +2714,9 @@ class Detector:
             "source": ip,
             "title": (f"The trusted address {ip} belongs to another ZeroTier device now" if trusted else
                       f"{ip} belongs to another ZeroTier device now"),
-            "detail": (f"On the ZeroTier network {row['nwid'] or '(number not known)'} {ip} was {before}, last at "
-                       f"{when}. Now it is {now}. " + (_ON_HOLD if trusted else "") + _WHY_ANOTHER),
+            "detail": (f"{ip} was {before}, last at {when}. On the ZeroTier network "
+                       f"{row['nwid'] or '(number not known)'} it is {now} now. "
+                       + (_ON_HOLD if trusted else "") + _WHY_ANOTHER),
             "meta": {"problem": "other-device", "trusted": trusted, "nwid": row["nwid"], "device": row["device"],
                      "before": row["before"], "count": 1}}
 
@@ -2501,23 +2736,33 @@ class Detector:
                      "devices": len(devices)}}
 
     @staticmethod
-    def _new_device(row: dict) -> dict:
+    def _new_key(row: dict, contact: bool = False) -> str:
+        return f"zt:new:{row['device']}" + (":contact" if contact else f":{row['nwid']}" if row["before"] else "")
+
+    def _new_device(self, row: dict) -> dict:
         device, ip = row["device"], row["ip"]
         return {
-            "key": f"zt:new:{device}", "severity": "info" if row["open"] else "warning", "kind": "zerotier",
-            "source": ip or None, "title": f"A ZeroTier device that was not here before: {device}",
+            "key": self._new_key(row, not ip),
+            "severity": "info" if row["open"] else "warning", "kind": "zerotier", "source": ip or None,
+            "title": (f"A ZeroTier device is on a network where it was not before: {device}" if row["before"] else
+                      f"A ZeroTier device that was not here before: {device}"),
             "detail": ((f"It is on the ZeroTier network {row['nwid'] or '(number not known)'} with the address {ip}. "
                         if ip else "It was in contact with this PC over ZeroTier. Whether it is on a network of yours "
                                    "is not known: so far it did not use an address there. ")
-                       + (_ANYBODY if row["open"] else "") + _WHY_NEW),
+                       + (_BEFORE if row["before"] else "") + (_ANYBODY if row["open"] else "") + _WHY_NEW),
             "meta": {"problem": "new-device", "nwid": row["nwid"], "device": device, "count": 1, "open": row["open"]}}
 
     def _new_devices(self, rows: list[dict]) -> dict:
-        anybody = rows[0]["open"]
+        anybody, contact = rows[0]["open"], not rows[0]["ip"]
         return {
-            "key": f"zt:new:many{':open' if anybody else ''}", "severity": "info" if anybody else "warning",
+            "key": f"zt:new:many{':open' if anybody else ''}{':contact' if contact else ''}",
+            "severity": "info" if anybody else "warning",
             "kind": "zerotier", "source": None, "title": f"{len(rows)} ZeroTier devices that were not here before",
-            "detail": _some_devices(rows, self.MOVED_NAMED) + ". " + (_ANYBODY if anybody else "") + _WHY_NEW,
+            "detail": (_some_devices(rows, self.MOVED_NAMED) + ". "
+                       + ("They were in contact with this PC over ZeroTier. Whether they are on a network of yours is "
+                          "not known: so far they did not use an address there. " if contact else "")
+                       + (_SOME_BEFORE if any(row["before"] for row in rows) else "")
+                       + (_ANYBODY if anybody else "") + _WHY_NEW),
             "meta": {"problem": "new-device", "nwid": rows[0]["nwid"], "count": len(rows), "open": anybody}}
 
     def _first_devices(self, out: list[dict]) -> None:
@@ -2538,7 +2783,7 @@ class Detector:
 
     @staticmethod
     def _new_network(row: dict) -> dict:
-        name = f' ("{clean_text(row["name"], 48)}")' if row["name"] else ""
+        name = f" ({quoted(row['name'], 48)})" if row["name"] else ""
         return {
             "key": f"zt:joined:{row['nwid']}", "severity": "warning", "kind": "zerotier", "source": None,
             "title": f"This PC is on another ZeroTier network now: {row['nwid']}",
@@ -2552,7 +2797,7 @@ class Detector:
     @staticmethod
     def _other_settings(row: dict) -> dict:
         changes = row["changes"]
-        name = f' ("{clean_text(row["name"], 48)}")' if row["name"] else ""
+        name = f" ({quoted(row['name'], 48)})" if row["name"] else ""
         here = [n for n in changes if n in _SET_HERE]
         said = " ".join(f"{_SETTING[n]}: {_before_and_now(*_as_said(n, *values))}." for n, values in changes.items())
         why = ""
@@ -2595,13 +2840,18 @@ class Detector:
         near = []
         for text in ctx.snap.get("localNets") or []:
             with contextlib.suppress(ValueError):
-                near.append(ipaddress.ip_network(text, strict=False))
+                net = ipaddress.ip_network(text, strict=False)
+                # One that is wider is no network of this PC's own: whoever gives out its address chose that size
+                if net.prefixlen >= (16 if net.version == 4 else 48):
+                    near.append(net)
         lifelines = set()
         for row in ctx.snap.get("listedLifelines") or []:
             remote = row["remote"]
             if _is_address(remote) and remote not in ctx.allow_ips and remote not in ctx.mine:
                 lifelines.add(remote)
                 self._emit(out, **self._a_listed_lifeline(row))
+        about_lists = {"direction": None, "list": None, "network": None, "port": None, "proc": None,
+                       "protocol": None, "lifeline": False, "addresses": 0}
         if old := ctx.snap.get("listsTooOld"):
             names = " and ".join(old)
             self._emit(out, key="listed:too-old", severity="warning", kind="listed", source=None,
@@ -2610,12 +2860,29 @@ class Detector:
                                "change hands, so the old copy is not compared any more, and a connection with an "
                                "address on it is not noticed. The card Threat lists on this page says what went "
                                "wrong at the last try. Everything else is watched as before."),
-                       meta={"direction": None, "list": None, "network": None, "port": None, "proc": None,
-                             "protocol": None, "lifeline": False, "addresses": 0})
+                       meta=dict(about_lists))
+        if never := ctx.snap.get("listsNever"):
+            self._emit(out, key="listed:never", severity="warning", kind="listed", source=None,
+                       title="A threat list that is switched on never came",
+                       detail=(f"It was first tried {lists.NONE_FOR // 86400:.0f} days ago or more, and there is no "
+                               f"whole copy of {' and '.join(never)} yet. So a connection with an address on it "
+                               "can go unnoticed. The card Threat lists on this page says what went wrong at the "
+                               "last try. Everything else is watched as before."),
+                       meta=dict(about_lists))
+        if unread := ctx.snap.get("listsUnread"):
+            which = "its settings, which say whether the lists are on," if unread == "settings" else "the threat lists"
+            self._emit(out, key="listed:unread", severity="warning", kind="listed", source=None,
+                       title="FirewallMate cannot read the threat lists" if unread == "lists" else
+                             "FirewallMate cannot read whether the threat lists are on",
+                       detail=(f"The file with {which} cannot be read. Another program may be holding it. Until it "
+                               "can be read no list is compared or downloaded, so a connection with an address on "
+                               "one is not noticed. FirewallMate tries again every half minute. If this stays, "
+                               "restart the PC."),
+                       meta=dict(about_lists))
         found: dict[tuple[str, str], dict[str, dict]] = {}
         for row in ctx.snap.get("listed") or []:
             remote = row["remote"]
-            if (not _is_address(remote) or remote in ctx.allow_ips or remote in ctx.mine or ctx.zt_network(remote)
+            if (not _is_address(remote) or remote in ctx.allow_ips or remote in ctx.mine or ctx.zt_neighbour(remote)
                     or any(ipaddress.ip_address(remote) in net for net in near)):
                 continue
             if remote in lifelines and row["direction"] == "out":
@@ -2692,26 +2959,28 @@ class Detector:
         """
         found, now, state = ctx.snap.get("patterns"), time.time(), self._pattern_state()
         found = found if isinstance(found, dict) else {}
-        version = found.get("version") if type(found.get("version")) is int else 0
+        version: int = found["version"] if type(found.get("version")) is int else 0
         state["told"] = {ident: at for ident, at in state["told"].items() if 0 <= now - at < self.DAILY}
 
         def emit(key: str, severity: Any, title: str, detail: str, source: str | None, meta: dict,
-                 quiet: bool = False) -> None:
+                 quiet: bool = False, to: list[dict] = out) -> None:
             severity = severity if severity in ("info", "warning") else "info"
-            self._emit(out, key=key, severity=severity, kind="pattern", title=title, detail=detail, source=source,
+            self._emit(to, key=key, severity=severity, kind="pattern", title=title, detail=detail, source=source,
                        meta={"pattern": None, "what": None, "port": None, "proc": None, "direction": None,
                              "version": version, **meta})
-            if out[-1].get("new") and severity == "warning":
-                ident = self._pattern_id(out[-1])
+            if to[-1].get("new") and severity == "warning":
+                ident = self._pattern_id(to[-1])
                 if quiet or ident in state["told"]:             # an entry notifies once a day
-                    out[-1]["meta"]["quiet"] = True
+                    to[-1]["meta"]["quiet"] = True
                 elif all(row[0] != ident for row in state["waiting"]) \
                         and len(state["waiting"]) < self.PATTERN_WAITING:
                     state["waiting"].append([ident, clean_text(title, 160), clean_text(detail, 700)])
                     self._pattern_changed = True
 
-        rows = found.get("rows")
-        for row in (rows if isinstance(rows, list) else [])[:patterns.ROWS]:
+        rows, unshown = (some if isinstance(some, list) else [] for some in (found.get("rows"), found.get("unshown")))
+        aside: list[dict] = []      # warnings that got no place on the page: notified and written down all the same
+        for row, to in [*((row, out) for row in rows[:patterns.ROWS]),
+                        *((row, aside) for row in unshown[:patterns.MAX_ENTRIES])]:
             if not isinstance(row, dict):
                 continue
             ident, kind = clean_text(row.get("id"), 40), row.get("kind")
@@ -2724,16 +2993,16 @@ class Detector:
                 path = clean_text(row.get("path"), 200)
                 emit(f"pattern:{ident}:{path.lower()}", row.get("severity"), f"{name}: a program the detection "
                      "patterns name is running", f"{proc} runs on this PC, from {path}. It was known by "
-                     f"{clean_text(row.get('how'), 60)}. {says}", None, meta)
+                     f"{clean_text(row.get('how'), 60)}. {says}", None, meta, to=to)
             elif kind == "port" and type(row.get("port")) is int:
                 port = row["port"]
                 emit(f"pattern:{ident}:{port}", row.get("severity"), f"{name}: a program waits for connections at "
                      f"port {port}", f"{proc} on this PC accepts connections at port {port}, which the detection "
-                     f"patterns name. {says}", None, {**meta, "port": port})
+                     f"patterns name. {says}", None, {**meta, "port": port}, to=to)
             elif kind == "address":
                 remote, direction = row.get("remote"), row.get("direction")
                 if (not isinstance(remote, str) or not _is_address(remote) or remote in ctx.allow_ips
-                        or remote in ctx.mine or ctx.zt_network(remote) or direction not in ("in", "out")):
+                        or remote in ctx.mine or ctx.zt_neighbour(remote) or direction not in ("in", "out")):
                     continue
                 port = row.get("port") if type(row.get("port")) is int else None
                 emit(f"pattern:{ident}:{direction}:{proc}:{remote}", row.get("severity"),
@@ -2741,24 +3010,46 @@ class Detector:
                      else f"{name}: an address the detection patterns name connected to this PC",
                      (f"{proc} on this PC connected, or tried to connect, to {remote} (port {port}). "
                       if direction == "out" else f"{remote} connected to {proc} (port {port} here). ") + says,
-                     remote, {**meta, "port": port, "direction": direction})
+                     remote, {**meta, "port": port, "direction": direction}, to=to)
         more = found.get("leftOut")
         if type(more) is int and more > 0:
+            names = [str((event.get("meta") or {}).get("name")) for event in aside]
+            others = (f" Warnings that are not on it: {', '.join(names[:patterns.ROWS])}"
+                      + (f" and {len(names) - patterns.ROWS} more." if len(names) > patterns.ROWS else ".")
+                      if names else "")
             emit("pattern:more", "info", f"{more} more matches of the detection patterns are not shown",
-                 "So many at once mostly mean that a pattern is wrong. The first ones are on this page. If they "
-                 "name what you know and use, report it, and the patterns are corrected.", None, {"count": more})
+                 "So many at once mostly mean that a pattern is wrong. The first ones are on this page."
+                 + others + " If they name what you know and use, report it, and the patterns are corrected.", None,
+                 {"count": more})
         for fault in (found.get("faulty") or [])[:1]:
             emit("pattern:faulty", "info", "A detection pattern could not be compared",
                  f"It stopped with an error ({clean_text(fault, 120)}). The other patterns and everything else "
                  "are checked as before.", None, {})
+        unused = clean_text(found.get("unused") or "", 160)
+        if unused:
+            emit("pattern:not-used", "warning", "The newest detection patterns are not in use" if version
+                 else "No detection patterns are in use",
+                 f"{unused[0].upper()}{unused[1:]}. "
+                 + (f"Version {version} is used instead, and what only newer ones name is not warned about. "
+                    if version else "What only the patterns name is not warned about. ")
+                 + "Everything else is watched as before. Press Update now in the card Detection patterns on this "
+                 "page. If that does not help, restart the PC.", None, {"state": "not-used"})
         aged = found.get("age")
         age: dict = aged if isinstance(aged, dict) else {}
+        if age.get("expired"):
+            self._expired_version = version
+        elif age.get("expired") is False and any(row[0] == "expired" for row in state["waiting"]):
+            state["waiting"] = [row for row in state["waiting"] if row[0] != "expired"]     # a newer one came meanwhile
+            self._pattern_changed = True
         if age.get("expired") and not age.get("waits"):
             problem, title = clean_text(age.get("problem"), 160), "The detection patterns are out of date"
             if age.get("kind") == "program":
                 title = "The detection patterns need a newer FirewallMate"
                 why = (f"A newer database is there, but {problem or 'it needs a newer FirewallMate'}. Update "
                        "FirewallMate to get it.")
+            elif age.get("kind") == "held":
+                why = (f"No newer one can be looked for: {problem}. If that goes on, restart the PC, and then press "
+                       "Update now in the card Detection patterns on this page.")
             elif age.get("daily") is False:
                 why = ("The daily check for a newer one is switched off. Press Update now in the card Detection "
                        "patterns on this page, or switch the daily check on there.")
@@ -3141,7 +3432,8 @@ class Detector:
         if isinstance(last.get("folder"), str) and last["folder"] != "unknown":
             folders.add(last["folder"])
         loose = "user-writable folder" in folders
-        if port in self.WEB_PORTS and folders and folders <= {"windows", "program files"}:
+        if port in self.WEB_PORTS and folders and folders <= {"windows", "program files"} and (
+                proc.lower() not in _SHELLS):               # no administrator put one of those there to be reached
             return
         name += "|loose" if loose else ""
         ago = self.baseline.told_reached(name)
@@ -3173,11 +3465,15 @@ class Detector:
         """Findings about who came in lately, so that a scan or a flood is a few lines and not thousands."""
         def rank(event: dict) -> int:
             return SEVERITY_RANK[event["severity"]]
-        by_source: dict[str, list[dict]] = {}
+        def udp(event: dict) -> bool:
+            return event["meta"].get("protocol") == "udp"
+        # What came over UDP is counted by itself: anybody can write the address of another device on it, and what is
+        # said about that device must not rest on it.
+        by_source: dict[tuple[str, bool], list[dict]] = {}
         for event in heard:
-            by_source.setdefault(event["source"], []).append(event)
+            by_source.setdefault((event["source"], udp(event)), []).append(event)
         rows: list[dict] = []
-        for source, events in by_source.items():
+        for (source, forgeable), events in by_source.items():
             services = {e["meta"]["port"]: e["meta"]["service"] for e in events if e["meta"]["service"]}
             ports = sorted({e["meta"]["port"] for e in events},
                            key=lambda p: (p not in services or p in LESSER_PORTS, p))
@@ -3186,18 +3482,18 @@ class Detector:
                 continue
             worst = max(events, key=rank)
             named = ", ".join(f"{p} ({services[p]})" if p in services else str(p) for p in ports[:12])
-            udp = all(e["meta"].get("protocol") == "udp" for e in events)
-            rows.append({**worst, "key": f"doors:{source}",
+            rows.append({**worst, "key": f"doors:{'udp:' if forgeable else ''}{source}",
                          "title": f"One device reached {len(ports)} ports on this PC",
                          "detail": f"{source} reached these ports within ten minutes: {named}"
                                    + (f" and {len(ports) - 12} more" if len(ports) > 12 else "")
                                    + ". A device that tries many ports is often looking for a way in."
                                    + (" All of it came over UDP, where the sender's address can be forged."
-                                      if udp else ""),
+                                      if forgeable else ""),
                          "meta": {**{k: v for k, v in worst["meta"].items() if k != "protocol"}, "ports": ports[:100],
-                                  "portCount": len(ports), **({"protocol": "udp"} if udp else {})}})
-        # the worst first, and of those the ones already told about, so that the list does not change by itself
-        rows.sort(key=lambda e: (-rank(e), e["key"] not in self.seen))
+                                  "portCount": len(ports), **({"protocol": "udp"} if forgeable else {})}})
+        # the worst first, of those what is certain to come from that address, and then the ones already told about, so
+        # that the list does not change by itself
+        rows.sort(key=lambda e: (-rank(e), udp(e), e["key"] not in self.seen))
         rows, rest = rows[:self.VISITORS], rows[self.VISITORS:]
         if rest or left_out:
             count = len(rest) + left_out
@@ -3294,7 +3590,7 @@ class Detector:
             users = sorted({clean_text(i.get("user") or "", 64) or "an unknown account"
                             for i in items})
             users = ["an unknown account" if u == "-" else u for u in users]
-            who = f"{', '.join(users[:4])}{'…' if len(users) > 4 else ''}"
+            who = _some_names([u for u in users if u != "an unknown account"], 4, "an unknown account" in users)
             _, _, latest = _newest(items)
             n = len(items)
             plural = "s" if n > 1 else ""
@@ -3313,7 +3609,10 @@ class Detector:
                 title = f"{n} self-originated sign-in failure{plural} ({src})"
                 detail = (f"{src} {ctx.own_words(src)}, so this is Windows authenticating "
                           f"to one of its own services as {who} and being refused. No remote "
-                          f"party is involved. Latest: {latest}")
+                          "party is involved, unless a program here passes on what it is sent. "
+                          f"Latest: {latest}")
+                others = sorted({clean_text(i.get("workstation") or "", 48) for i in items
+                                 if clean_text(i.get("workstation") or "", 48).upper() not in ("", "-", ctx.host)})
                 if src in relayed:
                     # ...unless something on this PC is relaying them in bulk
                     sev = "warning"
@@ -3322,6 +3621,13 @@ class Detector:
                               "talking to itself; this many suggests a program here is passing "
                               "on attempts for someone else - a tunnel or port forwarder that "
                               f"hides where they really come from. Latest: {latest}")
+                elif others:
+                    # Windows talking to itself gives this PC's name
+                    sev = "warning"
+                    detail = (f"Somebody failed to sign in as {who} from {src}, which {ctx.own_words(src)}, but gave "
+                              f"the name of another machine: {_some_names(others, 3)}. "
+                              "So a program here may be passing on attempts for someone else, such as a tunnel, a "
+                              f"port forwarder or a virtual machine. Latest: {latest}")
             elif origin == "tunnel":
                 sev = "critical" if n >= 5 else "warning"
                 title = f"{n} failed Remote Desktop sign-in{plural} through a local tunnel"
@@ -3393,8 +3699,8 @@ class Detector:
                 title = f"{n} failed sign-in attempt{plural}, source not recorded by Windows"
                 detail = (f"{n} network sign-in{plural} as {who} failed and Windows recorded no "
                           "source address"
-                          + (f". The caller gave the workstation name {', '.join(names[:3])}"
-                             f"{'…' if len(names) > 3 else ''}, which the caller chooses and "
+                          + (f". The caller gave the workstation name {_some_names(names, 3)}, "
+                             "which the caller chooses and "
                              "which proves nothing" if names else "")
                           + (". A program on this PC that signs in to the PC itself looks like this, and so does "
                              "somebody on the network who gives this PC's name or none" if here_too else "")
@@ -3475,7 +3781,7 @@ class Detector:
                 again, self._marks["fail:many"][2] = True, time.time()
             if again or not known:
                 self._guessing = within
-            tried = f", trying {', '.join(users[:4])}{'…' if len(users) > 4 else ''}" if users else ""
+            tried = f", trying {_some_names(users, 4)}" if users else ""
             self._emit(
                 out,
                 key="fail:many",
@@ -3505,15 +3811,21 @@ class Detector:
         """Network, cleartext and Remote Desktop sign-ins that succeeded."""
         groups: dict[tuple[str, str, str, bool], list[dict]] = {}
         nameless: dict[str, list[dict]] = {}
-        tunnels: list[tuple[str, float]] = []           # account and time of those the Security log has
+        desktop = [(r, at) for r in ctx.snap.get("netLogons") or []
+                   if str(r.get("logonType")) in DESKTOP_LOGON_TYPES | UNLOCK_LOGON_TYPES
+                   and (at := event_epoch(r.get("time"))) is not None]
+        self._over_desktop = self._remembered(self._over_desktop, [(norm_ip(r.get("srcIp")), at) for r, at in desktop])
+        self._tunnels = self._remembered(self._tunnels, [
+            (clean_text(r.get("user") or "", 64).lower(), at) for r, at in desktop
+            if _sign_in_place(r, ctx) == "tunnel"])
         for logon in [*(ctx.snap.get("netLogons") or []), *_sessions(ctx.snap)]:
             place = _sign_in_place(logon, ctx)
-            if place == "tunnel":
+            if place and place != "tunnel" and logon.get("logonType") == SESSION and self._in_the_other_log(logon, ctx):
+                continue
+            if place == "tunnel" and logon.get("logonType") == SESSION:
                 account, at = clean_text(logon.get("user") or "", 64).lower(), event_epoch(logon.get("time"))
-                if logon.get("logonType") != SESSION:
-                    tunnels += [(account, at)] if at is not None else []
-                elif at is not None and any(account == who and abs(at - when) < self.SAME_SIGN_IN
-                                            for who, when in tunnels):
+                if at is not None and any(account == who and abs(at - when) < self.SAME_SIGN_IN
+                                          for who, when in self._tunnels):
                     continue                            # the same one, in the other log
             if place and _nameless(logon):
                 nameless.setdefault(place, []).append(logon)
@@ -3523,7 +3835,9 @@ class Detector:
                 # program here that signs in to this PC, or somebody who gives this PC's name.
                 unclear = place == "unrecorded" and clean_text(
                     logon.get("workstation") or "", 48).upper() in ("", "-", ctx.host)
-                groups.setdefault((place, user, clean_text(logon.get("logonType"), 8), unclear), []).append(logon)
+                # for one with a key Windows can write several, and not all of one type
+                ltype = KEYED if _by_key(logon) else clean_text(logon.get("logonType"), 8)
+                groups.setdefault((place, user, ltype, unclear), []).append(logon)
 
         for where, user, *_ in groups:
             ctx.at(user, where)     # "tunnel" and the like count as places too
@@ -3537,7 +3851,7 @@ class Detector:
                 self._a_nameless_session(out, ctx, where, told)
 
         for (where, user, ltype, unclear), found in groups.items():
-            is_rdp = ltype in DESKTOP_LOGON_TYPES | UNLOCK_LOGON_TYPES
+            is_rdp = ltype == SESSION or ltype in DESKTOP_LOGON_TYPES | UNLOCK_LOGON_TYPES
             trusted = user.lower() in ctx.allow_users
             told = ctx.told_of(where, found)
             # an account that is known there, but the device there is another one now
@@ -3551,12 +3865,12 @@ class Detector:
                     continue
             n = len(rows)
             _, _, when = _newest(rows)
-            type_name = LOGON_TYPE_NAMES.get("10" if ltype == SESSION else ltype, ltype)
+            type_name = LOGON_TYPE_NAMES.get({SESSION: "10", KEYED: "3"}.get(ltype, ltype), ltype)
             name = user or "an unknown account"
             many = f" ({n} sign-ins; this is the latest)" if n > 1 else ""
             zt_nwid = None
             source: str | None = None
-            note, claimed = "", None
+            note, claimed, unsure = "", None, False
 
             if where == "tunnel":
                 # Remote Desktop cannot be used from the PC it is on. A session
@@ -3580,6 +3894,12 @@ class Detector:
                 detail = (f"{type_name} logon through {proc} on this PC, with no source "
                           "address recorded. A password sign-in over SSH or HTTP basic "
                           f"authentication looks like this. At {when}{many}")
+                if ltype == KEYED:
+                    title = f"SSH sign-in SUCCEEDED as {name}, without a password"
+                    detail = (f"{proc} on this PC had Windows sign {name} in without a password, with no source "
+                              "address recorded. A sign-in over SSH with a key looks like this. If it was not you, "
+                              "take the keys you do not know out of the list of keys this account accepts. "
+                              f"At {when}{many}")
             elif where == "unrecorded":
                 names = sorted({clean_text(r.get("workstation") or "", 48) for r in rows}
                                - {"", "-"})
@@ -3587,7 +3907,7 @@ class Detector:
                 claimed = "another" if not unclear else "this-pc" if names else "none"
                 title = f"Network sign-in SUCCEEDED as {name}, source not recorded by Windows"
                 detail = ("A network sign-in succeeded and Windows recorded no source address"
-                          + (f". The caller gave the workstation name {', '.join(names[:3])}, "
+                          + (f". The caller gave the workstation name {_some_names(names, 3)}, "
                              "which the caller chooses" if names else "")
                           + f". At {when}{many}")
                 if unclear:
@@ -3625,24 +3945,22 @@ class Detector:
                          "machine's name is given.")
             elif trusted and not note:
                 account = user.lower()
-                pair = (account, where)
                 if other:
                     title = f"Trusted account {name} signed in from another ZeroTier device"
                     note = (" The account has used this address before, but another ZeroTier device has it now: see "
                             "the finding about that.")
-                elif ctx.known.known(account, where) \
-                        and pair not in self._introduced:
+                elif ctx.known.known(account, where) and not ctx.known.unsure(account, where):
                     continue        # a trusted account, from where it has been before
                 else:
-                    ctx.known.learn(account, where)
-                    self._introduced.setdefault(pair, time.time())
+                    ctx.known.met(account, where)
+                    unsure = True
                     title = f"Trusted account {name} signed in from a new address"
-                    note = (" The account is trusted from the addresses it has used before; this "
-                            "one is new, and is remembered from now on. It can be blocked like any "
-                            "other until you say, under Trusted, that it is yours.")
+                    note = (" The account is trusted from the addresses it has used before, and this one is new. "
+                            "Say under Trusted whether it is yours. Until you do, you are told once a day "
+                            "that it is used, and it can be blocked like any other.")
 
             key = f"logon:{where}:{user}:{ltype}{':unclear' if unclear else ''}"
-            again = self._episode(key, rows, sev, quiet=True, daily=unclear or anywhere)
+            again = self._episode(key, rows, sev, quiet=True, daily=unclear or anywhere or unsure)
             if anywhere:
                 given = {clean_text(r.get("workstation") or "", 48).upper() for r in rows} - {"", "-", ctx.host}
                 again = bool(given - self._given.get(key, given)) or again
@@ -3659,6 +3977,28 @@ class Detector:
                       "tunnel": where == "tunnel", "trustedAccount": trusted, "claimed": claimed},
                 again=again,
             )
+
+    def _remembered(self, before: list[tuple[str, float]],
+                    now_read: list[tuple[str, float]]) -> list[tuple[str, float]]:
+        """The sign-ins of this pass, and those of earlier ones that the Remote Desktop log may still have."""
+        since = time.time() - self.SIGN_IN_MEMORY
+        kept = {*now_read, *(one for one in before if one[1] > since)}
+        return sorted(kept, key=lambda one: one[1])[-self.SIGN_INS_KEPT:]
+
+    def _in_the_other_log(self, session: dict, ctx: _Context) -> bool:
+        """Whether the Security log tells of this Remote Desktop session from another machine, or may do so yet.
+
+        The two logs are read one after the other. So one that has just begun waits
+        for the next pass, unless Windows does not record sign-ins there at all."""
+        at, src = event_epoch(session.get("time")), norm_ip(session.get("srcIp"))
+        if at is None:
+            return False
+        if any(src == where and abs(at - when) < self.SAME_SIGN_IN for where, when in self._over_desktop):
+            return True
+        policy = ctx.snap.get("auditPolicy")
+        never = (ctx.snap.get("errors") or {}).get("securityLog") or (
+            isinstance(policy, dict) and policy.get("logonSuccess") is False)
+        return not never and abs(time.time() - at) < self.SAME_SIGN_IN
 
     def _a_nameless_session(self, out: list[dict], ctx: _Context, where: str, rows: list[dict]) -> None:
         """Somebody from outside the home network, or a neighbour in a public one, opened a session without an account.
@@ -3753,12 +4093,9 @@ class Detector:
             account = user.lower()
             new_address = False
             if account in ctx.allow_users and not (client in ctx.moved and ctx.known.known(account, client)):
-                pair = (account, client)
-                if ctx.known.known(account, client) \
-                        and pair not in self._introduced:
+                if ctx.known.known(account, client) and not ctx.known.unsure(account, client):
                     continue
-                ctx.known.learn(account, client)
-                self._introduced.setdefault(pair, time.time())
+                ctx.known.met(account, client)
                 new_address = True
             zt_nwid = ctx.zt_network(client)
             try:
@@ -3771,11 +4108,11 @@ class Detector:
                 severity="critical" if (zt_nwid or s.get("onZt")) else "warning",
                 kind="smb-session",
                 title=f"File-share session open from {client}",
-                detail=(f"{user} has an SMB session with {opens} open file(s)"
+                detail=(f"{quoted(user)} has an SMB session with {opens} open file(s)"
                         + (f" over ZeroTier ({zt_nwid})" if zt_nwid else "")
-                        + (". The account is trusted from the addresses it has used before; "
-                           "this one is new, and is remembered from now on. It can be blocked "
-                           "like any other until you say, under Trusted, that it is yours" if new_address
+                        + (". The account is trusted from the addresses it has used before, and this one is new. "
+                           "Say under Trusted whether it is yours. Until you do, you are told when it opens a "
+                           "session, and it can be blocked like any other" if new_address
                            else "")),
                 source=client if client != "?" else None,
                 meta={"user": user, "numOpens": opens, "ztNwid": zt_nwid},
@@ -3811,7 +4148,8 @@ class Detector:
             where = ("all interfaces (incl. ZeroTier)" if local in ("0.0.0.0", "::")
                      else f"ZeroTier IP {local}")
             profiles = _exposed_profiles(local, ifaces)
-            status, why = port_reachable(lport, profiles, snap, c)
+            by: list = []
+            status, why = port_reachable(lport, profiles, snap, c, by=by)
             if status == "open":
                 title = f"{svc} is reachable over ZeroTier"
                 detail = (f"{it} (port {lport}) is listening on {where} and the firewall "
@@ -3840,7 +4178,7 @@ class Detector:
                 detail=detail,
                 source=local,
                 meta={"port": lport, "service": svc, "proc": c.get("proc"),
-                      "reachable": status, "firewall": why,
+                      "reachable": status, "firewall": why, "ruleNames": by,
                       "profiles": sorted(profiles)},
             )
 
@@ -4000,7 +4338,6 @@ class Detector:
         unsure = snap.get("firewallOwnersRead") is False or not snap.get("firewall")
         new, known = self.baseline.new_doors({name: _wider(door) for name, door in found.items()},
                                              {name for name in found if idle[name] or unsure}, whole)
-        self.baseline.save()
         asleep = (f" It is not being applied now, because {other['name']} has taken over the firewall, but it would be "
                   "again if that product were removed." if other else
                   " It is not being applied now, because the firewall is set to block all incoming connections there.")
@@ -4228,6 +4565,7 @@ class Detector:
         """An OpenVPN config that waits for other machines to connect in."""
         cfg = found["details"]
         name, running, auto = found["name"], cfg["running"], cfg["autostart"]
+        unsure = not cfg["runningKnown"]        # it may be running, so it is graded as if it were
         door = f'{cfg["proto"].upper()} port {cfg["port"]}' + (
             f' on {cfg["bind"]}' if cfg.get("bind") else "")
         if running:
@@ -4247,7 +4585,7 @@ class Detector:
                        "can connect yet.",
         }.get(verdict, f" Whether the firewall lets it in is not known: {why}.")
         words = [f'"{name}" waits for other machines to connect in on {door}.'
-                 + ("" if running else " It is not running now.") + firewall]
+                 + ("" if running else _RUNNING_UNKNOWN if unsure else " It is not running now.") + firewall]
         if cfg["strangersAnswered"]:
             words.append("Anyone who reaches the port gets an answer and can try to sign in; "
                          "a tls-crypt or tls-auth key would leave strangers with no answer at all.")
@@ -4272,13 +4610,14 @@ class Detector:
         self._emit(
             out,
             key=f"vpn-server:{found['id']}:{state}",
-            severity="warning" if running or auto else "info",
+            severity="warning" if running or auto or unsure else "info",
             kind="vpn-server",
             title=title,
             detail=" ".join(w for w in words if w),
             source=None,
             meta={"vpn": found["id"], "productId": found["productId"], "product": found["product"],
-                  "name": name, "running": running, "autostart": auto, "proto": cfg["proto"],
+                  "name": name, "running": running, "runningKnown": not unsure, "autostart": auto,
+                  "proto": cfg["proto"],
                   "port": cfg["port"], "firewall": verdict,
                   "strangersAnswered": cfg["strangersAnswered"], "clientAuth": cfg.get("clientAuth"),
                   "clientToClient": cfg.get("clientToClient") is True},
@@ -4288,6 +4627,7 @@ class Detector:
         """An OpenVPN config whose settings could not be checked: it may be a server."""
         cfg = found["details"]
         name, running, auto = found["name"], cfg["running"], cfg["autostart"]
+        unsure = not cfg["runningKnown"]        # as in _vpn_server()
         reason = cfg.get("reason") if cfg.get("reason") in _UNREAD_WORDS else "unreadable"
         if running:
             title, state = "A running OpenVPN tunnel could not be checked", "running"
@@ -4296,25 +4636,28 @@ class Detector:
         else:
             title, state = "An OpenVPN config on this PC could not be checked", "idle"
         what = ("It was started without a config file" if reason in ("elsewhere", "missed") and not cfg["file"]
+                else _UNREAD_WORDS[reason] if reason == "no command"
                 else f'Its config "{cfg["file"] or name}" {_UNREAD_WORDS[reason]}')
         words = [what + ", so whether it waits for others to connect in is not known."]
         if cfg.get("listening"):
             words.append(f'It is waiting for packets on {", ".join(cfg["listening"][:3])}.')
         elif running:
             words.append("It is not waiting for packets on any port this PC can see.")
+        elif unsure:
+            words.append(_RUNNING_UNKNOWN.strip())
         if auto:
             words.append("It starts when Windows starts, before anyone signs in.")
         words.append(mark)
         self._emit(
             out,
             key=f"vpn-unread:{found['id']}:{state}:{_UNREAD_SAME.get(reason, reason)}",
-            severity="warning" if running or auto else "info",
+            severity="warning" if running or auto or unsure else "info",
             kind="vpn-unread",
             title=title,
             detail=" ".join(words),
             source=None,
             meta={"vpn": found["id"], "productId": found["productId"], "product": found["product"],
-                  "name": name, "running": running, "autostart": auto, "reason": reason,
+                  "name": name, "running": running, "runningKnown": not unsure, "autostart": auto, "reason": reason,
                   "listening": len(cfg.get("listening") or [])},
         )
 
@@ -4330,9 +4673,10 @@ class Detector:
         for cfg in vpn.openvpn_configs(ctx.snap):
             name, running = cfg["name"], cfg["running"]
             state = "running" if running else "idle"
-            sev = "critical" if running else "warning"
+            unsure = not cfg["runningKnown"]    # as in _vpn_server()
+            sev = "critical" if running or unsure else "warning"
             base = {"vpn": cfg["id"], "productId": "openvpn", "product": "OpenVPN", "name": name,
-                    "running": running}
+                    "running": running, "runningKnown": not unsure}
             mgmt = cfg.get("management")
             if mgmt and mgmt.get("network"):
                 where = f'{mgmt["address"]}' + (f' port {mgmt["port"]}' if mgmt.get("port") else "")
@@ -4355,7 +4699,7 @@ class Detector:
                             + ". Whoever reaches it controls the tunnel: they can see who is "
                               "connected, disconnect them, or shut the VPN down"
                             + ("" if mgmt.get("password") else ", and it asks for no password")
-                            + "." + firewall
+                            + "." + firewall + (_RUNNING_UNKNOWN if unsure else "")
                             + " Bind it to 127.0.0.1 so only this PC can use it."),
                     source=None,
                     meta=dict(base, problem="management-exposed", port=mgmt.get("port"),
@@ -4371,7 +4715,8 @@ class Detector:
                     detail=(f'"{name}" accepts connections on {cfg["proto"].upper()} port '
                             f'{cfg["port"]} without asking for a certificate, a password or a '
                             "shared key"
-                            + ("" if running else " (it is not running now)")
+                            + ("" if running else " (whether it is running now is not known)" if unsure
+                               else " (it is not running now)")
                             + ". Whoever reaches that port is on the VPN, and through it can "
                               "reach this PC. Require client certificates, or turn it off."),
                     source=None,
@@ -4387,13 +4732,14 @@ class Detector:
         if (snap.get("errors") or {}).get("securityLog"):
             return False                    # not read, so the next pass is compared with the one before
         missed = False
-        for nameless in (False, True):      # each kind is read by itself, up to that limit
-            rows = [r for r in snap.get("netLogons") or []
-                    if str(r.get("logonType")) not in DESKTOP_LOGON_TYPES | UNLOCK_LOGON_TYPES
-                    and _nameless(r) is nameless]
+        kinds: dict[str, list[dict]] = {"named": [], "nameless": [], KEYED: []}     # each has that limit for itself
+        for row in snap.get("netLogons") or []:
+            if str(row.get("logonType")) not in DESKTOP_LOGON_TYPES | UNLOCK_LOGON_TYPES:
+                kinds[KEYED if _by_key(row) else "nameless" if _nameless(row) else "named"].append(row)
+        for kind, rows in kinds.items():
             ids = {i for i in map(_record_id, rows) if i is not None}
-            before = self._last_sign_in.get(nameless)
-            self._last_sign_in[nameless] = max(ids, default=0)
+            before = self._last_sign_in.get(kind)
+            self._last_sign_in[kind] = max(ids, default=0)
             missed = missed or (isinstance(cap, int) and len(rows) >= cap and before is not None and before not in ids)
         return missed
 
@@ -4466,7 +4812,7 @@ class Detector:
             now, again = time.monotonic(), False
             if self._sign_ins_missed(snap, cap):
                 again, self._missed_at = now - self._missed_at >= self.REALERT_AFTER, now
-            if now - self._missed_at < self.NEW_SOURCE_SHOWN:
+            if now - self._missed_at < self.MISSED_SHOWN:
                 self._emit(
                     out,
                     key="loglimit:missed",

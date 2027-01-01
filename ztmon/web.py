@@ -50,6 +50,7 @@ file, exactly as it can read anything else of yours.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import http.client
@@ -69,7 +70,7 @@ from urllib.parse import urlsplit
 from flask import Flask, g, jsonify, make_response, redirect, request
 from werkzeug.exceptions import HTTPException, InternalServerError
 
-from . import again, core, faults
+from . import again, alive, core, faults, statefile
 
 KEY_FILE_NAME = "api.key"
 # The AI helper has a key of its own. It opens what the helper needs to do its
@@ -111,6 +112,14 @@ REPLY_LIMIT = 16 * 1024  # a dashboard's whole answer is a few hundred bytes
 CONNECTION_LIMIT = 400
 CHANNEL_SECONDS = 15
 CLEANUP_SECONDS = 5
+# waitress puts an answer larger than this into a temporary file, and the folder for that is one the account's
+# programs can choose (TEMP). So it is more than any answer has: they are made in memory, and stay there.
+KEPT_IN_MEMORY = sys.maxsize
+# After an answer larger than this the server lets the other side close the connection first, for so many seconds and
+# up to one more, since it looks once a second (Connection, below). A small one is closed at once: our own question to
+# a port reads until then (_ask).
+LARGE_ANSWER = 32 * 1024
+GOODBYE_SECONDS = 2.0
 
 _NONCE = re.compile(r"[0-9a-f]{32,64}")
 _TICKET = re.compile(r"([0-9]{1,15})\.([0-9a-f]{32,64})\.([0-9a-f]{64})")
@@ -158,7 +167,7 @@ def _stored_key(path: Path) -> str | None:
     """
     for wait in (0.05, 0.1, 0.2, 0.4, None):
         try:
-            key = path.read_text(encoding="ascii").strip()
+            key = statefile.read_text(path, "ascii").strip()
             return key if len(key) >= 32 else ""
         except FileNotFoundError:
             return None
@@ -202,7 +211,8 @@ def load_or_create_key(path: Path | None = None) -> str:
         core.swap_in(tmp, path)
         return key
     finally:
-        tmp.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            statefile.unlink(tmp)               # not while it is being put in its place: see statefile.replace
 
 
 def is_loopback_host(host: str) -> bool:
@@ -350,21 +360,100 @@ def listen_socket(port: int) -> socket.socket:
     return sock
 
 
+def _one_request_at_a_time() -> type:
+    """How the server treats a connection: one question, its answer, and only then the next.
+
+    waitress itself takes as many as fit into one read, and each page file that nobody fetches stays open meanwhile.
+    A program on this PC could ask for thousands that way, and Windows lets this process open 8,192 files in all, those
+    of the watch among them. No browser asks for a second thing on a connection before it has the first.
+
+    And how it ends one. Some security programs hold back the later parts of a large answer and pass them on a moment
+    after the server has closed. Windows then throws those parts away, and whoever asked waits for 19 seconds in vain.
+    So the one that asked closes first. By the clock, whatever it still sends: it cannot make the wait longer. No
+    thread waits with it, and an idle connection may stay much longer than this anyway (CHANNEL_SECONDS).
+    """
+    from waitress.channel import HTTPChannel
+
+    class Connection(HTTPChannel):
+        more_came = False
+        to_close = sending = False
+        said = 0            # how large the answer is
+        until = 0.0         # all of it is sent, and the other side may close until then (time.monotonic())
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.requests_lock = threading.RLock()      # taken here too, around what waitress does under it
+
+        def received(self, data: bytes) -> bool:
+            with self.requests_lock:                    # so no answer is finished before more_came is right
+                taken = super().received(data)
+                for request in self.requests[1:]:
+                    self.more_came = True
+                    request.close()
+                del self.requests[1:]
+            return taken
+
+        @property
+        def close_when_flushed(self) -> bool:           # waitress' mark that the connection ends after this answer.
+            return self.to_close and not self.sending   # Not shown while the last of it is sent: that would close it
+
+        @close_when_flushed.setter
+        def close_when_flushed(self, value: bool) -> None:      # by the thread that answers, at any moment
+            self.to_close = value
+
+        def write_soon(self, data: Any) -> int:
+            size = super().write_soon(data)
+            self.said += size
+            return size
+
+        def handle_write(self) -> None:
+            self.sending = True
+            super().handle_write()
+            self.sending = False
+            if not self.close_when_flushed or self.total_outbufs_len or not self.connected:
+                return
+            if self.said > LARGE_ANSWER:
+                self.until = self.until or time.monotonic() + GOODBYE_SECONDS
+                if time.monotonic() < self.until:
+                    return
+            super().handle_write()                      # closes it
+
+        def writable(self) -> bool:                     # asked at least once a second (waitress' loop)
+            if self.until and not self.will_close and not self.total_outbufs_len:
+                return time.monotonic() >= self.until
+            return bool(super().writable())
+
+        def readable(self) -> bool:                     # that the other side has closed is seen only by reading
+            return bool(self.until and not self.will_close) or super().readable()
+
+        def service(self) -> None:
+            self.said = 0
+            super().service()
+            if self.more_came:                          # the rest gets no answer, and that has to be seen
+                self.close_when_flushed = True
+                self.server.pull_trigger()
+    return Connection
+
+
 def serve(app: Flask, port: int, sock: socket.socket | None = None) -> None:
     """Serve `app` on the loopback interface only, until the process exits.
 
     Pass the socket from listen_socket() to serve on a port claimed earlier.
     """
-    from waitress import serve as waitress_serve
+    from waitress import create_server
     if sock is None:
         sock = listen_socket(port)
+    if core.installed():
+        alive.holds(port)           # before anything is answered: the shortcuts go by it (ztmon/open.py)
     # waitress tries to switch address sharing on for any socket it is given;
     # on a socket bound exclusively that request is refused and changes
     # nothing (tests/test_web_server.py holds it to that).
-    waitress_serve(app, sockets=[sock], threads=6, ident="FirewallMate",
-                   max_request_body_size=MAX_BODY, connection_limit=CONNECTION_LIMIT,
-                   channel_timeout=CHANNEL_SECONDS, cleanup_interval=CLEANUP_SECONDS,
-                   _quiet=True)
+    server = create_server(app, sockets=[sock], threads=6, ident="FirewallMate",
+                           max_request_body_size=MAX_BODY, connection_limit=CONNECTION_LIMIT,
+                           channel_timeout=CHANNEL_SECONDS, cleanup_interval=CLEANUP_SECONDS,
+                           outbuf_overflow=KEPT_IN_MEMORY)
+    server.channel_class = _one_request_at_a_time()
+    server.run()
 
 
 def _same_origin(value: str, allowed_hosts: set[str]) -> bool:
@@ -417,7 +506,9 @@ def protect(app: Flask, port: int, key: str | None = None, helper_key: str | Non
     start = f"/{secrets.token_hex(16)}"
     spent: dict[str, int] = {}          # ticket nonce -> when it stops mattering (ms)
     spent_lock = threading.Lock()
-    allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+    # Not "localhost": a browser may take that for [::1] too, where another account of this PC can listen,
+    # and what it was given here under that name it would hand over there.
+    allowed_hosts = {f"127.0.0.1:{port}"}
     app.config["MAX_CONTENT_LENGTH"] = MAX_BODY
     # What kind of file a script is, Flask asks Python, and Python the registry, where any program
     # of this account may have written something else. With nosniff the page would then stay dead.
@@ -550,6 +641,7 @@ def protect(app: Flask, port: int, key: str | None = None, helper_key: str | Non
         resp.headers["X-Frame-Options"] = "DENY"
         resp.headers["Referrer-Policy"] = "no-referrer"
         resp.headers["Cross-Origin-Resource-Policy"] = "same-origin"
+        resp.headers["Cross-Origin-Opener-Policy"] = "same-origin"      # no page that opened it can reach into it
         resp.headers[RUN_HEADER] = run
         if g.get("signed_in"):              # to nobody else, not even with the cookie: see ztmon/window.py
             resp.headers[WINDOW_HEADER] = window_number(key, port, run)

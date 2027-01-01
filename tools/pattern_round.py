@@ -169,7 +169,7 @@ def lolrmm(read: Callable[[str], bytes] = fetched) -> list[Found]:
 def attack(read: Callable[[str], bytes] = fetched) -> list[Found]:
     """The tools of MITRE ATT&CK for Windows, as its own list of files names them."""
     listed = plain.loads(read("https://api.github.com/repos/mitre/cti/contents/enterprise-attack/tool").decode("utf-8"))
-    return [Found(f"attack:{one['name'].removesuffix('.json')}", str(one["sha"])[:16], "a tool of ATT&CK", (),
+    return [Found(f"attack:{one['name'].removesuffix('.json')}", _shown(str(one["sha"])[:16]), "a tool of ATT&CK", (),
                   f"https://raw.githubusercontent.com/mitre/cti/master/enterprise-attack/tool/{one['name']}")
             for one in listed if re.fullmatch(r"tool--[0-9a-f-]{36}\.json", str(one.get("name")))]
 

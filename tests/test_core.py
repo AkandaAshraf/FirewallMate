@@ -99,6 +99,7 @@ def test_unusable_state_files_are_reported_not_hidden(tmp_path, monkeypatch):
     # Once the file is usable again the warning clears by itself.
     blocked.rmdir()
     assert core.read_events() == []            # no file yet is normal, not a fault
+    assert "cannot read" not in core.storage_error()
     core.append_event({"n": 2})
     assert [e["n"] for e in core.read_events()] == [2, 1]
     assert core.storage_error() is None
@@ -124,6 +125,34 @@ def test_settings_that_cannot_be_read_are_the_usual_ones_and_that_is_said(tmp_pa
     core.change_settings(lambda data: data.update(checkAfter=5))
     assert core.load_settings()["checkAfter"] == 5 and "begun again" in core.storage_error()
     core._storage_notes.clear()
+
+
+@pytest.mark.parametrize("before_it_is_held", [0, 1])
+def test_a_choice_never_puts_the_usual_settings_in_the_place_of_the_owners(tmp_path, monkeypatch, before_it_is_held):
+    """Another program can begin to hold the file at any moment, also just after it was read."""
+    monkeypatch.setattr(core, "SETTINGS", tmp_path / "settings.json")
+    chosen = {"checkAfter": 5, "lists": {"on": True, "at": "12:00"}, "patternsDaily": False}
+    core.change_settings(lambda data: data.update(chosen))
+    read, left, seen = Path.read_text, [before_it_is_held], []
+
+    def held(self, *args, **kwargs):
+        if self == core.SETTINGS:
+            left[0] -= 1
+            if left[0] < 0:
+                raise PermissionError(13, "held")
+        return read(self, *args, **kwargs)
+
+    def change(data):
+        seen.append(dict(data))
+        data["notify"] = False
+    with monkeypatch.context() as other:
+        other.setattr(Path, "read_text", held)
+        with contextlib.nullcontext() if before_it_is_held else pytest.raises(OSError, match="held by another"):
+            core.change_settings(change)
+    assert all(before.items() >= chosen.items() for before in seen) and len(seen) == before_it_is_held
+    now = core.load_settings()
+    assert now.items() >= chosen.items() and now["notify"] == (not before_it_is_held)
+    assert core.storage_error() is None
 
 
 def test_unreadable_trusted_list_is_reported(tmp_path, monkeypatch):
@@ -298,6 +327,33 @@ def test_where_remote_desktop_waits_is_read_from_windows_and_nothing_is_changed(
         raise PermissionError(5, "Access is denied")
     monkeypatch.setattr(sys.modules["winreg"], "OpenKey", refused)
     assert core.remote_desktop_ports() is None
+
+
+@pytest.mark.parametrize("place", ["Environment", "Volatile Environment", "Volatile Environment\\7", ""])
+def test_a_variable_of_the_account_is_found_in_each_place_that_windows_has(monkeypatch, place):
+    places = {"Environment": ["Path"], "Volatile Environment": ["USERNAME"], "Volatile Environment\\1": ["SESSIONNAME"],
+              "Volatile Environment\\7": []}
+    if place:
+        places[place].append("Fm_Example")
+
+    def opened(_, path):
+        if path not in places:
+            raise FileNotFoundError(2, "not there")
+        return contextlib.nullcontext(path)
+
+    def below(path):
+        return [name.rpartition("\\")[2] for name in places if name.startswith(path + "\\")]
+    # only these may be used: none of them writes
+    monkeypatch.setitem(sys.modules, "winreg", SimpleNamespace(
+        HKEY_CURRENT_USER=0, OpenKey=opened, QueryInfoKey=lambda path: (len(below(path)), len(places[path]), 0),
+        EnumKey=lambda path, n: below(path)[n], EnumValue=lambda path, n: (places[path][n], "x", 1)))
+    assert core.account_sets("fm_EXAMPLE") is bool(place)
+    del places["Volatile Environment"]
+    assert core.account_sets("FM_EXAMPLE") is (place == "Environment")
+
+
+def test_a_variable_that_nobody_set_is_not_found_in_the_real_places():
+    assert not core.account_sets("FIREWALLMATE_TEST_THAT_NOBODY_SETS")
 
 
 def test_every_way_the_collector_can_fail_is_reported(monkeypatch):

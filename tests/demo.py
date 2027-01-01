@@ -571,7 +571,7 @@ def demo_connections(app_module) -> None:
     for protocol, direction, pid, own, lport, there, rport in DEMO_FLOWS:
         app_module.connections.add(protocol, direction, pid, own, lport, there, rport)
         app_module.hits.add(protocol, direction, pid, lport, there, rport)
-    app_module.connections._look_at_files()
+    app_module.connections.look_at_files()
 
 
 def demo_verdict(group: dict) -> dict:

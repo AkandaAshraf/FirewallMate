@@ -6,6 +6,7 @@ source =
     ztmon
     advisor
     fetch_lists
+    guard
     sentinel_app
     sessions_app
 

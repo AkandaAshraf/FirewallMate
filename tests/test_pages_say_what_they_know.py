@@ -127,6 +127,33 @@ def test_the_sessions_page_is_not_green_when_connections_could_not_be_read(sessi
     assert "<strong>tcp</strong> (access denied)" in dom        # also without administrator rights
 
 
+def test_every_list_of_the_sessions_page_names_the_part_of_the_look_it_rests_on():
+    """An empty one says something only if that part was read, so each names it as the collector does."""
+    page = (ROOT / "static" / "sessions.js").read_text(encoding="utf-8")
+    reported = set(re.findall(r"Note '(\w+)'", (ROOT / "ztmon" / "collect.ps1").read_text(encoding="utf-8")))
+    empty, counts = re.findall(r'\bnone\((".*?)\)[,})]', page), re.findall(r"= count\((.*?)\);", page)
+    set_apart = re.findall(r'\bset\("n-\w+", (.*?)\);', page)
+    assert (len(empty), len(counts), len(set_apart)) == (8, 6, 3)
+    for call in [*empty, *set_apart, *(c for c in counts if c != "v, part")]:
+        assert call.rsplit(", ", 1)[1].strip('"') in reported, call
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("read", [True, False])
+def test_the_sessions_page_says_nobody_only_of_what_was_read(sessions, snap, tmp_path, monkeypatch, read):
+    parts = ("tcp", "smbSessions", "smbOpenFiles", "smbShares", "rdpLog", "logonSessions")
+    state = sessions(dict(snap, elevated=True, tcp=[], errors={} if read else dict.fromkeys(parts, "busy")))
+    dom = shown("sessions.html", {"/api/sessions": state}, tmp_path, monkeypatch)
+    for words in ("No outbound connections.", "No established connections.", "Nothing is listening.",
+                  "Nobody has a file-share session open.", "No files are held open remotely.",
+                  "This PC offers no shares", "No remote desktop activity"):
+        assert (words in dom) is read, words
+    assert dom.count("Not known: this list could not be read.") == (0 if read else 8)
+    for name in ("c-logons", "c-conns", "c-listen", "c-shares", "c-remote", "n-zt", "n-inet", "n-logon"):
+        assert re.search(rf'id="{name}">([^<]*)<', dom).group(1) == ("0" if read else "\u2013"), name
+    assert ("0 listening ports" in dom) is read and ("listening ports could not be read" in dom) is not read
+
+
 @pytest.mark.integration
 def test_the_page_names_what_it_could_not_check_and_a_notification_that_failed(sentinel, snap, tmp_path, monkeypatch):
     client, headers = sentinel
@@ -140,6 +167,62 @@ def test_the_page_names_what_it_could_not_check_and_a_notification_that_failed(s
     assert "Could not check network connections, sign-ins and file sharing" in dom and 'data-threat="warning"' in dom
     assert "Partial" in dom and "not an all-clear" in dom and "No alert right now" not in dom
     assert "Windows notification could not be" in dom
+
+
+def test_an_open_history_is_read_again_as_the_firewall_card_is():
+    page = (ROOT / "static" / "sentinel.js").read_text(encoding="utf-8")
+    assert 'pastKeep = () => { if ($("past").open && signedIn.due() && !document.hidden) loadPast(); };' in page
+    assert "for (const keep of [fwKeep, pastKeep]) {\n    setInterval(keep, 60000);" in page
+    assert "finally {\n      pastAsked = false;" in page            # else the first reading would be the last
+
+
+def test_each_card_of_connections_is_told_when_they_could_not_be_read():
+    page = (ROOT / "static" / "sentinel.js").read_text(encoding="utf-8")
+    assert "noConns = unmade.connections || unmade.tcp, noNets = unmade.zerotier || unmade.zt;" in page
+    assert "drawSchematic(state, noNets, noConns)" in page and "state.connectionsLeftOut,\n      noConns));" in page
+    assert page.count('noConns ? "not known') == 2
+
+
+def test_the_dashboard_knows_the_words_for_a_list_of_vpns_that_was_not_read_in_full(sentinel, snap, monkeypatch):
+    client, headers = sentinel
+    page = (ROOT / "static" / "sentinel.js").read_text(encoding="utf-8")
+    [words] = re.findall(r"const noVpns = (\[.*?\])\.some", page)
+    for part in ("vpnConnections", "netAdapters", "wireguardTunnels", "openvpnConfigs", "openvpnProcesses"):
+        monkeypatch.setattr(sentinel_app.poller, "_snapshot", dict(snap, errors={part: "busy"}))
+        state = client.get("/api/state", headers=headers).get_json()
+        assert set(json.loads(words)) & set(state["unchecked"]), part
+    absent = {"vpnConnections": "this edition of Windows has no built-in VPN client to list"}      # no failure
+    monkeypatch.setattr(sentinel_app.poller, "_snapshot", dict(snap, errors=absent))
+    state = client.get("/api/state", headers=headers).get_json()
+    assert not set(json.loads(words)) & set(state["unchecked"])
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("read", [True, False])
+def test_the_dashboard_says_nobody_only_of_what_was_read(sentinel, snap, tmp_path, monkeypatch, read):
+    client, headers = sentinel
+    snap.update(tcp=[], errors={} if read else {"tcp": "busy", "netAdapters": "busy"})
+    monkeypatch.setattr(sentinel_app.poller, "_snapshot", snap)
+    state = client.get("/api/state", headers=headers).get_json()
+    assert state["zt"]["networks"] and not state["vpns"] and not state["ztConnections"]
+    dom = shown("sentinel.html", {"/api/state": state}, tmp_path, monkeypatch)
+    for words in ("Nobody is connected over ZeroTier", "quiet: no inbound connections", ">no traffic<",
+                  "No other VPN detected on this PC."):
+        assert (words in dom) is read, words
+    assert ("not known: the connections could not be read" in dom) is not read
+    assert dom.count("Not known: this list could not be made.") == (0 if read else 2)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("errors, number", [({"zt": "busy"}, "\u2013"), ({}, "0")])
+def test_no_number_of_zerotier_devices_where_zerotier_could_not_be_read(sentinel, snap, tmp_path, monkeypatch, errors,
+                                                                        number):
+    client, headers = sentinel
+    snap.update(zt={"ok": False, "installed": True, "stopped": not errors, "networks": [], "peers": []}, errors=errors)
+    monkeypatch.setattr(sentinel_app.poller, "_snapshot", snap)
+    state = client.get("/api/state", headers=headers).get_json()
+    dom = shown("sentinel.html", {"/api/state": state}, tmp_path, monkeypatch)
+    assert re.findall(r'id="n-peers"[^>]*>([^<]*)<', dom) == [number]
 
 
 @pytest.mark.integration
@@ -165,6 +248,17 @@ def test_a_zerotier_that_is_switched_off_is_no_fault(sentinel, snap, tmp_path, m
 
 
 @pytest.mark.integration
+def test_the_page_does_not_say_that_nothing_is_trusted_when_the_list_cannot_be_read(sentinel, snap, tmp_path,
+                                                                                    monkeypatch):
+    client, headers = sentinel
+    monkeypatch.setattr(sentinel_app.poller, "_snapshot", snap)
+    core.ALLOWLIST.write_text('{"ips": ["203.0', encoding="utf-8")
+    state = client.get("/api/state", headers=headers).get_json()
+    dom = shown("sentinel.html", {"/api/state": state}, tmp_path, monkeypatch)
+    assert "Not known: the trusted list could not be read" in dom and "Nothing is trusted yet" not in dom
+
+
+@pytest.mark.integration
 def test_the_page_asks_which_addresses_of_a_trusted_account_are_yours(sentinel, snap, tmp_path, monkeypatch):
     client, headers = sentinel
     monkeypatch.setattr(sentinel_app.poller, "_snapshot", snap)
@@ -174,3 +268,5 @@ def test_the_page_asks_which_addresses_of_a_trusted_account_are_yours(sentinel, 
     dom = shown("sentinel.html", {"/api/state": state}, tmp_path, monkeypatch)
     assert "1 to check" in dom and f'data-own="dana|{OFF}" data-own-action="add"' in dom
     assert f'data-own="dana|{ON}" data-own-action="remove"' in dom
+    assert f"dana from {OFF}, not told" in dom and f'data-own="dana|{OFF}" data-own-action="deny"' in dom
+    assert dom.count('data-own-action="deny"') == 1

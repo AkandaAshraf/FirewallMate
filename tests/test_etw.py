@@ -1,4 +1,5 @@
 """Windows' connection events (ztmon/etw.py). The events here are made up, byte by byte."""
+import contextlib
 import ctypes
 import ipaddress
 import os
@@ -6,8 +7,10 @@ import shutil
 import struct
 import subprocess
 import sys
+import threading
 import time
 import uuid
+from collections import defaultdict
 from types import SimpleNamespace
 
 import pytest
@@ -550,6 +553,44 @@ def test_a_command_line_is_only_read_from_the_program_that_made_the_connection(t
     assert told.call(7) == ""                               # not certain without the events
 
 
+def test_each_program_that_had_a_number_is_told_from_the_others_without_asking_windows(told, numbers, monkeypatch):
+    assert told.owner(7) == 0
+    told.start(7, CURL)
+    first = numbers.count
+    numbers.later(1)
+    told.end(7)
+    numbers.later(1)
+    told.start(7, CHROME)
+    second = numbers.later(1)
+    monkeypatch.setattr(etw, "_hold", None)
+    monkeypatch.setattr(etw, "_image", None)
+    assert told.owner(7) == numbers.born[7] == second - etw._SECOND
+    with told.at(first):
+        assert told.owner(7) == first
+    told.forget()
+    assert told.owner(7) == 0
+
+
+@pytest.mark.parametrize("second", [CURL, CHROME])
+def test_the_command_line_of_a_starter_is_not_that_of_a_later_program_with_its_number(
+        told, numbers, monkeypatch, second):
+    monkeypatch.setattr(etw, "_command", lambda pid: f"{numbers.paths[pid]} --now" if pid in numbers.paths else "")
+    monkeypatch.setattr(etw, "_ran_long", lambda born: True)            # so late that nothing else is in doubt
+    numbers.start(20, CHROME)
+    numbers.later(1)
+    numbers.start(7, CURL, parent=20)
+    told.those_from_before()
+    assert told.started_by(7) == [(20, CHROME)] and told.call(20, 7) == CHROME + " --now"
+    del numbers.paths[20]
+    told._runs.pop(20)                                      # and its end was so long ago that it is forgotten
+    for _ in range(2):
+        numbers.later(20)
+        told(99)
+    assert numbers.start(20, second)
+    assert told.started_by(7) == [(20, CHROME)] and told.call(20) == second + " --now"
+    assert told.call(20, 7) == "" and told.call(7) == CURL + " --now"
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows processes")
 def test_windows_gives_the_command_line_of_a_program_while_it_runs():
     asked = [sys._base_executable, "-I", "-S", "-c", "input()", "Zoë Łu ü", 'with "quotes"', "x" * 20_000]
@@ -568,6 +609,7 @@ def test_no_other_computer_is_asked_for_the_long_form_of_a_path(monkeypatch):
     monkeypatch.setattr(etw, "ctypes", SimpleNamespace(
         windll=SimpleNamespace(kernel32={"GetLongPathNameW": ask}), c_wchar_p=None,
         create_unicode_buffer=lambda room: SimpleNamespace(value="")))
+    monkeypatch.setattr(etw._long, "WAIT", 60)
     assert etw._long("C:\\PROGRA~1\\a.exe") == "C:\\Program Files\\a.exe"
     for path in ("\\\\server\\share\\PROGRA~1\\a.exe", "C:\\x\\a.exe", "", DISK + "\\PROGRA~1\\a.exe"):
         assert etw._long(path) == path
@@ -833,6 +875,120 @@ def test_a_real_program_that_ended_is_still_known_and_is_let_go():
 def test_the_real_name_of_a_real_process():
     assert etw.Programs()(os.getpid())[0].lower().startswith("python")
     assert etw._image(0xFFFFFFF0) == ""
+
+
+class Slow:
+    """Windows' answers about short names, each only once the test lets it come."""
+
+    def __init__(self, monkeypatch):
+        self.asked, self.let = [], defaultdict(threading.Event)
+        monkeypatch.setattr(etw, "_full", self.answer)
+        monkeypatch.setattr(etw.ctypes, "windll", None, raising=False)      # on every system
+        self.full, self.now = etw._InFull(), 1000.0
+        self.full.WAIT = 0.01
+        monkeypatch.setattr(etw.time, "monotonic", lambda: self.now)
+
+    def answer(self, path):
+        self.asked.append(path)
+        assert self.let[path].wait(60)
+        return path.replace("~1", " in full")
+
+    def arrived(self, path):
+        self.let[path].set()
+        until = time.perf_counter() + 60
+        while not self.full._asked[path][1]:
+            assert time.perf_counter() < until
+            time.sleep(0.001)
+
+
+def test_who_lets_everybody_wait_that_asks_for_a_long_name_holds_up_nothing(monkeypatch):
+    slow, joined, real = Slow(monkeypatch), [], threading.Thread.join
+    monkeypatch.setattr(threading.Thread, "join",
+                        lambda self, timeout=None: joined.append(timeout) or real(self, timeout))
+    full, paths = slow.full, [f"C:\\a{n}~1\\x.exe" for n in range(20)]
+    try:
+        assert [full(path) for path in paths] == paths and joined == [full.WAIT]    # one was waited for, a moment
+        assert len(slow.asked) == full.MOST                 # and the others do not even ask
+        assert full(paths[0]) == paths[0] and joined == [full.WAIT] and len(slow.asked) == full.MOST
+        slow.arrived(paths[0])
+        assert full(paths[0]) == "C:\\a0 in full\\x.exe" and len(slow.asked) == full.MOST
+        assert full(paths[9]) == paths[9] and joined == [full.WAIT]         # there is room for one more, not for time
+        slow.now += full.REST
+        slow.arrived(paths[1])
+        slow.let[paths[10]].set()
+        full.WAIT = 60
+        assert full(paths[10]) == "C:\\a10 in full\\x.exe" and joined == [0.01, 60]
+        slow.now += full.KEEP + 1                           # the name may stand for another folder by now
+        slow.let[paths[0]].set()
+        assert full(paths[0]) == "C:\\a0 in full\\x.exe" and slow.asked.count(paths[0]) == 2
+    finally:
+        for path in paths:
+            slow.let[path].set()
+
+
+def test_the_long_names_of_many_paths_are_not_kept_for_good(monkeypatch):
+    slow = Slow(monkeypatch)
+    slow.full.WAIT = 60
+    for n in range(1100):
+        path = f"C:\\a{n}~1\\x.exe"
+        slow.let[path].set()
+        assert slow.full(path) == f"C:\\a{n} in full\\x.exe"
+    assert len(slow.full._asked) < 600
+
+
+@pytest.mark.parametrize("path, folder", [
+    (r"C:\Windows\REGIST~1\CRMLog\x.exe", "another folder"), (r"C:\Windows\MICROS~1.NET\x.exe", "another folder"),
+    (r"C:\Windows\System32\TASKS_~12\x.exe", "another folder"), (r"C:\Windows\System32\MALWAR~1.EXE", "windows"),
+    (r"C:\Windows\a longer name~1\x.exe", "windows"), (r"C:\Windows\tool~x\x.exe", "windows"),
+    (r"C:\Program Files\TOOL~1\x.exe", "program files")])
+def test_a_folder_of_windows_known_by_its_short_name_only_is_not_called_windows_own(monkeypatch, path, folder):
+    monkeypatch.setattr(etw, "_folders", lambda: ("C:\\Windows", ("C:\\Program Files",), "C:\\ProgramData"))
+    monkeypatch.delenv("TEMP", raising=False)
+    assert etw.describe(path)[1] == folder
+
+
+@contextlib.contextmanager
+def folder_held(path):
+    """Held so that whoever wants to look into it has to wait. Nothing else on the disk is touched."""
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.restype = kernel.CreateEventW.restype = ctypes.c_void_p
+
+    class Later(ctypes.Structure):
+        _fields_ = [("a", ctypes.c_void_p), ("b", ctypes.c_void_p), ("c", ctypes.c_uint64), ("event", ctypes.c_void_p)]
+    later, room = Later(event=kernel.CreateEventW(None, 1, 0, None)), ctypes.create_string_buffer(24)
+    folder = ctypes.c_void_p(kernel.CreateFileW(str(path), 1, 0, None, 3, 0x42000000, None))    # list it; not shared
+    kernel.DeviceIoControl(folder, 0x90240, struct.pack("<HHII", 1, 12, 3, 1), 12, room, 24, None, ctypes.byref(later))
+    waits = ctypes.get_last_error() == 997
+    try:
+        if not waits:
+            pytest.skip("this disk does not let a folder be held like that")
+        yield
+    finally:
+        kernel.CloseHandle(folder)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows' files")
+def test_a_folder_that_is_held_does_not_hold_up_the_look_at_other_programs(tmp_path, monkeypatch):
+    held, seen = tmp_path / "held", etw.Programs()
+    (held / "a~1").mkdir(parents=True)
+    shutil.copyfile(core._system_directory() / "PING.EXE", held / "a~1" / "tool.exe")
+    monkeypatch.setattr(etw, "_long", etw._InFull())
+    child = subprocess.Popen([str(held / "a~1" / "tool.exe"), "-n", "60", "127.0.0.1"], stdout=subprocess.DEVNULL,
+                             creationflags=subprocess.CREATE_NO_WINDOW)
+    try:
+        with folder_held(held):
+            waits = threading.Thread(target=etw._full, args=(str(held / "a~1" / "tool.exe"),), daemon=True)
+            waits.start()
+            waits.join(0.5)
+            began = time.perf_counter()
+            assert seen.path(child.pid).lower().endswith("\\a~1\\tool.exe")
+            assert seen.path(os.getpid()).lower() == etw._image(os.getpid()).lower() != ""
+            took, waited = time.perf_counter() - began, waits.is_alive()
+        waits.join(60)
+        assert not waited or took < 5
+    finally:
+        child.kill()
+        child.wait()
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows processes")

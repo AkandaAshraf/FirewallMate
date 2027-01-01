@@ -165,6 +165,33 @@ def test_a_rule_that_is_made_wider_is_new_and_one_made_narrower_is_not(pc):
     assert pc.look([home]) == [] and pc.look([some]) == []
 
 
+@pytest.mark.parametrize("some", [["LocalSubnet"], ["Intranet"], ["Internet"], ["LocalSubnet", "10.0.0.0/8"]])
+def test_a_rule_for_the_network_around_that_is_made_one_for_everybody_is_new(pc, some):
+    program = DOWNLOADS + "update.exe"
+    here, everybody = rule(program=program, remoteAddresses=some), rule("Second", program)
+    assert [e["key"] for e in pc.look([here])] == ["fwrule:there"]
+
+    def new(rows):
+        return [e for e in pc.look(rows) if e["key"].startswith("fwrule:new")]
+    (event,) = new([here, everybody])                               # a second rule beside the first
+    assert event["meta"]["name"] == "{Second}" and "from any address" in event["detail"]
+    assert len(new([everybody])) == 1                               # or the first one changed
+    pc.now += DAY
+    assert new([here]) == [] and new([here]) == []                  # made narrower again
+
+
+@pytest.mark.parametrize("over", ["TCP", "TCP and UDP"])
+def test_a_rule_for_the_network_around_that_an_earlier_version_knew_is_no_news(pc, over):
+    # Until then it was written down like a rule for everybody, and one for work networks together with it.
+    here = port(445, program="System", remoteAddresses=["LocalSubnet"])
+    work = port(445, program="System", profiles=["Domain"])
+    both = [port(445, program="System")]
+    pc.look(ports=both, firewallUdpAllowPorts=both if "UDP" in over else [])
+    pc.detector = Detector(notify=False)
+    after = pc.look(ports=[here, work], firewallUdpAllowPorts=[here, work] if "UDP" in over else [])
+    assert [e["key"] for e in after] == ["fwrule:there"]
+
+
 def test_a_rule_for_a_large_range_is_as_open_as_one_for_anybody_and_was_known_before(pc, monkeypatch):
     program = DOWNLOADS + "update.exe"
     large = rule(program=program, remoteAddresses=["45.0.0.0/8"])

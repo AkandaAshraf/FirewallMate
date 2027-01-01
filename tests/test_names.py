@@ -6,7 +6,7 @@ import time
 import pytest
 
 from conftest import ZT_IP
-from ztmon import core, etw, flows, novelty, redact
+from ztmon import core, etw, flows, names, novelty, redact
 from ztmon.names import IMITATED, OF_WINDOWS, false_name, has_the_name
 from ztmon.threat import Detector
 
@@ -285,6 +285,26 @@ def test_a_name_of_windows_in_the_wrong_place_there_is_told_when_it_only_calls_o
         assert len([e for e in detector.analyse(snap) if e["meta"].get("problem") == "false-name"]) == 1
 
 
+def test_the_list_of_connections_calls_no_name_of_windows_in_the_wrong_place_there_safe():
+    paths = {1: SYSTEM + "svchost.exe", 2: "C:\\Windows\\svchost.exe"}
+
+    class Known:
+        path = staticmethod(paths.get)
+
+        def __call__(self, pid):
+            return "svchost", "windows"
+    seen = flows.Flows(Known(), lambda: 1_800_000_000.0)
+    for pid in paths:
+        seen.add("udp", "out", pid, ZT_IP, 50500 + pid, "203.0.113.9", 53)
+    said = {g["folder"]: (g["verdict"]["verdict"], g["verdict"]["by"]) for g in seen.view()["groups"]}
+    assert said == {"windows": ("safe", "rules"), names.MISPLACED: ("waiting", "")}
+    batch = seen.next_batch()
+    assert [g["program_folder"] for g in batch["groups"]] == [names.MISPLACED]
+    seen.answered(batch["id"], [{"n": 1, "verdict": "safe", "why": "x"}], "claude")
+    (verdict,) = [g["verdict"] for g in seen.view()["groups"] if g["folder"] == names.MISPLACED]
+    assert verdict["verdict"] == "unusual" and "not where Windows keeps that program" in verdict["why"]
+
+
 def test_a_crowd_of_others_does_not_hide_a_borrowed_name():
     now, names = [1_800_000_000.0], {}
     seen = flows.Flows(lambda pid: names[pid], lambda: now[0])
@@ -373,6 +393,14 @@ def test_a_path_that_leads_out_of_the_folder_again_is_not_in_it(path, folder):
     assert etw.describe(path) == (path.replace("/", "\\").rsplit("\\", 1)[-1][:-4], folder)
 
 
+@pytest.mark.parametrize("path", [
+    "C:\\Windows\\Tasks:tool.exe", "c:/windows/tracing:tool.exe", "C:\\Windows\\System32\\Tasks:tool.exe",
+    "C:\\Windows\\Temp\\x.log:tool.exe", "C:\\Program Files\\Demo\\x.txt:tool.exe", "C:\\ProgramData:tool.exe"])
+def test_a_program_kept_on_a_folder_or_on_another_file_is_not_one_of_windows(path):
+    assert etw.describe(path)[1] == "user-writable folder"
+    assert novelty.loose(path) and novelty.place(path)
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="asks Windows")
 def test_a_shortened_path_is_written_out():
     import ctypes
@@ -381,3 +409,23 @@ def test_a_shortened_path_is_written_out():
     text = ctypes.create_unicode_buffer(1024)
     if ctypes.windll.kernel32.GetShortPathNameW("C:\\Program Files", text, 1024) and "~" in text.value:
         assert etw._long(text.value) == "C:\\Program Files"
+
+
+# ------------------------------------------------------------------ a name made to take long
+@pytest.mark.parametrize("name, written", [
+    ("svchost.exe", "svchost"), ("svchost.pdf.exe", "svchost"), ("svchost (1).exe", "svchost"),
+    ("svchost(12)", "svchost"),
+    ("svchost.exe (3) .scr", "svchost"), ("svchost._- .exe", "svchost"), ("svchost ()", "svchost ()"),
+    ("svchost (a)", "svchost (a)"), ("svchost 1)", "svchost 1)"), ("a.exe.b", "a.exe.b"),
+    ("svchost.exes", "svchost.exes"),
+    ("svchost\u00a0\u2003.EXE", "svchost"), ("svchost(\u0661)", "svchost"), ("svchost(\u00b2)", "svchost(\u00b2)"),
+    ("(1).exe", ""), ("", ""), (".exe", "")])
+def test_what_stands_behind_a_name_is_taken_off(name, written):
+    assert names._as_written(name) == written
+
+
+@pytest.mark.parametrize("filler", ["_", ".", "-", " ", "\t", "(", ")", "(1)", ".exe", "_(1).", "\u00a0"])
+def test_no_name_makes_this_take_long(filler):
+    """Whoever writes a program chooses its name. The time went up twice with each letter more."""
+    for name in ("a" + filler * 60 + "x.exe", "a" + filler * 60, filler * 2000 + "x"):
+        assert names.false_name(name, "user") == "" and not names.has_the_name(name, "svchost")

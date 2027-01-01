@@ -24,6 +24,18 @@ $env:PSModulePath = $PSHOME + '\Modules;' + [Environment]::GetFolderPath('Progra
 # the account, where a planted link could turn this write onto another file.
 $env:PSModuleAnalysisCachePath = 'nul'
 
+# Which file a command or a folder is hangs on these too, and an ordinary program can
+# set them for your account. .NET alone in here: a command would itself be looked for
+# on the path. Must stay before the first command.
+$usual = $env:Path, $env:PATHEXT
+$env:SystemRoot = $env:windir = [IO.Path]::GetDirectoryName([Environment]::SystemDirectory)
+$env:SystemDrive = $env:windir.Substring(0, 2)
+$env:Path = '{0};{1};{0}\Wbem;{0}\WindowsPowerShell\v1.0' -f [Environment]::SystemDirectory, $env:windir
+$env:PATHEXT = '.COM;.EXE;.BAT;.CMD'
+$env:ProgramData = $env:ALLUSERSPROFILE = [Environment]::GetFolderPath('CommonApplicationData')
+$env:PUBLIC = [string][Microsoft.Win32.Registry]::GetValue(
+    'HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList', 'Public', '')
+
 $ErrorActionPreference = 'Stop'
 # The window this script opened for itself closes when it ends, so an error in
 # it waits to be read.
@@ -38,9 +50,13 @@ if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProces
   throw 'This is the 32-bit PowerShell. Please use "Windows PowerShell" without "(x86)" in its name.'
 }
 
+# Started from PowerShell 7 (whose own modules were just taken off the path), it
+# starts again in Windows PowerShell as well: without the commands for tasks it
+# would end FirewallMate and could not start it.
 $id = [Security.Principal.WindowsIdentity]::GetCurrent()
-if (-not (New-Object Security.Principal.WindowsPrincipal $id).IsInRole(
-      [Security.Principal.WindowsBuiltInRole]::Administrator)) {
+$isAdmin = (New-Object Security.Principal.WindowsPrincipal $id).IsInRole(
+      [Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isAdmin -or $PSVersionTable.PSVersion.Major -gt 5) {
   $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"")
   if ($StopOnly) { $argList += '-StopOnly' }
   if ($All)      { $argList += '-All' }
@@ -48,6 +64,20 @@ if (-not (New-Object Security.Principal.WindowsPrincipal $id).IsInRole(
   # running as you, and what is started here gets administrator rights.
   $psExe = Join-Path ([Environment]::GetFolderPath('System')) 'WindowsPowerShell\v1.0\powershell.exe'
   $argList += '-OwnWindow'
+  # Any program running as you can set variables for your account, and Windows gives them to whatever you start as
+  # administrator. These make Windows PowerShell load code that they name or that lies where they say Windows is, before
+  # a script could do anything about it.
+  $places = 'HKCU:\Environment', 'HKCU:\Volatile Environment', 'HKCU:\Volatile Environment\*',
+              'HKCU:\Software\Microsoft\.NETFramework'
+  $planted = @((Get-Item $places -ErrorAction SilentlyContinue -ErrorVariable unread).Property) -match '^((COR|COMPlus|APPDOMAIN_MANAGER)_|(SystemRoot|windir|SystemDrive)$)'
+  $unread = @($unread | Where-Object { $_.CategoryInfo.Category -ne 'ObjectNotFound' } | ForEach-Object { "$($_.TargetObject)" } | Sort-Object -Unique)
+  $env:Path, $env:PATHEXT = $usual      # this window may be the owner's own
+  if ($planted.Count) {
+    throw "Nothing was started. Your Windows account has settings that make programs with administrator rights load other code: $($planted -join ', '). If you did not set them yourself, a program did, and this PC should be looked at. To go on, remove them under 'Edit environment variables for your account' or, if they are not there, with the Registry Editor in HKEY_CURRENT_USER\Software\Microsoft\.NETFramework."
+  }
+  if ($unread.Count) {
+    throw "Nothing was started. Settings of your Windows account can make programs with administrator rights load other code, and this script could not read them all: $($unread -join ', '). If you did not lock them yourself, a program did, and this PC should be looked at. To go on, let your account read them again, with the Registry Editor."
+  }
   Start-Process $psExe -ArgumentList $argList -Verb RunAs
   return
 }
@@ -147,7 +177,30 @@ function Read-Dashboard {
   return 'stranger'
 }
 
+# The key alone proves little: every program of your account can read it. So FirewallMate also writes down which process
+# has the port, where only administrators can write (ztmon\alive.py). Nothing written down is not held against it.
+function Test-Holder {
+  param([int]$Port, [string]$Said)
+  if (-not $Said) { return $true }
+  $there = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue |
+      Where-Object { $_.LocalAddress -eq '127.0.0.1' } | ForEach-Object { $_.OwningProcess } | Select-Object -Unique)
+  foreach ($id in $there) {
+    $process = Get-Process -Id $id -ErrorAction SilentlyContinue
+    if (-not $process -or "$id $($process.StartTime.ToFileTimeUtc())" -ne $Said) { return $false }
+  }
+  return $there.Count -gt 0
+}
+
 $tasks = 'FirewallMate', 'FirewallMate Active Sessions'
+
+# Else the guard would start it again within five minutes, and the next start would say that it was ended
+# (ztmon\alive.py). 'owner' counts until the next sign-in.
+$key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\FirewallMate running', $true)
+if ($key) {
+  $key.SetValue('why', $(if ($StopOnly) { 'owner' } else { 'setup' }))
+  $key.SetValue('stopped', [string][DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
+  $key.Close()
+}
 
 foreach ($t in $tasks) {
   try { Stop-ScheduledTask -TaskName $t -ErrorAction Stop; Write-Host "stopped task  $t" }
@@ -170,12 +223,19 @@ foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'" -Err
 Write-Host "cleaned up $killed leftover process(es)"
 
 if ($StopOnly) {
-  Write-Host "`nBoth dashboards are stopped." -ForegroundColor Cyan
+  Write-Host "`nBoth dashboards are stopped. FirewallMate starts again at your next sign-in." -ForegroundColor Cyan
   Read-Host "Press Enter to close"
   return
 }
 
 Start-Sleep -Seconds 2
+# The restart is over: what ends FirewallMate from here on is told
+$key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\FirewallMate running', $true)
+if ($key) {
+  $key.SetValue('why', 'started')
+  $key.SetValue('stopped', [string][DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
+  $key.Close()
+}
 Start-ScheduledTask -TaskName 'FirewallMate'
 Write-Host "started  FirewallMate (port 5055)" -ForegroundColor Green
 if ($All) {
@@ -196,10 +256,14 @@ while ((Get-Date) -lt $deadline) {
     $key = (Get-Content -LiteralPath $keyFile -Raw -ErrorAction Stop).Trim()
     # The key is sent only to a listener that has just proved it holds it.
     $listener = Test-Dashboard -Port 5055 -Key $key
+    if ($listener -eq 'ours') {
+      $said = [Microsoft.Win32.Registry]::GetValue('HKEY_LOCAL_MACHINE\SOFTWARE\FirewallMate running', 'port 5055', '')
+      if (-not (Test-Holder -Port 5055 -Said $said)) { $listener = 'stranger' }
+    }
     if ($listener -eq 'free') { Write-Host "  not answering yet" -ForegroundColor DarkGray; continue }
     if ($listener -ne 'ours') {
       if (-not $stranger) {
-        Write-Host ("  another program is answering on port 5055 and is not FirewallMate;" +
+        Write-Host ("  what is listening on port 5055 could not prove that it is FirewallMate;" +
           " the access key was not sent to it") -ForegroundColor Yellow
       }
       $stranger = $true
@@ -220,9 +284,11 @@ while ((Get-Date) -lt $deadline) {
   } catch { Write-Host "  not answering yet" -ForegroundColor DarkGray }
 }
 if (-not $ok -and $stranger) {
-  Write-Host ("Another program is using port 5055, so the dashboard cannot be shown. Nothing was sent to it." +
-    " Alerts still work. Close that program (netstat -ano | findstr :5055 shows its process id);" +
-    " the dashboard takes the port back within half a minute.") -ForegroundColor Red
+  # Whether alerts still come is not known here: FirewallMate may run without its page, or not at all.
+  Write-Host ("Something is listening on port 5055 that could not prove that it holds the access key: another program," +
+    " or FirewallMate itself, if it does not answer now. So it is not known whether FirewallMate watches this PC." +
+    " Use its shortcut in a minute. If that does not open it, look which program has the port" +
+    " (netstat -ano | findstr :5055 shows its process id) and close it, or restart the PC.") -ForegroundColor Red
 } elseif (-not $ok) { Write-Host "did not come up healthy in 4 minutes - check Task Scheduler" -ForegroundColor Red }
 
 Read-Host "`nPress Enter to close"

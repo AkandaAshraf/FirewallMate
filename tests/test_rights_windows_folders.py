@@ -20,9 +20,17 @@ def code(name):
     return "\n".join(line for line in lines if not line.lstrip().startswith("#"))
 
 
-@pytest.mark.parametrize("name", ["ztmon/collect.ps1", "restart.ps1"])
-def test_elevated_scripts_do_not_ask_a_variable_where_windows_is(name):
-    assert not re.search(r"\$\{?env:(SystemRoot|windir)\b", code(name), re.I)
+SET = "$env:SystemRoot = $env:windir = [IO.Path]::GetDirectoryName([Environment]::SystemDirectory)\n"
+
+
+@pytest.mark.parametrize("name, sets", [("ztmon/collect.ps1", False), ("setup.ps1", True), ("harden.ps1", True),
+                                        ("restart.ps1", True), ("launch.ps1", True)])
+def test_elevated_scripts_do_not_ask_a_variable_where_windows_is(name, sets):
+    """Those that somebody starts set these variables to what Windows says, before anything reads them. The collector
+    gets them that way (core.powershell_env)."""
+    before, found, after = code(name).partition(SET)
+    assert bool(found) is sets and not re.search(r"\$\{?env:(SystemRoot|windir)\b", before, re.I)
+    assert not re.search(r"\$\{?env:(SystemRoot|windir)\b\}?\s*=", after, re.I)
 
 
 @pytest.mark.integration
@@ -61,7 +69,8 @@ def test_a_folder_does_not_become_windows_by_setting_a_variable(monkeypatch):
 
 
 @pytest.mark.parametrize("folder", ["Temp", "Tasks", "tracing", "System32\\spool\\drivers\\color",
-                                    "SysWOW64\\Tasks", "System32\\Microsoft\\Crypto\\RSA\\MachineKeys"])
+                                    "SysWOW64\\Tasks", "System32\\Tasks_Migrated",
+                                    "System32\\Microsoft\\Crypto\\RSA\\MachineKeys"])
 def test_a_copy_in_a_windows_folder_anybody_can_write_is_not_windows_own(folder):
     name, kind = etw.describe(f"C:\\Windows\\{folder}\\svchost.exe")
     assert (name, kind) == ("svchost", "user-writable folder")

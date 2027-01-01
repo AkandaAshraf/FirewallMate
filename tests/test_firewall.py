@@ -6,14 +6,18 @@ runs only elevated (as it does in CI).
 """
 import ctypes
 import json
+import os
 import subprocess
 import threading
 import time
 import uuid
 
 import pytest
+from test_fwcheck_windows import hold
+from test_install_steps import alone, windows
+from test_statefile import ended
 
-from ztmon import core, fwcheck
+from ztmon import core, fwcheck, statefile
 from ztmon import firewall as fw
 
 
@@ -291,7 +295,8 @@ def test_a_rule_recorded_twice_is_one_rule():
 def test_switching_off_records_first_then_switches(rules):
     rules.add(rule())
     res = fw.switch_off("Demo-In")
-    assert res == {"name": "Demo-In", "displayName": "Demo rule"}
+    assert res == {"name": "Demo-In", "displayName": "Demo rule",
+                   "reach": "on Public networks: TCP 8080, for any program, from anyone"}
     assert rules.switched == [("Demo-In", False)]
     entry = fw.load_record()[0]
     assert entry["name"] == "Demo-In" and entry["fingerprint"] == fw._hashed(fw.fingerprint(rule()))
@@ -374,6 +379,63 @@ def test_a_rule_gone_or_back_on_drops_out_of_the_record(rules):
         fw.switch_on("Two-In")
 
 
+def test_two_rules_with_one_display_name_can_be_told_apart_when_they_are_off(sentinel, rules, monkeypatch):
+    """Windows has such pairs itself. The card, the question and the history say which of the two it is."""
+    import sentinel_app
+    client, headers = sentinel
+    monkeypatch.setattr(sentinel_app, "toast", lambda *_: True)
+    asked = []
+    monkeypatch.setattr(sentinel_app, "_sure", lambda name, *values: asked.append((name, *values)))
+    rules.add(rule("Home-In", "Demo", profile="Domain, Private", remote=["LocalSubnet"]))
+    rules.add(rule("Away-In", "Demo"))
+    lets_in = {"Home-In": "on Domain, Private networks: TCP 8080, for any program, from only LocalSubnet",
+               "Away-In": "on Public networks: TCP 8080, for any program, from anyone"}
+    for name in lets_in:
+        body = client.post("/api/firewall", headers=headers, json={"action": "off", "name": name}).get_json()
+        assert body["ok"]
+    assert {o["name"]: o["reach"] for o in fw.snapshot(force=True)["off"]} == lets_in
+    for name in lets_in:
+        assert client.post("/api/firewall", headers=headers, json={"action": "on", "name": name}).get_json()["ok"]
+    assert asked == [("rule-on", "Demo", said) for said in lets_in.values()]
+    events = client.get("/api/events", headers=headers).get_json()["events"]
+    for word in ("off", "on"):
+        said = [e["detail"] for e in events if e["title"] == f"Firewall rule switched {word}: Demo"]
+        assert sorted(said) == sorted(f"Done on the dashboard. What the rule is for: {text}."
+                                      for text in lets_in.values())
+
+
+@pytest.mark.parametrize("extra,said", [
+    ({"profile": "Any", "program": "C:\\Demo\\server.exe", "service": "Demo"},
+     "on every network: TCP 8080, for server.exe and the service Demo, from anyone"),
+    ({"service": "Demo", "localPorts": ["Any"]},
+     "on Public networks: TCP, any port, for the service Demo, from anyone"),
+    ({"owned": True}, "on Public networks: TCP 8080, for one app or account only, from anyone"),
+    ({"known": False}, "on Public networks: details could not be read")])
+def test_what_a_rule_is_for_in_one_line(extra, said):
+    assert fw.reach(rule(**extra)) == said
+
+
+def test_a_long_line_loses_its_addresses_and_not_its_networks():
+    said = fw.reach(rule(remote=["2001:db8:" + "0:" * 5 + f"{n}-2001:db8:" + "0:" * 5 + "ffff" for n in range(9)],
+                         program="C:\\" + "x" * 90 + ".exe"))
+    assert len(said) == fw.REACH_LIMIT and said.startswith("on Public networks: TCP 8080, for xxx")
+
+
+def test_a_rule_that_an_earlier_version_switched_off_is_described_too(rules):
+    rules.add(rule())
+    fw.switch_off("Demo-In")
+    [entry] = fw.load_record()
+    said = entry.pop("reach")
+    fw._save_record([entry])
+    rules.rows["Demo-In"]["localPorts"] = ["9090"]          # changed since: what it was is not known
+    assert [o["reach"] for o in fw.snapshot()["off"]] == [""] and fw.recorded("Demo-In")["reach"] == ""
+    rules.rows["Demo-In"]["localPorts"] = ["8080"]
+    fw._cache["at"] = 0.0
+    assert [o["reach"] for o in fw.snapshot()["off"]] == [said]
+    assert fw.recorded("Demo-In")["reach"] == said
+    assert "reach" not in fw.load_record()[0]               # a look writes nothing down
+
+
 # ---------------------------------------------------------------- the cache
 def test_the_listing_is_cached_and_a_fresh_read_is_rate_limited(rules, monkeypatch):
     rules.add(rule())
@@ -399,6 +461,28 @@ def test_a_failed_read_keeps_the_last_list_and_says_why(rules, monkeypatch):
     fw._cache["at"] = 0.0
     view = fw.snapshot()
     assert len(view["rules"]) == 1 and "admin rights" in view["error"]
+
+
+def test_a_list_that_could_not_be_read_again_says_from_when_it_is(rules, monkeypatch):
+    clock = [1_000_000.0]
+    monkeypatch.setattr(fw.time, "time", lambda: clock[0])
+    rules.add(rule())
+
+    def broken(names):
+        raise fw.FirewallError("reading the firewall rules timed out")
+    with monkeypatch.context() as at_first:
+        at_first.setattr(fw, "_read_rules", broken)
+        assert fw.snapshot()["readAt"] is None              # tried, and never read
+    clock[0] += fw.CACHE_SECONDS + 1
+    assert fw.snapshot()["readAt"] == clock[0]
+    good = clock[0]
+    monkeypatch.setattr(fw, "_read_rules", broken)
+    for _ in range(3):
+        clock[0] += 3 * 3600
+        view = fw.snapshot()
+        assert view["error"] and len(view["rules"]) == 1 and view["readAt"] == good
+    fw._cache["at"] = 0.0                                   # as after a switch: the list is still that old
+    assert fw._view(busy=True)["readAt"] == good
 
 
 def test_the_list_puts_open_and_public_rules_first(rules):
@@ -461,6 +545,48 @@ def test_switching_from_the_page(sentinel, rules, monkeypatch):
     assert rules.switched == [("Demo-In", False), ("Demo-In", True)]
     assert [e["title"] for e in client.get("/api/events", headers=headers).get_json()["events"]] == [
         "Firewall rule switched on: Demo rule", "Firewall rule switched off: Demo rule"]
+
+
+@pytest.mark.parametrize("action", ["off", "on"])
+@pytest.mark.parametrize("then", ["done", "not done", "not known", "refused"])
+def test_a_switch_that_was_cut_off_is_told_as_what_came_of_it(sentinel, rules, monkeypatch, action, then):
+    import sentinel_app
+    client, headers = sentinel
+    rules.add(rule())
+    if action == "on":
+        fw.switch_off("Demo-In")
+    fw.snapshot(force=True)                     # just read: an answer must not come from this list
+    asked = []
+    monkeypatch.setattr(sentinel_app.poller, "rescan_rules", lambda: asked.append(1))
+
+    def unread(names):
+        raise fw.FirewallError("reading the firewall rules timed out")
+
+    def cut_off(name, on, limits):
+        if then == "refused":                   # this answer is certain, and nobody looks again
+            raise fw.FirewallError("access denied")
+        if then != "not done":
+            rules.rows[name]["enabled"] = on
+        if then == "not known":
+            monkeypatch.setattr(fw, "_read_rules", unread)
+        raise fw.FirewallError("the firewall command timed out", uncertain=True)
+    monkeypatch.setattr(fw, "_switch_rule", cut_off)
+    resp = client.post("/api/firewall", headers=headers, json={"action": action, "name": "Demo-In"})
+    said = resp.get_json()
+    assert (resp.status_code, said["ok"]) == ((200, True) if then == "done" else (400, False))
+    assert said.get("uncertain", False) is (then == "not known")
+    history = client.get("/api/events", headers=headers).get_json()["events"]
+    assert [e["title"] for e in history] == {
+        "done": [f"Firewall rule switched {action}: Demo rule"], "not done": [], "refused": [],
+        "not known": [f"Not known whether a firewall rule was switched {action}: Demo rule"]}[then]
+    assert len(asked) == (then in ("done", "not known"))
+    if then == "done":
+        assert "What the rule is for: on Public networks: TCP 8080" in history[0]["detail"]
+        assert [r["name"] for r in said["rules"]] == (["Demo-In"] if action == "on" else [])
+        assert [r["name"] for r in said["off"]] == ([] if action == "on" else ["Demo-In"])
+    else:
+        assert {"not done": "the rule is as it was", "not known": "it is not known whether",
+                "refused": "access denied"}[then] in said["error"]
 
 
 @pytest.mark.parametrize("body,message", [
@@ -915,16 +1041,71 @@ def test_two_rules_switched_off_are_both_remembered(two_off):
 def test_a_record_that_cannot_be_opened_is_not_an_empty_one(two_off, monkeypatch):
     def held(*a, **k):
         raise PermissionError("in use by another program")
+    fw.snapshot(force=True)
     real = type(fw._record_path()).read_text
     monkeypatch.setattr(fw.time, "sleep", lambda s: None)
     monkeypatch.setattr(type(fw._record_path()), "read_text", held)
-    with pytest.raises(fw.FirewallError, match="could not be read"):
+    with pytest.raises(fw.FirewallError, match=r"could not be read \(.*Use Windows Defender Firewall for that"):
         fw.switch_off("C-In")
     assert two_off.rows["C-In"]["enabled"]
     fw._cache["at"] = 0.0
-    assert "could not be read" in fw.snapshot()["error"]
+    view = fw.snapshot()
+    assert "could not be read" in view["recordError"] and view["error"] is None
+    assert [r["name"] for r in view["rules"]] == ["C-In"] and [r["name"] for r in view["off"]] == ["A-In", "B-In"]
     monkeypatch.setattr(type(fw._record_path()), "read_text", real)
     assert [r["name"] for r in fw.load_record()] == ["A-In", "B-In"]
+
+
+@windows
+@pytest.mark.parametrize("how", ["waits", "refused"])
+def test_a_program_that_holds_the_record_does_not_take_away_the_check_of_the_rules(two_off, monkeypatch, how):
+    """Any program of the account can hold that file. The card then showed the last list, and checked no rule."""
+    monkeypatch.setattr(statefile, "SECONDS", 0.5)
+    fw.snapshot(force=True)
+    path = fw._record_path()
+    before = path.read_bytes()
+    release = hold(path) if how == "waits" else alone(path)
+    try:
+        two_off.add(rule("New-In", "Remote Desktop for everyone", localPorts=["3389"]))
+        fw._cache["at"] = 0.0
+        view = fw.snapshot()
+        assert view["error"] is None and not view["busy"] and "could not be read" in view["recordError"]
+        assert "New-In" in {r["name"] for r in view["rules"]} and len(view["off"]) == 2
+        snap = {"ok": True, "firewallOwnersRead": True, "firewallActiveProfiles": ["Public"], "firewall": []}
+        items = {i["id"]: i for i in fwcheck.check(snap, view["rules"], view["error"], bool(view["readAt"]))["items"]}
+        assert "rules" not in items and items["sensitive"]["state"] == "warn"
+        assert items["sensitive"]["rules"] == ["New-In"]
+        with pytest.raises(fw.FirewallError, match="Windows Defender Firewall"):
+            fw.switch_off("New-In")
+    finally:
+        release()
+    ended()
+    fw._cache["at"] = 0.0
+    assert path.read_bytes() == before and fw.snapshot()["recordError"] is None
+
+
+def test_what_is_written_late_undoes_nothing_that_came_after_it(two_off, monkeypatch):
+    let_go, real = threading.Event(), os.replace
+
+    def waits(source, path):
+        let_go.wait(60)
+        real(source, path)
+    monkeypatch.setattr(os, "replace", waits)
+    monkeypatch.setattr(statefile, "SECONDS", 0.2)
+    with pytest.raises(fw.FirewallError, match=r"could not save the list.*another program holds the file"):
+        fw.switch_off("C-In")
+    assert two_off.rows["C-In"]["enabled"]                  # never off without a record of it
+    for switch, name in (fw.switch_off, "C-In"), (fw.switch_on, "A-In"):
+        with pytest.raises(fw.FirewallError, match="could not be read"):
+            switch(name)
+    let_go.set()
+    ended()
+    assert len(fw.load_record()) == 3                       # it came after all, as was said
+    fw._cache["at"] = 0.0
+    fw.snapshot()                                           # that rule is on
+    assert [r["name"] for r in fw.load_record()] == ["A-In", "B-In"]
+    fw.switch_off("C-In")
+    assert len(fw.load_record()) == 3 and not two_off.rows["C-In"]["enabled"]
 
 
 def test_a_record_held_for_a_moment_is_waited_for(two_off, monkeypatch):

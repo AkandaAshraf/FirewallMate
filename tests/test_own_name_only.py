@@ -89,8 +89,7 @@ def all_refused(dash, port: int, requests: dict[str, str]) -> None:
 
 
 @pytest.mark.parametrize("board", APPS)
-@pytest.mark.parametrize("name", ["127.0.0.1:{0}", "localhost:{0}", "LOCALHOST:{0}", "LocalHost:{0}",
-                                  "  localhost:{0}\t", "127.0.0.1:{0}:80"])
+@pytest.mark.parametrize("name", ["127.0.0.1:{0}", "  127.0.0.1:{0}\t", "127.0.0.1:{0}:80"])
 def test_its_own_name_is_answered(door, served, board, name):  # noqa: F811
     """So that the refusals below say something. The last one is odd: the library takes ":80" off the end of any name.
     No browser can send it, and who writes a request by hand can write the right name as well."""
@@ -104,6 +103,9 @@ def test_its_own_name_is_answered(door, served, board, name):  # noqa: F811
 OTHER_NAMES = [
     "attacker.example:{0}", "attacker.example", "127.0.0.1.nip.io:{0}", "localhost.attacker.example:{0}",
     "attacker.example:80", "attacker.example/127.0.0.1:{0}",
+    # A browser may take this for [::1] too, where another account can listen. What it was given here under
+    # that name, the sign-in cookie for example, it would hand over there.
+    "localhost:{0}", "LOCALHOST:{0}", "LocalHost:{0}", "  localhost:{0}\t", "localhost:{0}:80",
     # the same place, spelt another way: nothing of ours asks like that
     "127.0.0.1.:{0}", "localhost.:{0}", "[::1]:{0}", "[::ffff:127.0.0.1]:{0}", "[::ffff:7f00:1]:{0}", "::1:{0}",
     "0.0.0.0:{0}", "[::]:{0}", "127.0.0.2:{0}", "127.1:{0}", "127.0.1:{0}", "2130706433:{0}", "0x7f000001:{0}",
@@ -302,4 +304,4 @@ def test_the_ai_helper_listens_on_nothing_and_talks_to_the_dashboard_alone(tmp_p
         "/api/events": {"events": []}, "/api/advisor/poll": {"ok": True, "questions": [{"id": "q", "key": "summary"}]},
     }, "helper", web.helper_key_path())
     assert [message.split(b" ", 2)[1].partition(b"?")[0] for message in sent] == [
-        b"/api/state", b"/api/events", b"/api/advisor/poll", b"/api/advisor/answer"]
+        b"/api/state", b"/api/events", b"/api/events", b"/api/advisor/poll", b"/api/advisor/answer"]

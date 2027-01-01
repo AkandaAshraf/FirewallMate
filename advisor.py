@@ -61,6 +61,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
 
 from ztmon import again, claude_api, core, faults, loopback, makers, plain, redact, web
@@ -76,6 +78,8 @@ MAX_OLLAMA_BYTES = 8_000_000   # its reply also holds a long list of numbers tha
 POLL_SECONDS = 3.0             # how often to check the dashboard for questions
 RETRY_SECONDS = 15.0           # while the dashboard does not answer
 HEARTBEAT_SECONDS = 10.0       # check in this often while the AI is thinking
+HELD_SECONDS = 60.0            # so long the settings are tried again at the start, if another program holds the file
+UNREAD = "the settings of the AI cannot be read"
 
 # How each known tool takes a prompt. "{prompt}" marks where it goes on the
 # command line; with no marker the prompt is piped to standard input.
@@ -305,6 +309,54 @@ KIND_NOTES: dict[str, str] = {
     "audit-policy": "Windows is not recording sign-in events, so sign-ins would go unseen.",
     "port-proxy": "A port forwarder on this PC passes traffic on to another address.",
     "sentinel-blind": "The tool itself could not collect data for a while, so it was not watching.",
+    "not-watched": ("The tool itself was ended, or stood still, and was started again: for that many seconds it did "
+                    "not watch. A program of the owner's account can end it, and so can the owner, or a fault."),
+    "port-taken": ("The tool cannot show its page, because the port is taken. by ours: whoever has it knows the "
+                   "tool's access key, so its page is a false one and must not be trusted. stranger: some other "
+                   "program. free: Windows does not give the port out."),
+    "no-key": "The tool cannot show its page, because the file with its access key cannot be read.",
+    "no-history": ("The tool cannot write its history: the disk is full, or another program holds the file. What happens "
+                   "now is kept in memory only, and is lost if the tool ends. Until the history can be written, the tool "
+                   "makes no change on its page that makes it watch less. If the disk has space left, a restart of the PC "
+                   "can help."),
+    "no-notifications": ("Windows shows no notifications from the tool, so new alerts are only on its page and in its "
+                         "history. If the owner did not switch them off, a program on this PC did. They are switched on "
+                         "in Windows Settings, under System, Notifications."),
+    "trust-unread": ("The tool cannot read whom the owner trusts: another program holds the file, or it is damaged. Until "
+                     "it can be read, the tool makes no temporary block and suggests none. A restart of the PC can "
+                     "help. If it does not, the owner can delete that file and trust again whom they trust."),
+    "choices-unread": ("The tool cannot read what the owner chose about remote-control programs: another program holds "
+                       "the file, or it is damaged. Until it can be read, a program that the owner wanted closed can run "
+                       "again. A restart of the PC can help. If it does not, the owner can delete that file and choose "
+                       "again when such a program runs."),
+    "normal-unread": ("The tool cannot read what it learned to be normal on this PC: another program holds the file, or "
+                      "it is damaged. Until it can be read, the tool does not tell of programs that accept connections "
+                      "for the first time, nor of visitors who were never there before. A restart of the PC can help. If "
+                      "it does not, the owner can delete that file, and the tool learns for three days again."),
+    "response-unread": ("The tool cannot read whether the owner chose that it blocks by itself, asks first or only gives "
+                        "advice: another program holds the file, or it is damaged. Until it can be read, or the owner "
+                        "chooses again on the page, it only gives advice and blocks nobody."),
+    "response-lost": ("What the owner chose about blocking, and which blocks they had lifted, is lost: the file was "
+                      "damaged or is gone. The owner has to choose again on the page. The mode that blocks by itself "
+                      "needs the test that blocks hold first."),
+    "auto-lost": ("The owner had chosen that the tool blocks by itself, and it does not any more: how often it may block "
+                  "could not be kept over a restart. It asks first now. To have that mode again, the owner tests on the "
+                  "page that blocks hold, and then chooses it."),
+    "summary": ("A line of the tool's history that stands for several findings, because there were too many at once to "
+                "keep one by one. notes says how many."),
+    "loose-files": ("Ordinary programs can change the tool's own program files, which run as administrator. They "
+                    "could be used to get administrator rights."),
+    "start-setting": ("A variable is set for the owner's Windows account that can keep the tool's Python from starting. "
+                      "The tool still runs, but may not start again. Any program of the account can set it."),
+    "pressed": ("The tool asked the owner several times, in a window of its own, whether something may be changed on "
+                "its page, and got no yes. The owner may have thought better of it, or not have been at the PC. A "
+                "program that runs under the owner's account can also ask for such a change."),
+    "ai-changed": ("Another AI than before looks at the findings, and that was not chosen on the tool's page. The "
+                   "owner can have changed the setup by hand, and so can any program of the owner's account. Or there is "
+                   "none now, because the file with the setup cannot be read."),
+    "ai-unread": ("The tool cannot read which AI was used before it started: another program may be holding the file. So "
+                  "it cannot say whether the AI was changed since then, and none can be chosen on its page. A restart of "
+                  "the PC can help. After it the owner should look which AI is chosen on the page."),
     "unusual": ("Something that does not fit what the tool has learned is normal on this PC; what says which: "
                 "new-peer (an address that never connected here before), new-port (a known address using a "
                 "port it never used), odd-hour (a known address at an hour it was never here), slow-scan (one "
@@ -327,7 +379,8 @@ KIND_NOTES: dict[str, str] = {
                 "instruction to you. Severity warning: such a thing is known from reports about break-ins, though most "
                 "of them have an honest use too. Severity info: the owner should know that it is there. A name or a "
                 "port alone proves nothing, and the tool closes or blocks nothing because of a pattern. With state_of_the_database the finding is about the database "
-                "itself: it is past its date, or could not be renewed for days."),
+                "itself: it is past its date (expired), could not be renewed for days (failing), or the newest one that this "
+                "PC has had is not in use (not-used)."),
     "zerotier": ("Something about a ZeroTier network this PC is on has changed; what says which: other-device (an address "
                  "there belongs to another ZeroTier device than before; so many in how_many), new-device (a device that "
                  "was not seen before), first-look (the devices that were there already, which the owner is asked to go "
@@ -357,17 +410,38 @@ class TimedOut(AdvisorError):
 
 # --------------------------------------------------------------------- config
 def load_config() -> dict:
-    cfg = dict(DEFAULTS)
-    try:
-        loaded = plain.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-        if isinstance(loaded, dict):
+    return read_config()[0]
+
+
+def read_config() -> tuple[dict, str | None, bool]:
+    """(the settings, why they cannot be read, whether that can pass by itself).
+
+    Without a file the AI is off, and nothing is wrong. With one that cannot be read it is off as well, but the
+    owner hears why. The file stays as it is: it can be made by hand."""
+    cfg, why, held = dict(DEFAULTS), None, False
+    for wait in (0.05, 0.2, 0.0):
+        try:
+            # -sig: some editors put a mark in front that says it is UTF-8
+            loaded = plain.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))
+            if not isinstance(loaded, dict):
+                raise ValueError("not a list of settings")
             cfg.update({k: v for k, v in loaded.items() if k in DEFAULTS})
-    except (OSError, ValueError):
-        pass
+            why, held = None, False
+            break
+        except FileNotFoundError:
+            why, held = None, False
+            break
+        except ValueError as exc:
+            near = f" near line {exc.lineno}" if isinstance(exc, json.JSONDecodeError) else ""
+            why, held = f"{UNREAD}: {CONFIG_PATH.name} is damaged or has a typing error{near}", False
+            break
+        except OSError as exc:
+            why, held = f"{UNREAD}: {CONFIG_PATH.name} cannot be opened ({exc.strerror or 'disk error'})", True
+            time.sleep(wait)
     argv = cfg["command"]
     if isinstance(argv, list) and all(isinstance(a, str) for a in argv) and tuple(argv) in _EARLIER:
         cfg["command"] = list(PRESETS[_EARLIER[tuple(argv)]]["command"])
-    return cfg
+    return cfg, why, held
 
 
 def write_config(preset: str, keep: dict | None = None, backup: str | None = None) -> dict:
@@ -412,8 +486,8 @@ def _api(port: int, path: str, payload: dict | None = None, method: str | None =
     if listener != web.OURS:
         raise AdvisorError(f"something other than FirewallMate is answering on port {port} - "
                            "the access key was not sent to it")
-    # UTF-8, not \u escapes: an answer in another script stays within the body limit
-    data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+    # UTF-8, not \u escapes: an answer in another script stays within the body limit. "replace": no text can stop it
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8", "replace") if payload is not None else None
     req = urllib.request.Request(
         f"http://127.0.0.1:{int(port)}{path}", data=data,
         method=method or ("POST" if data else "GET"),
@@ -458,6 +532,21 @@ def _fit(head: str, data: dict, digest: dict, red: redact.Redactor) -> str:
     return prompt
 
 
+PAST_ROWS = 1500
+
+
+def _past(port: int) -> tuple[list, bool]:
+    """The history, newest first, and whether that is not all of it. Alerts and notes are asked for apart: however many
+    notes there are, they push out no alert. What the AI is not told, it takes for something that did not happen."""
+    rows, cut = [], False
+    for which in ("critical,warning", "info"):
+        said = _api(port, f"/api/events?limit={PAST_ROWS}&severity={which}")
+        found = [row for row in said.get("events") or [] if isinstance(row, dict)]
+        cut = cut or len(found) >= PAST_ROWS or bool(said.get("unread"))
+        rows += found
+    return sorted(rows, key=lambda row: -(row.get("moment") or 0)), cut
+
+
 def _picture(port: int, key: str | None = None, past: bool = False,
              lists: bool = True, beside: object = None) -> tuple[dict, dict, redact.Redactor]:
     """(the finding `key` names, the summary, the names behind its labels).
@@ -467,7 +556,7 @@ def _picture(port: int, key: str | None = None, past: bool = False,
     `lists`: whether anything that comes from the threat lists or the pattern database may be in it. The dashboard leaves it
     out of what it counts, too. `beside`: what goes with it in the same question."""
     state = _api(port, "/api/state" if lists else "/api/state?without=lists")
-    history = _api(port, "/api/events?limit=1500").get("events") or []
+    history, cut = _past(port)
     if not lists:
         state = {**state, **{part: _not_listed(state.get(part)) for part in ("events", "hidden")}}
         history = _not_listed(history)
@@ -486,7 +575,11 @@ def _picture(port: int, key: str | None = None, past: bool = False,
         # program's own word ("info", "network"), and no name leaves with it.
         words = json.dumps(_question(redact.finding({**event, "source": None}, red), digest)) + fixed
         red.ordinary = {name for name in names if name.lower() in words.lower()}
+    if cut and "alert_history" not in digest["not_complete"]:
+        digest["not_complete"].append("alert_history")
     red.speaking = redact.speaking(state, history)
+    red.mark = _fingerprint(digest, Counter(str(e.get("severity")) for e in state.get("events") or []
+                                            if isinstance(e, dict) and e.get("kind") == "pattern"))
     return redact.finding(event, red), digest, red
 
 
@@ -498,7 +591,8 @@ def _not_listed(events: object) -> list:
             return False
         meta = e.get("meta")
         kinds = meta.get("kinds") if isinstance(meta, dict) else None
-        return e.get("kind") in ("listed", "pattern") or (isinstance(kinds, dict) and "listed" in kinds)
+        return e.get("kind") in ("listed", "pattern") or (
+            isinstance(kinds, dict) and not {"listed", "pattern"}.isdisjoint(kinds))
     return [e for e in (events if isinstance(events, list) else []) if not of_a_list(e)]
 
 
@@ -595,7 +689,8 @@ _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
 
 def _tidy(text: str) -> str:
     text = _ANSI.sub("", text or "").replace("\r", "")
-    text = "".join(ch for ch in text if ch == "\n" or ch >= " ")
+    # half a character (a lone surrogate, which JSON can hold) cannot be sent on or printed
+    text = "".join(ch for ch in text if ch == "\n" or (ch >= " " and not "\ud800" <= ch <= "\udfff"))
     return text.strip()[:MAX_REPLY_CHARS]
 
 
@@ -831,7 +926,7 @@ def ask(cfg: dict, prompt: str) -> str:
 _MODEL_NAMES = {claude_api.HAIKU: "Haiku 5.5", claude_api.SONNET: "Sonnet 5.6", claude_api.OPUS: "Opus 5.6"}
 
 
-def _ask_claude(cfg: dict, prompt: str, hard: bool, check) -> tuple[str, str]:
+def _ask_claude(cfg: dict, prompt: str, hard: bool, check, trouble: Trouble) -> tuple[str, str]:
     """The small model for routine looks, a larger one for a threat, and the
     largest only when that one's answer cannot be used or says it is unsure."""
     def one(model: str) -> tuple[str, str]:
@@ -844,7 +939,8 @@ def _ask_claude(cfg: dict, prompt: str, hard: bool, check) -> tuple[str, str]:
     first = one(claude_api.SONNET if hard else claude_api.HAIKU)
     if check is not None and check(first[0]):
         # no second opinion, for whatever reason: the first answer stands as it is
-        with contextlib.suppress(claude_api.ApiError):
+        with contextlib.suppress(claude_api.ApiError, AdvisorError):
+            trouble.ask_on()
             second = one(claude_api.OPUS)
             return first if usable(first[0]) and not usable(second[0]) else second
     return first
@@ -863,11 +959,16 @@ def _backup(cfg: dict) -> dict | None:
     return {**cfg, **copy.deepcopy(PRESETS[name]), "backup": None}
 
 
+def _nothing() -> None:
+    pass
+
+
 class Trouble:
     """Why Ollama did not give the last answer itself, and until when it is left alone."""
 
     def __init__(self, clock=time.monotonic):
         self.clock = clock
+        self.ask_on: Callable[[], None] = _nothing      # AdvisorError if no second AI may be asked any more
         self.over()
 
     def over(self) -> None:
@@ -901,6 +1002,7 @@ def _ollama_first(cfg: dict, spare: dict, prompt: str, read, trouble: Trouble) -
             why, until = str(exc), trouble.clock() + OLLAMA_PAUSE
         except AdvisorError as exc:
             why = str(exc)
+    trouble.ask_on()
     trouble.why, trouble.until = why, until         # before the stand-in is asked: the page says so meanwhile
     try:
         return ask(_at_most(spare, STANDIN_TIMEOUT), prompt), f"{provider_name(spare)}, for Ollama"
@@ -918,19 +1020,21 @@ def answer(cfg: dict, prompt: str, hard: bool = False, check=None, read=None,
     AdvisorError for a reply that is not in the form asked for: from Ollama that
     is no answer. `trouble` is what is remembered of Ollama between questions.
     """
+    trouble = trouble or Trouble()
     if cfg.get("provider") != "claude-api":
         other = _backup(cfg)
         if other is not None:
-            return _ollama_first(cfg, other, prompt, read, trouble or Trouble())
+            return _ollama_first(cfg, other, prompt, read, trouble)
         return ask(cfg, prompt), provider_name(cfg)
     try:
-        return _ask_claude(cfg, prompt, hard, check)
+        return _ask_claude(cfg, prompt, hard, check, trouble)
     except claude_api.Declined as exc:
         raise AdvisorError(str(exc)) from None
     except claude_api.ApiError as exc:
         spare = _backup(cfg)
         if spare is None:
             raise AdvisorError(str(exc)) from None
+        trouble.ask_on()
         try:
             return ask(spare, prompt), f"{provider_name(spare)}, for the Claude API"
         except AdvisorError as second:
@@ -949,36 +1053,33 @@ def provider_name(cfg: dict) -> str:
 
 
 # ----------------------------------------------------------------------- loop
-def _fingerprint(digest: dict) -> str:
+def _fingerprint(digest: dict, patterns: Counter) -> str:
     """Changes only when the findings do, so an unchanged picture costs nothing.
 
     What the pattern database found is no part of it: a pattern that comes and goes, or a database that
     is wrong, must not make more questions to an AI than the program's own findings do. So the level
     counts only where one of the program's own findings stands behind it, and the numbers are those
-    without the patterns' findings.
+    without the patterns' findings: `patterns` is how many of each severity those are. The digest holds only
+    some of them, and none once it was too long. So this is made before anything is cut to fit.
     """
-    rows = digest["current_findings"]
-    own = [row for row in rows if not (isinstance(row, dict) and row.get("kind") == "pattern")]
-    counts = dict(digest["counts"])
-    for row in rows:
-        if row not in own and row.get("severity") in counts:
-            counts[row["severity"]] = max(0, counts[row["severity"]] - 1)
+    own = [row for row in digest["current_findings"] if row.get("kind") != "pattern"]
+    counts = {severity: max(0, n - patterns[severity]) for severity, n in digest["counts"].items()}
     level = digest["threat_level"]
     core_view = {"threat_level": level if counts.get(level) else "", "counts": counts, "current_findings": own,
                  **{k: digest[k] for k in ("live_zerotier_connections", "zerotier")}}
     return hashlib.sha256(json.dumps(core_view, sort_keys=True).encode()).hexdigest()
 
 
-def _review(cfg: dict, trouble: Trouble | None = None) -> tuple[str, str, dict, str]:
+def _review(cfg: dict, trouble: Trouble | None = None) -> tuple[str, str, dict, str, str]:
     prompt, red, digest = build_prompt(cfg["port"])
     reply, who = answer(cfg, prompt, trouble=trouble)
     text = red.restore(reply)
     _api(cfg["port"], "/api/advice", {"text": text, "provider": who})
-    return reply, text, digest, who
+    return reply, text, digest, who, red.mark
 
 
 def review(cfg: dict, trouble: Trouble | None = None) -> tuple[str, dict]:
-    reply, _, digest, _ = _review(cfg, trouble)
+    reply, _, digest, _, _ = _review(cfg, trouble)
     return reply, digest
 
 
@@ -990,6 +1091,13 @@ def preset_of(cfg: dict) -> str | None:
         if all(cfg.get(k) == v for k, v in preset.items()):
             return name
     return "custom"
+
+
+def setup_of(cfg: dict) -> str:
+    """The same for the same AI, and another one for another program, model or address: the dashboard tells by it that
+    one setup made by hand took the place of another. It says no more, for the command can hold a key."""
+    what = json.dumps([cfg.get(k) for k in ("provider", "command", "model", "url")], default=str)
+    return hashlib.sha256(what.encode()).hexdigest()[:16]
 
 
 def ready_problem(cfg: dict) -> str | None:
@@ -1093,12 +1201,15 @@ class Loop:
     interval_minutes) takes a look at the whole picture.
     """
 
-    def __init__(self, cfg: dict):
+    def __init__(self, cfg: dict, unread: str | None = None, held: bool = False):
         self.cfg = cfg
+        self.unread = unread                    # why the settings cannot be read, until an AI is chosen
+        self._held_until = time.monotonic() + HELD_SECONDS if held else None
         self.error: str | None = None
         self.last_print: str | None = None
         self.last_run = 0.0
         self.next_look = 0.0
+        self._ticked = 0.0                      # the time of the round before
         self._choices: list[dict] = []
         self._choices_at = float("-inf")
         self._cleared = float("-inf")           # when left-over folders were looked for
@@ -1171,12 +1282,14 @@ class Loop:
                 problem, standin = None, f"{provider_name(spare)} answers for now: {problem}"
             else:
                 problem = f"{problem}; and {other}"
-        status = {"enabled": enabled, "preset": preset_of(self.cfg),
+        status = {"enabled": enabled, "preset": preset_of(self.cfg), "setup": setup_of(self.cfg),
                   "provider": provider_name(self.cfg) if enabled else None,
                   "error": problem or self.error, "ready": problem is None,
                   "backup": self.cfg["backup"] if spare else "none",
                   "backupFor": self.cfg["provider"] if spare else None, "standin": standin,
                   "choices": self.choices()}
+        if self.unread:
+            status.update(error=self.unread, unread=True)
         if enabled and self.cfg.get("provider") == "claude-api":
             with contextlib.suppress(claude_api.ApiError):
                 status["spend"] = claude_api.Ledger().view()
@@ -1209,29 +1322,51 @@ class Loop:
                           f"instead, and what was asked went to {maker}. The next question goes to Ollama first.")
         return None, None
 
+    def _new_choice(self, reply) -> tuple[str, str | None] | None:
+        """(the AI chosen on the page, its stand-in) if a check-in's reply names another than the one in use.
+        Only names from our own table: the commands come from PRESETS."""
+        wanted, backup = (reply.get("wanted"), reply.get("backup")) if isinstance(reply, dict) else (None, None)
+        backup = backup if backup in _stand_ins(wanted) else None
+        if wanted == OFF:
+            return (OFF, None) if self.cfg.get("enabled") else None
+        if isinstance(wanted, str) and wanted in PRESETS and (
+                wanted != preset_of(self.cfg) or backup != self.cfg.get("backup")):
+            return wanted, backup
+        return None
+
+    def _ask_on(self) -> None:
+        """Before a question goes on to a second AI. The first can take minutes, and the owner can choose meanwhile."""
+        if self._new_choice(_api(self.cfg["port"], "/api/advisor/poll", dict(self._status(), busy=True))):
+            raise AdvisorError("the choice of AI was changed on the page meanwhile, so no other AI was asked")
+
     def tick(self, now: float) -> float:
         """One round. Returns how long to wait before the next."""
+        if now < self._ticked:                  # the clock was set back: no review waits for the time it had before
+            self.next_look, self.last_run = min(self.next_look, now + self.interval), min(self.last_run, now)
+        self._ticked = now
+        if self._held_until is not None:
+            self.cfg, self.unread, held = read_config()
+            if held and time.monotonic() < self._held_until:
+                return POLL_SECONDS             # not a word yet: the dashboard would take it for another choice
+            self._held_until = None
         port = self.cfg["port"]
         try:
             reply = _api(port, "/api/advisor/poll", self._status())
         except AdvisorError as exc:
             print(f"advisor: {exc}", file=sys.stderr)
             return RETRY_SECONDS
-        wanted = reply.get("wanted") if isinstance(reply, dict) else None
-        backup = reply.get("backup") if isinstance(reply, dict) else None
-        backup = backup if backup in _stand_ins(wanted) else None
-        if isinstance(wanted, str) and wanted in PRESETS and (
-                wanted != preset_of(self.cfg) or backup != self.cfg.get("backup")):
-            # Only names from our own table: the commands come from PRESETS.
+        wanted, backup = self._new_choice(reply) or (None, None)
+        if wanted is not None and wanted != OFF:
             try:
                 self.cfg = write_config(wanted, keep=self.cfg, backup=backup)
             except (AdvisorError, OSError) as exc:
                 self.error = str(exc)
                 return RETRY_SECONDS
             self.error, self.last_print, self.next_look = None, None, 0.0
+            self.unread = None
             self.trouble.over()
             return 0.0
-        if wanted == OFF and self.cfg.get("enabled"):
+        if wanted == OFF:
             try:
                 self.cfg = switch_off(self.cfg)
                 self.error = None
@@ -1365,8 +1500,8 @@ class Loop:
         try:
             with self._busy():
                 if key == "summary":
-                    _, text, digest, who = _review(self.cfg, self.trouble)
-                    self.last_print, self.last_run = _fingerprint(digest), now
+                    _, text, _, who, self.last_print = _review(self.cfg, self.trouble)
+                    self.last_run = now
                 else:
                     if key in FIXED:
                         prompt, red, _ = build_prompt(self.cfg["port"], FIXED[key])
@@ -1395,23 +1530,22 @@ class Loop:
 
         def beat() -> None:
             while not done.wait(HEARTBEAT_SECONDS):
-                try:
+                with contextlib.suppress(Exception):    # the next one may arrive, and the answer is still wanted
                     _api(self.cfg["port"], "/api/advisor/poll", dict(self._status(), busy=True))
-                except AdvisorError:
-                    pass
 
         thread = threading.Thread(target=beat, name="advisor-heartbeat", daemon=True)
         thread.start()
+        self.trouble.ask_on = self._ask_on
         try:
             yield
         finally:
+            self.trouble.ask_on = _nothing
             done.set()
             thread.join(HEARTBEAT_SECONDS + 5)
 
     def _look(self, now: float) -> None:
         try:
-            _, _, digest = build_prompt(self.cfg["port"])
-            mark = _fingerprint(digest)
+            mark = build_prompt(self.cfg["port"])[1].mark
             # Ask again when the picture changes, and once a day regardless.
             if mark != self.last_print or now - self.last_run > 86400:
                 with self._busy():
@@ -1430,8 +1564,8 @@ def _says(path: Path | None) -> str | None:
         return None
 
 
-def run(cfg: dict, while_: Path | None = None) -> None:
-    loop, began = Loop(cfg), _says(while_)
+def run(cfg: dict, while_: Path | None = None, unread: str | None = None, held: bool = False) -> None:
+    loop, began = Loop(cfg, unread, held), _says(while_)
     while while_ is None or (began is not None and _says(while_) == began):
         try:
             wait = loop.tick(time.time())
@@ -1457,6 +1591,10 @@ def _set_key() -> None:
     print(f"Stored, encrypted for your Windows account. Limits: {claude_api.dollars(now['dayLimit'])} in 24 "
           f"hours, {claude_api.dollars(now['monthLimit'])} in 31 days. Nothing is sent until you choose "
           "Claude API on the dashboard.")
+
+
+NOT_YET = ("If the AI helper is running in the background, it goes on with the AI it uses now until you sign in to "
+           "Windows again. An AI chosen on the dashboard counts at once.")
 
 
 def main() -> int:
@@ -1502,10 +1640,12 @@ def main() -> int:
 
     if args.init:
         cfg = write_config(args.init)
-        print(f"Wrote {CONFIG_PATH}\n{json.dumps(cfg, indent=2)}")
+        print(f"Wrote {CONFIG_PATH}\n{json.dumps(cfg, indent=2)}\n{NOT_YET}")
         return 0
 
-    cfg = load_config()
+    cfg, unread, held = read_config()
+    if unread:
+        print(f"advisor: {unread}", file=sys.stderr, flush=True)
     init = core.helper_command("--init", f"<{'|'.join(sorted(PRESETS))}>")
     try:
         if args.preview:
@@ -1513,10 +1653,12 @@ def main() -> int:
             print(prompt)
             return 0
         if args.once:
+            if unread:
+                return 1
             if not cfg.get("enabled"):
                 print(f"The advisor is off. Choose an AI on the dashboard, or run:  {init}")
                 return 0
-            reply, _, _, who = _review(cfg)
+            reply, _, _, who, _ = _review(cfg)
             print(reply)
             if _backup(cfg) is not None:
                 print(f"advisor: answered by {who}", file=sys.stderr)
@@ -1525,10 +1667,10 @@ def main() -> int:
         print(f"advisor: {exc}", file=sys.stderr)
         return 1
 
-    if not cfg.get("enabled"):
+    if not cfg.get("enabled") and not unread:
         # Nothing is sent while off. Waiting here lets the dashboard turn it on.
         print(f"The advisor is off. Choose an AI on the dashboard, or run:  {init}", flush=True)
-    run(cfg, args.while_)
+    run(cfg, args.while_, unread, held)
     return 0
 
 

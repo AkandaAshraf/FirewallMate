@@ -44,7 +44,23 @@
                       "listed": "find out what the program is",
                       "pattern": "find out what it is",
                       "zerotier": "look at your ZeroTier network",
-                      "sentinel-blind": "restart the PC" };
+                      "sentinel-blind": "restart the PC",
+                      "not-watched": "think of what was started then",
+                      "port-taken": "find out what the program is",
+                      "no-key": "restart the PC",
+                      "loose-files": "run the installer again",
+                      "start-setting": "delete that variable",
+                      "pressed": "think of what was started then",
+                      "no-history": "is the disk full?",
+                      "trust-unread": "restart the PC",
+                      "choices-unread": "restart the PC",
+                      "normal-unread": "restart the PC",
+                      "response-unread": "restart the PC",
+                      "response-lost": "choose the mode again",
+                      "auto-lost": "test that blocks hold",
+                      "no-notifications": "switch them on in Windows",
+                      "ai-changed": "look at the card of the AI",
+                      "ai-unread": "restart the PC" };
 
   function sideHint(e) {
     const m = e.meta || {};
@@ -181,26 +197,38 @@
 
   // What came of a click, always in view, wherever the button was.
   let noticeTimer = null;
-  function notice(message, good) {
+  function notice(message, good, label = "", go = null) {
     const box = $("notice");
     box.textContent = message;
+    if (go) {                           // the button that does it all the same
+      const all = document.createElement("button");
+      all.className = "btn danger";
+      all.textContent = label;
+      all.addEventListener("click", go);
+      box.append(" ", all);
+    }
     box.className = good ? "is-good" : "";
     box.hidden = false;
     clearTimeout(noticeTimer);
-    noticeTimer = setTimeout(() => { box.hidden = true; }, good ? 5000 : 15000);
+    noticeTimer = setTimeout(() => { box.hidden = true; }, good ? 5000 : go ? 60000 : 15000);
   }
 
   // How long a question to the program may take. One that waits for ever holds a line that others need.
   const WAIT_MS = 20000;
+  // And a change: the owner may have to answer a window first.
+  const CHANGE_MS = 120000;
+  let asksFirst = false;
 
   // Every change goes through here. The reply is always read, and a page that
   // has lost its program says so instead of pretending.
   async function post(url, body) {
     let res;
     $("notice").hidden = true;          // it spoke of the click before this one
+    // The answer waits for the owner, in a window that can lie behind this one.
+    const asks = asksFirst && setTimeout(() => notice("FirewallMate may be asking you in a window of its own, \"FirewallMate: was that you?\". Answer it there."), 1500);
     try {
       const resp = await signedIn.fetch(url, { method: "POST", headers: { "Content-Type": "application/json" },
-                                      body: JSON.stringify(body || {}), signal: AbortSignal.timeout(60000) });
+                                      body: JSON.stringify(body || {}), signal: AbortSignal.timeout(CHANGE_MS) });
       if (resp.status === 401) {
         showLocked();
         res = { ok: false, error: "This window is signed out. Open FirewallMate with its shortcut on the desktop." };
@@ -211,12 +239,13 @@
     } catch {
       res = { ok: false, error: "FirewallMate did not answer, so it is not known whether this was done. Look again when the page is connected." };
     }
-    if (!res.ok && !res.ask) notice(`Not done: ${res.error || "the request was refused"}`);
+    if (asks) { clearTimeout(asks); $("notice").hidden = true; }
+    if (!res.ok && !res.ask) notice(`${res.uncertain ? "" : "Not done: "}${res.error || "the request was refused"}`);
     return res;
   }
 
   /* ---------- schematic rail ---------- */
-  function drawSchematic(state) {
+  function drawSchematic(state, noNets, noConns) {
     const host = $("schematic-canvas");
     const nets = state.zt.networks || [];
     const conns = state.ztConnections || [];
@@ -226,7 +255,7 @@
         ? "ZeroTier is not on this PC, and does not have to be. The other networks and every connection are watched as usual."
         : state.zt.stopped
         ? "ZeroTier is installed but switched off, so there is no ZeroTier network to watch. The other networks and every connection are watched as usual."
-        : none("No ZeroTier networks joined.", (state.errors || {}).zerotier)}</div>`);
+        : none("No ZeroTier networks joined.", noNets)}</div>`);
       $("schematic-legend").textContent = "";
       return;
     }
@@ -273,7 +302,7 @@
 
       if (!peers.length) {
         svg += `<text x="${railX0 + 12}" y="${y - 9}" fill="#748DA1"
-                  font-family="Segoe UI, sans-serif" font-size="10.5">quiet: no inbound connections</text>`;
+                  font-family="Segoe UI, sans-serif" font-size="10.5">${noConns ? "not known: the connections could not be read" : "quiet: no inbound connections"}</text>`;
       }
 
       // peers as nodes on the wire, plus an inward pulse
@@ -335,7 +364,7 @@
       ? `${inbound.length} reaching in · ${conns.length - inbound.length} outbound`
       : conns.length
         ? `nothing reaching in · ${conns.length} outbound`
-        : "no traffic";
+        : noConns ? "not known" : "no traffic";
   }
 
   // Ports the backend treats as remote control or administration. The list
@@ -451,7 +480,7 @@
                  data-fw-label="${esc(e.meta.rule || "")}">Switch off this rule…</button>` : ""}
           ${e.kind === "zerotier" && e.meta.trusted && e.meta.device ? mineButton(e.source, e.meta) : ""}
           ${e.hideable ? `<button class="btn" data-hide="${esc(e.key)}" data-as="${esc(e.hideAs)}"
-                 title="It comes back if it happens again. The history keeps it.">This was me, hide it</button>` : ""}
+                 title="Takes it off this page and does nothing else: the address is not trusted, and the AI firewall goes on judging it, so Automatic may still block it. It comes back if it happens again. The history keeps it.">This was me, hide it</button>` : ""}
           ${e.key ? askButton(e) : ""}
           ${trialMarks && e.key ? markButtons(e) : ""}
         </div>
@@ -466,7 +495,7 @@
     each(host, "[data-mark]").forEach((b) => b.addEventListener("click", () =>
       respondTo({ key: b.dataset.markKey, mark: b.dataset.mark }, b, "/api/trial/mark")));
     each(host, "[data-hide]").forEach((b) => b.addEventListener("click", () =>
-      respondTo({ key: b.dataset.hide, hide: true, as: b.dataset.as }, b, "/api/hide", "Hidden. It comes back if it happens again.")));
+      respondTo({ key: b.dataset.hide, hide: true, as: b.dataset.as }, b, "/api/hide", "Hidden. It comes back if it happens again. The address is not trusted.")));
     each(host, "[data-ask]").forEach((b) =>
       b.addEventListener("click", () => askAI(b.dataset.ask, b)));
     each(host, "[data-fw-find]").forEach((b) =>
@@ -554,7 +583,8 @@
     const status = $("fw-status");
     status.className = "fw-status" + (d.error || d.recordError ? " is-err" : "");
     status.textContent = d.error
-      ? `Could not read the rules: ${d.error}${d.rules.length ? " (showing the last list read)" : ""}`
+      ? `Could not read the rules: ${d.error}${
+          d.readAt ? ` (showing the list read at ${new Date(d.readAt * 1000).toLocaleString()})` : ""}`
       : d.recordError ? d.recordError
       : d.readAt ? `Read at ${new Date(d.readAt * 1000).toLocaleTimeString()}`
       : d.busy ? "Reading the rules…" : "";
@@ -598,7 +628,8 @@
       ? `<div class="fw-off"><span class="eyebrow">Switched off here</span>${d.off.map((o) => o.canSwitchOn
           ? `<span class="chip">${esc(o.displayName)}
                <button class="btn chip-x" data-fw-on="${esc(o.name)}"${fwSwitching ? " disabled" : ""}
-                 aria-label="Switch ${esc(o.displayName)} back on">switch on</button></span>`
+                 aria-label="Switch ${esc(o.displayName)} back on${o.reach ? `, ${esc(o.reach)}` : ""}">switch on</button></span>
+             ${o.reach ? `<span class="fw-off-note">${esc(o.reach)}</span>` : ""}`
           : `<span class="chip" title="${esc(o.note)}">${esc(o.displayName)}</span>
              <span class="fw-off-note">${esc(o.note)}</span>`).join("")}</div>`
       : "");
@@ -787,7 +818,8 @@
                    late: "not read, because reading all the configs takes too long",
                    elsewhere: "runs from outside OpenVPN's folders",
                    missed: "not found, and not all of OpenVPN's folders could be looked at",
-                   "command line": "started with a command that could not be read for certain" };
+                   "command line": "started with a command that could not be read for certain",
+                   "no command": "the command it was started with could not be read" };
   function vpnDetails(v) {
     const d = v.details;
     if (!d || typeof d !== "object") return "";
@@ -797,15 +829,18 @@
       const n = Number(d.peerCount) || 0;
       lines.push(join([
         d.listenPort ? `listens on <span class="port">UDP ${esc(d.listenPort)}</span>` : "",
-        `${n} peer${n === 1 ? "" : "s"}${n ? " can connect in" : ""}`,
+        n || d.peersKnown ? `${n} peer${n === 1 ? "" : "s"}${n ? " can connect in" : ""}` : "",
+        d.peersKnown ? "" : `<span class="faint">${d.running ? "its peers could not be read in full"
+                                                             : "its peers are known only while it is up"}</span>`,
         d.autostart ? `<span class="chip c-info">starts with Windows</span>` : ""]));
       for (const p of (d.peers || []).slice(0, 8)) {
         lines.push(join([
           `peer <span class="ip">${esc(p.key)}…</span>`,
           p.endpoint ? `at <span class="ip">${esc(p.endpoint)}</span>` : `<span class="faint">no address yet</span>`,
-          `may send from ${esc((p.allowedIps || []).join(", ") || "nothing")}`
-            + (p.anyAddress ? ` <span class="chip c-warn" title="Whoever this peer passes on can reach this PC">any address</span>` : ""),
-          p.lastHandshake ? `last heard ${esc(agoSeconds(p.lastHandshake))}` : `<span class="faint">never connected</span>`]));
+          (p.allowedIps || []).length || d.peersKnown ? `may send from ${esc((p.allowedIps || []).join(", ") || "nothing")}`
+            + (p.anyAddress ? ` <span class="chip c-warn" title="Whoever this peer passes on can reach this PC">any address</span>` : "") : "",
+          p.lastHandshake ? `last heard ${esc(agoSeconds(p.lastHandshake))}`
+            : d.peersKnown ? `<span class="faint">never connected</span>` : ""]));
       }
       if (n > 8) lines.push(`<span class="faint">and ${n - 8} more</span>`);
     } else if (d.kind === "openvpn-server") {
@@ -833,14 +868,15 @@
       if (d.management && d.management.network) {
         lines.push(`<span class="chip c-crit">control port open to the network</span> <span class="ip">${esc(d.management.address)}</span>${d.management.port ? `:${esc(d.management.port)}` : ""}`);
       }
-      lines.push(`<span class="faint">${esc(d.file || "no config file")} · ${esc(FOLDER[d.folder] || d.folder)}</span>`);
+      lines.push(`<span class="faint">${esc(d.file || (d.reason === "no command" ? "config not known" : "no config file"))} · ${esc(FOLDER[d.folder] || d.folder)}</span>`);
     } else if (d.kind === "openvpn") {
       for (const c of (d.configs || []).slice(0, 8)) {
         lines.push(join([
           `<span class="vpn-config">${esc(c.name)}</span>`,
           (c.remotes || []).length ? `connects to ${(c.remotes || []).map((r) => `<span class="ip">${esc(r)}</span>`).join(", ")}`
                                    : (c.readable ? "" : `<span class="faint">could not be read</span>`),
-          c.running ? `<span class="chip c-good">running</span>` : "",
+          c.running ? `<span class="chip c-good">running</span>`
+                    : c.runningKnown === false ? `<span class="faint">not known if it is running</span>` : "",
           c.autostart ? `<span class="chip c-info">starts with Windows</span>` : "",
           c.management && c.management.network ? `<span class="chip c-crit">control port open to the network</span>` : "",
           `<span class="faint">${esc(FOLDER[c.folder] || c.folder)}</span>`]));
@@ -856,10 +892,12 @@
                    user: "your OpenVPN folder", connect: "OpenVPN Connect",
                    process: "running" };
 
-  function renderVpns(rows, al, failed) {
+  function renderVpns(rows, al, failed, unread, trustFailed) {
     const connected = rows.filter((v) => v.status === "connected").length;
+    const unsure = (v) => v.status !== "connected" && Boolean(v.details) && v.details.runningKnown === false;
+    const open = rows.filter(unsure).length;
     $("vpn-count").textContent = rows.length
-      ? `${connected} connected · ${rows.length - connected} idle`
+      ? `${connected} connected · ${rows.length - connected - open} idle${open ? ` · ${open} not known` : ""}`
       : "";
     draw($("vpn-rows"), rows.length
       ? rows.map((v) => {
@@ -869,18 +907,19 @@
           return `<tr${v.details ? ` class="has-detail"` : ""}>
             <td><span class="vpn-product">${esc(v.product)}${server ? " server" : unread ? " config" : ""}</span>
               ${v.name && v.name !== v.product ? `<span class="vpn-name">${esc(v.name)}</span>` : ""}</td>
-            <td><span class="chip ${on ? (v.expected ? "c-good" : "c-warn") : ""}">${on ? (server || unread ? "running" : "connected") : "idle"}</span>
+            <td><span class="chip ${on ? (v.expected ? "c-good" : "c-warn") : ""}">${on ? (server || unread ? "running" : "connected") : unsure(v) ? "not known if running" : "idle"}</span>
               ${v.fullTunnel ? `<span class="chip c-warn" title="All of this PC's traffic goes through this VPN">full tunnel</span>` : ""}</td>
             <td>${(v.ips || []).map((i) => `<span class="ip">${esc(i)}</span>`).join("<br>") || `<span class="faint">-</span>`}</td>
             <td class="num"><button class="btn vpn-toggle ${v.expected ? "is-on" : ""}"
               data-vpn="${esc(v.id)}" data-vpn-action="${v.expected ? "remove" : "add"}"
               
               title="${v.expected ? "Expected: that it is here raises no alert. Dangerous settings and connections over it still do. Click to be alerted about it again."
+                                  : trustFailed ? "Not known whether it is expected: the trusted list could not be read."
                                   : "Not expected: it raises an alert. Click if this VPN is meant to be here."}"
               >${v.expected ? "Expected: undo" : "Mark as expected"}</button></td>
           </tr>${vpnDetails(v)}`;
         }).join("")
-      : `<tr><td colspan="4"><div class="empty">${none("No other VPN detected on this PC.", failed)}</div></td></tr>`);
+      : `<tr><td colspan="4"><div class="empty">${none("No other VPN detected on this PC.", failed || unread)}</div></td></tr>`);
 
     // A VPN marked as expected that is not here right now would otherwise be
     // invisible, with no way to take the mark back.
@@ -901,9 +940,10 @@
       b.addEventListener("click", () => trust("vpns", b.dataset.vpn, b.dataset.vpnAction)));
   }
 
-  function renderAllowlist(al, addresses, moved) {
+  function renderAllowlist(al, addresses, moved, failed) {
     const buckets = [["ips", "IP"], ["users", "Account"]];
-    const parts = [];
+    const parts = failed ? [`<div class="empty" style="padding:12px">Not known: the trusted list could not be read.
+      What you trusted before can still raise fewer alerts.</div>`] : [];
     for (const [k, label] of buckets) {
       const items = al[k] || [];
       if (!items.length) continue;
@@ -933,11 +973,14 @@
         <div class="eyebrow" style="margin-bottom:5px">Where trusted accounts signed in from
           <em>${open ? `${open} to check` : "all confirmed"}</em></div>
         <div class="faint" style="margin-bottom:5px">Confirm the ones you know. The AI firewall never blocks a
-          confirmed address. One you do not know may be somebody with the password: change it.</div>
+          confirmed address, and a new one is told each day until you confirm it. One marked "not told" was there when
+          you trusted the account. One you do not know may be somebody with the password: change it.</div>
         ${addresses.map((a) => `<div class="row" style="margin-bottom:4px">
-          <span class="chip ${a.yours ? "c-good" : "c-warn"}">${esc(a.account)} from ${esc(a.ip)}</span>
+          <span class="chip ${a.yours ? "c-good" : "c-warn"}">${esc(a.account)} from ${esc(a.ip)}${a.quiet ? ", not told" : ""}</span>
           <button class="btn" data-own="${esc(`${a.account}|${a.ip}`)}" data-own-action="${a.yours ? "remove" : "add"}"
-            >${a.yours ? "Not mine any more" : "This is mine"}</button></div>`).join("")}
+            >${a.yours ? "Not mine any more" : "This is mine"}</button>
+          ${a.quiet ? `<button class="btn" data-own="${esc(`${a.account}|${a.ip}`)}" data-own-action="deny"
+            title="You are then told each day that it is used">Not mine</button>` : ""}</div>`).join("")}
       </div>`);
     }
     const host = $("allow-list");
@@ -950,7 +993,7 @@
         trust(b.dataset.untrustBucket, b.dataset.untrustValue, "remove")));
     wireMine(host);
     each(host, "[data-own]").forEach((b) =>
-      b.addEventListener("click", () => trust("own", b.dataset.own, b.dataset.ownAction)));
+      b.addEventListener("click", () => trust("own", b.dataset.own, b.dataset.ownAction === "add" ? "add" : "remove")));
   }
 
   function renderBlocked(rows, known) {
@@ -1037,16 +1080,17 @@
       text = adv.wanted === "none" ? "AI helper: switching off…" : `AI helper: switching to ${aiLabel(adv.wanted)}…`;
     } else if (!adv.enabled) {
       text = "No AI";
-      help = "Nothing is sent to an AI. These questions, the AI firewall's suggestions and most verdicts on connections " +
+      cls = adv.error ? "c-warn" : "";
+      help = (adv.error ? `Something is wrong: ${adv.error}. ` : "") + "Nothing is sent to an AI. These questions, the AI firewall's suggestions and most verdicts on connections " +
              "need one; everything else on this page works without.";
+    } else if (adv.standin) {         // first: whatever else is wrong, this is who gets what is asked now
+      text = `AI helper: ${aiLabel(adv.backup)}, for ${adv.backupFor === "ollama" ? "Ollama" : "the Claude API"}`;
+      cls = "c-warn";
+      help = (adv.error ? `Something is wrong: ${adv.error}. ` : "") + adv.standin;
     } else if (adv.error) {
       text = `AI helper: ${adv.provider || aiLabel(adv.preset)} has a problem`;
       cls = "c-warn";
       help = adv.error;
-    } else if (adv.standin) {
-      text = `AI helper: ${aiLabel(adv.backup)}, for ${adv.backupFor === "ollama" ? "Ollama" : "the Claude API"}`;
-      cls = "c-warn";
-      help = adv.standin;
     } else {
       text = `AI helper: ${adv.provider || aiLabel(adv.preset)}`;
       cls = "c-good";
@@ -1221,23 +1265,34 @@
 
   /* ---------- what happened ---------- */
   const PAST_ROWS = 2000;
+  const PAST_UNREAD = `<div class="empty">The history could not be read just now.</div>`;
+  // While it is open it is read again, like the firewall card: else the newest alerts would be missing from it.
+  const pastKeep = () => { if ($("past").open && signedIn.due() && !document.hidden) loadPast(); };
+  let pastAsked = false;                    // one at a time, so that no older answer comes after a newer one
   async function loadPast() {
+    if (pastAsked) return;
+    pastAsked = true;
     const host = $("past-rows");
-    if (!host.innerHTML) host.innerHTML = `<div class="empty">Reading…</div>`;
+    if (!host.innerHTML) draw(host, `<div class="empty">Reading…</div>`);
     // Alerts and notes each have their own share: thousands of notes must not
     // push an alert of the same week out of the list.
-    const lists = [];
+    const lists = [], unread = new Set();
     try {
       for (const which of ["critical,warning", "info"]) {
         const resp = await signedIn.fetch(`/api/events?limit=${PAST_ROWS}&severity=${which}`,
           { cache: "no-store", signal: AbortSignal.timeout(WAIT_MS) });
         if (resp.status === 401) { showLocked(); return; }
         if (!resp.ok) throw new Error("no answer");
-        lists.push((await resp.json()).events);
+        const got = await resp.json();
+        lists.push(got.events);
+        got.unread.forEach((what) => unread.add(what));     // "alerts" or "notes": a file that could not be read
       }
     } catch {
-      host.innerHTML = `<div class="empty">The history could not be read just now.</div>`;
+      draw(host, PAST_UNREAD);
+      $("past-count").textContent = "";
       return;
+    } finally {
+      pastAsked = false;
     }
     const since = Date.now() - 7 * 86400000;
     // One whose time cannot be right is listed at the latest moment it can be from: a wrong clock must not hide an alert.
@@ -1256,8 +1311,9 @@
       else seen.set(id, { e, at: d, times: 1 });
     }
     const all = rows.filter((e) => when(e) >= since).length;
-    $("past-count").textContent = `${all}${cut.some(Boolean) ? "+" : ""} entries`;
-    host.innerHTML = ["Alerts", "Notes"].map((what, i) => (cut[i] ? `<div class="ai-help warn">${what} from before
+    $("past-count").textContent = unread.size && !all ? "" : `${all}${unread.size || cut.some(Boolean) ? "+" : ""} entries`;
+    draw(host, (unread.size && all ? `<div class="ai-help warn">Something can be missing here: the ${
+      esc([...unread].join(" and the "))} could not all be read just now.</div>` : "") + ["Alerts", "Notes"].map((what, i) => (cut[i] ? `<div class="ai-help warn">${what} from before
       ${esc(fmtWhen(cut[i]))} are not listed here: there are too many.</div>` : "")).join("") + ([...days].map(([day, seen]) => `<div class="past-day"><h3>${esc(day)}</h3>${[...seen.values()].map((r) =>
       `<div class="past-row"><span>${odd(r.e) ? "?" : esc(r.at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }))}</span>
         <span><span class="chip ${SEV_CHIP[r.e.severity] || ""}">${esc(r.e.severity)}</span></span>
@@ -1265,7 +1321,7 @@
           r.e.mistaken ? `<div class="faint">${esc(r.e.mistaken)}</div>` : ""}${
           r.e.unverified ? `<div class="faint">Unverified: carried over from an old folder that other programs could change, so one of them may have written this.</div>` : ""}${
           odd(r.e) ? `<div class="faint">When exactly is not known: its time cannot be right. It was on this day or before.</div>` : ""}</span></div>`).join("")}</div>`).join("")
-      || `<div class="empty">Nothing was found in the last 7 days.</div>`);
+      || (unread.size ? PAST_UNREAD : `<div class="empty">Nothing was found in the last 7 days.</div>`)));
   }
 
   /* ---------- the second layer ---------- */
@@ -1389,7 +1445,7 @@
 
   // What started the program, and what started that. A shell does what it is told, so this says more than its own name.
   function cxStarted(g) {
-    if (g.verdict.verdict === "safe" || (g.program === "System" && !g.files.length)) return "";     // nothing starts Windows itself
+    if ((g.verdict.verdict === "safe" && !g.old) || (g.program === "System" && !g.files.length)) return "";     // nothing starts Windows itself
     const who = (f) => `${f.name} (${[f.folder, f.signature === "valid" ? `signed by ${f.signer || "somebody"}`
       : f.signature === "not valid" ? "signature not valid" : f.signature === "none in the file" ? "no signature" : "maker not known",
     f.service ? `service ${f.service}` : "", f.tool ? `remote control: ${f.tool}` : ""].filter(Boolean).join(", ")})`;
@@ -1429,6 +1485,7 @@
     if (d.skipped) help.push(`${d.skipped} were not looked at, because too many came at once.`);
     if (d.lost) help.push(`Windows dropped at least ${d.lost} before they could be looked at.`);
     if (d.unlisted) help.push(`${d.unlisted} did not fit in this list, the last one ${cxAgo(d.unlistedAt)}.`);
+    if (d.dropped) help.push(`${d.dropped} that were unusual or suspicious had to make room for newer ones.`);
     $("cx-help").textContent = help.join(" ");
     if (d.unlistedLately) {
       $("cx-live").textContent = "list full: something was left out";
@@ -1456,11 +1513,11 @@
         <td>${esc(g.network)}<div class="faint ip">${g.remotes.slice(0, 2).map(esc).join(", ")}${g.remoteCount > 2 ? ` and ${g.remoteCount - 2}${g.remoteCount >= 50 ? "+" : ""} more` : ""}</div></td>
         <td>${esc(g.protocol.toUpperCase())} ${esc(g.port === -1 ? "many ports" : g.port || "random")}<div class="faint">${g.service ? `usually ${esc(g.service)}` : ""}</div></td>
         <td>${esc(cxAgo(g.last))}<div class="faint">${esc(g.times)} seen</div></td>
-        <td class="cx-why"><span class="chip ${CX_CHIP[v.verdict] || ""}">${esc(v.verdict === "waiting" && !aiOn() ? "not judged, no AI" : v.verdict === "waiting" && d.askLimit ? "not judged yet, limit reached"
+        <td class="cx-why"><span class="chip ${(g.old && v.verdict === "safe" ? "" : CX_CHIP[v.verdict]) || ""}">${esc(v.verdict === "waiting" && !aiOn() ? "not judged, no AI" : v.verdict === "waiting" && d.askLimit ? "not judged yet, limit reached"
             : CX_WORD[v.verdict] || v.verdict)}</span> ${esc(v.why)}
-          <div class="faint">${esc(by)}${g.old ? ` ${v.verdict === "safe" ? "" : "<strong>From before.</strong> "}It was given without ${
-            g.files.length ? "all that is known now about who made this program" : "knowing who made this program"}${
-            aiOn() && g.files.length ? ". The AI is asked again; until then this stays" : ""}.` : ""}</div>
+          <div class="faint">${esc(by)}${g.old ? ` <strong>From before.</strong> It was given without ${
+            g.files.length ? "all that is known now about who made this program and what started it" : "knowing who made this program or what started it"}${
+            aiOn() && (g.files.length || g.starters.length) ? ". The AI is asked again; until then this stays" : ""}.` : ""}</div>
           ${["unusual", "suspicious"].includes(v.verdict) ? askButton(ask) : ""}${aiBlock(aiQuestions.get(ask.key))}</td></tr>`;
     }).join("") || `<tr><td colspan="6" class="empty">${words || which !== "all" ? "No connection matches that." : "Nothing here yet."}</td></tr>`);
     each($("cx-rows"), "[data-ask]").forEach((b) => b.addEventListener("click", () => askAI(b.dataset.ask, b)));
@@ -1488,7 +1545,7 @@
     const back = hold(btn);
     if (btn) btn.disabled = true;
     const res = await post(where, body);
-    if (res.ok && done) notice(done, true);
+    if (res.ok && (res.warning || done)) notice(res.warning || done, !res.warning);
     if (where === "/api/respond" && (res.ok || body.action === "mode")) respTouched = 0;
     if (btn) btn.disabled = false;
     await refresh();
@@ -1579,7 +1636,7 @@
     if (res.ok && res.warning) notice(res.warning);
     else if (res.ok) {
       notice(bucket === "vpns" ? (action === "add" ? "Marked as expected." : "You will be alerted about it again.")
-        : bucket === "own" ? (action === "add" ? "Confirmed as yours." : "No longer confirmed as yours.")
+        : bucket === "own" ? (action === "add" ? "Confirmed as yours." : "Not yours: you are told each day that it is used.")
         : action === "add" ? `Trusted: ${value}. Its alerts go at the next look.` : `No longer trusted: ${value}.`, true);
     }
     await refresh();
@@ -1589,11 +1646,15 @@
 
   // These blocks are firewall rules and stay until removed, so they are only
   // ever an explicit click. The AI firewall's own blocks are temporary.
-  async function setBlock(ip, action, reason, btn) {
+  async function setBlock(ip, action, reason, btn, anyway = false) {
     const label = btn && btn.textContent, back = hold(btn);
     if (btn) { btn.disabled = true; btn.textContent = action === "block" ? "Blocking…" : "…"; }
-    const res = await post("/api/block", { action, ip, reason });
-    if (res.ok && res.warning) notice(`Saved, but it may do nothing: ${res.warning}`);
+    const res = await post("/api/block", { action, ip, reason, anyway });
+    if (res.ask === "lifeline") {
+      notice(`Not done: ${res.error} If you are sure, for example because a machine that you do not know calls itself your router:`,
+             false, "Block it all the same", () => setBlock(ip, action, reason, null, true));
+    }
+    if (res.ok && res.warning) notice(action === "block" ? `Saved, but it may do nothing: ${res.warning}` : res.warning);
     else if (res.ok) notice(action === "block" ? `Block rule added for ${res.ip}, until you undo it. Windows Firewall should now stop what comes in from it, on every network. That was not tried out.${
       res.ip.includes(":") ? " A device with such an IPv6 address has others, and may come back with one of those." : ""}`
       : `No longer blocked: ${res.ip}.`, true);
@@ -1628,11 +1689,17 @@
           ${askedTwice(t) ? "" : "If you are using this PC through it right now, you lose the connection."}
           ${t.installed && !twice ? "" : `<br>Where it is: ${esc(t.path)}`}`;
 
+  const stepsOf = new Set();        // whose steps were opened again
   function renderTools(r) {
-    const asked = r.running.filter((t) => !t.mine && !t.stopped), told = r.stopped.filter((t) => !t.read);
+    const asked = r.running.filter((t) => !t.mine && !t.stopped);
+    // One that could not be closed stays here, and what was read once can be opened again
+    const shown = (t) => t.left || !t.read || stepsOf.has(t.tool), told = r.stopped.filter(shown);
     if (toolAsk && !asked.some((t) => t.tool === toolAsk.id)) toolAsk = null;
     const same = (t) => r.running.filter((o) => o.tool === t.tool && !o.mine).length > 1;
-    draw($("tools"), asked.map((t) => `
+    // Any program can start hundreds of copies: three of each are shown, and first those that can be closed here.
+    const by = {}, more = (t) => (by[t.tool][2] === t ? by[t.tool].length - 3 : 0);
+    asked.sort((a, b) => a.byName - b.byName).forEach((t) => (by[t.tool] = by[t.tool] || []).push(t));
+    draw($("tools"), asked.filter((t) => by[t.tool].indexOf(t) < 3).map((t) => `
       <section class="scam">
         <h2>${esc(t.name)} ${t.fresh && Date.now() / 1000 - t.since < 600 ? "has just started" : "is running"}</h2>
         <p>It can let someone else see and control this PC.</p>
@@ -1643,7 +1710,8 @@
           : t.out ? "It has connected to the internet. That is how somebody can get in. Whether somebody is in cannot be seen from here."
           : "It has not been seen connecting to the internet yet."}</p>
         ${toolButtons(t)}
-        <p class="scam-small">${toolNote(t, same(t))}</p>
+        <p class="scam-small">${toolNote(t, same(t))}</p>${more(t) > 0
+          ? `<p><strong>${more(t)} more of that name ${more(t) === 1 ? "is" : "are"} running and not shown here.</strong></p>` : ""}
       </section>`).join("") + told.map((t) => `
       <section class="scam ${t.left ? "" : "is-done"}">
         <h2>${t.left ? `${esc(t.name)} could not be closed` : `${esc(t.name)} is closed`}</h2>
@@ -1657,14 +1725,17 @@
           <li>Have somebody you trust look at this PC before you use it for money again.</li>
         </ol>
         <div class="row">
-          <button class="btn big" data-tool="read" data-id="${esc(t.tool)}">I have read this</button>
+          ${t.left ? "" : `<button class="btn big" data-tool="${t.read ? "fold" : "read"}" data-id="${esc(t.tool)}">I have read this</button>`}
           <button class="btn" data-tool="undo" data-id="${esc(t.tool)}">Undo: let ${esc(t.name)} run again</button>
         </div>
         <p class="scam-small">It stays closed while FirewallMate is running.${r.unsaved
-          ? " This could not be saved, so it ends when FirewallMate restarts." : ""}</p>
+          ? " This could not be saved, so it ends when FirewallMate restarts." : ""}
+          To uninstall it, disconnect from the internet, press Undo here, and then uninstall it under Installed apps
+          in Windows. Before that, its uninstaller can be closed too.</p>
       </section>`).join(""));
     const known = [
-      ...r.stopped.filter((t) => t.read).map((t) => `<span class="chip">Kept closed: ${esc(t.name)}
+      ...r.stopped.filter((t) => !shown(t)).map((t) => `<span class="chip">Kept closed: ${esc(t.name)}
+        <button class="btn" data-tool="steps" data-id="${esc(t.tool)}">What to do now</button>
         <button class="btn" data-tool="undo" data-id="${esc(t.tool)}">Let it run again</button></span>`),
       ...r.running.filter((t) => t.mine).map((t) => `<span class="chip">${esc(t.name)} is running; you use it yourself
         <button class="btn" data-tool="notmine" data-id="${esc(t.tool)}" data-place="${esc(t.place)}">Warn me again</button></span>`)];
@@ -1675,7 +1746,8 @@
       b.disabled = true;
       if (does === "sure") b.textContent = "Closing it…";
       const sure = does === "sure";
-      const res = does === "leave" ? {}
+      if (does === "steps") stepsOf.add(id); else stepsOf.delete(id);
+      const res = ["leave", "steps", "fold"].includes(does) ? {}
         : await post("/api/remote", { action: sure ? "stop" : does, tool: id, place: b.dataset.place, sure });
       toolAsk = res.ask ? { id, ask: res.ask } : null;
       await refresh();
@@ -1718,7 +1790,8 @@
 
     const used = l.groups.filter((g) => g.inUse).length;
     $("lists-count").textContent = l.on ? `${l.groups.reduce((n, g) => n + (g.inUse ? g.entries : 0), 0)} in use` : "off";
-    $("lists-state").textContent = !l.on ? "off: no list is downloaded or compared"
+    $("lists-state").textContent = l.known === false ? "the settings cannot be read: no list is downloaded or compared"
+      : !l.on ? "off: no list is downloaded or compared"
       : l.running ? "downloading…" : used === l.groups.length ? "on" : used ? "on, but one list is missing" : "on, no list yet";
     $("lists-state").className = `chip ${l.on && used === l.groups.length ? "c-good" : l.on && !l.running ? "c-warn" : ""}`;
     const hours = [...Array(24).keys()].map((h) => `${String(h).padStart(2, "0")}:00`);
@@ -1738,7 +1811,7 @@
       l.leftOut ? `${l.leftOut} more connections with listed addresses did not fit in the list.` : ""].filter(Boolean).join(" "));
     draw($("lists-rows"), l.groups.map((g) => `<tr>
       <td>${out(g.link, g.name)}<br><span class="dim">${esc(g.about)}. ${esc(g.note || g.credit)}</span></td>
-      <td class="num">${g.entries || "–"}</td>
+      <td class="num">${esc(g.entries || "–")}</td>
       <td>${g.age === null ? "never" : esc(agoSeconds(Date.now() / 1000 - g.age))}</td>
       <td>${!l.on ? "not used" : g.inUse ? "in use" : g.age === null ? "none yet" : "too old, not used"}${
         g.problem && l.on ? `<br><span class="dim">Last download: ${esc(g.problem)}${g.inUse ? ". The one before stays in use" : ""}.</span>` : ""}</td>
@@ -1758,6 +1831,7 @@
       : p.kind === "program" && p.setUp ? "needs a newer FirewallMate"
       : p.expired ? `out of date since ${p.expires}` : !p.setUp ? "as it came with the program"
       : p.fault || p.gone ? "the downloaded one is not in use"
+      : p.kind === "held" ? "no check can be made"
       : p.kind && p.kind !== "same" && p.kind !== "updated" ? "last check failed" : "up to date as far as known");
     $("patterns-state").className = `chip ${p.running ? "" : p.expired || p.failingDays || p.fault || p.gone
       || (p.setUp && p.kind && p.kind !== "same" && p.kind !== "updated") ? "c-warn" : p.version ? "c-good" : ""}`;
@@ -1772,6 +1846,7 @@
       ? `${have}. Pattern updates are not set up in this version of FirewallMate: the patterns come with the program and are renewed with it. Nothing is downloaded.`
       : p.running ? `${have}. Looking for a newer one…`
       : p.kind === "program" ? `${checked}a newer database is there, but ${p.problem}. Update FirewallMate to get it. ${have} stays in use.`
+      : p.kind === "held" ? `No newer one can be looked for: ${p.problem}. ${have} stays in use.`
       : p.problem ? `${checked}the update failed: ${p.problem}. ${have} stays in use.`
       : p.result ? `${checked}${p.result}`
       : `${have}. ${p.daily ? "No check has been made yet: the first one comes a few minutes after the start." : "No check has been made yet."}`);
@@ -1780,6 +1855,7 @@
         p.downloaded ? "downloaded" : "as it came with the program"}.` : "",
       p.changed ? `What the last update changed: ${p.changed}.` : "",
       p.expired && p.setUp ? `It is past that date. Its patterns stay in use. ${p.kind === "program" ? "The newer one needs a newer FirewallMate."
+        : p.kind === "held" ? "No newer one can be looked for now."
         : !p.daily ? "The daily check is off, so no newer one was looked for: press Update now."
         : p.problem ? "The last check failed. If that goes on, somebody may be keeping updates from this PC: press Update now."
         : p.kind === "updated" ? "The last check brought a newer one, and that is out of date too: none was published since, or somebody hands an old one to this PC."
@@ -1789,7 +1865,7 @@
       p.gone ? `This PC has had version ${p.remembered}, and that file is missing or damaged. Nothing older than it is taken.` : "",
       p.fault ? `${p.fault[0].toUpperCase()}${p.fault.slice(1)}.` : "",
       p.setUp && !p.daily ? "The daily check is off: a newer database comes only when you press Update now." : "",
-      p.setUp && p.daily ? `A newer one is looked for ${p.expired && p.kind !== "program" ? "every two hours" : "once a day"}.` : ""].filter(Boolean).join(" "));
+      p.setUp && p.daily && p.kind !== "held" ? `A newer one is looked for ${p.expired && p.kind !== "program" ? "every two hours" : "once a day"}.` : ""].filter(Boolean).join(" "));
   }
 
   /* ---------- main loop ---------- */
@@ -1841,6 +1917,8 @@
     if (c.critical) $("n-crit").textContent = c.critical;
     if (c.warning) $("n-warn").textContent = c.warning;
     set("n-peers", state.zt.peerCount, "is-good");
+    // "none" is not what is known when ZeroTier could not be read. Where it is switched off, it is
+    if ((state.errors || {}).zt || (state.errors || {}).zerotier) $("n-peers").textContent = "–";
 
     $("mast-sub").textContent = state.zt.address ? `ZeroTier node ${state.zt.address}` : "a second pair of eyes on your firewall";
     $("foot-host").textContent =
@@ -1879,6 +1957,7 @@
     $("btn-notify").setAttribute("aria-pressed", String(Boolean(state.notify)));
     $("btn-notify").title = state.notify ? "Press to switch them off. This page and the history go on." : "Press to switch them on";
     blockProblem = state.blockProblem || "";
+    asksFirst = state.asksFirst === true;
     aiState = state.advisor || {};
     part("what could not be checked", () => renderBanners(state));
     part("hidden findings", () => renderHidden(state.hidden || []));
@@ -1890,15 +1969,17 @@
     part("remote-control programs", () => { if (state.remote) renderTools(state.remote); });
     part("what was found", () => renderAlerts(state.events, state.ok, state.stale || (state.unchecked || []).length > 0,
       state.eventsLeftOut, state.starting), () => renderTitles(state.events));
-    const unmade = state.errors || {};
-    part("ZeroTier", () => drawSchematic(state));
+    // Not made here, or already missing in what was read: either way an empty list is no answer.
+    const unmade = state.errors || {}, noConns = unmade.connections || unmade.tcp, noNets = unmade.zerotier || unmade.zt;
+    const noVpns = ["other VPNs", "network adapters", "WireGuard", "OpenVPN"].some((what) => (state.unchecked || []).includes(what));
+    part("ZeroTier", () => drawSchematic(state, noNets, noConns));
     if (Array.isArray(state.sensitivePorts)) SENSITIVE = new Set(state.sensitivePorts);
     part("Reaching in now", () => renderConns(state.ztConnections || [], state.inboundElsewhere || [], state.connectionsLeftOut,
-      unmade.connections));
-    part("ZeroTier networks", () => renderNets(state.zt.networks, unmade.zerotier));
-    part("ZeroTier devices", () => renderPeers(state.zt.peers, state.zt, unmade.zerotier));
-    part("VPNs on this PC", () => renderVpns(state.vpns || [], state.allowlist || {}, unmade.vpns));
-    part("Trusted", () => renderAllowlist(state.allowlist, state.accountAddresses || [], (state.ztMoved || []).filter((m) => m.held)));
+      noConns));
+    part("ZeroTier networks", () => renderNets(state.zt.networks, noNets));
+    part("ZeroTier devices", () => renderPeers(state.zt.peers, state.zt, noNets));
+    part("VPNs on this PC", () => renderVpns(state.vpns || [], state.allowlist || {}, unmade.vpns, noVpns, unmade.trusted));
+    part("Trusted", () => renderAllowlist(state.allowlist, state.accountAddresses || [], (state.ztMoved || []).filter((m) => m.held), unmade.trusted));
     part("AI second opinion", () => renderAdvice(state.advice, state.advisor));
     part("AI firewall", () => renderResponse(state.response));
     loadConnections();
@@ -2002,6 +2083,8 @@
   refresh();
   setInterval(() => { if (signedIn.due() && !waiting) refresh(); }, 4000);
   fwLoad(false);
-  setInterval(fwKeep, 60000);
-  document.addEventListener("visibilitychange", fwKeep);
+  for (const keep of [fwKeep, pastKeep]) {
+    setInterval(keep, 60000);
+    document.addEventListener("visibilitychange", keep);
+  }
 })();

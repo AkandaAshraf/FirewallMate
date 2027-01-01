@@ -398,6 +398,11 @@ SIGNED_IN = [
           ("known-by-its-port", "127.0.0.1", "51154", {"srcPort": "51154"}, ""))),
     Case("session-through-a-tunnel-that-only-one-log-has", "the Security log has no word of it", "critical",
          "remote-logon", once(rdpEvents=[session(-1, "127.0.0.1", "logon")])),
+    *(Case(f"remote-desktop-that-only-its-own-log-has-{name}", "the Security log has no word of it", "critical",
+           "remote-logon", once(rdpEvents=[session(-3, there, kind)]), trusted=trust)
+      for name, there, kind, trust in (
+          ("from-the-internet", FAR, "logon", {}), ("over-zerotier", PEER, "reconnect", {}),
+          ("with-trust", NEAR, "logon", {"ips": [NEAR], "users": ["alex"]}))),
     Case("remote-desktop-taken-up-again", "somebody went back to a session that was only disconnected", "critical",
          "remote-logon", once(netLogons=[sign_in(-1, NEAR, ltype="7")])),
     Case("remote-desktop-with-trust", "a trusted account at a trusted address, but over Remote Desktop", "critical",
@@ -422,6 +427,9 @@ SIGNED_IN = [
          once(netLogons=[sign_in(-1, NEAR, ltype="8")])),
     Case("success-in-clear-text-without-an-address", "a password sent as it is, as over SSH", "warning",
          "remote-logon", once(netLogons=[sign_in(-1, "-", ltype="8", process="sshd.exe", remoteCaller=False)])),
+    *(Case(f"success-over-ssh-with-a-key-type-{ltype}", "the SSH server checked a key, so Windows saw no password",
+           "warning", "remote-logon", once(netLogons=[sign_in(-1, "-", ltype=ltype, process="sshd-session.exe",
+                                                              remoteCaller=False)])) for ltype in "34"),
     Case("success-without-an-address", "Windows kept no address, only the name of another machine", "warning",
          "remote-logon", once(netLogons=[sign_in(-1, "-", workstation="KIOSK-1")])),
     Case("success-of-a-trusted-account-elsewhere", "a trusted account signs in from an address it never used",
@@ -586,6 +594,9 @@ CONTROLLED = [
          "remote-tool", (Step(0, programs={91_000_001: (INSTALLED + "TeamViewer\\TeamViewer_Service.exe", Facts())}),)),
     Case("downloaded-remote-control-was-running-before", "one from Downloads runs already when the watch begins",
          "critical", "remote-tool", (Step(0, programs={91_000_001: (DOWNLOADS + "x.exe", Facts("AnyDesk"))}),)),
+    Case("remote-control-from-an-open-folder-of-windows", "one from a folder of Windows that is open to all runs "
+         "already when the watch begins", "critical", "remote-tool",
+         (Step(0, programs={91_000_001: ("C:\\Windows\\Temp\\x.exe", Facts("AnyDesk"))}),)),
     Case("remote-control-renamed-to-its-viewer", "the part that lets others in has the name of the one that only looks",
          "critical", "remote-tool", starts(DOWNLOADS + "rutview.exe", Facts(
              "Remote Utilities - Host", original="rutserv.exe", signer="Remote Utilities LLC"))),

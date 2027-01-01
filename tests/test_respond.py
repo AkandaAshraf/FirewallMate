@@ -104,6 +104,17 @@ def test_advice_only_never_blocks(rig):
         rig.r.approve(case["id"], allowed)
 
 
+def test_a_suggestion_from_before_is_closed_by_the_choice_of_advice_only(rig):
+    case = rig.decide("block_hour")
+    rig.r.consider([finding(FRIEND)], allowed)
+    rig.r.set_mode("advise", GOOD_LAYER)
+    with pytest.raises(respond.RespondError, match="no longer open"):
+        rig.r.approve(case["id"], allowed)
+    states = {c["source"]: (c["state"], c["note"]) for c in rig.r.view(GOOD_LAYER)["cases"]}
+    assert states[BAD][0] == "closed" and "advice only" in states[BAD][1] and rig.blocks.held == {}
+    assert states[FRIEND][0] == "waiting"               # the AI can still say what it thinks of this one
+
+
 def test_automatic_blocks_by_itself_and_says_so(rig):
     rig.auto()
     assert rig.decide("block_day")["state"] == "blocked" and rig.blocks.held == {BAD: 86400}
@@ -112,12 +123,40 @@ def test_automatic_blocks_by_itself_and_says_so(rig):
 
 
 def test_without_a_word_about_routers_those_of_the_last_look_count(rig):
-    rig.r.release(lambda ip: "", [ROUTER])
+    there = respond.place_of({"routers": [ROUTER]})
+    rig.r.release(lambda ip: "", there)
     rig.r.approve(rig.decide("block_hour")["id"], allowed)
-    assert rig.r._routers_then[BAD] == {ROUTER}
+    assert rig.r._place_then[BAD] == there
     rig.r.lift(BAD)
-    rig.r.approve(rig.decide("block_hour", finding(key="later"))["id"], allowed, routers=["192.0.2.1", 7, None])
-    assert rig.r._routers_then[BAD] == {"192.0.2.1"}
+    rig.r.approve(rig.decide("block_hour", finding(key="later"))["id"], allowed,
+                  place=respond.place_of({"routers": ["192.0.2.1", 7, None], "netKinds": [7, {"ip": "192.0.2.9"}]}))
+    assert rig.r._place_then[BAD] == ({"192.0.2.1"}, {"192.0.2.9"})
+
+
+def test_a_network_without_a_router_is_not_known_by_an_address_that_this_pc_takes_along():
+    def place(*own):
+        return respond.place_of({"netKinds": [{"ip": ip} for ip in own],
+                                 "ztInterfaces": [{"ifIndex": 9, "ips": ["10.10.10.201"]}]})
+    along = ["fe80::5", "169.254.7.7", "10.10.10.201"]
+    there = place("192.168.50.20", *along)
+    assert there.own == {"192.168.50.20"} and there.still(place("192.168.50.20"))
+    assert not there.still(place("192.168.77.20", *along))
+    # where there is nothing else, they count: a blocked machine must not free itself as a new router
+    assert place(*along).own == {*along} and place(*along).still(place("fe80::5"))
+    assert place("rubbish", "192.168.50.20").own == {"192.168.50.20"}
+
+
+@pytest.mark.parametrize("why, asked", [(respond.A_LIFELINE, True), ("it is on your trusted list", False)])
+def test_what_was_the_router_for_a_moment_is_asked_about_again_when_it_goes_on(rig, why, asked):
+    rig.auto()
+    assert rig.decide("block_day", finding(count=9, newest=5))["state"] == "blocked"
+    rig.r.release(lambda ip: why, respond.place_of({"routers": [ROUTER]}))
+    assert rig.blocks.held == {}
+    rig.now += 600
+    rig.r.consider([finding(count=9, newest=5)], allowed)           # still in the log, and no more than that
+    assert rig.r.next_case() is None
+    rig.r.consider([finding(count=9, newest=6)], allowed)
+    assert (rig.r.next_case() is not None) is asked
 
 
 @pytest.mark.parametrize("choice", ["nothing", "notify"])
@@ -354,7 +393,7 @@ def test_automatic_blocks_are_limited_per_hour(rig, monkeypatch):
 def test_the_ai_is_asked_a_limited_number_of_times(rig):
     asked = 0
     for n in range(40):
-        rig.r.consider([finding(f"203.0.113.{n + 1}")], allowed)
+        rig.r.consider([finding(f"198.18.{n + 1}.9")], allowed)
         case = rig.r.next_case()
         if case:
             rig.r.taken(case["id"])
@@ -413,6 +452,141 @@ def test_stop_ends_everything_and_stays_stopped(rig):
     assert rig.r.stop() == 1
     assert rig.blocks.held == {} and rig.r.next_case() is None
     assert respond.Responder(PretendBlocks()).mode == "advise"          # after a restart too
+
+
+def test_blocks_lifted_all_at_once_are_not_made_again_by_themselves(rig):
+    rig.auto()
+    rig.decide("block_hour")
+    rig.r.stop()
+    rig.r = rig.responder(rig.blocks)                   # it is remembered after a restart too
+    rig.auto()
+    case = rig.decide("block_hour", finding(key="another"))
+    assert case["state"] == "suggested" and "you lifted a block" in case["note"] and rig.blocks.held == {}
+    assert rig.decide("block_hour", finding(FRIEND))["state"] == "blocked"
+
+
+def next_source(r, *events):
+    r.consider(list(events), allowed)
+    case = r.next_case()
+    return case and r._cases[case["id"]]["source"]
+
+
+WORSE = {**finding(), "key": "worse", "severity": "critical"}
+SAME = {**finding(), "key": "same"}
+
+
+def test_a_worse_finding_is_not_closed_by_the_answer_to_the_one_before_it(rig):
+    """It came after the question was given out, so the question is not about it."""
+    milder = finding(severity="warning")
+    rig.r.consider([milder], allowed)
+    first = rig.r.next_case()
+    rig.r.consider([milder, WORSE], allowed)
+    for word in (rig.r.taken, lambda ident: rig.r.failed(ident, "it is gone")):
+        with pytest.raises(respond.RespondError, match="more to it by now"):
+            word(first["id"])
+    assert rig.r.view(GOOD_LAYER)["asksLeft"] == respond.ASKS_PER_HOUR
+    assert rig.r.next_case() == {"id": first["id"], "key": "worse", "warning": True}
+    rig.r.taken(first["id"])
+    rig.r.decide(first["id"], "nothing", "", "claude", allowed, "")
+    assert next_source(rig.r, milder, WORSE) is None                # that answer was about both
+
+
+@pytest.mark.parametrize("doubt", [True, False])
+def test_what_joins_a_question_that_was_given_out_is_asked_about_later(rig, doubt):
+    rig.r.consider([finding(mayBeOurs=doubt)], allowed)
+    first = rig.r.next_case()["id"]
+    rig.r.consider([finding(mayBeOurs=doubt), SAME], allowed)
+    rig.r.taken(first)
+    assert rig.r._cases[first]["doubt"] is doubt
+    rig.r.decide(first, "nothing", "", "claude", allowed, "")
+    rig.r.consider([finding(mayBeOurs=doubt), SAME], allowed)
+    assert rig.r.next_case()["key"] == "same"
+
+
+def test_only_the_case_that_was_given_out_can_be_closed(rig):
+    rig.r.consider([finding(), finding(FRIEND)], allowed)
+    given = rig.r.next_case()["id"]
+    other = next(ident for ident in rig.r._cases if ident != given)
+    for word in (rig.r.taken, lambda ident: rig.r.failed(ident, "it is gone")):
+        with pytest.raises(respond.RespondError):
+            word(other)
+    rig.r.failed(given, "it is gone")
+    with pytest.raises(respond.RespondError):
+        rig.r.taken(other)                                          # and one was given out once
+    assert rig.r.next_case()["id"] == other
+
+
+@pytest.mark.parametrize("when", ["waiting", "asking", "suggested"])
+@pytest.mark.parametrize("mode", ["ask", "auto"])
+def test_what_was_stopped_is_looked_at_again_when_a_mode_is_chosen_that_acts(rig, when, mode):
+    rig.r.consider([finding()], allowed)
+    if when != "waiting":
+        rig.r.taken(case := rig.r.next_case()["id"])
+        if when == "suggested":
+            rig.r.decide(case, "block_hour", "", "claude", allowed, "")
+    rig.r.stop()
+    assert next_source(rig.r, finding()) is None            # nothing is asked while it is stopped
+    rig.r.proven = "2026-01-01"
+    rig.r.set_mode(mode, GOOD_LAYER)
+    assert next_source(rig.r, finding()) == BAD
+    rig.r.failed(rig.r.next_case()["id"], "gone")           # and it is one case, not two
+    assert [c["source"] for c in rig.r.view(GOOD_LAYER)["cases"]] == [BAD]
+
+
+def test_what_was_only_advised_is_looked_at_again_when_a_mode_is_chosen_that_acts(rig):
+    assert rig.decide("block_hour")["state"] == "suggested"
+    rig.r.set_mode("advise", GOOD_LAYER)                    # one that was suggested before
+    assert "nothing is blocked" in rig.decide("block_hour", finding(FRIEND))["note"]            # and one since
+    rig.r.set_mode("ask", GOOD_LAYER)
+    assert {rig.decide("block_hour", event)["source"] for event in (finding(), finding(FRIEND))} == {BAD, FRIEND}
+
+
+def test_what_was_decided_is_not_looked_at_again_because_the_mode_changes(rig):
+    """By the AI, by the owner who closed a suggestion, and by the owner who lifted a block."""
+    other, third = "198.51.100.7", "198.51.100.8"
+    rig.decide("nothing", finding(other))
+    rig.r.dismiss(rig.decide("block_hour", finding(third))["id"])
+    rig.auto()
+    rig.r.consider([finding()], allowed)
+    rig.r.taken(case := rig.r.next_case()["id"])
+    rig.r.consider([finding(key="more")], allowed)          # waits while its address is blocked
+    assert rig.r.decide(case, "block_hour", "", "claude", allowed, "")["state"] == "blocked"
+    rig.r.stop()
+    rig.auto()
+    assert next_source(rig.r, finding(), finding(key="more"), finding(other), finding(third)) is None
+
+
+def test_what_the_ai_judged_since_it_was_put_aside_is_not_looked_at_again(rig):
+    rig.r.set_mode("advise", GOOD_LAYER)
+    rig.decide("block_hour", finding(severity="warning"))
+    assert rig.decide("nothing")["note"] == "the AI saw no need to act"         # it got worse, and was asked about
+    rig.r.set_mode("ask", GOOD_LAYER)
+    assert next_source(rig.r, finding()) is None
+
+
+def test_what_was_put_aside_while_the_settings_were_held_is_looked_at_again(held):
+    spared = "203.0.113.9"                              # its block was lifted: that is in the file
+    assert core.note_down(core.DATA / "respond-asked.json", [])
+    r = respond.Responder(PretendBlocks(), clock=lambda: NOW, wall=lambda: NOW)
+    for source in (BAD, spared):
+        r.consider([finding(source)], allowed)
+        r.taken(case := r.next_case()["id"])
+        assert r.decide(case, "block_hour", "", "claude", allowed, "")["state"] == "closed"
+    held.clear()
+    assert next_source(r, finding(spared), finding()) == BAD and r.mode == "auto"
+    assert [c["source"] for c in r._cases.values() if c["state"] == "waiting"] == [BAD]
+
+
+def test_a_block_that_stop_could_not_lift_does_not_count_as_lifted(rig, monkeypatch):
+    rig.auto()
+    rig.decide("block_hour")
+
+    def stuck():
+        raise respond.WfpError("Windows refused")
+    monkeypatch.setattr(rig.blocks, "close", stuck)
+    with pytest.raises(respond.RespondError, match="Windows refused"):
+        rig.r.stop()
+    assert rig.r._spared == {} and rig.blocks.held and rig.responder(PretendBlocks()).mode == "advise"
 
 
 def test_a_suggestion_can_be_dismissed_or_grows_old(rig):
@@ -502,6 +676,122 @@ def test_a_choice_made_while_the_settings_were_held_is_not_undone_by_them(held, 
     r.consider([], allowed)
     assert r.mode == "advise" and set(r._spared) == {"203.0.113.8", "203.0.113.9"} and r._auto == [NOW - 40, NOW - 5]
     assert respond.Responder(PretendBlocks(), clock=lambda: NOW, wall=lambda: NOW).mode == "advise"
+
+
+def test_a_failed_test_that_writes_over_a_mode_nobody_could_read_is_told(held):
+    told = []
+    r = respond.Responder(PretendBlocks(), clock=lambda: NOW, wall=lambda: NOW,
+                          tell=lambda title, text: told.append(title))
+    r.tested(True, GOOD_LAYER)
+    r.consider([], allowed)
+    assert not told                                     # that one leaves the mode in the file
+    r.tested(False, GOOD_LAYER)
+    held.clear()
+    for _ in range(2):
+        r.consider([], allowed)
+    assert r.mode == "advise" and told == ["⚠️ Your response settings are lost"]
+    later = respond.Responder(PretendBlocks(), clock=lambda: NOW, wall=lambda: NOW)
+    for one in (r, later):
+        assert "what you had chosen is not known" in one.view(GOOD_LAYER)["settingsLost"]
+    r.set_mode("advise", GOOD_LAYER)
+    r.readable = False
+    r.tested(False, GOOD_LAYER)                         # the owner had chosen by then
+    assert r.view(GOOD_LAYER)["settingsLost"] == ""
+
+
+def test_while_the_settings_are_held_nothing_that_could_do_less_is_done_without_a_yes(held):
+    r = respond.Responder(PretendBlocks(), clock=lambda: NOW, wall=lambda: NOW)
+    assert r.does_less("ask") and r.does_less("advise") and r.busy() and not r.does_less("nonsense")
+    for do in (lambda: r.set_mode("advise", GOOD_LAYER, asked=False),
+               lambda: r.set_mode("ask", GOOD_LAYER, asked=False), lambda: r.stop(asked=False)):
+        with pytest.raises(respond.RespondError) as refused:
+            do()
+        assert str(refused.value) == respond.CHANGED
+    held.clear()
+    r.consider([], allowed)
+    assert r.mode == "auto" and r.does_less("ask") and not r.does_less("auto")
+
+
+def test_a_mode_chosen_while_the_settings_are_held_is_in_the_history(held):
+    r = respond.Responder(PretendBlocks(), clock=lambda: NOW, wall=lambda: NOW)
+    with pytest.raises(respond.RespondError, match="could not be saved"):
+        r.set_mode("advise", GOOD_LAYER)
+    assert "Response mode set to advise" in core.EVENTS_LOG.read_text(encoding="utf-8")
+    assert not r.does_less("advise")                    # it is known now
+
+
+def test_a_block_test_that_went_well_while_the_settings_were_held_leaves_the_mode_in_them(held):
+    r = respond.Responder(PretendBlocks(), clock=lambda: NOW, wall=lambda: NOW)
+    r.tested(True, GOOD_LAYER)
+    tested = r.proven
+    held.clear()
+    r.consider([], allowed)
+    later = respond.Responder(PretendBlocks(), clock=lambda: NOW, wall=lambda: NOW)
+    for one in (r, later):
+        assert (one.mode, one.proven, one.proven_with) == ("auto", tested, GOOD_LAYER[1]) and tested != "2026-01-01"
+
+
+@pytest.fixture
+def full(monkeypatch):
+    """Nothing can be written as a new file, until `full.clear()`."""
+    write, disk = core._atomic_write, [True]
+
+    def writing(target, text):
+        if disk:
+            raise OSError(28, "No space left")
+        write(target, text)
+    monkeypatch.setattr(core, "_atomic_write", writing)
+    yield disk
+    core._storage("cannot write the response settings", None)
+
+
+def test_automatic_is_not_switched_on_while_its_limits_cannot_be_kept(rig, full):
+    """It would hold every block back, and the page would say that it is on."""
+    rig.r.proven = "2026-01-01"
+    with pytest.raises(respond.RespondError, match="Automatic was not switched on"):
+        rig.r.set_mode("auto", GOOD_LAYER)
+    assert rig.r.view(GOOD_LAYER)["mode"] == rig.r.mode == "ask" and rig.r.auto_problem(GOOD_LAYER) == ""
+    assert not core.EVENTS_LOG.exists() or "set to auto" not in core.EVENTS_LOG.read_text(encoding="utf-8")
+    assert respond.Responder(PretendBlocks()).view(GOOD_LAYER)["autoProblem"] != respond.LOST      # it was never on
+    full.clear()
+    rig.r.set_mode("auto", GOOD_LAYER)
+    assert rig.r.mode == "auto" and respond.Responder(PretendBlocks()).mode == "auto"
+    assert "set to auto" in core.EVENTS_LOG.read_text(encoding="utf-8")
+
+
+def test_what_was_chosen_before_is_what_a_restart_finds_when_automatic_could_not_be_switched_on(rig, full):
+    """On the full disk the file is made to say that Automatic was lost. It was never on."""
+    full.clear()
+    rig.r.set_mode("advise", GOOD_LAYER)
+    full.append(True)
+    rig.r.proven = "2026-01-01"
+    with pytest.raises(respond.RespondError, match="Automatic was not switched on"):
+        rig.r.set_mode("auto", GOOD_LAYER)
+    later = respond.Responder(PretendBlocks())
+    assert later.mode == rig.r.mode == "advise" and later.view(GOOD_LAYER)["autoProblem"] != respond.LOST
+
+
+def test_automatic_that_was_on_before_the_disk_was_full_stays_on_and_says_that_it_asks(rig, full):
+    full.clear()
+    rig.auto()
+    full.append(True)
+    assert rig.decide("block_hour")["state"] == "suggested"             # this one could not be counted
+    with pytest.raises(respond.RespondError, match="Automatic is on, but it asks you first"):
+        rig.r.set_mode("auto", GOOD_LAYER)
+    assert rig.r.mode == "auto"
+
+
+def test_automatic_chosen_while_the_settings_are_held_leaves_them_to_be_read(held):
+    """What the file says counts again as soon as it can be read, as if nothing had been pressed."""
+    path, before = core.DATA / "respond.json", (core.DATA / "respond.json").read_bytes()
+    r = respond.Responder(PretendBlocks(), clock=lambda: NOW, wall=lambda: NOW)
+    r.proven = "2026-01-01"
+    with pytest.raises(respond.RespondError, match="Automatic was not switched on"):
+        r.set_mode("auto", GOOD_LAYER)
+    assert r.mode == "advise" and path.read_bytes() == before
+    held.clear()
+    r.consider([], allowed)
+    assert r.mode == "auto" and r._auto == [NOW - 40] and "203.0.113.9" in r._spared
 
 
 def test_a_full_disk_does_not_stop_the_stop_button(rig, monkeypatch):
@@ -624,6 +914,17 @@ def whole(sentinel, healthy, monkeypatch):
         return whole.reply
     monkeypatch.setattr(advisor, "ask", ask)
     return whole
+
+
+@pytest.mark.parametrize("first_look", [{}, {"firewallOwnersRead": False}], ids=["known", "not known at first"])
+def test_a_block_test_is_kept_with_the_firewall_that_was_in_charge(whole, healthy, monkeypatch, first_look):
+    app, now = whole.app, fwcheck.first_layer(healthy)
+    monkeypatch.setattr(app.poller, "_snapshot", {**healthy, **first_look})
+    assert app._not_for_the_test(BAD) == ""
+    # a look that fails while the test runs says nothing about the firewall
+    monkeypatch.setattr(app.poller, "_snapshot", healthy if first_look else {**healthy, "stale": True})
+    app._tested(True)
+    assert now[0] and whole.responder.proven_with == now[1] and whole.responder.auto_problem(now) == ""
 
 
 def test_from_finding_to_block_and_back(whole):
@@ -882,7 +1183,7 @@ def test_the_limits_and_a_lifted_block_outlast_a_restart(rig, set_by):
 def test_setting_the_clock_frees_no_limit(rig, set_by):
     rig.auto()
     for n in range(respond.AUTO_BLOCKS_PER_HOUR):
-        assert rig.decide("block_hour", finding(f"203.0.113.{n + 1}"))["state"] == "blocked"
+        assert rig.decide("block_hour", finding(f"198.18.{n + 1}.9"))["state"] == "blocked"
     rig.clock_set_by = set_by
     case = rig.decide("block_hour", finding("203.0.113.8"))
     assert case["state"] == "suggested" and "limit for automatic blocks" in case["note"]
@@ -938,7 +1239,7 @@ def test_decoys_that_use_up_the_questions_are_said_with_the_time_until_the_next(
     whole.now = 1_000_000.0
     whole.responder._clock = lambda: whole.now
     whole.reply = "CHOICE: nothing\nWHY: x\nUNSURE: no"
-    decoys = [finding(f"203.0.113.{n}", key=f"d{n}") for n in range(1, respond.ASKS_PER_HOUR + 1)]
+    decoys = [finding(f"198.18.{n}.9", key=f"d{n}") for n in range(1, respond.ASKS_PER_HOUR + 1)]
     for decoy in decoys:
         assert whole.state()["askLimit"] == ""
         whole.see(decoy)

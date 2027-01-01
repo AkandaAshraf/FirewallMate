@@ -2,6 +2,7 @@
 import json
 import re
 import threading
+from datetime import datetime
 
 import pytest
 from test_page_buttons import says, sessions, walls  # noqa: F401
@@ -9,7 +10,7 @@ from test_page_clicks import BAD, drawn_anew, finding, line, stop_the_clock  # n
 
 import sentinel_app
 import sessions_app
-from ztmon import window
+from ztmon import core, window
 
 # ruff: noqa: F811 - `line` and `sessions` are fixtures from the other page tests
 pytestmark = pytest.mark.integration
@@ -416,6 +417,22 @@ def test_the_sessions_page_has_headings_and_signed_out_is_heard_there_too(sessio
     assert page.value(CARDS).strip("|") == "" and page.value("document.querySelectorAll('h2.eyebrow').length") == 8
     page.state["down"] = 401
     page.until("(document.querySelector('#banners [role=alert]')?.textContent || '').includes('Signed out')")
+
+
+def test_an_open_history_shows_what_was_found_since_and_a_shut_one_is_not_read(line):
+    page = spied(line.page, f"{ALERTS} === 2")
+    ticks = """(() => { const before = __net.sent["/api/events"] || 0; __tick(60000);
+                 return (__net.sent["/api/events"] || 0) - before; })()"""
+    assert page.value(ticks) == 0
+    page.click("#past > summary")
+    page.until("document.getElementById('past-rows').textContent.includes('Nothing was found in the last 7 days')")
+    core.append_event({"ts": datetime.now().astimezone().isoformat(), "kind": "x", "severity": "critical", "key": "n",
+                       "title": "It came in the night"})
+    assert page.value(ticks) == 1
+    page.until("document.getElementById('past-rows').textContent.includes('It came in the night')")
+    assert page.text("#past-count").lower() == "1 entries"
+    page.click("#past > summary")
+    assert page.value(ticks) == 0
 
 
 # ----------------------------------------------------------------- a page that nobody sees

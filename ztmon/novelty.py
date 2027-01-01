@@ -403,8 +403,9 @@ class Baseline:
                 self._learn(now, day, hour, ip, each, programs.get(each, ""), failing)
 
     def _learn(self, now, day, hour, ip, port, program, failing) -> None:
-        if failing or now - self.scanners.get(ip, float("-inf")) < SCAN_WINDOW:
-            return          # not learned while it is guessing passwords, or in the day after it tried the ports
+        if failing or not self.readable or now - self.scanners.get(ip, float("-inf")) < SCAN_WINDOW:
+            return          # not learned while it is guessing passwords, or in the day after it tried the ports, or
+            #                 while it is not known who was here before: then it is told once that is known
         known = self.peers.get(ip)
         if known is None or port not in known["ports"]:
             self._fresh.setdefault(ip, {})[port] = now
@@ -452,7 +453,9 @@ class Baseline:
         if in_temp and name not in self.listeners:
             for n in [n for n in self.listeners if n.startswith(in_temp + "|")][:1 - MAX_PASSING]:
                 del self.listeners[n]
-        if self.listeners.get(name, -1) < day:      # a clock that is behind for a while makes nothing look old
+        # While the file cannot be read nothing is known here, and what is written down now would never be told as new.
+        # A clock that is behind for a while makes nothing look old
+        if self.readable and self.listeners.get(name, -1) < day:
             self.listeners[name] = day
             self._dirty = True
         return told
@@ -520,7 +523,9 @@ class Baseline:
         # a flood of made-up neighbours must not grow this without end
         for ip in sorted(self.peers, key=lambda k: max(self.peers[k]["days"]))[:-MAX_PEERS]:
             del self.peers[ip]
-        for ip in sorted(self.failures, key=lambda k: max(self.failures[k]))[:-MAX_PEERS]:
+        # nor push out one that keeps coming back
+        for ip in sorted(self.failures, key=lambda k: (min(len(self.failures[k]), RETURN_DAYS), max(self.failures[k])
+                                                       ))[:-MAX_PEERS]:
             del self.failures[ip]
         for name in sorted(self.listeners, key=lambda k: self.listeners[k])[:-MAX_LISTENERS]:
             del self.listeners[name]

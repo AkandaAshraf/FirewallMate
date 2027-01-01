@@ -25,6 +25,7 @@ from collections.abc import Sequence
 
 from . import threat
 from .core import clean_text, norm_ip
+from .firewall import every_port
 
 RANK = {"ok": 0, "note": 1, "unknown": 2, "warn": 3, "bad": 4}
 PROFILES = ("Domain", "Private", "Public")
@@ -149,8 +150,8 @@ def _may_admit(rule: dict, port: int, listener: dict, where: set[str]) -> bool:
     if not ("Any" in named or named & where):
         return False
     wanted, mine = threat._program(rule.get("programPath")), threat._program(listener.get("path"))
-    if rule.get("owned") and mine and "\\windowsapps\\" not in mine:
-        return False                    # for one Store app or account, as threat._profile_verdict has it
+    if rule.get("owned") and not rule.get("forAccount") and mine and "\\windowsapps\\" not in mine:
+        return False                    # for one app of the Store, and this is none
     if not rule.get("known"):
         return True
     if str(rule.get("protocol") or "").lower() not in ("tcp", "6", "any", ""):
@@ -296,8 +297,7 @@ def _matters(rule: dict, live: set[str]) -> bool:
 
 
 def _any_port(rule: dict) -> bool:
-    ports = [p.lower() for p in rule.get("ports") or []]
-    return ((not ports or "any" in ports)
+    return (every_port(rule.get("ports") or [])
             and not str(rule.get("protocol") or "").upper().startswith("ICMP"))
 
 
@@ -329,6 +329,7 @@ def _own_network(spec: str, snap: dict) -> bool:
 # Said where no rule was found, so that "no rule" is not read as "nowhere".
 _WHERE = ("Counted: rules for public networks and for the kinds of network in use now. Not counted: "
           "rules limited to certain addresses, to one Store app or to one account.")
+_WHERE_PORTS = _WHERE + " Nor is a rule that opens every port to one Windows service and names no program."
 
 
 def _rule_item(key: str, rules: list[dict], state: str, title: str, detail: str, fine: str,
@@ -367,15 +368,15 @@ def _rule_items(rules: list[dict], snap: dict, taken_over: bool) -> list[dict]:
                    "Remote control, file sharing, administration or databases, open to everyone or "
                    "to every machine on the networks this PC is on. Switch off what you do not use "
                    "from another machine.",
-                   f"{none} names a sensitive port and opens it to anyone", _WHERE),
+                   f"{none} names a sensitive port and opens it to anyone", _WHERE_PORTS),
         _rule_item("wide", wide, warn, "naming no program and no port",
                    "Whatever happens to be listening can be reached through such a rule.",
-                   f"{none} open to anyone leaves out both the program and the port", _WHERE),
+                   f"{none} open to anyone leaves out both the program and the port", _WHERE_PORTS),
         _rule_item("programs", programs, "note", "letting a program accept on every port",
                    "The whole program is allowed, on any port it opens and from anyone. That is "
                    "normal for apps you share with; for remote control tools, keep only what you "
                    "use.",
-                   f"{none} lets a program accept on every port from anyone", _WHERE),
+                   f"{none} lets a program accept on every port from anyone", _WHERE_PORTS),
         _rule_item("plantable", plantable, warn, "for a program that any app could replace",
                    "The program's file, its folder, or the place it is missing from can be written "
                    "without administrator rights. Whatever is put there is let in by the rule.",

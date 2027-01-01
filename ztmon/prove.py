@@ -36,10 +36,14 @@ KNOCKS_FIRST = 4                # it has to get through this often before the bl
 SETTLE = 1.0                    # what was on its way when the block began does not count
 BLOCK_FOR = 10.0
 TRIES_NEEDED = 4                # what the device must have tried during the block
+KNOCKS_WITHIN = 10.0            # a device that opened the page knocks at once; one that did not is not the one
 BACK_WITHIN = 40.0
 PAUSE = 0.3                     # the page never tries more often than this
 CATCH_UP = 5.0                  # knocks held up on the way arrive first, with an old count
+SEATS, SEATS_EACH = 16, 4       # callers at a time: in all, and of one address. A phone opens a spare one now and then
+WAIT = 1.0                      # so long a caller may take to say what it wants
 _ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"      # nothing easily mistaken when typed by hand
+OURS_FOR = BLOCK_FOR + 20       # in case the end of the test never comes; a real block lasts longer
 ON_THIS_PC = "it is a virtual machine on this PC, which a block may stop where it does not stop another device"
 _REQUEST = re.compile(rb"GET /([a-z0-9]{10})(?:/k\?n=([0-9]{1,6}))? HTTP/1\.[01]\r\n")
 
@@ -74,6 +78,14 @@ def _answer(kind: str, body: str) -> bytes:
             "Connection: close\r\n\r\n").encode() + data
 
 
+def _who(ip: str) -> str:
+    """Who counts as one for the seats: an address, and with IPv6 a network, since a device has as many addresses in it
+    as it likes. With IPv4 it can have several too."""
+    if ":" not in ip:
+        return ip
+    return str(ipaddress.ip_network((ip.partition("%")[0], 64), strict=False))
+
+
 def on_this_pc(ip: str, snap: dict) -> str:
     """Why this device proves nothing: it is on a virtual switch of this PC, or ''."""
     kinds = vpn.interface_classes(snap)
@@ -99,11 +111,11 @@ class Proof:
         self._port, self._closed = 0, 0.0       # the door of the last test, and when it was shut
         self._state, self._text, self._url = "idle", "", ""
         self._name = ""
-        self._device = ""               # the first to open the page; nobody else counts
+        self._device, self._opened = "", 0.0        # the first to open the page, and when; nobody else counts
         self._knocks: list[tuple[float, int]] = []      # when it got through, and how many had not by then
         self._reached: list[float] = []                 # every connection from it, whatever it said
         self._over = False
-        self._seats = threading.BoundedSemaphore(16)
+        self._sitting: dict[str, int] = {}
 
     def view(self) -> dict:
         with self._lock:
@@ -157,33 +169,55 @@ class Proof:
             with self._lock:
                 if ip == self._device and len(self._reached) < 5000:
                     self._reached.append(time.monotonic())
-            if not self._seats.acquire(blocking=False):
+            if not self._sit(_who(ip)):
                 conn.close()
                 continue
-            threading.Thread(target=self._serve, args=(conn, ip), daemon=True).start()
+            try:
+                threading.Thread(target=self._serve, args=(conn, ip), daemon=True).start()
+            except RuntimeError:                    # no thread to be had: the next one may find one
+                conn.close()
+                self._leave(_who(ip))
+
+    def _sit(self, who: str) -> bool:
+        """A seat, if there is one left for this address. Else one that says nothing could keep the others out."""
+        with self._lock:
+            mine = self._sitting.get(who, 0)
+            if mine >= SEATS_EACH or sum(self._sitting.values()) >= SEATS:
+                return False
+            self._sitting[who] = mine + 1
+            return True
+
+    def _leave(self, who: str) -> None:
+        with self._lock:
+            self._sitting[who] -= 1
+            if not self._sitting[who]:
+                del self._sitting[who]
 
     def _serve(self, conn: socket.socket, ip: str) -> None:
         try:
             with conn:
-                conn.settimeout(2.0)
+                conn.settimeout(WAIT)
                 asked = _REQUEST.match(conn.recv(2048))
                 if not asked or not secrets.compare_digest(asked[1], self._name.encode()):
                     return                          # no answer at all to anybody else
+                with self._lock:
+                    now = time.monotonic()
+                    # This PC opening its own page is not the device to be tested. Nor is one that opened the page and
+                    # did not knock: then the owner took another one.
+                    if ip != norm_ip(conn.getsockname()[0]) and ip != self._device and (
+                            not self._device or (not self._knocks and now - self._opened > KNOCKS_WITHIN)):
+                        self._device, self._opened = ip, now
+                    if asked[2] is not None and ip == self._device and len(self._knocks) < 5000:
+                        self._knocks.append((now, int(asked[2])))
+                    over = self._over
                 if asked[2] is None:
                     conn.sendall(_answer("text/html", _PAGE))
                     return
-                with self._lock:
-                    # This PC opening its own page is not the device to be tested.
-                    if not self._device and ip != norm_ip(conn.getsockname()[0]):
-                        self._device = ip
-                    if ip == self._device and len(self._knocks) < 5000:
-                        self._knocks.append((time.monotonic(), int(asked[2])))
-                    over = self._over
                 conn.sendall(_answer("text/plain", "done" if over else "on"))
         except OSError:
             pass
         finally:
-            self._seats.release()
+            self._leave(_who(ip))
 
     # ------------------------------------------------------------------ the test
     def _until(self, ready: Callable[[], bool], seconds: float) -> bool:
@@ -236,21 +270,28 @@ class Proof:
             return None, "unclear", f"That device cannot be used for the test, because {why_not}. Try another one."
         if device in self._blocks.active():
             return None, "unclear", "That device is blocked already. Unblock it first, or use another one."
-        self._say("testing", "Blocking the device for ten seconds. Keep its page open.")
+        self._say("testing", f"Blocking the device {device} for ten seconds. Keep its page open.")
         with self._lock:
             before = max(n for _, n in self._knocks)
-        self._blocks.add(device, BLOCK_FOR + 20)
+        self._blocks.add(device, OURS_FOR, fresh=True)
         try:
             began = time.monotonic()
             self._stop.wait(SETTLE + BLOCK_FOR)
             ended = time.monotonic()
         finally:
-            self._blocks.remove(device)
+            ours = self._blocks.remove(device, unless_over=OURS_FOR)
+        if not ours and device in self._blocks.active():
+            return None, "unclear", ("That device was blocked for a finding while the test ran, and stays blocked. "
+                                     "Look at it in the AI firewall card, or use another device.")
+        if not ours:
+            return None, "unclear", ("The block ended before the test was over, for example because it was lifted on "
+                                     "the dashboard, so nothing was learned. Try again.")
         with self._lock:
             through = sum(1 for at in self._reached if began + SETTLE < at < ended)
         if through:
             return False, "leaks", (
-                f"The block does not hold on this PC: the device got through {through} time(s) while it was blocked. "
+                f"The block does not hold on this PC: the device {device} got through {through} time(s) while it was "
+                "blocked. "
                 "The firewall you already have probably has the last word. Automatic blocking stays off.")
         self._say("testing", "The block is lifted. Waiting for the device to come back.")
         if not self._until(lambda: self._knocks[-1][0] > ended, BACK_WITHIN):
@@ -264,5 +305,5 @@ class Proof:
         if not self._until(lambda: tried() >= TRIES_NEEDED, CATCH_UP):
             return None, "unclear", ("The device hardly tried during the block, so its silence proves nothing. Keep "
                                      "its page open and its screen on, and try again.")
-        return True, "holds", (f"The block holds: the device tried at least {tried()} times while it was blocked, and "
-                               "never got through. It was back as soon as the block was lifted.")
+        return True, "holds", (f"The block holds: the device {device} tried at least {tried()} times while it was "
+                               "blocked, and never got through. It was back as soon as the block was lifted.")

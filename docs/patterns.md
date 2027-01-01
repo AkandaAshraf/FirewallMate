@@ -59,11 +59,17 @@ hostile and checks:
 2. the signature over the exact bytes, before anything in them is read;
 3. the form: every field known, none missing, none too many, the count right, no text
    that is empty or too wide, no port or program that every PC has;
-4. `needs`, the dates, and that `epoch` and `version` are higher than everything this PC
+4. the dates, and that `epoch` and `version` are higher than everything this PC
    has had, also after a restart and if the kept file was deleted or damaged.
 
+`needs` and the number of the form are looked at right after the signature. A file that is made for a
+newer FirewallMate is not judged by the form of this one: the card says that the program has to be
+updated.
+
 All of that happens on a copy. Only a file that passed is put in place, and the one before
-stays if anything fails. The page then says why, in plain words.
+stays if anything fails. The page then says why, in plain words. If the newest file that this PC
+has had cannot be used after a start, an older one is, and a check fetches it again. Where that does
+not help, a warning and one notification say so.
 
 ## Why there is no waiting day
 
@@ -77,8 +83,8 @@ never accepted, so do not try to put the old file back.
 
 `sign_patterns.py` sets an end date 30 days ahead. After it, the entries stay in use, and the card and
 one notification say that the database is old, with what the last check found: that it
-failed, that there was no newer one, that the daily check is off, or that the newer one
-needs a newer FirewallMate. The reason: whoever controls the network or
+failed, that there was no newer one, that the daily check is off, that the newer one
+needs a newer FirewallMate, or that none can be made because what this PC has had cannot be read. The reason: whoever controls the network or
 the place of download cannot forge a file, but can hold a new one back, and this is how that
 becomes visible. A real newer file that is already past its date is taken and shown as old.
 So a fresh date is needed about every four weeks, also when nothing changed: that is `refresh`.

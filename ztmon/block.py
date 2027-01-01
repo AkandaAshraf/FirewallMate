@@ -55,8 +55,26 @@ function Test-OurBlock($rule, $ip) {
 _LIST = r"""
 $ErrorActionPreference='Stop'
 $out = @()
-foreach ($r in @(Get-NetFirewallRule -DisplayName @(($env:ZTS_PREFIX + ' *'), ($env:ZTS_OLD_PREFIX + ' *')) -EA Stop)) {
-  $ips = @(($r | Get-NetFirewallAddressFilter -EA Stop).RemoteAddress)
+$found = @(Get-NetFirewallRule -DisplayName @(($env:ZTS_PREFIX + ' *'), ($env:ZTS_OLD_PREFIX + ' *')) -EA Stop)
+# and one of ours that somebody gave another name since: it still blocks
+$known = @($found | ForEach-Object { [string]$_.Name })
+$found += @(Get-NetFirewallRule -Name ($env:ZTS_MARK + '*') -EA Stop | Where-Object { [string]$_.Name -notin $known })
+# Asked one by one, a hundred rules take longer than the time there is. All at once needs
+# administrator rights; what is not found that way is asked one by one.
+$all = @{}
+if ($found.Count -gt 10) {
+  try {
+    foreach ($f in @(Get-NetFirewallAddressFilter -All -EA Stop)) {
+      $id = [string]$f.InstanceID
+      # the same id twice: no telling which filter is whose
+      if ($all.ContainsKey($id)) { $all[$id] = $null } else { $all[$id] = $f }
+    }
+  } catch { $all = @{} }
+}
+foreach ($r in $found) {
+  $filter = $all[[string]$r.InstanceID]
+  if ($null -eq $filter) { $filter = $r | Get-NetFirewallAddressFilter -EA Stop }
+  $ips = @($filter.RemoteAddress)
   $out += [ordered]@{
     ip = ($ips -join ', '); rule = $r.DisplayName
     # one that was changed may let in, or be for the way out: it blocks nobody then
@@ -96,26 +114,40 @@ function Find-Rule($name) {
   catch { if ([string]$_.CategoryInfo.Category -ne 'ObjectNotFound') { throw } }
 }
 $others = 0
+$said = 'ok'
 foreach ($name in $env:ZTS_RULE, $env:ZTS_OLD_RULE) {
   foreach ($rule in @(Find-Rule $name)) {
-    if (Test-OurBlock $rule $env:ZTS_IP) { $rule | Remove-NetFirewallRule -Confirm:$false -EA Stop }
+    if (Test-OurBlock $rule $env:ZTS_IP) {
+      $rule | Remove-NetFirewallRule -Confirm:$false -EA Stop
+      $said = 'ok, ours is gone'
+    }
   }
   foreach ($rule in @(Find-Rule $name)) {
     if (Test-OurBlock $rule $env:ZTS_IP) { throw 'the block rule is still there' }
     $others++
   }
 }
-if ($others) { 'ok, but others stay' } else { 'ok' }
+if ($others) { $said + ', but others stay' } else { $said }
 """
 
 
 NO_POWERSHELL = "Windows PowerShell could not be started"
+CHANGED = ("{} is still blocked by the rule '{}' in Windows Firewall. Its name or its addresses were changed since "
+           "FirewallMate made it, so it was left as it is. Look at it in Windows Defender Firewall")
 NOT_OURS = ("a rule called '{}' stays, because FirewallMate did not make it, or it was changed since. It may still "
             "block this address. Look at it in Windows Defender Firewall")
 
 
 class BlockError(Exception):
-    """A block/unblock could not be carried out; the message is user-facing."""
+    """A block/unblock could not be carried out; the message is user-facing.
+
+    `uncertain` is set when the command may still have done its work (it
+    timed out), and `removed` when our own rule went before it failed.
+    """
+
+    def __init__(self, message: str, uncertain: bool = False, removed: bool = False):
+        super().__init__(message)
+        self.uncertain, self.removed = uncertain, removed
 
 
 def rule_name(ip: str) -> str:
@@ -165,7 +197,8 @@ def list_blocks() -> list[dict]:
     Raises if that could not be read: no answer is not "nothing is blocked".
     """
     try:
-        proc = run_powershell(_LIST, {"ZTS_PREFIX": RULE_PREFIX, "ZTS_OLD_PREFIX": OLD_RULE_PREFIX}, timeout=40)
+        proc = run_powershell(_LIST, {"ZTS_PREFIX": RULE_PREFIX, "ZTS_OLD_PREFIX": OLD_RULE_PREFIX, "ZTS_MARK": MARK},
+                              timeout=40)
     except subprocess.TimeoutExpired:
         raise BlockError("listing firewall rules timed out") from None
     except OSError as exc:
@@ -183,6 +216,32 @@ def list_blocks() -> list[dict]:
     return [d for d in data if isinstance(d, dict) and d.get("ip")]
 
 
+def _covers(place: str, address) -> bool:
+    """Whether what Windows calls the remote address of a rule takes in this one."""
+    first, dash, last = place.partition("-")
+    try:
+        if dash:
+            low, high = ipaddress.ip_address(first), ipaddress.ip_address(last)
+            return low.version == high.version == address.version and int(low) <= int(address) <= int(high)
+        return address in ipaddress.ip_network(place, strict=False)
+    except ValueError:                                  # a word: "Any" is everybody, "LocalSubnet" is not known here
+        return place.lower() == "any"
+
+
+def still_blocked(ip: str, rows: list[dict]) -> str:
+    """Which rule of `list_blocks` blocks this address after `unblock`, or ''. Rules are looked up there by the
+    name they were given, and somebody may have changed that, or the address, in Windows' own list."""
+    address = ipaddress.ip_address(norm_ip(ip))
+    return next((CHANGED.format(ip, row.get("rule")) for row in rows if row.get("enabled")
+                 and any(_covers(place.strip(), address) for place in str(row["ip"]).split(","))), "")
+
+
+def took_effect(ip: str, blocking: bool, rows: list[dict]) -> bool:
+    """Whether `list_blocks`, read after a command that was cut off, shows what was asked for."""
+    rules = [row for row in rows if row.get("rule") in (rule_name(ip), f"{OLD_RULE_PREFIX} {ip}")]
+    return bool(still_blocked(ip, rules)) if blocking else not rules
+
+
 # One change at a time: two at once for the same address could each take the
 # other's new rule for an old one, and remove it.
 _changing = threading.Lock()
@@ -194,7 +253,7 @@ def _apply(script: str, values: dict[str, str]) -> str:
         with _changing:
             proc = run_powershell(script, values)
     except subprocess.TimeoutExpired:
-        raise BlockError("the firewall command timed out") from None
+        raise BlockError("the firewall command timed out", uncertain=True) from None
     except OSError as exc:
         raise BlockError(f"{NO_POWERSHELL}, so nothing was changed ({exc.strerror or 'a Windows error'})") from None
     if proc.returncode != 0 or "ok" not in (proc.stdout or ""):
@@ -216,9 +275,11 @@ def block(ip, reason: str = "", protected: set[str] | None = None) -> dict:
 
 def unblock(ip) -> dict:
     """Remove the rule this app created for `ip`. Idempotent. One of the same name that it did not make stays,
-    and then this fails, because the address may still be blocked."""
+    and then this fails, because the address may still be blocked. `removed` is there if a rule was."""
     ip = validate(ip)
     name = rule_name(ip)
-    if "others stay" in _apply(_UNBLOCK, {"ZTS_RULE": name, "ZTS_OLD_RULE": f"{OLD_RULE_PREFIX} {ip}", "ZTS_IP": ip}):
-        raise BlockError(NOT_OURS.format(name))
-    return {"ip": ip, "rule": name}
+    said = _apply(_UNBLOCK, {"ZTS_RULE": name, "ZTS_OLD_RULE": f"{OLD_RULE_PREFIX} {ip}", "ZTS_IP": ip})
+    removed = "ours is gone" in said
+    if "others stay" in said:
+        raise BlockError(NOT_OURS.format(name), removed=removed)
+    return {"ip": ip, "rule": name, **({"removed": True} if removed else {})}

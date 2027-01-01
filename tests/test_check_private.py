@@ -7,9 +7,11 @@ import importlib.util
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
+from pretend_patterns import tool as signs
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("check_private", ROOT / "tools" / "check_private.py")
@@ -25,6 +27,10 @@ SECRETS = [
     ("AK" + "IA" + "D" * 16, "an AWS key"),
     ("-----BEGIN PRIVATE " + "KEY-----\n" + "e" * 64, "a private key"),
     ("someone" + "@" + "mail.net", "an email address"),
+    ('{"wh' + 'at": "firewallmate-patterns-' + 'key", "public": "00"}',
+     "the file with the key for the detection patterns"),
+    ("-".join(["7kq2"] * 6), "the letters of a passphrase or of the reserve key"),
+    (" ".join(["AB3Z", "ghjk"] * 3), "the letters of a passphrase or of the reserve key"),
 ]
 needs_git = pytest.mark.skipif(not shutil.which("git") or not (ROOT / ".git").exists(), reason="needs a git checkout")
 
@@ -42,17 +48,33 @@ def test_each_kind_is_found_and_never_repeated(secret, kind, encoding):
     assert found == [f"a.txt:2: {kind}"]
 
 
+def test_what_the_signing_tool_makes_is_known_whatever_the_file_is_called(tmp_path):
+    """The key itself is never in a checkout. A copy of it under another name, or a note with the letters, could be."""
+    for _ in range(300):
+        letters = signs.new_letters()
+        for text in (letters, letters.upper(), f"the letters: {letters}."):
+            assert list(check_private.problems_in("notes.txt", text.encode(), {})) == [
+                "notes.txt:1: the letters of a passphrase or of the reserve key"]
+    path = tmp_path / "copy.txt"
+    signs._put(path, signs.Key(bytes(32), signs.public_of(bytes(32)), ""), signs.new_letters())
+    found = list(check_private.problems_in(path.name, path.read_bytes(), {}))
+    assert len(found) == 1 and found[0].endswith("the file with the key for the detection patterns")
+
+
 @pytest.mark.parametrize("text", [
     "sk-ant-...", "they start with sk-ant-", "you@example.com", "a@noreply.github.com", "noreply@anthropic.com",
     "external 'MessageBoxW@user32.dll stdcall'",
-    "-----BEGIN PRIVATE KEY-----', 'CANARY'", "task-list-of-a-long-sentence-with-many-words-in-it-indeed"])
+    "-----BEGIN PRIVATE KEY-----', 'CANARY'", "task-list-of-a-long-sentence-with-many-words-in-it-indeed",
+    "7kq2-7kq2-7kq2", "00ff 12ab 34cd 56ef 7890 abcd 0011", "that were test data they kept then",
+    "in 2024 test data were kept", "123e4567-e89b-12d3-a456-426614174000", 'KEY_FILE = "firewallmate-patterns-key"'])
 def test_ordinary_text_passes(text):
     assert list(check_private.problems_in("a.md", text.encode(), {})) == []
 
 
 @pytest.mark.parametrize("name", [
-    "api.key", "data/allowlist.json", "x/alerts.jsonl", "events.jsonl.1", "respond.json", "advisor.json.bak",
-    "advisor-tests.json", "settings.json",
+    "api.key", "patterns.key.bak", "x/cert.pem.old", "data/allowlist.json",
+    "x/alerts.jsonl", "events.jsonl.1", "respond.json", "advisor.json.bak",
+    "advisor-tests.json", "advisor-used.json", "settings.json",
     "claude-key.bin", "claude-spend.json", ".env", ".env.local", "private-words.txt", "cert.pem"])
 def test_private_files_are_refused_by_name(name):
     assert list(check_private.name_problems(name))
@@ -102,9 +124,7 @@ def repo(tmp_path):
     git("remote", "add", "origin", str(tmp_path / "there"))
     for folder in (".githooks", "tools"):
         shutil.copytree(ROOT / folder, here / folder, ignore=shutil.ignore_patterns("__pycache__"))
-    for hook in (here / ".githooks").iterdir():
-        hook.chmod(0o755)
-    git("config", "core.hooksPath", ".githooks")
+    subprocess.run([sys.executable, "tools/hooks.py"], cwd=here, env=env, capture_output=True, check=True)
     git("add", "-A")
     git("commit", "-q", "-m", "start")
     git("push", "-q", "origin", "main")

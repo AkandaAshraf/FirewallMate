@@ -153,6 +153,7 @@ def test_the_facts_of_files_are_not_held_without_end(tmp_path, monkeypatch):
         assert len(look._held) <= 40 and len(connections._unread) <= 40
     for _ in range(10):
         connections.snapshot({"ok": True})
+        connections.look_at_files()
         assert len(connections._made) <= 40
     for n in range(4100):
         tools._about(str(tmp_path / f"p{n}.exe"))
@@ -179,7 +180,7 @@ def test_what_a_flood_was_told_for_is_forgotten_when_it_is_over(snap, monkeypatc
     monkeypatch.setattr(threat.time, "time", lambda: now[0])
     monkeypatch.setattr(threat.time, "monotonic", lambda: now[0])
     detector = threat.Detector(notify=False)
-    held = ("seen", "_worst", "_marks", "_listened", "_introduced", "_untold", "_toasted")
+    held = ("seen", "_worst", "_marks", "_listened", "_untold", "_toasted")
     most = []
     for look in range(60):
         busy = copy.deepcopy(snap)

@@ -187,7 +187,7 @@ def test_who_keeps_coming_back_uses_no_more_questions_and_blocks_than_the_limits
             asked, blocked = asked + 1, blocked + (pc.answer("block_hour")["state"] == "blocked")
         pc.blocks.held.clear()
         pc.now += 60
-    assert asked == respond.ASKS_PER_HOUR and blocked == respond.AUTO_BLOCKS_PER_HOUR
+    assert asked == respond.ASKS_PER_HOUR - respond.OTHERS_PER_HOUR and blocked == respond.AUTO_BLOCKS_PER_HOUR
 
 
 def test_a_block_covers_what_the_same_address_was_asked_about_before(rig):

@@ -10,6 +10,7 @@ import itertools
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -17,10 +18,10 @@ import time
 import unicodedata
 import uuid
 from collections.abc import Callable, Iterable
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
-from . import __version__, faults, plain
+from . import __version__, faults, plain, statefile
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -96,7 +97,22 @@ def _system_directory() -> Path | None:
     return Path(buf.value) if 0 < size < len(buf) else None
 
 
-def _installed() -> bool:
+def account_sets(name: str) -> bool:
+    """Whether a variable of this name is set for the account, so that each program it starts from now on has it."""
+    if sys.platform != "win32":
+        return False
+    import winreg
+    places = ["Environment", "Volatile Environment"]
+    with contextlib.suppress(OSError), winreg.OpenKey(winreg.HKEY_CURRENT_USER, places[1]) as key:
+        places += [f"{places[1]}\\{winreg.EnumKey(key, n)}" for n in range(winreg.QueryInfoKey(key)[0])]  # by session
+    for place in places:
+        with contextlib.suppress(OSError), winreg.OpenKey(winreg.HKEY_CURRENT_USER, place) as key:
+            if name.upper() in {winreg.EnumValue(key, n)[0].upper() for n in range(winreg.QueryInfoKey(key)[1])}:
+                return True
+    return False
+
+
+def installed() -> bool:
     """True if this copy runs from under the real Program Files folder."""
     for name in ("ProgramFiles", "ProgramFilesX86", "ProgramFilesX64"):
         base = _known_folder(name)
@@ -121,7 +137,7 @@ def _default_data_dir() -> Path:
     A checkout run in place keeps state beside the code, unless
     ZTSENTINEL_DATA names another folder (the tests do that).
     """
-    if _installed():
+    if installed():
         return (_known_folder("ProgramData") or Path(r"C:\ProgramData")) / "FirewallMate"
     env = os.environ.get("ZTSENTINEL_DATA")
     if env:
@@ -290,6 +306,18 @@ def run_powershell(script: str, values: dict[str, str] | None = None,
         timeout, powershell_env(values))
 
 
+def _own_temp() -> Path | None:
+    """A folder for temporary files that only administrators can write to. None where this program is not one
+    itself, or is not installed: then the one of the account serves, as for any other program of it."""
+    try:
+        if not (installed() and ctypes.windll.shell32.IsUserAnAdmin()):     # type: ignore[attr-defined,unused-ignore]
+            return None
+        (DATA / "temp").mkdir(exist_ok=True)
+    except (AttributeError, OSError):
+        return None
+    return DATA / "temp"
+
+
 def powershell_env(values: dict[str, str] | None = None) -> dict[str, str]:
     """The environment for a Windows PowerShell child process.
 
@@ -304,10 +332,14 @@ def powershell_env(values: dict[str, str] | None = None) -> dict[str, str]:
     with PS_MODULE_PATH.
     """
     env = _windows_env()
-    # Its list of modules is written to the state folder, where only
-    # administrators can put a link in the way. Left to itself it would go to a
-    # folder of the account.
-    env["PSModuleAnalysisCachePath"] = str(DATA / "powershell-modules.cache")
+    # It keeps no list of modules. Left to itself it would write one to a folder of the account. In the state folder,
+    # any program that may read it can hold it open, and every PowerShell that starts then waits for it.
+    env["PSModuleAnalysisCachePath"] = "nul"
+    # The same for .NET's own settings: said here, so that no other place is asked whether to load a profiler
+    env["COR_ENABLE_PROFILING"] = "0"
+    temporary = _own_temp()             # and what it writes for a moment
+    if temporary:
+        env["TEMP"] = env["TMP"] = str(temporary)
     for name, value in (values or {}).items():
         # Environment values cannot hold NUL; other control characters only
         # garble what is shown, so drop them too.
@@ -491,6 +523,15 @@ def clean_text(value, limit: int = 96) -> str:
                    if ch.isprintable() and unicodedata.category(ch) not in ("Cf", "Cs"))
     text = " ".join(text.split())
     return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def quoted(value, limit: int = 32) -> str:
+    """A name that somebody else chose, inside a sentence of ours. It stands between quotation marks, has none itself
+    with which it could end them, and is too short for a sentence of its own. Only for what is shown: two different
+    names can look the same here."""
+    text = "".join("'" if re.search("QUOTATION MARK|DOUBLE PRIME", unicodedata.name(ch, "")) else ch
+                   for ch in clean_text(value, LEAF_LIMIT))
+    return f'"{clean_text(text, limit)}"'
 
 
 # Longer than any address, account or rule name; a file path or a Remote
@@ -982,7 +1023,7 @@ def read_kept(path: Path, what: str) -> tuple[dict | None, bool]:
     """
     for wait in (0.05, 0.2, 0.0):
         try:
-            found = plain.loads(path.read_text(encoding="utf-8"))
+            found = plain.loads(statefile.read_text(path))
             if not isinstance(found, dict):
                 raise ValueError("not what was written")
             _storage(f"cannot read {what}", None)
@@ -993,7 +1034,7 @@ def read_kept(path: Path, what: str) -> tuple[dict | None, bool]:
         except ValueError:
             aside = path.with_name(f"{path.stem}.damaged{path.suffix}")
             try:
-                os.replace(path, aside)
+                statefile.replace(path, aside)
             except OSError as exc:
                 _storage(f"cannot read {what}", exc)
                 return None, False
@@ -1012,25 +1053,25 @@ def swap_in(tmp: Path, path: Path) -> None:
     backup holds for a moment is tried again for half a second, no longer."""
     for wait in (0.05, 0.15, 0.3):
         try:
-            os.replace(tmp, path)
+            statefile.replace(tmp, path, finished=True)
             return
         except PermissionError:
             time.sleep(wait)
-    os.replace(tmp, path)
+    statefile.replace(tmp, path, finished=True)
 
 
 def _atomic_write(path: Path, text: str) -> None:
     """Replace `path` in one step so a crash or a full disk never leaves half a file."""
     tmp = path.with_name(path.name + ".tmp")
     try:
-        with tmp.open("w", encoding="utf-8") as fh:
+        with statefile.opened(tmp, "w", encoding="utf-8") as fh:
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())       # or a power cut could leave the new name on empty content
         swap_in(tmp, path)
     except OSError:
         with contextlib.suppress(OSError):
-            tmp.unlink()                # it takes room on a disk that may be full
+            statefile.unlink(tmp)       # it takes room on a disk that may be full
         raise
 
 
@@ -1046,7 +1087,7 @@ def note_down(path: Path, times: list[float]) -> bool:
     text = json.dumps({"asked": [round(t) for t in times]}).ljust(NOTE_SIZE).encode()
     for mode in ("r+b", "xb"):
         try:
-            with path.open(mode) as fh:
+            with statefile.opened(path, mode) as fh:
                 fh.write(text)
                 fh.flush()
                 os.fsync(fh.fileno())
@@ -1062,7 +1103,7 @@ def noted(path: Path, now: float) -> list[float] | None:
     """Those of the last day, or None if there are none to read. Later than now means that the clock was set back since:
     that counts as now, and is written down as that, or it would be now again after each start."""
     try:
-        found = plain.loads(path.read_text(encoding="utf-8"))
+        found = plain.loads(statefile.read_text(path))
         times = [t for t in found["asked"] if isinstance(t, (int, float)) and now - 86400 < t < 1e12]
     except (OSError, ValueError, KeyError, TypeError):
         return None
@@ -1098,7 +1139,7 @@ def read_allowlist() -> dict | None:
     than a moment, or damaged. That is not the same as an empty one."""
     for wait in (0.05, 0.2, 0.0):
         try:
-            text = ALLOWLIST.read_text(encoding="utf-8")
+            text = statefile.read_text(ALLOWLIST)
             _storage("cannot read the trusted list", None)
             loaded = plain.loads(text)
             return _allowed(loaded) if isinstance(loaded, dict) else None
@@ -1166,7 +1207,7 @@ def lists_choice(value) -> dict | None:
 def load_settings() -> dict:
     data, problem = {}, None
     try:
-        data = plain.loads(SETTINGS.read_text(encoding="utf-8"))
+        data = plain.loads(statefile.read_text(SETTINGS))
         if not isinstance(data, dict):
             raise ValueError("not what was written")
     except FileNotFoundError:
@@ -1178,6 +1219,11 @@ def load_settings() -> dict:
         _storage_notes["the settings"] = ("The file with the settings is damaged, so the usual ones count "
                                           "until you choose again")
     _storage("cannot read the settings", problem)
+    return _settings(data)
+
+
+def _settings(data: dict) -> dict:
+    """What the file with the settings holds, with the usual in the place of whatever is missing or odd."""
     hidden, pause = data.get("hidden"), data.get("checkAfter")
     return {"notify": data.get("notify") is not False,
             "checkAfter": pause if type(pause) is int and pause in CHECK_AFTER else CHECK_AFTER_USUAL,
@@ -1190,12 +1236,14 @@ def change_settings(change: Callable[[dict], None]) -> dict:
     """Read, change and write in one step, so two clicks cannot undo each other.
 
     Raises OSError also when the file cannot be read just now: what it holds
-    would be lost with the next choice.
+    would be lost with the next choice. It is read once: a second time it could
+    be held, and the usual settings would be taken for those of the owner.
     """
     with _settings_lock:
-        if not read_kept(SETTINGS, "the settings")[1]:
+        found, readable = read_kept(SETTINGS, "the settings")
+        if not readable:
             raise OSError(errno.EBUSY, "the settings are held by another program, try again")
-        data = load_settings()
+        data = _settings(found or {})       # read once: at a second time the file could be held, and look empty
         change(data)
         _atomic_write(SETTINGS, json.dumps(data))
         return data
@@ -1210,15 +1258,32 @@ def _log_for(event: dict) -> Path:
 
 
 def _last_byte(path: Path) -> bytes:
-    with path.open("rb") as fh:
+    with statefile.opened(path, "rb") as fh:
         fh.seek(-1, os.SEEK_END)
         return fh.read(1)
 
 
 # Lines that could not be written, for each file, oldest first. They go out before
-# the next one, or at the next check. The newest of them, if there are too many.
+# the next one, or at the next check. If there are too many, the critical ones and
+# the newest, and a line says how many were lost.
 _waiting: dict[Path, list[bytes]] = {}
+_lost: dict[Path, int] = {}
 MAX_WAITING = 200
+_CRITICAL = b'"severity": "critical"'       # as json.dumps writes it: no text in a line can hold these quotation marks
+
+
+def _line(event: dict) -> bytes:
+    text = json.dumps({**event, "version": __version__}, ensure_ascii=False, default=str) + "\n"
+    return text.encode("utf-8", "replace")
+
+
+def _gap(path: Path, lost: int) -> bytes:
+    """The line about those that found no place while the file could not be written."""
+    return _line({"key": "no-history:lost", "severity": "warning" if path == ALERTS_LOG else "info",
+                  "kind": "no-history", "title": f"{lost} line{'s are' if lost > 1 else ' is'} missing in the history",
+                  "detail": "The history could not be written for a while, and more happened than FirewallMate can "
+                            "keep in memory until then. The oldest were dropped, critical ones last.",
+                  "source": None, "meta": {"lost": lost}, "ts": datetime.now(timezone.utc).astimezone().isoformat()})
 
 
 def _write_lines(path: Path, tries: tuple = (None,)) -> None:
@@ -1226,11 +1291,15 @@ def _write_lines(path: Path, tries: tuple = (None,)) -> None:
     lines = _waiting.get(path) or []
     for pause in tries if lines else ():
         try:
-            with path.open("ab") as fh:
+            with statefile.opened(path, "ab") as fh:
                 # Half a line, left by a full disk or a power cut, must not
                 # take the next alert with it.
                 if fh.tell() and _last_byte(path) != b"\n":
                     fh.write(b"\n")
+                if lost := _lost.get(path):
+                    fh.write(_gap(path, lost))
+                    fh.flush()
+                    del _lost[path]
                 while lines:
                     fh.write(lines[0])
                     fh.flush()
@@ -1251,43 +1320,75 @@ def write_waiting() -> None:
         for path, lines in _waiting.items():
             if lines:
                 with contextlib.suppress(OSError):
+                    _make_room(path)
                     _write_lines(path)
+
+
+def _make_room(path: Path, most: int = 2) -> None:
+    """Begin a new file if this one is large. Raises OSError if that cannot be done and it has grown to more than
+    `most` times the usual size: then nothing is added to it."""
+    size = 0
+    try:
+        size = path.stat().st_size if path.exists() else 0
+        if size > EVENTS_MAX_BYTES:
+            # keep one previous generation; older history is dropped
+            statefile.replace(path, path.with_name(path.name + ".1"))
+        _storage(f"cannot begin a new {path.name}", None)
+    except OSError as exc:
+        _storage(f"cannot begin a new {path.name}", exc)
+        if size > EVENTS_MAX_BYTES * most:
+            raise OSError(exc.errno, "the history is full and cannot be moved aside") from exc
+
+
+DISK_LEFT = 1024 * 1024         # with less than that, a file on the disk opens and may take no line
+
+
+def history_open() -> bool:
+    """Whether a line would be in the history if it were written now. What waits for that is written first."""
+    write_waiting()
+    with _events_lock:
+        for path in (ALERTS_LOG, EVENTS_LOG):
+            if _waiting.get(path):
+                return False
+            for pause in (0.05, 0.15, 0.3, None):       # a scanner or a backup holds a file for a moment
+                try:
+                    _make_room(path)
+                    if shutil.disk_usage(path.parent).free < DISK_LEFT:
+                        return False
+                    with statefile.opened(path, "ab"):
+                        break
+                except OSError:
+                    if pause is None:
+                        return False
+                    time.sleep(pause)
+    return True
 
 
 def append_event(event: dict) -> None:
     """Append one line to the history: alerts to their own file, notes to the other.
 
-    Raises OSError if the file cannot be written now, and the line then waits in
-    memory; or if it is far too big and cannot be moved aside. A name with a
+    Raises OSError if the file cannot be written now, or is far too big and
+    cannot be moved aside. The line then waits in memory. A name with a
     character that cannot be encoded is written with that character replaced,
     never refused.
     """
-    path = _log_for(event)
-    line = json.dumps({**event, "version": __version__}, ensure_ascii=False, default=str) + "\n"
-    size = 0
+    path, line = _log_for(event), _line(event)
     with _events_lock:
-        try:
-            size = path.stat().st_size if path.exists() else 0
-            if size > EVENTS_MAX_BYTES:
-                # keep one previous generation; older history is dropped
-                os.replace(path, path.with_name(path.name + ".1"))
-            _storage(f"cannot begin a new {path.name}", None)
-        except OSError as exc:
-            # Another program holds it open. It goes on growing, but not without
-            # end: then notes and warnings are left out first, critical ones last.
-            _storage(f"cannot begin a new {path.name}", exc)
-            if size > EVENTS_MAX_BYTES * (4 if event.get("severity") == "critical" else 2):
-                raise OSError(exc.errno, "the history is full and cannot be moved aside") from exc
         lines = _waiting.setdefault(path, [])
-        lines.append(line.encode("utf-8", "replace"))
-        del lines[:-MAX_WAITING]
+        lines.append(line)
+        while len(lines) > MAX_WAITING:
+            del lines[next((n for n, old in enumerate(lines) if _CRITICAL not in old), 0)]
+            _lost[path] = _lost.get(path, 0) + 1
+        # If another program holds the file open, it goes on growing, but not without
+        # end: then notes and warnings have to wait first, critical ones last.
+        _make_room(path, 4 if event.get("severity") == "critical" else 2)
         # A scanner or a backup holds a file for a moment. If others wait already, it is held for longer.
         _write_lines(path, (0.05, 0.15, 0.3, None) if len(lines) == 1 else (None,))
 
 
 def _tail(path: Path, limit: int) -> list[dict]:
     """The newest `limit` rows of one log, newest first. Raises OSError."""
-    with _events_lock, path.open("rb") as fh:
+    with _events_lock, statefile.opened(path, "rb") as fh:
         fh.seek(0, os.SEEK_END)
         size = fh.tell()
         # An event line is usually under 1 KB. Read generously from the
@@ -1374,21 +1475,23 @@ def read_events(limit: int = 500, severities=None) -> list[dict]:
     return [row for _, row in dated_events(limit, severities)]
 
 
-def dated_events(limit: int = 500, severities=None) -> list[tuple[float, dict]]:
+def dated_events(limit: int = 500, severities=None, unread: list[str] | None = None) -> list[tuple[float, dict]]:
     """The newest `limit` events, newest first, from the tails of both logs, each with its moment (`_with_moments`).
 
     `severities` keeps only those severities, and is applied before the
     limit: asking for the 300 newest alerts returns 300 alerts however many
-    notes were written since.
+    notes were written since. What could not be read in full, "alerts" or
+    "notes", is added to `unread`: what is returned is then not everything.
     """
     limit = max(1, min(int(limit), 5000))
     wanted = {s for s in (severities or ()) if isinstance(s, str)}
     alerts: list[tuple[float, dict]] = []
     notes: list[tuple[float, dict]] = []
-    problem: OSError | None = None
     for path in (ALERTS_LOG, EVENTS_LOG):
         if wanted and path == ALERTS_LOG and not wanted & set(_ALERT_SEVERITIES):
             continue    # alerts only live in this file; nothing asked for is in it
+        rows: list[dict] = []
+        problem: OSError | None = None
         try:
             rows = _tail(path, limit)
             if len(rows) < limit:       # just started afresh: the rest is in the file before it
@@ -1399,16 +1502,18 @@ def dated_events(limit: int = 500, severities=None) -> list[tuple[float, dict]]:
                 except OSError as exc:
                     problem = exc       # what the newer file holds is still shown
         except FileNotFoundError:
-            continue    # nothing written yet
+            pass        # nothing written yet
         except OSError as exc:
             problem = exc
-            continue
+        # Each file has its own: that the notes can be read says nothing about the alerts.
+        _storage(f"cannot read the alert history ({path.name})", problem)
+        if problem and unread is not None:
+            unread.append("alerts" if path == ALERTS_LOG else "notes")
         if wanted:
             rows = [row for row in rows if str(row.get("severity")) in wanted]      # a list there is no word
         if path == ALERTS_LOG:
             alerts = _with_moments(rows)
         else:
             notes = _with_moments(rows)
-    _storage("cannot read the alert history", problem)
     # By the moment and not by the text of the time: an hour is written twice when summer time ends
     return sorted([*alerts, *notes], key=lambda row: row[0], reverse=True)[:limit]

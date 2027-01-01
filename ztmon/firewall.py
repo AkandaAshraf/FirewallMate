@@ -43,7 +43,7 @@ import threading
 import time
 from pathlib import PureWindowsPath
 
-from . import core, plain
+from . import core, plain, statefile
 from .core import clean_text, run_powershell
 
 # Windows' "Core Networking" group, named by its resource id so that a
@@ -66,6 +66,7 @@ FRESH_SECONDS = 5.0
 # display name. Neither may be unbounded.
 NAME_LIMIT = 400
 RECORD_LIMIT = 500
+REACH_LIMIT = 260       # what the window that asks shows of one value (confirm.py)
 
 # Every inbound Allow rule that is on, plus the ones in the record (which are
 # off). One call per kind of filter: piping ~300 rules through the filter
@@ -111,6 +112,8 @@ foreach ($r in $rules) {
     profile = [string]$r.Profile
     source = [string]$r.PolicyStoreSourceType
     owned = ([bool]$r.Owner -or ($af -and [bool]$af.Package))
+    forApp = $(if ($af -and [bool]$af.Package) { $true }
+               elseif ($r.PSObject.Properties['PackageFamilyName']) { [bool]$r.PackageFamilyName })
     known = ([bool]$pf -and [bool]$af -and -not $twice.ContainsKey($id))
     protocol = $(if ($pf) { [string]$pf.Protocol } else { '' })
     localPorts = @(if ($pf) { @($pf.LocalPort) | ForEach-Object { [string]$_ } })
@@ -377,6 +380,12 @@ def _damaged() -> str:
             f"Firewall, then move {_record_path()} away")
 
 
+def _unread(why: str) -> str:
+    return (f"the list of rules you switched off here could not be read ({why}), so rules may be off that are not "
+            "shown, and no rule is switched from here meanwhile. Use Windows Defender Firewall for that, and restart "
+            "the PC if this stays so")
+
+
 def load_record() -> list[dict]:
     """The rules switched off from the dashboard.
 
@@ -386,7 +395,7 @@ def load_record() -> list[dict]:
     """
     for last in (False, False, True):
         try:
-            data = plain.loads(_record_path().read_text(encoding="utf-8"))
+            data = plain.loads(statefile.read_text(_record_path()))
             break
         except FileNotFoundError:
             return []
@@ -394,8 +403,7 @@ def load_record() -> list[dict]:
             raise RecordDamaged(_damaged()) from None
         except OSError as exc:
             if last:
-                raise FirewallError(
-                    f"the list of switched-off rules could not be read: {exc.strerror or 'disk error'}") from None
+                raise FirewallError(_unread(exc.strerror or "disk error")) from None
             time.sleep(0.2)
     rows = data.get("off") if isinstance(data, dict) else None
     if not isinstance(rows, list) or not all(isinstance(row, dict) and _good_name(row.get("name"))
@@ -411,10 +419,12 @@ def load_record() -> list[dict]:
         if not kept.startswith(_HASHED):        # written by 2.0.0, which cut it at 2,000 characters
             kept = kept if len(kept) >= 2000 else _hashed(kept)
         limits = row.get("limits")              # not in a record made by 2.0.0
+        lets_in = clean_text(row.get("reach") or "", REACH_LIMIT)       # not in one made before it was written down
         out.append({"name": row["name"],
                     "displayName": clean_text(row.get("displayName") or row["name"], 120),
                     "when": clean_text(row.get("when") or "", 40),
                     "fingerprint": kept,
+                    **({"reach": lets_in} if lets_in else {}),
                     **({"limits": limits} if isinstance(limits, str) and _LIMITS.fullmatch(limits) else {})})
     return out
 
@@ -595,6 +605,11 @@ def _profiles(row: dict) -> list[str]:
     return profs or ["Any"]
 
 
+def every_port(ports: list[str]) -> bool:
+    """Does a rule with these local ports let every port in? Some write that as a range; collect.ps1 counts the same."""
+    return not ports or any(p.lower() in ("any", "0-65535", "1-65535") for p in ports)
+
+
 def _ports_text(row: dict) -> str:
     ports = _strings(row.get("localPorts"))
     proto = clean_text(row.get("protocol") or "", 16)
@@ -663,7 +678,6 @@ def describe(row: dict, twins: frozenset[str] = frozenset()) -> dict:
     """One rule as the dashboard shows it."""
     program = str(row.get("program") or "")
     ports = _strings(row.get("localPorts"))
-    any_port = not ports or "any" in (p.lower() for p in ports)
     scoped, remote = _remote_text(row)
     profiles = _profiles(row)
     fixed = _why_fixed(row, twins)
@@ -684,9 +698,11 @@ def describe(row: dict, twins: frozenset[str] = frozenset()) -> dict:
         "from": remote,
         "scoped": scoped,
         "owned": bool(row.get("owned")),
+        # only then it is known to be for one account and not for one app of the Store
+        "forAccount": bool(row.get("owned")) and row.get("forApp") is False,
         # no program, no service and no port: anything listening can take the traffic
         # (ping is answered by Windows itself; nothing listens for it)
-        "open": (known and not program and any_port and not row.get("owned") and not service
+        "open": (known and not program and every_port(ports) and not row.get("owned") and not service
                  and not str(row.get("protocol") or "").upper().startswith("ICMP")),
         "known": known,
         # for the full check (fwcheck.py)
@@ -700,6 +716,20 @@ def describe(row: dict, twins: frozenset[str] = frozenset()) -> dict:
     }
 
 
+def reach(row: dict) -> str:
+    """What a rule lets in, in one line: two rules can have the same display name.
+
+    The addresses come last, because a long line loses its end.
+    """
+    d = describe(row)
+    on = "every network" if "any" in (p.lower() for p in d["profiles"]) else f"{', '.join(d['profiles'])} networks"
+    if not d["known"]:
+        return f"on {on}: {d['lets']}"
+    who = d["program"] or ("" if d["service"] else "one app or account only" if d["owned"] else "any program")
+    who = " and ".join(part for part in (who, d["service"] and f"the service {d['service']}") if part)
+    return clean_text(f"on {on}: {d['lets']}, for {who}, from {d['from']}", REACH_LIMIT)
+
+
 def _twins(raw: list[dict]) -> frozenset[str]:
     seen: set[str] = set()
     twice: set[str] = set()
@@ -708,20 +738,22 @@ def _twins(raw: list[dict]) -> frozenset[str]:
     return frozenset(twice)
 
 
-_cache: dict = {"at": 0.0, "rules": [], "off": [], "error": None, "recordError": None, "raw": ([], frozenset())}
+# "at" is the last try, and "read" the last one that went well: how old the list is
+_cache: dict = {"at": 0.0, "read": 0.0, "rules": [], "off": [], "error": None, "recordError": None,
+                "raw": ([], frozenset())}
 _cache_lock = threading.Lock()
 
 
 def _refresh() -> dict:
-    damaged = None
+    unread = None
     try:
-        try:
-            record = load_record()
-        except RecordDamaged as exc:
-            record, damaged = [], str(exc)      # the rules that are on can still be shown
+        record = load_record()
+    except FirewallError as exc:                # damaged, or another program holds it
+        record, unread = [], str(exc)           # the rules that are on can still be shown and checked
+    try:
         raw = _read_rules([r["name"] for r in record])
     except FirewallError as exc:
-        _cache.update(at=time.time(), error=str(exc))
+        _cache.update(at=time.time(), error=str(exc), recordError=unread)
         return _cache
     by_name = {r["name"]: r for r in raw}
     twins = _twins(raw)
@@ -732,7 +764,9 @@ def _refresh() -> dict:
             continue      # gone, or switched on again elsewhere: nothing to undo
         keep.append(entry)
         same = _hashed(fingerprint(rule)) == entry["fingerprint"] and entry["name"] not in twins
+        # an earlier version did not write down what it lets in: said while it is unchanged
         off.append({"name": entry["name"], "displayName": entry["displayName"],
+                    "reach": entry.get("reach") or (reach(rule) if same else ""),
                     "when": entry["when"], "canSwitchOn": same,
                     "note": "" if same else ("it has been changed since, so switch it on in "
                                              "Windows Defender Firewall if you still want it")})
@@ -744,8 +778,9 @@ def _refresh() -> dict:
                 pass      # tried again next time; the listing is still right
     on = [r for r in raw if r.get("enabled")]
     _publish(on, twins)
-    _cache.update(at=time.time(), error=None, recordError=damaged)
-    if not damaged:
+    now = time.time()
+    _cache.update(at=now, read=now, error=None, recordError=unread)
+    if not unread:
         _cache["off"] = off                     # else the last good list stays
     _look_at_programs(on)
     return _cache
@@ -754,9 +789,10 @@ def _refresh() -> dict:
 def snapshot(force: bool = False) -> dict:
     """The rules that are on, the ones switched off here, and any error.
 
-    A failed read keeps the last good lists and says why it is old. While a
-    read or a switch is under way the last lists are returned at once: a
-    read can take seconds, and pages must not queue up behind it.
+    A failed read keeps the last good lists and says why they are old;
+    "readAt" says from when they are. While a read or a switch is under way
+    the last lists are returned at once: a read can take seconds, and pages
+    must not queue up behind it.
     """
     if not _cache_lock.acquire(blocking=False):
         return _view(busy=True)
@@ -772,7 +808,7 @@ def snapshot(force: bool = False) -> dict:
 def _view(busy: bool = False) -> dict:
     return {"rules": list(_cache["rules"]), "off": list(_cache["off"]),
             "error": _cache["error"], "recordError": _cache["recordError"],
-            "readAt": _cache["at"] or None, "busy": busy,
+            "readAt": _cache["read"] or None, "busy": busy,
             "checking": bool(_looker and _looker.is_alive())}
 
 
@@ -839,7 +875,7 @@ def switch_off(name) -> dict:
                                     "remembered. Switch this one off in Windows Defender Firewall")
             entry = {"name": name,
                      "displayName": clean_text(row.get("displayName") or name, 120),
-                     "when": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                     "when": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "reach": reach(row),
                      "fingerprint": _hashed(fingerprint(row)), "limits": limits}
             # Written first: a rule must never be off without a record of it.
             _save_record([*record, entry])
@@ -856,18 +892,33 @@ def switch_off(name) -> dict:
                 _cache["at"] = 0.0
                 raise
         _cache["at"] = 0.0
-    return {"name": name, "displayName": entry["displayName"]}
+    return {"name": name, "displayName": entry["displayName"], "reach": entry.get("reach", "")}
+
+
+def is_on(name: str) -> bool | None:
+    """Whether a rule is on, from a list that is read now: for a switch that was cut off. None if it cannot be read."""
+    with _cache_lock:
+        _refresh()
+        return None if _cache["error"] else any(r["name"] == name for r in _cache["rules"])
+
+
+def recorded(name) -> dict:
+    """What was written down when this rule was switched off here. From the record itself: the last listing can be old,
+    and just after a start it is empty."""
+    if not _good_name(name):
+        raise FirewallError("no rule named")
+    entry = next((r for r in load_record() if r["name"] == name), None)
+    if entry is None:
+        raise FirewallError("only rules switched off from this dashboard can be switched back on here")
+    if "reach" not in entry:            # an earlier version wrote it: the last listing may know, and is "" otherwise
+        entry["reach"] = next((o["reach"] for o in _cache["off"] if o["name"] == name), "")
+    return entry
 
 
 def switch_on(name) -> dict:
     """Switch back on a rule that was switched off here, if it is unchanged."""
-    if not _good_name(name):
-        raise FirewallError("no rule named")
     with _cache_lock:
-        entry = next((r for r in load_record() if r["name"] == name), None)
-        if entry is None:
-            raise FirewallError("only rules switched off from this dashboard can be "
-                                "switched back on here")
+        entry = recorded(name)
         row, twins = _current(name)
         if row is None:
             raise FirewallError("that rule is not there any more")
@@ -886,4 +937,4 @@ def switch_on(name) -> dict:
             except FirewallError:
                 pass      # the next read drops it, as the rule is on again
         _cache["at"] = 0.0
-    return {"name": name, "displayName": entry["displayName"]}
+    return {"name": name, "displayName": entry["displayName"], "reach": entry.get("reach", "")}

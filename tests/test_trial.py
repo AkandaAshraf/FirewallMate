@@ -1,9 +1,12 @@
 """The trial run: what it measures, what it leaves alone, and how it starts and stops."""
 import importlib.util
+import inspect
 import json
 import subprocess
 import sys
+import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -217,6 +220,20 @@ def test_the_installed_copys_ports_are_refused(monkeypatch):
             trial.main()
 
 
+def test_without_a_key_nothing_on_the_port_is_taken_for_the_trial(monkeypatch, tmp_path):
+    from stand_in import Stranger, http, nonce_of
+
+    from ztmon import web
+    monkeypatch.setattr(web, "key_path", lambda: tmp_path / "none")
+    listener = Stranger(lambda req: http("200 OK", web.hello_answer("", listener.port, nonce_of(req))))
+    try:
+        assert trial._state(listener.port) == web.STRANGER
+        (tmp_path / "none").write_text("", encoding="ascii")
+        assert trial._state(listener.port) == web.STRANGER
+    finally:
+        listener.close()
+
+
 def test_the_ai_helper_ends_with_the_trial(monkeypatch, tmp_path):
     word, rounds = tmp_path / "run", []
 
@@ -236,12 +253,35 @@ def test_the_ai_helper_ends_with_the_trial(monkeypatch, tmp_path):
 def test_the_helper_uses_the_trials_own_settings(monkeypatch, tmp_path):
     mine, trials = tmp_path / "mine.json", tmp_path / "advisor.json"
     monkeypatch.setattr(advisor, "CONFIG_PATH", mine)
-    monkeypatch.setattr(advisor, "run", lambda cfg, while_: rounds.append(cfg))
+    monkeypatch.setattr(advisor, "run", lambda cfg, while_, *more: rounds.append(cfg))
     rounds: list = []
     trials.write_text(json.dumps({"enabled": False, "port": 5455}), encoding="utf-8")
     monkeypatch.setattr("sys.argv", ["advisor.py", "--config", str(trials)])
     assert advisor.main() == 0
     assert rounds[0]["port"] == 5455 and rounds[0]["enabled"] is False and not mine.exists()
+
+
+def test_it_ends_after_a_day_at_most(monkeypatch, tmp_path):
+    """It runs with administrator rights out of a folder that any program of the account can change."""
+    assert inspect.signature(trial.serve).parameters["longest"].default == trial.LONGEST <= 86400
+    for file in ("CONTRIBUTING.md", "tools/trial.py"):
+        assert "after a day" in " ".join((ROOT / file).read_text(encoding="utf-8").split())
+    ended, over = [], threading.Event()
+
+    def leave(code):
+        ended.append(code)
+        over.set()
+    nothing = SimpleNamespace(cancel=lambda: None, close=lambda: None, save=lambda always: None, stop=lambda: None,
+                              problem=None, skipped=0, failed=0, lost=0)
+    monkeypatch.setitem(sys.modules, "sentinel_app", SimpleNamespace(
+        proof=nothing, responder=SimpleNamespace(blocks=nothing), connections=nothing, listener=nothing,
+        main=lambda: over.wait(60)))
+    monkeypatch.setattr(measure.core, "DATA", tmp_path)
+    monkeypatch.setattr(trial, "_prepare", lambda folder: None)
+    monkeypatch.setattr(trial.os, "_exit", leave)
+    monkeypatch.setattr(sys, "argv", ["trial"])
+    trial.serve(tmp_path, 5455, longest=0.2)
+    assert ended == [0]
 
 
 def test_it_is_not_part_of_the_release():

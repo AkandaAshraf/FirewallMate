@@ -416,23 +416,27 @@ def test_a_look_that_just_came_back_is_not_reported_as_stuck():
 def test_more_callers_than_seats_are_turned_away_and_the_page_goes_on(monkeypatch):
     door = again.ask(lambda: socket.create_server(("127.0.0.1", 0)))
     proof = prove.Proof(respond.Blocks(), lambda ip: "", lambda held: None)
-    monkeypatch.setattr(proof, "_seats", prove.threading.BoundedSemaphore(1))
+    monkeypatch.setattr(prove, "SEATS", 1)
+    monkeypatch.setattr(prove, "WAIT", 60.0)                            # the first one keeps its seat on a slow PC too
     proof._name = "abcdefghij"
+
+    def until(sitting: dict[str, int]) -> None:
+        end = time.monotonic() + 30
+        while proof._sitting != sitting:
+            assert time.monotonic() < end, proof._sitting
+            time.sleep(0.01)
     prove.threading.Thread(target=proof._listen, args=(door,), daemon=True).start()
     try:
         first = again.connection(door.getsockname(), 30)        # takes the seat and says nothing
-        while proof._seats._value:
-            time.sleep(0.01)
+        until({"127.0.0.1": 1})
         with again.connection(door.getsockname(), 30) as second:
             assert second.recv(10) == b""                               # closed at once
         first.close()
-        while not proof._seats._value:
-            time.sleep(0.01)
+        until({})
         with again.connection(door.getsockname(), 30) as third:
             third.sendall(b"GET /abcdefghij HTTP/1.1\r\n\r\n")
             assert third.recv(12) == b"HTTP/1.1 200"
-        while not proof._seats._value:                                  # the last one gives this seat back, not another
-            time.sleep(0.01)
+        until({})                                                       # the last one gives its own seat back too
     finally:
         door.close()
 

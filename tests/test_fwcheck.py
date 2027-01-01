@@ -470,6 +470,18 @@ def test_which_ports_a_rule_names(ports, hit):
     assert fwcheck._covers(ports, frozenset({22, 445, 3389})) == hit
 
 
+@pytest.mark.parametrize("ports,every", [
+    (["1-65535"], True), (["0-65535"], True), (["80", "1-65535"], True), (["2-65535"], False), (["1-6553"], False)])
+def test_a_rule_that_names_every_port_by_number_is_one_for_any_port(healthy, ports, every):
+    """The collector warns about such a rule, so the check on the same page must not call it fine."""
+    everybody = rule(protocol="UDP", localPorts=ports)
+    assert everybody["open"] is every
+    assert ("wide" in flagged(healthy, everybody)) is every
+    one_program = rule(protocol="UDP", localPorts=ports, program="C:\\Demo\\server.exe")
+    assert one_program["open"] is False
+    assert (item(healthy, "programs", [one_program])["state"] == "note") is every
+
+
 @pytest.mark.parametrize("ports", [["3389"], ["8080", "445"], ["3000-4000"]])
 def test_a_rule_that_opens_a_sensitive_port_to_anyone(healthy, ports):
     found = item(healthy, "sensitive", [rule(localPorts=ports)])
@@ -953,6 +965,14 @@ def test_the_paths_of_rules_and_listeners_are_looked_at_once_each(healthy, monke
 
 
 DEEP = "C:\\Program Files\\" + "Folder\\" * 40 + "app.exe"
+
+
+@pytest.mark.parametrize("for_app, status", [(False, "unknown"), (True, "blocked"), (None, "blocked")])
+def test_a_newer_rule_for_one_account_may_be_for_the_one_that_listens(healthy, for_app, status):
+    healthy["tcp"] = [listener(8080, path="C:\\Users\\x\\tool.exe")]
+    newer = rule(owned=True, forApp=for_app)
+    assert newer["forAccount"] is (for_app is False)
+    assert fwcheck.listeners(healthy, [newer])[0]["status"] == status
 
 
 @pytest.mark.parametrize("path, program, status", [

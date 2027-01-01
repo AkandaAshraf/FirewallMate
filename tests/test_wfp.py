@@ -170,6 +170,30 @@ def test_lifting_a_block(dll):
         assert blocks.remove("192.0.2.7") is True and blocks.active() == {}
 
 
+def test_the_block_of_the_test_neither_replaces_nor_ends_a_real_one(dll, clock):
+    """prove.py blocks a device for some seconds. If that is blocked for a finding too, the finding counts."""
+    with wfp.Blocks(clock) as blocks:
+        blocks.add("192.0.2.7", 3600)
+        with pytest.raises(wfp.WfpError, match="blocked already"):
+            blocks.add("192.0.2.7", 30, fresh=True)
+        assert blocks.active() == {"192.0.2.7": 3600}
+        blocks.add("192.0.2.8", 30, fresh=True)
+        blocks.add("192.0.2.8", 3600)                       # found out about while the test runs
+        clock.now += 11
+        assert blocks.remove("192.0.2.8", unless_over=30) is False
+        assert blocks.active() == {"192.0.2.7": 3589, "192.0.2.8": 3589} and len(dll.filters) == 2
+        blocks.add("192.0.2.9", 30, fresh=True)
+        assert blocks.remove("192.0.2.9", unless_over=30) is True and "192.0.2.9" not in blocks.active()
+        assert blocks.remove("192.0.2.9", unless_over=30) is False
+        dll.restart()                                       # a block that is to be made again is one too
+        dll.fail["open"] = 1753
+        blocks.check()
+        with pytest.raises(wfp.WfpError, match="blocked already"):
+            blocks.add("192.0.2.7", 30, fresh=True)
+        assert blocks.remove("192.0.2.7", unless_over=30) is False
+        assert blocks.waiting() == ["192.0.2.7", "192.0.2.8"]
+
+
 def test_a_block_that_cannot_be_lifted_ends_the_whole_session(dll, clock):
     with wfp.Blocks(clock) as blocks:
         blocks.add("192.0.2.7", 60)
@@ -182,6 +206,46 @@ def test_a_block_that_cannot_be_lifted_ends_the_whole_session(dll, clock):
         del dll.fail["delete"]
         blocks.add("192.0.2.8", 60)                 # and it can start again
         assert set(blocks.active()) == {"192.0.2.8"}
+
+
+def test_the_other_blocks_are_made_again_when_one_cannot_be_lifted(dll, clock):
+    with wfp.Blocks(clock) as blocks:
+        blocks.add("192.0.2.7", 60)
+        blocks.add("192.0.2.8", 3600)
+        blocks.add("192.0.2.9", 3600)
+        dll.fail["delete"] = 0x80320009
+        clock.now += 61
+        assert blocks.active() == {"192.0.2.8": 3539, "192.0.2.9": 3539}
+        assert addresses(dll) == ["192.0.2.8", "192.0.2.9"] and dll.closed == 1 and len(dll.opened) == 2
+        assert blocks.restored() == ["192.0.2.8", "192.0.2.9"]              # which is what the history tells
+        assert blocks.problem == "" and blocks.waiting() == []
+
+
+def test_the_other_blocks_are_not_forgotten_while_they_cannot_be_made_again(dll, clock):
+    with wfp.Blocks(clock) as blocks:
+        blocks.add("192.0.2.7", 60)
+        blocks.add("192.0.2.8", 3600)
+        dll.fail.update(delete=0x80320009, open=1753)
+        clock.now += 61
+        blocks.check()
+        assert blocks.active() == {} and blocks.waiting() == ["192.0.2.8"] and not dll.filters
+        assert "192.0.2.8 is not blocked at the moment" in blocks.problem
+        del dll.fail["open"]
+        blocks._again()                             # what the timer does
+        assert addresses(dll) == ["192.0.2.8"] and blocks.active() == {"192.0.2.8": 3539} and blocks.problem == ""
+
+
+def test_when_the_session_cannot_be_ended_either_every_block_stays_listed(dll, clock, monkeypatch):
+    with wfp.Blocks(clock) as blocks:
+        blocks.add("192.0.2.7", 60)
+        blocks.add("192.0.2.8", 3600)
+        dll.fail["delete"] = 0x80320009
+        with monkeypatch.context() as refused:
+            refused.setattr(dll, "FwpmEngineClose0", lambda engine: 0x80320009)
+            clock.now += 61
+            assert set(blocks.active()) == {"192.0.2.7", "192.0.2.8"} and blocks.waiting() == []
+            assert "still blocked" in blocks.problem and len(dll.opened) == 1
+        assert blocks.active() == {"192.0.2.8": 3539} and blocks.problem == ""      # tried again
 
 
 def test_there_is_a_limit(dll):

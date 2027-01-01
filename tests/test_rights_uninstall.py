@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -17,12 +18,14 @@ SETUP = (ROOT / "setup.ps1").read_text(encoding="ascii")
 SHELL = core.POWERSHELL if os.name == "nt" else shutil.which("pwsh")
 
 
-def purge(tmp_path, locked=True):
-    """Run setup's own purge lines on a throwaway state folder. The firewall is replaced."""
+def purge(tmp_path, locked=True, keep=False):
+    """Run setup's own purge lines on a throwaway state folder, or with `keep` those of the plain uninstall.
+    The firewall is replaced."""
     start = SETUP.index("    if ($Purge) {\n") + len("    if ($Purge) {\n")
-    lines = SETUP[start:SETUP.index("\n    } else {", start)]
-    names = re.findall(r"^function (Show-\S+|Get-OffRules|Remove-Tree|Remove-OurBlocks|Test-OurBlock|Say)\b",
-                       SETUP, re.MULTILINE)
+    other = SETUP.index("\n    } else {\n", start)
+    lines = SETUP[other + len("\n    } else {\n"):SETUP.index("\n    }\n", other + 1)] if keep else SETUP[start:other]
+    names = re.findall(r"^function (Show-\S+|Get-OffRules|Remove-Tree|Remove-Soon|Remove-OurBlocks|Test-OurBlock"
+                       r"|Say)\b", SETUP, re.MULTILINE)
     script = tmp_path / "purge.ps1"
     script.write_text(
         "$ErrorActionPreference = 'Stop'\n"
@@ -30,7 +33,7 @@ def purge(tmp_path, locked=True):
         f"function Test-LockedDir($path) {{ ${locked} -and [IO.Directory]::Exists($path) }}\n"
         "function Get-NetFirewallRule { }\n"
         "$dataDir = $env:ZTS_STATE; $oldDataDir = $env:ZTS_OLD_STATE; $oldDest = $env:ZTS_OLD_STATE + '-program'\n"
-        "$ForUser = 'PC\\sam'\n" + lines + "\n", encoding="ascii")
+        f"$ForUser = 'PC\\sam'; $Purge = ${not keep}\n" + lines + "\n", encoding="ascii")
     env = dict(os.environ, ZTS_LOADER=str(ROOT / "tests" / "ps" / "Import-Functions.ps1"),
                ZTS_SETUP=str(ROOT / "setup.ps1"), ZTS_STATE=str(tmp_path / "FirewallMate"),
                ZTS_OLD_STATE=str(tmp_path / "ZeroTierSentinel"))
@@ -57,6 +60,148 @@ def test_the_rules_harden_switched_off_are_named_before_its_undo_log_goes(tmp_pa
     out = purge(tmp_path)
     assert not state.exists()
     assert "Example wide rule" in out and "harden.ps1 -Undo cannot restore them" in out
+
+
+def uninstalled(tmp_path, *switches):
+    """Run setup's whole part for removing, over a copy that the one-file installer made. Its uninstaller is replaced:
+    it deletes the state if it is told to, and says nothing here, as the real one."""
+    program = tmp_path / "program"
+    program.mkdir()
+    (program / "unins000.exe").write_text("x", encoding="ascii")
+    start = SETUP.index("if ($Uninstall) {\n    Write-Host ''")
+    script = tmp_path / "uninstall.ps1"
+    names = re.findall(r"^function (Show-\S+|Get-OffRules|Remove-Tree|Remove-Soon|Remove-OurBlocks|Test-OurBlock"
+                       r"|Say)\b", SETUP, re.MULTILINE)
+    script.write_text(
+        "$ErrorActionPreference = 'Stop'\n"
+        f". (& '{ROOT / 'tests' / 'ps' / 'Import-Functions.ps1'}' -ScriptPath '{ROOT / 'setup.ps1'}' "
+        f"-Names {', '.join(repr(n) for n in names)})\n"
+        f"$dest = '{program}'; $dataDir = '{tmp_path / 'FirewallMate'}'\n"
+        f"$oldDataDir = $oldDest = '{tmp_path / 'none'}'; $sys32 = '{ROOT}'\n"
+        "$ForUser = 'PC\\sam'; $Uninstall = $NoPause = $true\n"
+        + "".join(f"${name} = $true\n" for name in switches) +
+        "function Test-LockedDir($path) { [IO.Directory]::Exists($path) }\n"
+        "function Get-NetFirewallRule { }\n"
+        f"function Get-RoamingFolder($account) {{ '{tmp_path}' }}\n"
+        "function Start-Process($FilePath, $ArgumentList, [switch]$Wait, [switch]$PassThru, [switch]$NoNewWindow) {\n"
+        "  if (-not $Wait -or -not $NoNewWindow) { throw 'not like this' }\n"
+        "  \"ran $(Split-Path -Leaf $FilePath) $ArgumentList\" | Out-Host\n"
+        "  if ($ArgumentList -contains '/PURGE') { [IO.Directory]::Delete($dataDir, $true) }\n"
+        "  [pscustomobject]@{ ExitCode = 0 }\n}\n"
+        # what only an install from the zip needs, and what changes this PC
+        "function Close-Windows { 'not here' }\nfunction Stop-Dashboards { 'not here' }\nfunction Remove-Item { }\n"
+        "function Get-ScheduledTask { }\nfunction Unregister-ScheduledTask { }\n"
+        + SETUP[start:SETUP.index("\n}\n", start) + 3], encoding="utf-8-sig")
+    done = subprocess.run([SHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+                          capture_output=True, encoding="utf-8", errors="replace", timeout=60)
+    assert done.returncode == 0 and "not here" not in done.stdout, done.stdout + done.stderr
+    return done.stdout
+
+
+@needs_powershell
+@pytest.mark.parametrize("purges", [True, False])
+def test_setup_says_the_same_when_it_starts_the_uninstaller_of_the_installer(tmp_path, state, purges):
+    """It said "Uninstalled." and nothing else, and with -Purge the record of the rules was gone too."""
+    (state / "firewall-off.json").write_text('{"off": [{"displayName": "Example closed rule"}]}', encoding="ascii")
+    key = tmp_path / "FirewallMate" if not purges else tmp_path / "ZeroTierSentinel"
+    key.mkdir(exist_ok=True)
+    (key / "claude-key.bin").write_text("x", encoding="ascii")
+    out = uninstalled(tmp_path, *["Purge"] * purges)
+    assert ("ran unins000.exe /SILENT /SUPPRESSMSGBOXES" + " /PURGE" * purges + "\n") in out
+    assert out.count("Example closed rule") == 1 and state.exists() is not purges
+    assert out.count("Example wide rule") == 1 and ("Or reinstall" in out) is not purges
+    assert ("The firewall blocks you added stay ACTIVE." in out) is not purges
+    assert "the Claude API key of PC\\sam is still stored" in out and "%LOCALAPPDATA%\\FirewallMate" in out
+    assert out.strip().endswith("Uninstalled.")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="needs Windows PowerShell")
+def test_the_way_the_uninstaller_is_started_hands_on_how_it_ended_and_waits_for_its_copy(tmp_path):
+    """What this version of PowerShell does with these switches, tried with programs of Windows."""
+    [line] = [text.strip() for text in SETUP.splitlines() if "Start-Process $ownUninstaller" in text]
+    copy = "import pathlib, time; time.sleep(2); pathlib.Path('done').write_text('x')"
+    (tmp_path / "copy.py").write_text(copy, encoding="ascii")
+    (tmp_path / "first.py").write_text(
+        "import subprocess, sys; subprocess.Popen([sys.executable, '-I', 'copy.py']); sys.exit(3)", encoding="ascii")
+    script = (f"$ownUninstaller = '{sys.executable}'; $how = '-I', 'first.py'\n{line}\n"
+              "\"code $($run.ExitCode) $([IO.File]::Exists((Join-Path $PWD 'done')))\"")
+    done = subprocess.run([SHELL, "-NoProfile", "-NonInteractive", "-Command", script], cwd=tmp_path,
+                          capture_output=True, encoding="utf-8", errors="replace", timeout=60)
+    assert done.stdout.strip() == "code 3 True", done.stdout + done.stderr
+
+
+def uninstalled_zip(tmp_path, hold=()):
+    """The same for an install from the zip, started in the program's folder, where the README's lines for harden.ps1
+    go. No clock counts, and nothing outside `tmp_path` is touched."""
+    program = tmp_path / "program"
+    program.mkdir()
+    (program / "setup.ps1").write_text("x", encoding="ascii")
+    (tmp_path / "menu").mkdir()
+    (tmp_path / "menu" / "FirewallMate.lnk").write_text("x", encoding="ascii")
+    (tmp_path / "FirewallMate.lnk").write_text("x", encoding="ascii")
+    names = re.findall(r"^function (Show-\S+|Get-OffRules|Remove-Tree|Remove-Soon|Say)\b", SETUP, re.MULTILINE)
+    start = SETUP.index("if ($Uninstall) {\n    Write-Host ''")
+    script = tmp_path / "uninstall.ps1"
+    script.write_text(
+        "$ErrorActionPreference = 'Stop'\n"
+        f". (& '{ROOT / 'tests' / 'ps' / 'Import-Functions.ps1'}' -ScriptPath '{ROOT / 'setup.ps1'}' "
+        f"-Names {', '.join(repr(n) for n in names)})\n"
+        f"$dest = '{program}'; $dataDir = '{tmp_path / 'FirewallMate'}'; $menuDir = '{tmp_path / 'menu'}'\n"
+        f"$oldDataDir = $oldDest = '{tmp_path / 'none'}'; $sys32 = '{ROOT}'; $DesktopDir = '{tmp_path}'\n"
+        "$ForUser = 'PC\\sam'; $Uninstall = $Purge = $NoPause = $true; $apps = @(@{ Link = 'FirewallMate.lnk' })\n"
+        "function Test-LockedDir($path) { [IO.Directory]::Exists($path) }\nfunction Test-AdminOnlyPath { $true }\n"
+        f"function Get-RoamingFolder($account) {{ '{tmp_path}' }}\n"
+        "function Close-Windows { }\nfunction Stop-Dashboards { }\nfunction Start-Sleep { }\n"
+        "function Get-ScheduledTask { }\nfunction Unregister-ScheduledTask { }\n"
+        "function Remove-Item($LiteralPath) {\n"          # never the registry of this PC
+        "  if ($LiteralPath -like 'HKLM:*') { return }\n  [IO.File]::Delete($LiteralPath)\n}\n"
+        "function Remove-OurBlocks { Write-Host "
+        "\"blocks go, setup there: $([IO.File]::Exists(\"$dest\\setup.ps1\"))\" }\n"
+        + "".join(f"$held{n} = [IO.File]::Open('{file}', 'Open', 'Read', 'ReadWrite')\n"
+                  for n, file in enumerate(hold)) + SETUP[start:SETUP.index("\n}\n", start) + 3],
+        encoding="utf-8-sig")
+    done = subprocess.run([SHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+                          cwd=program, capture_output=True, encoding="utf-8", errors="replace", timeout=60)
+    assert done.returncode == 0, done.stdout + done.stderr
+    return done.stdout
+
+
+@pytest.mark.skipif(os.name != "nt", reason="elsewhere a folder in use can be deleted")
+def test_an_uninstall_started_in_the_folder_of_the_program_removes_everything(tmp_path, state):
+    """Setup kept that folder in use itself."""
+    out = uninstalled_zip(tmp_path)
+    assert not [name for name in ("program", "menu", "FirewallMate", "FirewallMate.lnk") if (tmp_path / name).exists()]
+    assert "NOT removed" not in out and "blocks go, setup there: True" in out
+    assert out.strip().endswith("Uninstalled.")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="elsewhere a file in use can be deleted")
+@pytest.mark.parametrize("held", ["program/setup.ps1", "menu/FirewallMate.lnk", "FirewallMate.lnk",
+                                  "FirewallMate/harden-log.json"])
+def test_a_file_in_use_does_not_keep_an_uninstall_from_the_rest(tmp_path, state, held):
+    """It stopped there. The blocks stayed on, and the setup that it said to run again was deleted already."""
+    out = uninstalled_zip(tmp_path, [tmp_path / held])
+    there = [name for name in ("program", "menu", "FirewallMate", "FirewallMate.lnk") if (tmp_path / name).exists()]
+    assert there == [held.split("/")[0]]
+    assert out.count("NOT removed") == 1 and "Delete it yourself." in out
+    assert "blocks go, setup there: True" in out and "Example wide rule" in out
+    assert "%LOCALAPPDATA%\\FirewallMate" in out and out.strip().endswith("Uninstalled.")
+
+
+@needs_powershell
+def test_the_plain_uninstall_names_the_rules_that_stay_off_too(tmp_path, state):
+    (state / "firewall-off.json").write_text(json.dumps(
+        {"off": [{"name": f"r{n}", "displayName": f"Card rule {n:02}"} for n in range(31)]}), encoding="utf-8")
+    out = purge(tmp_path, keep=True)
+    assert state.is_dir() and "Kept your alert history" in out
+    assert "31 firewall rule(s) switched off on the dashboard stay off:" in out
+    assert out.count("Card rule") == 30 and "Card rule 29" in out
+    assert "1 firewall rule(s) switched off by harden.ps1 stay off:" in out and "Example wide rule" in out
+    # both records are kept, so a new install can still switch them on
+    assert "switch them on from the dashboard" in out and "restore them with harden.ps1 -Undo" in out
+    assert "cannot restore them" not in out
+    out = purge(tmp_path)
+    assert "Card rule 29" in out and "Reinstall" not in out
 
 
 @needs_powershell
@@ -143,10 +288,10 @@ function Get-CimInstance {
 def test_a_setup_that_fails_leaves_the_tasks_of_one_program_only():
     text = (ROOT / "setup.ps1").read_text(encoding="ascii")
     trap = text[text.index("\ntrap {"):text.index("$sys32 = ")]
-    order = [trap.index(part) for part in ("$script:oldInUse", "Unregister-ScheduledTask", "'ZeroTier Sentinel' -Err")]
+    order = [trap.index(part) for part in ("$script:oldInUse", "Unregister-ScheduledTask", "'ZeroTier Sentinel', ")]
     assert order == sorted(order)
     assert "elseif ($script:updating -and -not $script:loose)" in trap
-    assert text.count("$registered += ") == 3 and text.count("Register-ScheduledTask @") == 1
+    assert text.count("$registered += ") == 4 and text.count("Register-ScheduledTask @") == 1
     assert text.count("\n    $loose = $true\n    throw ") == 1
     # the folder alone does not decide which state counts
     assert "if ($oldInUse -and (Test-LockedDir $oldDataDir) -and (Test-LockedDir $dataDir)" in text
@@ -156,7 +301,7 @@ STAND_IN = """
 $tasks = @($env:ZTS_TASKS -split ';')
 function Get-ScheduledTask($TaskName, $TaskPath, $ErrorAction) { if ($tasks -contains $TaskName) { $TaskName } }
 function Start-ScheduledTask($TaskName, $ErrorAction) {
-    if ($tasks -notcontains $TaskName) { throw 'none' }
+    if ($tasks -notcontains $TaskName -or $TaskName -eq $env:ZTS_OFF) { throw 'none, or switched off' }
     "start $TaskName" | Out-Host
 }
 function Disable-ScheduledTask($TaskName, $TaskPath, $ErrorAction) {
@@ -164,23 +309,25 @@ function Disable-ScheduledTask($TaskName, $TaskPath, $ErrorAction) {
     "off $TaskName" | Out-Host
 }
 function Unregister-ScheduledTask($TaskName, $TaskPath, [switch]$Confirm) { "delete $TaskName" | Out-Host }
+function Test-OurTask($Name) { $tasks -contains $Name }
+function Set-OnPurpose($Why) { "said on purpose $Why" | Out-Host }
 $NoPause = $true
 $apps = @{ Task = 'FirewallMate' }, @{ Task = 'FirewallMate Active Sessions' }
-$listsTask, $advisorTask = 'FirewallMate Lists', 'FirewallMate Advisor'
+$listsTask, $guardTask, $advisorTask = 'FirewallMate Lists', 'FirewallMate Guard', 'FirewallMate Advisor'
 """
-OURS = ("FirewallMate", "FirewallMate Active Sessions", "FirewallMate Lists")
+OURS = ("FirewallMate", "FirewallMate Active Sessions", "FirewallMate Lists", "FirewallMate Guard")
 
 
-def failed_setup(tmp_path, state, tasks, refuses=""):
+def failed_setup(tmp_path, state, tasks, refuses="", reason="the reason", off=""):
     text = (ROOT / "setup.ps1").read_text(encoding="ascii")
     trap = text[text.index("\ntrap {"):text.index("\n}\n", text.index("\ntrap {")) + 3]
     script = tmp_path / "trap.ps1"
     script.write_text("$ErrorActionPreference = 'Stop'" + trap + STAND_IN + state + "\nthrow 'the reason'\n",
-                      encoding="ascii")
-    env = dict(os.environ, ZTS_TASKS=";".join(tasks), ZTS_REFUSES=refuses)
+                      encoding="utf-8-sig")       # Windows PowerShell reads a folder's name rightly only with the mark
+    env = dict(os.environ, ZTS_TASKS=";".join(tasks), ZTS_REFUSES=refuses, ZTS_OFF=off)
     done = subprocess.run([core.POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)], env=env,
                           capture_output=True, encoding="utf-8", errors="replace", timeout=60, check=False)
-    assert done.returncode == 1 and "Setup stopped: the reason" in done.stdout, done.stdout + done.stderr
+    assert done.returncode == 1 and f"Setup stopped: {reason}" in done.stdout, done.stdout + done.stderr
     return done.stdout, re.findall(r"^(?:start|off|delete) .+$", done.stdout, re.MULTILINE)
 
 
@@ -209,11 +356,156 @@ def test_a_setup_that_finds_a_folder_others_can_change_leaves_nothing_that_would
     assert ran == ["start ZeroTier Sentinel"] and "FirewallMate was switched off" not in said
 
 
+@pytest.mark.skipif(os.name != "nt", reason="runs Windows PowerShell")
+@pytest.mark.parametrize(("state", "name"), [("$updating = $true", "FirewallMate"),
+                                             ("$oldInUse = $true", "ZeroTier Sentinel")])
+def test_a_setup_that_fails_says_so_if_what_watched_cannot_be_started_again(tmp_path, state, name):
+    """Its task can be switched off, by a setup before that failed for example. Nothing was said about it."""
+    said, ran = failed_setup(tmp_path, state, [name, f"{name} Advisor"], off=name)
+    assert f"{name} could not be started again, so it does not watch this PC now." in said
+    assert ran == [f"start {name} Advisor"] and "was started again" not in said
+
+
+@pytest.mark.skipif(os.name != "nt", reason="runs Windows PowerShell")
+def test_a_folder_of_the_old_program_without_its_task_does_not_keep_firewallmate_from_going_on(tmp_path):
+    said, ran = failed_setup(tmp_path, "$updating = $oldInUse = $true; $registered = @('FirewallMate Guard')", OURS)
+    assert ran == ["delete FirewallMate Guard", "start FirewallMate"] and "FirewallMate was started again." in said
+
+
+# What setup does for the Python environment, with a stand-in for every Python that it starts
+ENVIRONMENT = """
+. (& '{loader}' -ScriptPath '{setup}' -Names 'Get-VenvHome', 'Remove-Tree', 'Move-Soon', 'Restore-Environment')
+function Say($text) {{ }}
+function Start-Sleep {{ }}
+function Test-PythonRuns($exe) {{ $true }}
+function Start-Python {{
+    $global:LASTEXITCODE = 0
+    if ($args -contains 'venv') {{
+        [void][IO.Directory]::CreateDirectory("$dest\\.venv\\Lib\\site-packages\\pip")
+        [IO.File]::WriteAllText("$dest\\.venv\\pyvenv.cfg", 'home = {home}')
+        [IO.File]::WriteAllText("$dest\\.venv\\which", 'new')
+    }}
+    if ($args -contains '{fails}') {{ {then}; $global:LASTEXITCODE = 1 }}
+}}
+$dest = '{dest}'; $basePython = '{base}\\python.exe'; $updating = $true
+"""
+
+
+def make_environment(folder, home, packages=True):
+    (folder / "Lib" / "site-packages" / ("flask" if packages else "pip")).mkdir(parents=True)
+    (folder / "pyvenv.cfg").write_text(f"home = {home}\n", encoding="utf-8")
+    (folder / "which").write_text("before", encoding="ascii")
+
+
+def rebuilt(tmp_path, fails="none", then="", hold="", reason="the reason"):
+    """Runs that part and what follows a failure. Another Python than before is the one to use now."""
+    text = (ROOT / "setup.ps1").read_text(encoding="ascii")
+    part = text[text.index("    $venv = Join-Path $dest '.venv'\n"):text.index("} finally {\n    $env:TEMP = $oldTemp")]
+    for python in "$basePython", "$venvPython":
+        assert f"& {python} -I " in part
+        part = part.replace(f"& {python} -I ", "Start-Python -I ")
+    start = ENVIRONMENT.format(loader=ROOT / "tests" / "ps" / "Import-Functions.ps1", setup=ROOT / "setup.ps1",
+                               home=tmp_path / "py", base=tmp_path / "newer", dest=tmp_path / "dest", fails=fails,
+                               then=then)
+    said, ran = failed_setup(tmp_path, start + hold + part, OURS, reason=reason)
+    there = {name: (tmp_path / "dest" / name / "which").read_text(encoding="ascii")
+             for name in (".venv", ".venv-old") if (tmp_path / "dest" / name / "which").is_file()}
+    return said, ran, there
+
+
+@pytest.fixture
+def environment(tmp_path):
+    (tmp_path / "py").mkdir()
+    (tmp_path / "py" / "python.exe").write_text("x", encoding="ascii")
+    (tmp_path / "dest" / "ztmon").mkdir(parents=True)
+    (tmp_path / "dest" / "ztmon" / "clean_start.py").write_text("x", encoding="ascii")
+    make_environment(tmp_path / "dest" / ".venv", tmp_path / "py")
+    return tmp_path / "dest" / ".venv"
+
+
+HOLD = "$global:held = [IO.File]::Open('{}', 'Open', 'Read', 'ReadWrite')"
+NO_PIP, NO_VENV = "pip could not install the dependencies", "could not create the Python environment"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="runs Windows PowerShell")
+@pytest.mark.parametrize(("fails", "reason"), [("install", NO_PIP), ("venv", NO_VENV)])
+def test_a_setup_that_cannot_make_the_python_environment_leaves_the_one_before(tmp_path, environment, fails, reason):
+    """It was deleted first. What was started again then could not run, and setup said that it was."""
+    said, ran, there = rebuilt(tmp_path, fails, reason=reason)
+    assert there == {".venv": "before"} and ran == ["start FirewallMate"]
+    assert "FirewallMate was started again." in said
+
+
+@pytest.mark.skipif(os.name != "nt", reason="runs Windows PowerShell")
+@pytest.mark.parametrize("whole", [True, False])
+def test_the_python_environment_before_goes_when_the_new_one_is_finished(tmp_path, environment, whole):
+    # what fails later is started with the new one, also if the one before could not run
+    if not whole:
+        (environment / "Lib" / "site-packages" / "flask").rmdir()
+    _, ran, there = rebuilt(tmp_path)
+    assert there == {".venv": "new"} and ran == ["start FirewallMate"] and (environment / "setup-done").is_file()
+    assert not environment.with_name(".venv-old").exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="runs Windows PowerShell")
+def test_an_environment_before_that_cannot_be_deleted_never_comes_back(tmp_path, environment):
+    make_environment(environment.with_name(".venv-old"), tmp_path / "py")
+    (environment / "setup-done").write_text("", encoding="ascii")
+    (environment / "which").write_text("newer", encoding="ascii")
+    hold = HOLD.format(environment.with_name(".venv-old") / "which") + "\n"
+    _, ran, there = rebuilt(tmp_path, hold=hold, reason="")           # Windows says why, in its own language
+    assert there == {".venv": "newer", ".venv-old": "before"} and ran == ["start FirewallMate"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="runs Windows PowerShell")
+def test_setup_does_not_say_that_it_runs_when_no_environment_is_whole(tmp_path, environment):
+    # the new one cannot be taken away again, so the one before stays aside...
+    said, ran, there = rebuilt(tmp_path, "install", HOLD.format(environment / "which"), reason=NO_PIP)
+    assert not ran and "It does not watch this PC until setup has gone well." in said and "again." not in said
+    assert there == {".venv": "new", ".venv-old": "before"}
+    # ...and the next setup finds it there
+    said, ran, there = rebuilt(tmp_path, "install", reason=NO_PIP)
+    assert there == {".venv": "before"} and ran == ["start FirewallMate"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="runs Windows PowerShell")
+@pytest.mark.parametrize("lacks", ["its Python", "the packages"])
+def test_nor_when_the_one_before_could_not_run_either(tmp_path, environment, lacks):
+    if lacks == "its Python":
+        (tmp_path / "py" / "python.exe").unlink()
+    else:
+        (environment / "Lib" / "site-packages" / "flask").rmdir()
+    said, ran, there = rebuilt(tmp_path, "install", reason=NO_PIP)
+    assert there == {".venv": "before"} and not ran and "FirewallMate was not started" in said
+
+
 def test_a_setup_that_goes_well_switches_the_ai_helper_on_again():
     text = (ROOT / "setup.ps1").read_text(encoding="ascii")
     part = text[text.index("# --- scheduled tasks and shortcuts"):]
-    assert part.index("'ZeroTier Sentinel Advisor', $advisorTask -ErrorAction SilentlyContinue) { $Advisor = $true }") \
-        < part.index("if ($Advisor) {")
+    asked = "if ((Test-OurTask 'ZeroTier Sentinel Advisor') -or (Test-OurTask $advisorTask)) { $Advisor = $true }"
+    assert part.index(asked) < part.index("Remove-ForeignTask $t") < part.index("if ($Advisor) {")
+
+
+@needs_powershell
+@pytest.mark.parametrize("answer", ["asked", "another account", "refused"])
+def test_a_setup_that_goes_well_says_only_what_it_knows_of_the_start(tmp_path, answer):
+    """It said that FirewallMate is watching now, whatever became of the start."""
+    start = SETUP.rindex("try {\n    Set-OnPurpose 'started'\n    Start-ScheduledTask -TaskName 'FirewallMate'")
+    script = tmp_path / "start.ps1"
+    script.write_text(                                        # an error in the stand-in stops nothing by itself
+        f". (& '{ROOT / 'tests' / 'ps' / 'Import-Functions.ps1'}' -ScriptPath '{ROOT / 'setup.ps1'}' -Names 'Say')\n"
+        "function Set-OnPurpose($Why) { }\n"
+        "function Start-ScheduledTask {\n    [CmdletBinding()] param($TaskName)\n"
+        f"    if ('{answer}' -eq 'refused') {{ Write-Error 'the reason' }}\n}}\n"
+        f"$askedFor = 'PC\\sam'; $ForUser = '{'PC' if answer == 'another account' else 'PC' + chr(92) + 'sam'}'\n"
+        + SETUP[start:SETUP.index("# Setup stopped the advisor", start)], encoding="utf-8-sig")
+    done = subprocess.run([SHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+                          capture_output=True, encoding="utf-8", errors="replace", timeout=60)
+    assert done.returncode == 0 and "watching now" not in done.stdout, done.stdout + done.stderr
+    assert ("Windows was asked to start FirewallMate." in done.stdout) is (answer != "refused")
+    # the owner of another account is told above when it watches, and this one cannot open it
+    assert ("Open it with its shortcut" in done.stdout) is (answer == "asked")
+    assert ("Could not start FirewallMate automatically: the reason" in done.stdout) is (answer == "refused")
 
 
 @pytest.mark.skipif(os.name != "nt", reason="elsewhere a folder in use can be deleted")
@@ -225,7 +517,8 @@ def test_the_zip_setup_waits_for_a_program_that_still_holds_the_old_folder(tmp_p
     script = tmp_path / "remove.ps1"
     script.write_text(
         "$ErrorActionPreference = 'Stop'\n"
-        ". (& $env:ZTS_LOADER -ScriptPath $env:ZTS_SETUP -Names 'Remove-OldProgram', 'Remove-Tree', 'Say')\n"
+        ". (& $env:ZTS_LOADER -ScriptPath $env:ZTS_SETUP "
+        "-Names 'Remove-OldProgram', 'Remove-Soon', 'Remove-Tree', 'Say')\n"
         "function Get-OldTasks { }\n"
         "function Test-AdminOnlyPath($path) { $true }\n"
         "$script:looks = 0; $oldDest = $env:ZTS_OLD\n"

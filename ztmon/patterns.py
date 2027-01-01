@@ -33,12 +33,12 @@ import re
 import secrets
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from . import __version__, core, ed25519, faults, lists, plain
+from . import __version__, core, ed25519, faults, lists, plain, statefile
 from .core import clean_text, norm_ip
 from .remote import Facts, _stem
 
@@ -77,7 +77,9 @@ AHEAD = 2 * DAY                 # a file from further on than this is dated wron
 EVERY = DAY                     # between two checks
 AGAIN = 2 * 3600.0              # after one that failed, and while the database in use is out of date
 BY_HAND = 60.0                  # between two that the owner asked for
+FIRST_CHECK = AGAIN + 3600.0    # so long a warning waits for the first check of a start, and no longer
 RUN_SECONDS = 300.0             # a download that has not ended by then has failed
+AT_MOST = 0.3                   # seconds that the watch and the page wait for file work of this one
 FAILING_DAYS = 7                # no check got through for so long: the page and a note say so
 # What one database can put on the page at once, whatever it holds.
 ROWS = 20
@@ -539,12 +541,33 @@ def signed_by(data: bytes, keys: tuple[bytes, ...]) -> tuple[bytes, int | None]:
     raise PatternError("its signature is not that of FirewallMate's maker", "signature")
 
 
-def opened(data: bytes, keys: tuple[bytes, ...], since: int | None = None) -> Database:
-    """A signed file as a database, or PatternError. The signature comes before everything else.
-    `since`: the epoch in which these keys began (KEYS_EPOCH)."""
-    since = KEYS_EPOCH if since is None else since
+def _ahead(payload: bytes) -> tuple[Database, str] | None:
+    """(its number and nothing else, why this version cannot use it), if the file says that it was made for a
+    newer FirewallMate. It may hold what this version does not know, so the rest of it is not judged: the owner
+    is to hear that an update of the program helps, and not that the file is faulty."""
+    try:
+        data = plain.loads(payload.decode("ascii"))
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or data.get("what") != NAME:
+        return None
+    form, version, epoch, needs = (data.get(name) for name in ("format", "version", "epoch", "needs"))
+    if type(version) is not int or not 0 < version <= MAX_VERSION or type(epoch) is not int \
+            or not 0 <= epoch <= MAX_EPOCH:
+        return None
+    number = replace(EMPTY, version=version, epoch=epoch)
+    if lists.newer(needs, __version__):
+        return number, f"it needs FirewallMate {needs} or newer, and this is {__version__}"
+    if type(form) is int and form > FORMAT:
+        return number, "it is in a newer form than this version of FirewallMate reads"
+    return None
+
+
+def _looked_at(data: bytes, keys: tuple[bytes, ...], since: int) -> tuple[Database, str]:
+    """(what a signed file holds, why this version of the program cannot use it or ''), or PatternError.
+    The signature comes before everything else."""
     payload, switched = signed_by(data, keys)
-    found = read(payload)
+    found, why = _ahead(payload) or (read(payload), "")
     if found.epoch < since:
         raise PatternError("it is from before the keys of FirewallMate were replaced", "old")
     if found.epoch != (since if switched is None else switched) or (switched is not None and switched <= since):
@@ -552,8 +575,15 @@ def opened(data: bytes, keys: tuple[bytes, ...], since: int | None = None) -> Da
         # stolen signs nothing any more, whatever epoch it writes into its file. A PC that has none yet, and
         # whose program has the old keys, cannot know of the switch and still takes what that key signs.
         raise PatternError("it is signed with a key that does not count for its row of versions", "signature")
-    if lists.newer(found.needs, __version__):
-        raise PatternError(f"it needs FirewallMate {found.needs} or newer, and this is {__version__}", "program")
+    return found, why
+
+
+def opened(data: bytes, keys: tuple[bytes, ...], since: int | None = None) -> Database:
+    """A signed file as a database, or PatternError.
+    `since`: the epoch in which these keys began (KEYS_EPOCH)."""
+    found, why = _looked_at(data, keys, KEYS_EPOCH if since is None else since)
+    if why:
+        raise PatternError(why, "program")
     return found
 
 
@@ -561,7 +591,7 @@ def shipped(path: Path | None = None) -> tuple[Database, str]:
     """(the database that came with the program, why it could not be read or '')."""
     path = path or core.ROOT / "ztmon" / "patterns.shipped"
     try:
-        with path.open("rb") as file:
+        with statefile.opened(path, "rb") as file:
             return read(file.read(MAX_BYTES + 1)), ""
     except FileNotFoundError:
         return EMPTY, ""
@@ -598,8 +628,21 @@ class Patterns:
         self._gone = False                      # a file was taken once and is not there any more
         self._seen: dict[str, Any] = {}         # what is kept from run to run: see _save
         self._checked_here = False              # a check came to an end since this start
+        self._held_back: float | None = None    # since when a warning waits for that
         self.readable = False
         self._load()
+
+    @contextlib.contextmanager
+    def _soon(self) -> Iterator[bool]:
+        """The lock, for the watch and the page. It is held while a file is read or written, and another program,
+        or a disk that does not answer, can keep that waiting without end. Neither may stop the watch: after a
+        moment what is known last is taken from memory as it is. Says whether the lock was got."""
+        got = self._lock.acquire(timeout=AT_MOST)
+        try:
+            yield got
+        finally:
+            if got:
+                self._lock.release()
 
     @property
     def set_up(self) -> bool:
@@ -636,6 +679,10 @@ class Patterns:
             about = data.get("of")
             if isinstance(about, list) and len(about) == 2 and all(type(n) is int for n in about):
                 seen["of"] = about
+            # why another version of the program took nothing need not hold for this one: it looks for itself, soon
+            if data.get("program") != __version__ and seen.get("kind") not in ("same", "updated"):
+                for name in ("kind", "problem", "tried"):
+                    seen.pop(name, None)
         self._seen = seen
         remembered = (seen.get("epoch", 0), seen.get("highest", 0))
         found = None
@@ -669,7 +716,8 @@ class Patterns:
             return
         try:
             core._atomic_write(self.state, json.dumps({
-                **self._seen, "keys": self._key_set(), "epoch": self._floor[0], "highest": self._floor[1]}))
+                **self._seen, "program": __version__, "keys": self._key_set(), "epoch": self._floor[0],
+                "highest": self._floor[1]}))
             core._storage("cannot write the state of the detection patterns", None)
         except OSError as exc:
             core._storage("cannot write the state of the detection patterns", exc)
@@ -678,14 +726,14 @@ class Patterns:
         """The signed file as it came, byte for byte: it is checked again at every start."""
         tmp = self.kept.with_name(self.kept.name + ".tmp")
         try:
-            with tmp.open("wb") as file:
+            with statefile.opened(tmp, "wb") as file:
                 file.write(data)
                 file.flush()
                 os.fsync(file.fileno())
             core.swap_in(tmp, self.kept)
         except OSError:
             with contextlib.suppress(OSError):
-                tmp.unlink()
+                statefile.unlink(tmp)
             raise
 
     # ------------------------------------------------------------- a new file
@@ -693,7 +741,7 @@ class Patterns:
         """Look at a downloaded file, and use it if it is good and newer. Returns what happened, in
         words; raises PatternError if the file is refused. Then nothing has changed."""
         with self._lock:
-            found = opened(data, self._keys, self._since)   # size, signature, form: in this order
+            found, why = _looked_at(data, self._keys, self._since)  # size, signature, form: in this order
             now, floor, mine = self._clock(), self._floor, (found.epoch, found.version)
             if found.made - now > AHEAD:
                 raise PatternError("its date is later than this PC's clock", "clock")
@@ -710,6 +758,8 @@ class Patterns:
             if mine < floor or (mine == floor and not self._gone):
                 raise PatternError(f"it is older (version {found.version}) than what this PC has had "
                                    f"(version {floor[1]})", "old")
+            if why:                     # said only of one that is newer: an old file is no reason to update
+                raise PatternError(why, "program")
             if not self.readable:       # in use now and gone at the next start, it would only seem to be an update
                 raise PatternError(HELD, "disk")
             before = self.database
@@ -756,7 +806,7 @@ class Patterns:
         return self.readable
 
     def _kept_bytes(self) -> bytes:
-        with self.kept.open("rb") as file:
+        with statefile.opened(self.kept, "rb") as file:
             return file.read(MAX_BYTES + 1)
 
     def _free(self) -> bool:
@@ -769,10 +819,12 @@ class Patterns:
 
     def wait(self) -> float:
         """Seconds until a check by hand is allowed; 0 for now."""
-        with self._lock:
+        with self._soon() as got:
             now = self._clock()
-            self._no_future(now)
-            return max(0.0, self._seen["tried"] + BY_HAND - now) if "tried" in self._seen else 0.0
+            if got:
+                self._no_future(now)
+            tried = self._seen.get("tried")
+            return max(0.0, tried + BY_HAND - now) if tried is not None else 0.0
 
     def begin(self, by_hand: bool = False) -> bool:
         with self._lock:
@@ -866,29 +918,57 @@ class Patterns:
                          else "the part of FirewallMate that downloads did not start")
 
     # ----------------------------------------------------------- how old it is
+    def _said(self) -> tuple[str, str]:
+        """(the kind, the problem) of the last check, or why none can be made: see _known."""
+        if self._keys and not self.readable:
+            return "held", HELD
+        return self._seen.get("kind", ""), self._seen.get("problem", "")
+
+    def _check_comes(self, now: float) -> bool:
+        """Can the first check of this start still say why, or bring what is missing? Until then nobody is told. Not
+        for longer than FIRST_CHECK: a check that is kept from ending must not keep the owner from being told too."""
+        if self._checked_here or not (self._keys and self._daily() and self.readable):
+            return False
+        if self._held_back is None:
+            self._held_back = now
+        return 0 <= now - self._held_back < FIRST_CHECK
+
     def age(self) -> dict:
         """What is wrong with how new the database is: for the page and for one finding."""
-        with self._lock:
+        with self._soon() as got:
             now, base = self._clock(), self.database
-            self._no_future(now)
+            if got:
+                self._no_future(now)
             expired = self._out_of_date(now)
             since = self._seen.get("since")
             failing = int((now - since) // DAY) if self._keys and self._daily() and since is not None else 0
             daily = self._daily()
+            kind, problem = self._said()
             return {"expired": expired, "expiredOn": base.expires_on, "version": base.version,
                     "told": self._seen.get("told") == base.version, "daily": daily,
-                    "kind": self._seen.get("kind", ""),
-                    # nobody is told that it is old before the first check of this start said why
-                    "waits": expired and daily and not self._checked_here,
+                    "kind": kind,
+                    "waits": expired and self._check_comes(now),
                     "failingDays": failing if failing >= FAILING_DAYS else 0,
-                    "problem": self._seen.get("problem", "")}
+                    "problem": problem}
 
-    def told(self) -> None:
-        """The owner was notified that this version is out of date. Once is enough."""
-        with self._lock:
-            if self._seen.get("told") != self.database.version:
-                self._seen["told"] = self.database.version
+    def _unused(self) -> str:
+        """Why something newer that this PC has had is not in use, or why nothing is; '' if all is well. Not said
+        while the first check of this start can still bring it back."""
+        if self.downloaded or self._check_comes(self._clock()):
+            return ""
+        if self._gone:
+            return self.fault or f"version {self._floor[1]}, which this PC has had, is missing or damaged"
+        # what it has had is not known then, or there is no other
+        return self.fault if not self.readable or not self.database.version else ""
+
+    def told(self, version: int) -> bool:
+        """The owner was notified that this version is out of date. Once is enough. That says nothing about a newer
+        one that came meanwhile. False: ask again later."""
+        with self._soon() as got:
+            if got and version == self.database.version != self._seen.get("told"):
+                self._seen["told"] = version
                 self._save()
+            return got
 
     # -------------------------------------------------------------- comparing
     def find(self, address: str) -> tuple[str, str] | None:
@@ -911,10 +991,11 @@ class Patterns:
         lists.Hits kept for `find`; `own`: the programs that the program's own list of remote-control
         tools knows, which are left to it. One entry that cannot be compared takes nothing from the
         others. No more than ROWS come back, and ROWS_EACH of one entry: the rest is counted, with what
-        lists.Hits had no place for.
+        lists.Hits had no place for. `unshown`: one row of each entry that warns and got no place at all,
+        so that it is notified and written down like the others.
         """
         database, own = self.database, frozenset(own)
-        rows: list[dict] = []
+        rows: list[tuple[int, dict]] = []       # (which one of its entry, what is said of it)
         many: dict[str, int] = {}
         no_place: dict[tuple, int] = {}
         faulty: set[str] = set()
@@ -922,8 +1003,8 @@ class Patterns:
         def add(entry: Entry, **row) -> None:
             many[entry.id] = many.get(entry.id, 0) + 1
             if many[entry.id] <= ROWS_EACH:
-                rows.append({"id": entry.id, "kind": entry.kind, "severity": entry.severity, "name": entry.name,
-                             "text": entry.text, **row})
+                rows.append((many[entry.id], {"id": entry.id, "kind": entry.kind, "severity": entry.severity,
+                                              "name": entry.name, "text": entry.text, **row}))
 
         running = [(pid, path, facts) for pid, path, facts in programs if pid not in own and isinstance(path, str)]
         for entry in database.entries:
@@ -956,23 +1037,29 @@ class Patterns:
                     no_place[row["direction"], row["proc"]] = row.get("more", 0)
         except Exception as exc:
             faulty.add(f"addresses: {faults.note(exc)}")
-        rows.sort(key=lambda r: r["severity"] != "warning")
-        return {"rows": rows[:ROWS],
-                "leftOut": sum(many.values()) - min(len(rows), ROWS) + sum(no_place.values()),
-                "version": database.version, "age": self.age(), "faulty": sorted(faulty)[:5]}
+        rows.sort(key=lambda r: r[1]["severity"] != "warning")
+        # each entry gets its first place before any gets a second one, and the warnings before the notes
+        places = {id(row) for _, row in sorted(rows, key=lambda r: (r[1]["severity"] != "warning", r[0]))[:ROWS]}
+        return {"rows": [row for _, row in rows if id(row) in places],
+                "unshown": [row for nth, row in rows
+                            if nth == 1 and row["severity"] == "warning" and id(row) not in places],
+                "leftOut": sum(many.values()) - len(places) + sum(no_place.values()),
+                "version": database.version, "age": self.age(), "unused": self._unused(),
+                "faulty": sorted(faulty)[:5]}
 
     # ------------------------------------------------------------ for the page
     def view(self) -> dict:
-        with self._lock:
-            now = self._clock()
-            self._end_late(now)
+        with self._soon() as got:
+            if got:
+                self._end_late(self._clock())
             base, seen, age = self.database, self._seen, self.age()
+            kind, problem = self._said()
             return {"setUp": bool(self._keys), "daily": self._daily(), "version": base.version,
                     "made": base.made_on, "expires": base.expires_on, "expired": age["expired"],
                     "entries": len(base.entries), "downloaded": self.downloaded,
                     "known": len(base.known), "running": self._run is not None, "wait": int(self.wait()),
-                    "checked": seen.get("tried"), "ok": seen.get("ok"), "kind": seen.get("kind", ""),
-                    "result": seen.get("result", ""), "problem": seen.get("problem", ""),
+                    "checked": seen.get("tried"), "ok": seen.get("ok"), "kind": kind,
+                    "result": seen.get("result", ""), "problem": problem,
                     "changed": seen.get("changed", "") if self.downloaded else "",
                     "failingDays": age["failingDays"], "fault": self.fault,
                     "gone": self._gone, "remembered": self._floor[1], "address": URL}

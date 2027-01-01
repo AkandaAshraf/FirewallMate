@@ -9,7 +9,8 @@
   profiles, so replies to connections YOU open are always allowed back in and
   are never affected by this script. What this closes is one other path in:
   enabled inbound *Allow* rules that name neither a program nor a port, and so
-  let unsolicited traffic reach whatever listens here.
+  let unsolicited traffic reach whatever listens here. A rule for the ports
+  0-65535 or 1-65535 names every port, and counts as one that names none.
 
   It is not the only path. A peer can still reach this PC through a rule for
   one program or one port, and through everything on a profile that is off or
@@ -63,6 +64,18 @@ $env:PSModulePath = $PSHOME + '\Modules;' + [Environment]::GetFolderPath('Progra
 # the account, where a planted link could turn this write onto another file.
 $env:PSModuleAnalysisCachePath = 'nul'
 
+# Which file a command or a folder is hangs on these too, and an ordinary program can
+# set them for your account. .NET alone in here: a command would itself be looked for
+# on the path. Must stay before the first command.
+$usual = $env:Path, $env:PATHEXT
+$env:SystemRoot = $env:windir = [IO.Path]::GetDirectoryName([Environment]::SystemDirectory)
+$env:SystemDrive = $env:windir.Substring(0, 2)
+$env:Path = '{0};{1};{0}\Wbem;{0}\WindowsPowerShell\v1.0' -f [Environment]::SystemDirectory, $env:windir
+$env:PATHEXT = '.COM;.EXE;.BAT;.CMD'
+$env:ProgramData = $env:ALLUSERSPROFILE = [Environment]::GetFolderPath('CommonApplicationData')
+$env:PUBLIC = [string][Microsoft.Win32.Registry]::GetValue(
+    'HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList', 'Public', '')
+
 $ErrorActionPreference = 'Stop'
 # The window this script opened for itself closes when it ends, so an error in
 # it waits to be read.
@@ -91,6 +104,20 @@ if (-not $isAdmin -or $PSVersionTable.PSVersion.Major -gt 5) {
   if ($Undo)        { $argList += '-Undo' }
   if ($IncludePing) { $argList += '-IncludePing' }
   $argList += '-OwnWindow'
+  # Any program running as you can set variables for your account, and Windows gives them to whatever you start as
+  # administrator. These make Windows PowerShell load code that they name or that lies where they say Windows is, before
+  # a script could do anything about it.
+  $places = 'HKCU:\Environment', 'HKCU:\Volatile Environment', 'HKCU:\Volatile Environment\*',
+              'HKCU:\Software\Microsoft\.NETFramework'
+  $planted = @((Get-Item $places -ErrorAction SilentlyContinue -ErrorVariable unread).Property) -match '^((COR|COMPlus|APPDOMAIN_MANAGER)_|(SystemRoot|windir|SystemDrive)$)'
+  $unread = @($unread | Where-Object { $_.CategoryInfo.Category -ne 'ObjectNotFound' } | ForEach-Object { "$($_.TargetObject)" } | Sort-Object -Unique)
+  $env:Path, $env:PATHEXT = $usual      # this window may be the owner's own
+  if ($planted.Count) {
+    throw "Nothing was started. Your Windows account has settings that make programs with administrator rights load other code: $($planted -join ', '). If you did not set them yourself, a program did, and this PC should be looked at. To go on, remove them under 'Edit environment variables for your account' or, if they are not there, with the Registry Editor in HKEY_CURRENT_USER\Software\Microsoft\.NETFramework."
+  }
+  if ($unread.Count) {
+    throw "Nothing was started. Settings of your Windows account can make programs with administrator rights load other code, and this script could not read them all: $($unread -join ', '). If you did not lock them yourself, a program did, and this PC should be looked at. To go on, let your account read them again, with the Registry Editor."
+  }
   Start-Process $psExe -ArgumentList $argList -Verb RunAs
   return
 }
@@ -188,14 +215,15 @@ function Test-OpenToPublic($ruleProfile, $program, $localPort) {
     # A rule is only a hole if it restricts neither the program nor the port,
     # and only on the untrusted perimeter: Public, or Any (which includes it).
     if ($program -and $program -ne 'Any') { return $false }
-    if ($localPort -and $localPort -ne 'Any') { return $false }
+    # Every port can be written as a range as well; collect.ps1 counts it the same.
+    if ($localPort -and -not @(($localPort -split '[\s,]+') -match '^(Any|[01]-65535)$').Count) { return $false }
     return ($ruleProfile -match 'Public' -or $ruleProfile -eq 'Any')
 }
 
 function Select-Targets($rules, $apps, $ports, $services, $from, $withPing) {
     # Which of the enabled inbound Allow rules to switch off. The filters are
     # looked up by the rule's InstanceID.
-    $targets = @(); $unread = @(); $confined = 0
+    $targets = @(); $unread = @(); $confined = 0; $ping = 0
     foreach ($r in $rules) {
         $key = [string]$r.InstanceID
         $prof = [string]$r.Profile
@@ -206,14 +234,51 @@ function Select-Targets($rules, $apps, $ports, $services, $from, $withPing) {
         # '*' is every service, so it confines nothing
         if ([string]$r.Owner -or [string]$apps[$key].Package -or @('Any', '*') -notcontains $service) { $confined++; continue }
         $proto = [string]$ports[$key].Protocol
-        if (-not $withPing -and $proto -match 'ICMP') { continue }
+        if (-not $withPing -and $proto -match 'ICMP') { $ping++; continue }
         $targets += [PSCustomObject]@{
             name = $r.Name; displayName = $r.DisplayName; profile = $prof
             proto = $(if ($proto) { $proto } else { 'Any' })
             from = $(if ($from.ContainsKey($key)) { @($from[$key].RemoteAddress) -join ', ' } else { 'not known' })
         }
     }
-    @{ targets = $targets; unread = $unread; confined = $confined }
+    @{ targets = $targets; unread = $unread; confined = $confined; ping = $ping }
+}
+
+function Get-RulesOfOthers {
+    # The names of rules of the same kind that policy set or a Windows feature
+    # added. They are in force, and not in the settings that this script reads
+    # and switches. One whose filters are not returned is among them.
+    foreach ($r in @(Get-NetFirewallRule -PolicyStore ActiveStore -Direction Inbound -Action Allow -Enabled True -ErrorAction Stop)) {
+        if (@('Local', '') -contains [string]$r.PolicyStoreSourceType) { continue }
+        if (-not (Test-OpenToPublic ([string]$r.Profile) '' '')) { continue }
+        # one by one, because two of them can have the same InstanceID
+        $key = [string]$r.InstanceID
+        $apps = @{}; $ports = @{}; $services = @{}
+        foreach ($f in @($r | Get-NetFirewallApplicationFilter -ErrorAction Stop)) { $apps[$key] = $f }
+        foreach ($f in @($r | Get-NetFirewallPortFilter -ErrorAction Stop)) { $ports[$key] = $f }
+        if (-not (Test-OpenToPublic ([string]$r.Profile) ([string]$apps[$key].Program) ([string]$ports[$key].LocalPort))) { continue }
+        foreach ($f in @($r | Get-NetFirewallServiceFilter -ErrorAction Stop)) { $services[$key] = $f }
+        $its = Select-Targets @($r) $apps $ports $services @{} $true
+        if ($its.targets.Count -or $its.unread.Count) { [string]$r.DisplayName }
+    }
+}
+
+function Show-NothingToClose($found) {
+    # That no such rule applies is said only if that is known.
+    $theirs = @(); $why = ''
+    try { $theirs = @(Get-RulesOfOthers) } catch { $why = $_.Exception.Message }
+    if (-not $found.unread.Count -and -not $found.ping -and -not $theirs.Count -and -not $why) {
+        Write-Host "`nNothing to close: no unrestricted inbound Allow rule applies on Public." -ForegroundColor Green
+        return
+    }
+    Write-Host "`nNo rule was found that this script switches off." -ForegroundColor Yellow
+    if ($found.unread.Count) { Write-Host "What the $($found.unread.Count) rule(s) named above let in is not known." -ForegroundColor Yellow }
+    if ($found.ping) { Write-Host "$($found.ping) rule(s) for ping (ICMP) apply on Public and stay on. -IncludePing switches them off too." -ForegroundColor Yellow }
+    if ($theirs.Count) {
+        Write-Host "$($theirs.Count) unrestricted rule(s) apply on Public that policy set or a Windows feature added. This script does not switch them:" -ForegroundColor Yellow
+        foreach ($name in ($theirs | Select-Object -First 15)) { Write-Host "  $name" -ForegroundColor Yellow }
+    }
+    if ($why) { Write-Host "Whether policy or a Windows feature set such a rule could not be read: $why" -ForegroundColor Yellow }
 }
 
 function Get-UndoRefusal($rule, $program, $localPort) {
@@ -396,7 +461,10 @@ Show-OtherFirewall
 # ---------------------------------------------------------------------- undo
 if ($Undo) {
   if (-not (Test-Path -LiteralPath $logPath)) {
-    Write-Host "Nothing to undo: no $logPath" -ForegroundColor Yellow
+    Write-Host "Nothing was switched on: there is no $logPath" -ForegroundColor Yellow
+    Write-Host "If this script switched rules off before, they may still be off. Look for them in" -ForegroundColor Yellow
+    Write-Host "Windows Defender Firewall." -ForegroundColor Yellow
+    Read-Host "`nPress Enter to close"
     return
   }
   # A log in a folder that other programs can write to proves nothing.
@@ -436,7 +504,7 @@ if ($found.confined) { Write-Host "Left alone: $($found.confined) rule(s) for on
 foreach ($name in $found.unread) { Write-Host "Left alone, because its program, port or service could not be read: $name" -ForegroundColor Yellow }
 
 if (-not $targets.Count) {
-  Write-Host "`nNothing to close: no unrestricted inbound Allow rule applies on Public." -ForegroundColor Green
+  Show-NothingToClose $found
   Write-Host "Rules for one program or one port are not looked at here." -ForegroundColor Gray
   Show-Posture
   Read-Host "`nPress Enter to close"

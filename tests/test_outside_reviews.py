@@ -149,6 +149,17 @@ def test_forgetting_an_address_or_account_leaves_its_neighbours(value, gone):
     assert set(keys) - set(detector.seen) == set(gone)
 
 
+@pytest.mark.parametrize("value, gone", [("logon", ["smb:10.0.0.1:logon"]), ("smb", []), ("fail:net", []),
+                                         ("fw", ["logon:10.0.0.1:fw:3"])])
+def test_an_account_with_the_name_of_a_kind_of_finding_is_only_that_account(value, gone):
+    keys = ["logon:10.0.0.1:bob:3", "logon:10.0.0.1:fw:3", "smb:10.0.0.1:logon", "smb:10.0.0.1:bob",
+            "fail:net:10.0.0.1", "fw:open:3389"]
+    detector = threat.Detector()
+    detector.seen = dict.fromkeys(keys, 1.0)
+    detector.forget(value)
+    assert set(keys) - set(detector.seen) == set(gone)
+
+
 def test_a_carriers_shared_range_is_not_the_home_network():
     assert threat._beyond_lan("100.64.0.9", {MINE}) is True
     assert threat._beyond_lan("192.168.50.9", {MINE}) is False

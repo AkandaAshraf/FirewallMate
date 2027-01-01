@@ -200,8 +200,8 @@ def test_state_folder_holds_the_key_and_nothing_unexpected(sentinel):
                                                     "events.jsonl", "events.jsonl.1", "allowlist.json",
                                                     "alerts.jsonl",     # only if this PC gives a reason for one
                                                     "baseline.json", "flows.json", "zerotier.json",
-                                                    "patterns-state.json",      # once it runs for two minutes
-                                                    "powershell-modules.cache"}     # see core.powershell_env
+                                                    "trusted_sources.json",     # once an account was trusted
+                                                    "patterns-state.json"}      # once it runs for two minutes
     assert re.fullmatch(r"[A-Za-z0-9_-]{32,}", sentinel.key)
     assert ROOT not in sentinel.data.parents                 # never the checkout's own state folder
 
@@ -421,14 +421,24 @@ VPN_ROW_KEYS = {"id", "product", "productId", "name", "status", "ips", "fullTunn
 
 
 def wait_for_next_pass(dash, passes=1, timeout=120):
-    start = dash.json("/api/state")[1]["pollCount"]
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+    """`timeout` is for each pass: one that stands still is noticed as soon, however many are waited for, and a
+    busy PC that needs 40 seconds for a pass is not taken for that."""
+    count = start = dash.json("/api/state")[1]["pollCount"]
+    began, took = time.monotonic(), []
+    while time.monotonic() - began < timeout:
         _, state = dash.json("/api/state")
-        if state["pollCount"] >= start + passes and state["ok"] and not state["stale"]:
+        if state["pollCount"] != count:
+            took.append(round(time.monotonic() - began))
+            count, began = state["pollCount"], time.monotonic()
+        if count >= start + passes and state["ok"] and not state["stale"]:
             return state
-        time.sleep(2)
-    raise AssertionError("the dashboard stopped polling")
+        assert len(took) < passes + 5, f"{len(took)} passes, and none of the last was a good one: {watch_of(state)}"
+        time.sleep(1)
+    raise AssertionError(f"no pass for {timeout} s; those before took {took} s; {watch_of(state)}")
+
+
+def watch_of(state: dict) -> dict:
+    return {name: state.get(name) for name in ("pollCount", "ok", "stale", "staleReason", "fatal", "errors")}
 
 
 def test_other_vpns_match_what_the_collector_sees(sentinel):
@@ -549,11 +559,48 @@ def test_acknowledge_makes_current_findings_report_again(sentinel):
     if not state["events"]:
         pytest.skip("this machine currently has no findings to re-report")
     assert sentinel.json("/api/acknowledge", method="POST", body={})[0] == 200
-    start = state["pollCount"]
-    deadline = time.time() + 90
-    while time.time() < deadline and sentinel.json("/api/state")[1]["pollCount"] <= start + 1:
-        time.sleep(2)
+    wait_for_next_pass(sentinel, passes=2)
     assert log.read_text(encoding="utf-8").count("\n") > before
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="only Windows has such locks")
+def test_the_watch_goes_on_and_starts_while_another_program_holds_all_its_files(tmp_path):
+    """Every program of the account may read these files, and can hold one so that whoever opens it waits."""
+    from test_fwcheck_windows import hold
+    data = tmp_path / "state"
+    data.mkdir()
+    dash = Dashboard("sentinel_app.py", "/api/state", data)
+    releases = []
+
+    def hold_all(but: str) -> list[Path]:
+        """Taken anew each time: on some PCs another program ends such a hold after a while."""
+        while releases:
+            releases.pop()()
+        files = [path for path in data.iterdir() if path.is_file() and path.name not in ("stands-still.txt", but)]
+        releases.extend(hold(path) for path in files)
+        return files
+    try:
+        dash.wait_until_ready()
+        wait_for_next_pass(dash)
+        for name in ("settings.json", "allowlist.json"):
+            (data / name).write_text("{}", encoding="utf-8")
+        assert len(hold_all("")) > 6
+        said = dash.json("/api/state")[1]["errors"]["storage"]
+        for what in ("the settings", "the trusted list"):
+            assert f"cannot read {what}: another program holds the file" in said
+        wait_for_next_pass(dash, passes=3)
+        dash.stop()
+        # And so does one that starts then. The page needs its key, so that file is left alone
+        key = dash.key
+        hold_all("api.key")
+        dash = Dashboard("sentinel_app.py", "/api/state", data)
+        dash.key = key
+        dash.wait_until_ready()
+        wait_for_next_pass(dash, passes=2)
+    finally:
+        dash.stop()
+        while releases:
+            releases.pop()()
 
 
 def test_a_second_copy_refuses_to_start(sentinel):
@@ -620,7 +667,8 @@ def test_the_sentinel_keeps_watching_and_takes_its_port_back_from_a_stranger(tmp
         # the reason is in the alert history, and the collector is running regardless
         history = [json.loads(line) for name in ("events.jsonl", "alerts.jsonl") if (data / name).exists()
                    for line in (data / name).read_text(encoding="utf-8").splitlines()]
-        assert [e["meta"] for e in history if e["kind"] == "port-taken"] == [{"port": dash.port}]
+        assert [e["meta"] for e in history if e["kind"] == "port-taken"] == [
+            {"port": dash.port, "there": "stranger"}]
     finally:
         squatter.close()
     try:

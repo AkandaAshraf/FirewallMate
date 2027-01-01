@@ -327,6 +327,19 @@ def test_one_start_brings_the_lists_and_the_patterns(ready, monkeypatch):
     assert isinstance(job["patterns"], str) and job["fetch"] and isinstance(job["run"], str)
 
 
+def test_one_start_that_fails_ends_both(ready, monkeypatch):
+    """Not only the one it was asked for: the other would seem to go on for five minutes."""
+    client, headers, clock = ready
+    monkeypatch.setattr(app, "_start_fetching", lambda: "the task could not be started")
+    client.post("/api/lists/choose", json={"on": True, "at": "00:00"}, headers=headers)
+    app.threat_lists._spread = 0
+    app._keep_lists()
+    assert not view(ready)["running"] and not app.threat_lists.view()["running"]
+    assert view(ready)["problem"] == "the task could not be started"
+    clock.now += 900
+    assert app.pattern_set.due()                            # soon again, not at once
+
+
 def test_no_check_for_days_is_said_and_so_is_a_database_past_its_date(ready, handed_over, monkeypatch):
     client, headers, clock = ready
     toasts = []
@@ -407,6 +420,19 @@ def test_the_whole_download_has_one_time_limit():
     assert told.value.reason == "proof"
 
 
+def test_an_unexpected_error_on_this_pc_is_not_blamed_on_what_came_and_ends_nothing(ready, handed_over, monkeypatch):
+    client, headers, _ = ready
+    monkeypatch.setattr(app, "threat_lists", lists.Lists(app._lists_chosen, "2.0.1"))
+    assert client.post("/api/lists/choose", json={"on": True, "at": "12:00"}, headers=headers).status_code == 200
+    assert app.threat_lists.begin(by_hand=True)
+    assert handed_over(ValueError("proxy URL with no authority")) == 0
+    assert len(handed_over.asked) == 1 + len(lists.SOURCES) + 1             # the patterns, each list and the release
+    shown = client.get("/api/state", headers=headers).get_json()["lists"]
+    assert [g["problem"] for g in shown["groups"]] == [lists.REASONS["here"]] * 2
+    assert shown["release"]["problem"] == view(ready)["problem"] == lists.REASONS["here"]
+    assert shown["running"] is view(ready)["running"] is False
+
+
 def test_run_as_administrator_it_fetches_nothing(ready, handed_over, monkeypatch):
     monkeypatch.setattr(fetch_lists, "elevated", lambda: True)
     assert handed_over(text_of(signed(database()))) == 0 and handed_over.asked == []
@@ -485,6 +511,11 @@ def test_such_a_finding_never_blocks_and_is_no_question_that_blocks(ready, monke
     without = client.get("/api/state?without=lists", headers=headers).get_json()
     assert without["events"] == [] and without["hidden"] == []
     assert advisor._not_listed(events) == []
+    # nor of the line in the history that counts what was too much for one day
+    count = {"key": "pattern:lines", "kind": "summary", "severity": "warning", "meta": {"count": 3,
+                                                                                        "kinds": {"pattern": 3}}}
+    other = {"key": "notes", "kind": "summary", "severity": "info", "meta": {"count": 2, "kinds": {"exposure": 2}}}
+    assert advisor._not_listed([count, other]) == [other]
     script = (core.ROOT / "static" / "sentinel.js").read_text(encoding="utf-8")
     trustable = script.split("const TRUSTABLE = new Set([", 1)[1].split("]", 1)[0]
     assert '"pattern"' not in trustable                                        # no Trust and no Block button
@@ -588,6 +619,63 @@ def test_what_waited_is_told_after_a_restart_and_the_limits_do_not_begin_again(o
                                                    '"loud": [1e99, "a"]}', encoding="utf-8")
     one_day.restart()                                                        # a damaged one is no limit and no fault
     assert len(one_day.look([tool("sixth")], 1)) == 1
+
+
+def on_their_way(monkeypatch, toasts: list) -> list[threat.Sent]:
+    """From now on a notification takes its time. Returns those that were sent, so that the test says what became
+    of each."""
+    sent: list[threat.Sent] = []
+
+    def send(title, text):
+        toasts.append((title, text))
+        sent.append(threat.Sent())
+        return sent[-1]
+    monkeypatch.setattr(threat, "_toast_async", send)
+    return sent
+
+
+def test_a_warning_counts_as_told_only_once_it_was_shown(one_day, monkeypatch):
+    sent, rows = on_their_way(monkeypatch, one_day.toasts), [tool("tunnel")]
+    told = ["⚠️ Tunnel: a program the detection patterns name is running"]
+    assert one_day.look(rows) == told and one_day.look(rows, 1) == one_day.look(rows, 61) == []     # on its way
+    one_day.restart()                                       # FirewallMate was ended before anybody saw it
+    assert one_day.look(rows, 1) == told
+    sent[-1].shown = True
+    assert one_day.look(rows, 1) == []
+    one_day.restart()
+    assert one_day.look(rows, 1) == [] and len(sent) == 2
+
+
+def test_what_windows_did_not_show_is_tried_again_an_hour_later(one_day, monkeypatch):
+    sent, few = on_their_way(monkeypatch, one_day.toasts), [tool("first"), tool("second"), tool("third")]
+    assert len(one_day.look(few)) == 3
+    assert one_day.look([*few, tool("fourth")], 1) == ["⚠️ 1 warnings of the detection patterns"]    # not a fourth
+    for one in sent:
+        one.shown = False
+    assert one_day.look([], 1) == one_day.look([], 30) == [] and len(one_day.look([], 31)) == 1
+    assert "Fourth: a program" in one_day.toasts[0][1] and "Third: a program" in one_day.toasts[0][1]
+    assert one_day.look([tool("fifth"), tool("sixth")], 1) != [] and len(sent) == 7
+    assert one_day.look([tool(f"tool{n}") for n in range(5)], 1) == []      # one for many is still on its way
+    for one in sent:
+        one.shown = True
+    assert one_day.look([], 1) == [] and one_day.look([], 60) == ["⚠️ 5 warnings of the detection patterns"]
+    sent[-1].shown = True
+    assert one_day.look([], 1) == one_day.look([], 61) == []
+
+
+def test_a_warning_for_which_the_page_has_no_place_is_told_and_written_down(one_day):
+    rows = [tool(f"tool{n}") for n in range(patterns.ROWS)]
+    assert one_day.look(rows) == [f"⚠️ {patterns.ROWS} warnings of the detection patterns"]
+    said = one_day.look(rows, 61, unshown=[tool("late"), "nonsense", tool("later")], leftOut=2)
+    assert said == ["⚠️ Late: a program the detection patterns name is running",
+                    "⚠️ Later: a program the detection patterns name is running"]
+    shown = {e["key"]: e for e in one_day.events if e["kind"] == "pattern"}
+    assert len(shown) == patterns.ROWS + 1 and "not on it: Late, Later." in shown["pattern:more"]["detail"]
+    line = next(e for e in core.read_events(limit=500) if e["key"] == "pattern:lines")
+    assert "Late: a program" in line["detail"] and "Later: a program" in line["detail"]
+    # once a day, also when a place on the page becomes free
+    assert one_day.look(rows, 61, unshown=[tool("late")], leftOut=1) == []
+    assert one_day.look([tool("late"), *rows[1:]], 1) == []
 
 
 def test_without_notifications_nothing_waits_to_be_told_later(one_day):
@@ -737,6 +825,52 @@ def test_that_the_patterns_are_old_is_told_whatever_else_was_told_that_day(ready
     assert toasts[1:] == ["⚠️ 5 warnings of the detection patterns"]    # the five entries, not the date again
 
 
+def test_that_the_patterns_are_old_counts_as_told_for_the_version_it_was_shown_for(ready, handed_over, monkeypatch):
+    clock, toasts, watch = ready[2], [], test_recall.Clock()
+    sent = on_their_way(monkeypatch, toasts)
+    monkeypatch.setattr(app.detector, "notify", True)
+    monkeypatch.setattr(threat, "time", watch)
+
+    def look(days=0.0):
+        clock.now += days * 86400 + 20
+        watch.now = clock.now
+        del toasts[:]
+        app._look(app.poller.snapshot)
+        return [title for title, _ in toasts]
+    old = ["⚠️ The detection patterns are out of date"]
+    assert handed_over(text_of(signed(database(5)))) == 0 and look() == []
+    assert look(31) == old and look() == [] and app.pattern_set.age()["told"] is False
+    sent[-1].shown = False
+    assert look() == look() == [] and app.pattern_set.age()["told"] is False
+    assert look(1 / 24) == old
+    later = database(6, made="2027-02-15", expires="2027-03-15")
+    assert handed_over(text_of(signed(later))) == 0
+    sent[-1].shown = True                                           # but a newer one came in this moment
+    assert look() == look() == [] and app.pattern_set.age()["told"] is False and app.detector.said_expired == 0
+    assert look(1) == [] and look(30) == old                        # it is out of date in its turn
+    clock.now += 2 * 86400
+    assert handed_over(text_of(signed(database(7, made="2027-02-16", expires="2027-03-16")))) == 0
+    sent[-1].shown = True                                           # shown for version 6, and 7 is as old
+    assert look() == look() == [] and app.pattern_set.age()["told"] is False and app.detector.said_expired == 0
+
+
+def test_that_the_patterns_are_old_is_not_told_any_more_when_newer_ones_are_there(ready, handed_over, monkeypatch):
+    clock, toasts = ready[2], []
+    sent = on_their_way(monkeypatch, toasts)
+    monkeypatch.setattr(app.detector, "notify", True)
+    clock.now = NOW + 31 * 86400
+    assert handed_over(fetch_lists.FetchError("offline")) == 0
+    app._look(app.poller.snapshot)
+    assert [title for title, _ in toasts] == ["⚠️ The detection patterns are out of date"]
+    sent[-1].shown = False
+    app._look(app.poller.snapshot)
+    assert [row[0] for row in app.detector._pattern_state()["waiting"]] == ["expired"]
+    clock.now += 2 * 3600
+    assert handed_over(text_of(signed(database(6, made="2027-02-15", expires="2027-03-15")))) == 0
+    app._look(app.poller.snapshot)
+    assert len(toasts) == 1 and app.detector._pattern_state()["waiting"] == []
+
+
 # --------------------------------------------- what the page and the finding say of an old database
 def expired_finding(ready):
     client, headers, _ = ready
@@ -756,6 +890,78 @@ def test_nobody_is_accused_before_the_first_check_of_a_late_install(ready, hande
     told = expired_finding(ready)
     assert "The last check for a newer one failed: the server could not be reached" in told["detail"]
     assert toasts == ["⚠️ The detection patterns are out of date"]
+
+
+@windows
+def test_that_no_check_can_be_made_is_said_and_so_is_the_date_that_passed_meanwhile(ready, monkeypatch):
+    _, _, clock = ready
+    toasts = []
+    monkeypatch.setattr(app.threat, "_toast_async", lambda title, text: toasts.append((title, text)))
+    app.pattern_set._save()
+    with held_by_another(app.pattern_set.state):
+        held = restarted(ready)
+        app._keep_lists()                           # every half minute, and no check comes of it
+        shown = view(ready)
+        assert (shown["kind"], shown["problem"], shown["running"]) == ("held", patterns.HELD, False)
+        assert expired_finding(ready) is None and toasts == []
+        clock.now = NOW + 40 * 86400
+        told = expired_finding(ready)
+        assert told["severity"] == "warning" and patterns.HELD in told["detail"] and "failed" not in told["detail"]
+        assert [title for title, _ in toasts] == ["⚠️ The detection patterns are out of date"]
+        app._look(app.poller.snapshot)
+        assert len(toasts) == 1
+    assert held.due() and view(ready)["kind"] == view(ready)["problem"] == ""      # and then the checks go on
+
+
+def unused_finding(ready):
+    expired_finding(ready)
+    return next((e for e in app._latest_events if e["key"] == "pattern:not-used"), None)
+
+
+@windows
+def test_that_an_older_database_is_used_in_place_of_the_downloaded_one_is_told(ready, handed_over, monkeypatch):
+    toasts = []
+    monkeypatch.setattr(app.threat, "_toast_async", lambda title, text: toasts.append(title))
+    data = text_of(signed(database(5)))
+    assert handed_over(data) == 0 and unused_finding(ready) is None
+    with held_by_another(app.pattern_set.kept):
+        held = restarted(ready)
+        assert view(ready)["version"] == 1 and unused_finding(ready) is None    # a check can still bring it back
+        assert handed_over(data) == 0
+        told = unused_finding(ready)
+        assert told["severity"] == "warning" and "Version 1 is used instead" in told["detail"]
+        assert "The downloaded patterns cannot be read" in told["detail"]
+        assert toasts == ["⚠️ The newest detection patterns are not in use"]
+        assert redact.finding(told, redact.Redactor({}))["state_of_the_database"] == "not-used"
+        app._look(app.poller.snapshot)
+        assert len(toasts) == 1
+    held.due()
+    assert view(ready)["version"] == 5 and unused_finding(ready) is None
+
+
+def test_a_downloaded_file_that_is_damaged_is_told_only_if_no_check_brings_it_back(ready, handed_over):
+    client, headers, _ = ready
+    data = text_of(signed(database(5)))
+    assert handed_over(data) == 0
+    app.pattern_set.kept.write_bytes(b"x")
+    restarted(ready)
+    assert unused_finding(ready) is None
+    assert handed_over(fetch_lists.FetchError("offline")) == 0
+    assert "The downloaded patterns are not used" in unused_finding(ready)["detail"]
+    client.post("/api/patterns/daily", json={"on": False}, headers=headers)
+    app.pattern_set.kept.unlink()
+    restarted(ready)                                # none will come by itself, so this is not waited for
+    assert "Version 5, which this PC has had, is missing" in unused_finding(ready)["detail"]
+    assert handed_over(data, by_hand=True) == 0 and unused_finding(ready) is None
+
+
+def test_a_program_that_brings_a_newer_database_than_the_damaged_one_has_nothing_to_tell(ready, handed_over, tmp_path):
+    assert handed_over(text_of(signed(database(5)))) == 0
+    app.pattern_set.kept.write_bytes(b"x")
+    came_with(tmp_path, 9)
+    restarted(ready)
+    assert handed_over(fetch_lists.FetchError("offline")) == 0
+    assert view(ready)["version"] == 9 and unused_finding(ready) is None
 
 
 def test_a_check_that_found_nothing_newer_is_said_as_that(ready, handed_over):
@@ -800,6 +1006,24 @@ def test_a_newer_database_that_needs_a_newer_program_is_no_failed_check_and_no_s
     assert told["title"] == "The detection patterns need a newer FirewallMate"
     assert "Update FirewallMate to get it" in told["detail"] and "somebody" not in told["detail"]
     assert not [e for e in app._latest_events if e["key"] == "pattern:failing"]
+
+
+def test_after_an_update_of_the_program_nobody_is_told_to_update_it(ready, handed_over, monkeypatch):
+    clock = ready[2]
+    newer = text_of(signed(database(6, needs="9.9.0")))
+    assert handed_over(text_of(signed(database(5)))) == 0
+    clock.now += patterns.EVERY
+    assert handed_over(newer) == 0
+    clock.now += 600
+    seen = restarted(ready).view()                  # the same program: what the check said still holds
+    assert seen["kind"] == "program" and "needs FirewallMate 9.9.0" in seen["problem"] and not app.pattern_set.due()
+    monkeypatch.setattr(patterns, "__version__", "9.9.0")
+    seen = restarted(ready).view()
+    assert (seen["version"], seen["kind"], seen["problem"], seen["checked"]) == (5, "", "", None)
+    assert seen["changed"] and app.pattern_set.due()
+    assert handed_over(newer) == 0 and view(ready)["version"] == 6
+    monkeypatch.setattr(patterns, "__version__", "9.9.1")
+    assert restarted(ready).view()["kind"] == "updated" and not app.pattern_set.due()       # that stays true
 
 
 def test_what_the_last_check_said_is_dropped_when_another_database_is_in_use(ready, handed_over, tmp_path):

@@ -225,10 +225,10 @@ class Blocks:
             _check(code, "preparing temporary blocks")
         self._dll, self._engine, self._sublayer = dll, engine, key
 
-    def add(self, ip: str, seconds: float) -> float:
+    def add(self, ip: str, seconds: float, fresh: bool = False) -> float:
         """Block `ip` inbound for `seconds`. Again: only the deadline changes.
 
-        Returns how long the block will last.
+        `fresh`: only if it is not blocked yet. Returns how long the block will last.
         """
         addr = _address(ip)
         if not 0 < seconds <= MAX_SECONDS:
@@ -236,6 +236,8 @@ class Blocks:
         with self._lock:
             self.check()                                    # a longer deadline for a block that is gone is no block
             text = str(addr)
+            if fresh and (text in self._held or text in self._lost):
+                raise WfpError(f"{text} is blocked already")
             deadline = self._clock() + seconds
             if text in self._held:
                 self._held[text] = (self._held[text][0], deadline)
@@ -349,11 +351,15 @@ class Blocks:
                "adding the temporary block")
         return found.value
 
-    def remove(self, ip: str) -> bool:
-        """Lift the block on `ip` now. False if there was none."""
+    def remove(self, ip: str, unless_over: float | None = None) -> bool:
+        """Lift the block on `ip` now. False if there was none, or if it lasts for more than `unless_over`
+        seconds yet: then somebody else needs it for longer."""
         text = str(_address(ip))
         with self._lock:
             held = self._held.get(text)
+            until = held[1] if held else self._lost.get(text)
+            if unless_over is not None and until is not None and until - self._clock() > unless_over:
+                return False
             if held is None:
                 return self._lost.pop(text, None) is not None
             code = self._dll.FwpmFilterDeleteById0(self._engine, held[0])
@@ -369,7 +375,8 @@ class Blocks:
 
     def expire(self) -> None:
         """Lift what is past its deadline. If that fails, end the session: a
-        block must never last longer than was said."""
+        block must never last longer than was said. That takes the others away
+        too, so those are made again."""
         with self._lock:
             now = self._clock()
             self._lost = {ip: deadline for ip, deadline in self._lost.items() if deadline > now}
@@ -378,8 +385,11 @@ class Blocks:
                 for ip in late:
                     self.remove(ip)
             except WfpError:
+                others = {ip: deadline for ip, (_, deadline) in self._held.items() if deadline > now}
                 with contextlib.suppress(WfpError):     # it is tried again, and `problem` says so
-                    self.close()
+                    self._end()
+                    self._lost.update(others)
+                    self._restore()
 
     def active(self) -> dict[str, float]:
         """The blocked addresses and the seconds each has left."""

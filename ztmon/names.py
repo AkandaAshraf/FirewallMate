@@ -29,8 +29,10 @@ MISPLACED = "another place in windows"
 
 # What can stand behind the name: Windows runs a file whatever its ending is, two endings make one of them look like
 # the real one, and a browser numbers a second download.
-_BEHIND = re.compile(r"(?:\.(?:exe|scr|com|pif|tmp|temp|cpl|bat|cmd|dll|bin|dat|msi|ocx|sys|drv|ax|mui|old|bak|lnk|"
-                     r"pdf|docx?|xlsx?|txt|jpe?g|png|gif|zip|rar)|[\s._-]*\(\d+\)|[\s._-]+)+$")
+_ENDINGS = frozenset((
+    "exe", "scr", "com", "pif", "tmp", "temp", "cpl", "bat", "cmd", "dll", "bin", "dat", "msi", "ocx", "sys", "drv",
+    "ax", "mui", "old", "bak", "lnk", "pdf", "doc", "docx", "xls", "xlsx", "txt", "jpg", "jpeg", "png", "gif", "zip",
+    "rar"))
 # Letters of other alphabets that look like one of ours. Accents and full width are taken off before.
 _ALIKE = str.maketrans(dict(zip(
     # Cyrillic, small and capital
@@ -59,8 +61,23 @@ def _letter(ch: str) -> str:
 
 
 def _as_written(program: str) -> str:
-    """The name in small letters, without what stands behind it."""
-    return _BEHIND.sub("", program.lower()).strip(" ._-")
+    """The name in small letters, without what stands behind it.
+
+    Step by step from the end, not with one pattern for all of it: whoever writes a program chooses its name,
+    and the time this takes must not depend on what is in it.
+    """
+    name = program.lower()
+    end = len(name)
+    while end:
+        last = name[end - 1]
+        if last in "._-" or last.isspace():
+            end -= 1
+            continue
+        start = name.rfind("(" if last == ")" else ".", 0, end)
+        if start < 0 or not (name[start + 1:end - 1].isdecimal() if last == ")" else name[start + 1:end] in _ENDINGS):
+            break
+        end = start
+    return name[:end].strip(" ._-")
 
 
 def _as_read(name: str) -> str:

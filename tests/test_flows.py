@@ -41,6 +41,14 @@ def test_connections_of_one_kind_are_one_group(rig):
     assert group["remoteCount"] == flows.MAX_REMOTES and group["remotes"][0] == "203.0.113.80"
 
 
+def test_an_address_that_only_seems_to_answer_is_none_that_this_pc_called(rig):
+    rig.began()
+    out(rig)
+    rig.add("udp", "in", 1, MINE, 50002, "198.18.7.9", 443)
+    assert sorted(g["guessed"] for g in rows(rig)) == [False, True]
+    assert rig.called() == {SERVER}
+
+
 def test_direction_protocol_program_network_and_port_make_the_group(rig):
     out(rig)
     out(rig, protocol="udp")
@@ -55,6 +63,28 @@ def test_the_same_ports_used_by_another_program_are_another_connection(rig):
     out(rig)
     out(rig, pid=3)
     assert {g["program"] for g in rows(rig)} == {"browser", "tool"}
+
+
+def test_the_same_ports_under_a_number_that_another_program_has_now_are_another_connection(rig):
+    owner, names = {1: 0}, {1: ("browser", "program files")}
+
+    class Programs:
+        def __call__(self, pid):
+            return names[pid]
+
+        def owner(self, pid):
+            return owner[pid]
+    rig._programs = Programs()
+    out(rig)
+    for owner[1] in (5, 5, 0, 5, 0):                        # not known at first, or for a moment: no other one
+        out(rig)
+    (row,) = rows(rig)
+    assert row["times"] == 1
+    names[1], owner[1] = ("tool", "another folder"), 6
+    out(rig)
+    assert {g["program"] for g in rows(rig)} == {"browser", "tool"}
+    out(rig)
+    assert [g["times"] for g in rows(rig)] == [1, 1]
 
 
 def test_an_answer_belongs_to_the_question(rig):
@@ -108,6 +138,29 @@ def test_a_flood_does_not_push_out_what_is_there(rig, monkeypatch):
     rig.clock.now += flows.OPEN_SECONDS + 1                     # later there is room again
     out(rig, port=80)
     assert 80 in {g["port"] for g in rows(rig)} and len(rows(rig)) == 10
+
+
+def test_a_worry_makes_room_last_and_not_without_a_word(rig, monkeypatch):
+    monkeypatch.setattr(flows, "MAX_GROUPS", 4)
+    monkeypatch.setattr(flows, "KEPT_FREE", 0)
+    words = {1: "suspicious", 2: "unusual", 3: "safe", 4: "safe"}
+    for port in words:                                          # the worst has been unseen for longest
+        out(rig, port=port)
+        rig.clock.now += 1
+    batch = rig.next_batch()
+    rig.answered(batch["id"], [{"n": g["n"], "verdict": words[g["port"]], "why": "x"} for g in batch["groups"]], "x")
+    left = []
+    for port in range(11, 15):
+        rig.clock.now += flows.OPEN_SECONDS + 1
+        for new in range(11, port):                             # the new ones are in use
+            out(rig, port=new, lport=50000 + port)
+        out(rig, port=port)
+        left.append(({g["port"] for g in rows(rig)} & set(words), rig.view()["dropped"]))
+    assert left == [({1, 2, 4}, 0), ({1, 2}, 0), ({1}, 1), (set(), 2)]
+    out(rig, port=15)
+    assert rig.view()["dropped"] == 2 and rig.unlisted == 1     # and none that was seen lately
+    page = (core.ROOT / "static" / "sentinel.js").read_text(encoding="utf-8")
+    assert "${d.dropped} that were unusual or suspicious had to make room" in page
 
 
 # ------------------------------------------------------------------- the disk
@@ -171,12 +224,12 @@ def test_rows_of_earlier_versions_were_never_checked_for_the_right_name(rig, kep
     assert (rows(again)[0]["unsure"], rows(again)[0]["times"]) == (unsure, 4)
 
 
-def test_it_is_written_now_and_then(rig, snap):
+def test_it_is_written_now_and_then(rig):
     out(rig)
-    rig.snapshot(snap)
+    rig.look_at_files()
     assert not (core.DATA / "flows.json").exists()
     rig.clock.now += flows.SAVE_EVERY + 1
-    rig.snapshot(snap)
+    rig.look_at_files()
     assert (core.DATA / "flows.json").exists()
 
 
@@ -202,6 +255,46 @@ def test_a_damaged_row_is_left_out(rig, change):
         json.dumps({"started": 1.0, "groups": [{**good, **change}, good, "x"]}), encoding="utf-8")
     (group,) = rows(flows.Flows(lambda pid: ("", ""), rig.clock))
     assert group["program"] == "a" and group["verdict"]["verdict"] == "waiting"         # an incomplete verdict
+
+
+@pytest.mark.parametrize("behind", [3 * 3600.0, 4000 * 86400.0])
+def test_a_wrong_clock_at_the_start_costs_no_group_and_no_verdict(rig, snap, behind):
+    began = rig.started
+    rig.clock.now += 40 * 86400
+    for port in (443, 80):
+        out(rig, port=port)
+    batch = rig.next_batch()
+    rig.answered(batch["id"], [{"n": n, "verdict": "suspicious", "why": "odd"} for n in (1, 2)], "claude")
+    rig.save(always=True)
+    right = rig.clock.now
+    rig.clock.now -= behind                                     # an empty clock battery, say
+    again = flows.Flows(rig._programs, rig.clock)
+    again.clock = rig.clock
+    out(again)                                                  # one of them is seen meanwhile, and all is written
+    again.snapshot(snap)
+    again.save(always=True)
+    assert again.view()["learning"] is (behind > 40 * 86400) and any(r["new"] for r in rows(again)) is (behind < 86400)
+    for restart in (False, True):                               # and then the time was fetched
+        rig.clock.now = right + 60
+        after = flows.Flows(rig._programs, rig.clock) if restart else again
+        after.snapshot(snap)
+        assert {(r["port"], r["verdict"]["verdict"], r["first"]) for r in rows(after)} == {
+            (443, "suspicious", right), (80, "suspicious", right)}
+        assert after.started == min(began, right - behind) and not after.view()["learning"]
+
+
+def test_what_was_noted_while_the_clock_was_ahead_does_not_stay_for_years(rig, monkeypatch):
+    monkeypatch.setattr(flows, "MAX_GROUPS", 10)
+    monkeypatch.setattr(flows, "KEPT_FREE", 0)
+    rig.clock.now += 4000 * 86400
+    for port in range(1, 11):
+        out(rig, port=port, pid=3)
+    rig.save(always=True)
+    rig.clock.now -= 4000 * 86400
+    again = flows.Flows(rig._programs, rig.clock)
+    assert again.programs() == []                               # nobody saw it use the network in the last day
+    out(again)
+    assert again.unlisted == 0 and "browser" in {g["program"] for g in rows(again)}
 
 
 @pytest.mark.parametrize("text", ["", "[]", "{}", '{"groups": 5}', "{"])

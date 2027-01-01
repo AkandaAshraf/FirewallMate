@@ -10,7 +10,7 @@ and again in CI.
   python tools/check_private.py --history   # every file version and message in every commit
   python tools/check_private.py --push      # what a push would send (reads git's list from stdin)
 
-Turn the hooks on once per checkout:  git config core.hooksPath .githooks
+Turn the hooks on once per checkout:  python tools/hooks.py
 
 It prints where something was found and what kind of thing it is, never the
 thing itself. On your own PC it also looks for the computer's name, your user
@@ -38,6 +38,14 @@ SHAPES: dict[str, re.Pattern[str]] = {
     "a GitHub token": re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{40,})"),
     "an AWS key": re.compile(r"\bAKIA[A-Z0-9]{16}\b"),
     "a private key": re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----\s+[A-Za-z0-9+/=]{40,}"),
+    # What tools/sign_patterns.py makes: the key file by what it says of itself, whatever it is called, and the letters
+    # of a passphrase or of the reserve key, with the dashes as they are made, or typed without them. Among them is a
+    # letter that no hexadecimal number has, and without dashes also a digit, or six short words would be taken for it.
+    "the file with the key for the detection patterns": re.compile(
+        r"""["']what["']\s*:\s*["']firewallmate-patterns-key"""),
+    "the letters of a passphrase or of the reserve key": re.compile(
+        r"(?<![0-9a-z])(?=.{0,28}[ghjkmnp-tv-z])(?:[0-9a-hjkmnp-tv-z]{4}(?:-[0-9a-hjkmnp-tv-z]{4}){5}"
+        r"|(?=.{0,28}[0-9])[0-9a-hjkmnp-tv-z]{4}(?: [0-9a-hjkmnp-tv-z]{4}){5})(?![0-9a-z])", re.I),
 }
 EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})")
 # Addresses that name nobody: reserved example domains and no-reply senders. And what the
@@ -46,8 +54,8 @@ OPEN_MAIL = re.compile(r"(?:.*\.)?(?:example(?:\.(?:com|org|net))?|test|invalid|
 NO_REPLY = {"noreply@anthropic.com", "noreply@github.com", "git@github.com"}
 
 # State the program writes at run time. It describes a real machine.
-FILES = re.compile(r"""(?:^|/)(?:data/.*|\.env(?:\..*)?|.*\.(?:key|pem|pfx|jsonl(?:\..*)?)
-    |(?:allowlist|trusted_sources|own_addresses|firewall-off|baseline|respond(?:-asked)?|flows(?:-asked)?|settings|lists|trial|harden-log|advisor(?:-tests)?|claude-spend)\.json(?:\..*)?
+FILES = re.compile(r"""(?:^|/)(?:data/.*|\.env(?:\..*)?|.*\.(?:key|pem|pfx|jsonl)(?:\..*)?
+    |(?:allowlist|trusted_sources|own_addresses|firewall-off|baseline|respond(?:-asked)?|flows(?:-asked)?|settings|lists|trial|harden-log|advisor(?:-tests|-used)?|claude-spend)\.json(?:\..*)?
     |claude-key\..*|private-words\.txt)$""", re.I | re.X)
 
 

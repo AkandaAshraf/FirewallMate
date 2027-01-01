@@ -1,6 +1,9 @@
 """The FirewallMate dashboard's own logic: summaries, the block API and start-up."""
 import json
 import os
+import subprocess
+import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -184,7 +187,91 @@ def test_block_and_unblock_call_the_firewall_layer_and_notify(sentinel, monkeypa
                                              "Block rule added for 203.0.113.9, until you undo it"]
     assert {e["source"] for e in history} == {"203.0.113.9"}
 
-    assert client.get("/api/blocks", headers=h).get_json() == {"ok": True, "blocked": blocked_now}
+    assert client.get("/api/blocks", headers=h).get_json() == {"ok": True, "blocked": blocked_now, "known": True,
+                                                               "problem": ""}
+
+    def refused():
+        raise sentinel_app.blocker.BlockError("Windows did not answer")
+    monkeypatch.setattr(sentinel_app.blocker, "list_blocks", refused)       # those known before stay, and that is said
+    said = client.get("/api/blocks", headers=h).get_json()
+    assert said["blocked"] == blocked_now and said["known"] is True and "did not answer" in said["problem"]
+
+
+def test_an_address_that_another_rule_of_ours_still_blocks_is_not_said_to_be_free(sentinel, monkeypatch):
+    client, h = sentinel
+    rows = [{"ip": "203.0.113.0/255.255.255.0", "rule": "FirewallMate Block 203.0.113.1", "enabled": True}]
+    monkeypatch.setattr(sentinel_app.blocker, "unblock", lambda ip: {"ip": ip, "rule": "r"})
+    monkeypatch.setattr(sentinel_app.blocker, "list_blocks", lambda: rows)
+    resp = client.post("/api/block", json={"action": "unblock", "ip": "203.0.113.9"}, headers=h)
+    assert resp.status_code == 409 and "still blocked by the rule 'FirewallMate Block 203.0.113.1'" in (
+        resp.get_json()["error"])
+    assert client.get("/api/events", headers=h).get_json()["events"] == []          # it is not undone
+    rows[0]["enabled"] = False
+    assert client.post("/api/block", json={"action": "unblock", "ip": "203.0.113.9"}, headers=h).status_code == 200
+
+
+def cut_off(*args, **kwargs):
+    raise subprocess.TimeoutExpired("powershell", 30)
+
+
+RULE = {"ip": "203.0.113.9", "rule": "FirewallMate Block 203.0.113.9", "enabled": True}
+
+
+@pytest.mark.parametrize("action, rows, code, line", [
+    ("block", [RULE], 200, "Block rule added for 203.0.113.9, until you undo it"),
+    ("unblock", [], 200, "Lasting block on 203.0.113.9 undone"),
+    ("block", [], 400, None), ("block", [{**RULE, "enabled": False}], 400, None), ("unblock", [RULE], 400, None),
+    ("block", None, 400, "Not known whether the lasting block on 203.0.113.9 was made"),
+    ("unblock", None, 400, "Not known whether the lasting block on 203.0.113.9 was undone"),
+    ("unblock", [{**RULE, "rule": "Kitchen tablet"}], 409,
+     "Lasting block on 203.0.113.9 undone, but another rule may still block it")])
+def test_a_change_that_was_cut_off_is_told_as_what_came_of_it(sentinel, monkeypatch, snap, action, rows, code, line):
+    client, h = sentinel
+    monkeypatch.setattr(sentinel_app.poller, "_snapshot", snap)
+    monkeypatch.setattr(sentinel_app.blocker, "run_powershell", cut_off)
+
+    def listing():
+        if rows is None:
+            raise sentinel_app.blocker.BlockError("listing firewall rules timed out")
+        return rows
+    monkeypatch.setattr(sentinel_app.blocker, "list_blocks", listing)
+    resp = client.post("/api/block", json={"action": action, "ip": "::ffff:203.0.113.9"}, headers=h)
+    said = resp.get_json()
+    assert resp.status_code == code and said["ok"] is (code == 200)
+    assert [e["title"] for e in client.get("/api/events", headers=h).get_json()["events"]] == ([line] if line else [])
+    assert said.get("uncertain", False) is (rows is None)
+    if code == 400:
+        assert ("it is not known whether this was done" if rows is None else "timed out") in said["error"]
+
+
+@pytest.mark.parametrize("prints, rows, code", [
+    ("ok, ours is gone, but others stay", [RULE], 400), ("ok, ours is gone", [{**RULE, "rule": "Another"}], 409)])
+def test_a_block_that_was_taken_away_is_written_down_also_if_another_one_stays(sentinel, monkeypatch, prints, rows,
+                                                                               code):
+    client, h = sentinel
+    monkeypatch.setattr(sentinel_app.blocker, "run_powershell",
+                        lambda *a, **k: SimpleNamespace(returncode=0, stdout=prints, stderr=""))
+    monkeypatch.setattr(sentinel_app.blocker, "list_blocks", lambda: rows)
+    resp = client.post("/api/block", json={"action": "unblock", "ip": "203.0.113.9"}, headers=h)
+    assert resp.status_code == code
+    assert [e["title"] for e in client.get("/api/events", headers=h).get_json()["events"]] == [
+        "Lasting block on 203.0.113.9 undone, but another rule may still block it"]
+
+
+@pytest.mark.parametrize("both", [True, False])
+def test_an_address_with_a_block_of_the_other_kind_is_not_said_to_be_free(sentinel, monkeypatch, snap, both):
+    client, h = sentinel
+    monkeypatch.setattr(sentinel_app.poller, "_snapshot", snap)
+    held = sentinel_app.responder.blocks
+    monkeypatch.setattr(sentinel_app.blocker, "unblock", lambda ip: {"ip": ip, "rule": "r"})
+    held.add("203.0.113.9" if both else "203.0.113.10", 600)
+    said = client.post("/api/block", json={"action": "unblock", "ip": "203.0.113.9"}, headers=h).get_json()
+    assert said["ok"] and ("a temporary block still stops it" in said.get("warning", "")) is both
+    monkeypatch.setattr(sentinel_app, "_blocks", [RULE if both else {**RULE, "enabled": False}])
+    held.add("203.0.113.9", 600)
+    said = client.post("/api/respond", json={"action": "lift", "ip": "203.0.113.9"}, headers=h).get_json()
+    assert said["ok"] and "203.0.113.9" not in held.active()
+    assert ("a lasting block still stops it" in said["warning"]) is both and (both or said["warning"] == "")
 
 
 def test_block_errors_are_shown_to_the_user(sentinel, monkeypatch, snap):
@@ -256,7 +343,56 @@ def test_connection_events_that_windows_ended_are_started_again_now_and_then(mon
     assert calls == ["stop", "start"] * 2 and heard.problem is None
 
 
+@pytest.mark.parametrize("results, again", [
+    ({"start": (1450, 1450, 0)}, True), ({"start": (0,) * 3, "enable": (0,) * 3, "opened": 2**64 - 1}, True),
+    ({"start": (5,)}, False)])
+def test_connection_events_that_did_not_start_at_first_are_tried_again_now_and_then(monkeypatch, results, again):
+    from test_etw import Library
+    now, began, library = [1000.0], [], Library(**results)
+    heard = sentinel_app.etw.Listener(lambda *flow: None, set)
+    monkeypatch.setattr(sentinel_app.etw, "_library", lambda: library)
+    monkeypatch.setattr(sentinel_app, "listener", heard)
+    monkeypatch.setattr(sentinel_app.connections, "began", lambda: began.append(1))
+    monkeypatch.setattr(sentinel_app, "_listened_again", float("-inf"))
+    monkeypatch.setattr(sentinel_app.time, "monotonic", lambda: now[0])
+    assert not heard.start()
+    why, tried = heard.problem, library.calls.count("start")
+    sentinel_app._listen_again()
+    sentinel_app._listen_again()                                  # not on every pass
+    assert library.calls.count("start") == tried + again
+    assert heard.problem == why and began == []                   # and the page still says why
+    library.opened = 7
+    now[0] += sentinel_app.LISTEN_AGAIN_AFTER
+    sentinel_app._listen_again()
+    assert (began == [1]) is again
+    heard.stop()
+
+
 # ------------------------------------------------------------ small routes
+def test_no_two_requests_wait_for_powershell_in_line(sentinel, monkeypatch):
+    client, h = sentinel
+    asked = []
+
+    def meanwhile(path, method):
+        """While the first is on its way, the second is answered at once."""
+        def slow(*_):
+            asked.append(path)
+            if len(asked) == 1:
+                again.append(getattr(sentinel_app.app.test_client(), method)(path, headers=h))
+            return [{"ip": "203.0.113.9"}] if method == "get" else True
+        return slow
+    again = []
+    monkeypatch.setattr(sentinel_app, "_blocks", [])
+    monkeypatch.setattr(sentinel_app.blocker, "list_blocks", meanwhile("/api/blocks", "get"))
+    assert client.get("/api/blocks", headers=h).get_json()["blocked"] == [{"ip": "203.0.113.9"}]
+    assert again[0].get_json()["blocked"] == [] and again[0].get_json()["known"] is False and len(asked) == 1
+    asked.clear()
+    monkeypatch.setattr(sentinel_app, "toast", meanwhile("/api/test-toast", "post"))
+    assert client.post("/api/test-toast", headers=h).get_json() == {"ok": True}
+    assert again[1].status_code == 409 and len(asked) == 1
+    assert client.post("/api/test-toast", headers=h).get_json() == {"ok": True} and len(asked) == 2
+
+
 def test_test_notification_and_acknowledge(sentinel, monkeypatch):
     client, h = sentinel
     sent = []
@@ -266,6 +402,26 @@ def test_test_notification_and_acknowledge(sentinel, monkeypatch):
     sentinel_app.detector.seen = {"a": 1.0}
     assert client.post("/api/acknowledge", headers=h).get_json() == {"ok": True}
     assert sentinel_app.detector.seen == {}
+
+
+@pytest.mark.parametrize("path, body, forgets", [
+    ("/api/acknowledge", {}, "forget_all"),
+    ("/api/allowlist", {"bucket": "ips", "action": "remove", "value": PEER}, "forget"),
+    ("/api/zerotier/mine", {"ip": PEER, "nwid": NWID, "device": "a1b2c3d4e5"}, "forget"),
+    ("/api/remote", {"action": "notmine", "tool": "anydesk", "place": "x"}, "forget_tool")])
+def test_what_is_forgotten_stays_so_also_when_a_look_goes_on(sentinel, monkeypatch, path, body, forgets):
+    """A look ends by keeping what it began with. A click in the middle of one would be undone by that: trust that
+    was just taken away, for example, would count again as soon as its file could not be read."""
+    client, h = sentinel
+    detector, told = sentinel_app.detector, []
+    monkeypatch.setattr(detector, forgets, lambda *what: told.append(sentinel_app._looking.locked()))
+    monkeypatch.setattr(detector.mesh, "moved", lambda: [{"ip": PEER, "nwid": NWID, "device": "a1b2c3d4e5"}])
+    monkeypatch.setattr(detector.mesh, "accept", lambda *what: True)
+    monkeypatch.setattr(detector.mesh, "save", lambda: None)
+    monkeypatch.setattr(sentinel_app.tools, "mine", lambda *what: True)
+    monkeypatch.setattr(sentinel_app, "_on_tool", lambda: None)
+    assert client.post(path, json=body, headers=h).status_code == 200
+    assert told == [True] and not sentinel_app._looking.locked()
 
 
 def test_snapshot_callback_runs_the_detector(snap, monkeypatch):
@@ -338,6 +494,7 @@ def stranger_on_the_port(monkeypatch, binds_after=None, becomes_ours_after=None)
     monkeypatch.setattr(web, "already_serving", probe)
     monkeypatch.setattr(sentinel_app.time, "sleep", seen["naps"].append)
     monkeypatch.setattr(sentinel_app, "toast", lambda title, body: seen["toasts"].append((title, body)) or True)
+    monkeypatch.setattr(sentinel_app, "_silent", False)
     return seen
 
 
@@ -365,7 +522,24 @@ def test_a_stranger_on_the_port_is_reported_once_and_the_watch_goes_on(monkeypat
     assert out.count("Another program is using port 5959") == 1 and "already running" not in out
     assert "/?t=" in out and "k" * 43 not in out
     logged = [e for e in core.read_events() if e["kind"] == "port-taken"]
-    assert len(logged) == 1 and logged[0]["severity"] == "warning" and logged[0]["meta"] == {"port": 5959}
+    assert len(logged) == 1 and logged[0]["severity"] == "warning"
+    assert logged[0]["meta"] == {"port": 5959, "there": "stranger"}
+
+
+def test_the_threat_lists_are_looked_after_also_while_another_program_has_the_port(monkeypatch):
+    kept, pages = [], []
+    stranger_on_the_port(monkeypatch, binds_after=4)
+    monkeypatch.setattr("sys.argv", ["sentinel_app.py", "--port", "5959"])
+    monkeypatch.setattr(web, "protect", lambda app, port, **keys: "k" * 43)
+    monkeypatch.setattr(web, "serve", lambda app, port, sock=None: kept[0]())
+    monkeypatch.setattr(sentinel_app.poller, "start", lambda: None)
+    monkeypatch.setattr(sentinel_app.listener, "start", lambda: False)
+    monkeypatch.setattr(sentinel_app, "_page_up", threading.Event())
+    monkeypatch.setattr(sentinel_app, "_keep_lists", lambda page=True: pages.append(page))
+    monkeypatch.setattr(sentinel_app.lists, "Keeper", lambda keep: SimpleNamespace(start=lambda: kept.append(keep)))
+    monkeypatch.setattr(sentinel_app.time, "sleep", lambda seconds: kept[0]())
+    sentinel_app.main()
+    assert len(kept) == 1 and pages == [False] * 4 + [True]
 
 
 @pytest.mark.parametrize("answers, windows_has_it", [
@@ -426,16 +600,18 @@ def test_a_copy_is_the_process_that_wrote_itself_down_and_still_runs(monkeypatch
     assert sentinel_app._on_port(5959) == web.STRANGER
 
 
-def test_a_stranger_on_the_port_raises_no_notification_when_they_are_off(monkeypatch, capsys):
+@pytest.mark.parametrize("silent", [False, True])
+def test_a_stranger_on_the_port_is_notified_also_when_they_are_switched_off_on_the_page(monkeypatch, capsys, silent):
     def disk_full(event):
         raise OSError("disk full")
 
     monkeypatch.setattr(core, "_atomic_write", lambda path, text: disk_full(text))
     seen = stranger_on_the_port(monkeypatch, binds_after=4)
     monkeypatch.setattr(sentinel_app.detector, "notify", False)
+    monkeypatch.setattr(sentinel_app, "_silent", silent)             # --no-notify means none at all
     monkeypatch.setattr(sentinel_app, "append_event", disk_full)     # an unwritable history must not matter
     assert sentinel_app._claim_port(5959) == "socket-for-5959"
-    assert seen["toasts"] == [] and "Another program is using port 5959" in capsys.readouterr().out
+    assert len(seen["toasts"]) == (not silent) and "Another program is using port 5959" in capsys.readouterr().out
 
 
 def test_a_second_copy_that_wins_the_port_makes_this_one_stop(monkeypatch, capsys):

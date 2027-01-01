@@ -245,7 +245,8 @@ def test_an_update_leaves_the_version_before_whole_until_all_of_the_new_one_is_t
     assert not {"new", "old"} & {path.name.lower() for path in staged.iterdir()}
     code = SCRIPT[SCRIPT.index("[Code]"):]
     done = code[code.index("procedure CurStepChanged("):code.index("procedure CurPageChanged(")]
-    assert re.search(r"if Placed then\s+Failed := not Steps\(What\)\s+else begin\s+Failed := True;", done)
+    assert re.search(r"if Placed then begin\s+//[^\n]*\s+Stopped := False;\s+Failed := not Steps\(What\);\s+"
+                     r"end else begin\s+Failed := True;", done)
     # what could not be put in its place goes back, the last one first, and the program that was stopped starts again
     placing = code[code.index("procedure PutInPlace;"):code.index("procedure InitializeWizard;")]
     back = placing[placing.index("if not Placed then"):placing.index("finally\n    Parts.Free")]
@@ -259,7 +260,9 @@ def test_an_update_leaves_the_version_before_whole_until_all_of_the_new_one_is_t
     assert not_worked.count("App + ") == 2 and "DelTree(App + 'new', True, True, True);" in not_worked
     assert "RemoveDir(App + 'old');" in not_worked      # never with what is in it: that could not be put back
     again = code[code.index("procedure StartAgain;"):code.index("procedure DeinitializeSetup;")]
-    assert again.count("Exec(") == 2 and "if Stopped and not Placed then begin" in again
+    # also if the new files are in their place and something after them failed: only the last step starts it by itself
+    assert again.count("Exec(") == 2 and re.search(r"\bif Stopped then begin\s+Exec\(", again)
+    assert SCRIPT.count("Stopped := False;") == 2 and SCRIPT.count("Stopped := True;") == 1
     assert "'/Run /TN \"\\FirewallMate\"'" in again and "'/Run /TN \"\\FirewallMate Advisor\"'" in again
     assert re.search(r"\bend;\s+Stopped := False;", again)
     end = code[code.index("procedure DeinitializeSetup;"):code.index("procedure CurStepChanged(")]
@@ -269,6 +272,38 @@ def test_an_update_leaves_the_version_before_whole_until_all_of_the_new_one_is_t
     # also when it could not be stopped completely
     asked = code[code.index("function PrepareToInstall("):code.index("procedure DeinitializeSetup;")]
     assert asked.index("Stopped := True;") < asked.index("Steps('--stop')") < asked.index("StartAgain;")
+
+
+def test_the_box_for_the_ai_helper_shows_what_is_so_and_is_obeyed():
+    """Whoever took the tick away got the helper all the same. What the box shows is seen only in a real installer."""
+    from ztmon import install
+    code = SCRIPT[SCRIPT.index("[Code]"):]
+    there = code[code.index("function HelperThere:"):code.index("procedure StartAgain;")]
+    assert re.findall(r"FileExists\(ExpandConstant\('\{sys\}\\Tasks\\([^']+)'\)\)", there) == [
+        install.ADVISOR.task, install.OLD_TASKS[2]]
+    page = code[code.index("procedure CurPageChanged("):code.index("function GetCustomSetupExitCode")]
+    shown = page[:page.index("if CurPageID <> wpFinished then Exit;")]
+    assert "if (CurPageID = wpSelectTasks) and not WizardSilent and not HelperShown then" in shown
+    assert shown.index("if HelperThere then begin") < shown.index("WizardSelectTasks('advisor');") \
+        < shown.index("HelperShown := True;")
+    # nor does the box take over an old tick for a helper that was removed since
+    assert "\nUsePreviousTasks=no\n" in SCRIPT[SCRIPT.index("[Setup]"):SCRIPT.index("[Tasks]")]
+    # a silent update is asked nothing, and so takes nothing away
+    assert code.count("HelperShown := ") == 1 and code.count("--no-advisor") == 1
+    done = code[code.index("procedure CurStepChanged("):code.index("procedure CurPageChanged(")]
+    assert re.search(r"if WizardIsTaskSelected\('advisor'\) then What := What \+ ' --advisor'\n +//[^\n]*\n +"
+                     r"else if HelperShown then What := What \+ ' --no-advisor';", done)
+
+
+def test_an_uninstall_that_stops_says_that_nothing_may_be_watching():
+    """What was removed before that is not put back, and it said only that FirewallMate could not be removed."""
+    failed = SCRIPT[SCRIPT.index("  if not Steps(What) then begin"):]
+    failed = failed[:failed.index("    Abort;")]
+    said = "'FirewallMate could not be removed:' + #13#10#13#10 + Output"
+    # a Python that cannot start prints nothing, and then the owner would read no reason and no way out
+    assert re.search(r"if Output = '' then\s+Output := '[^']+ Run the FirewallMate installer first, which repairs it",
+                     failed[:failed.index(said)])
+    assert "FirewallMate may not be watching this PC now. Fix the problem and uninstall it again." in failed
 
 
 def test_windows_list_of_apps_names_the_version_that_is_there():
@@ -314,7 +349,7 @@ def opener(monkeypatch):
                         else seen["states"][0])
     monkeypatch.setattr(opener, "read_key", lambda: "k" * 43)
     monkeypatch.setattr(opener, "start_task", lambda name: bool(seen["started"].append(name)) or True)
-    monkeypatch.setattr(opener, "show", seen["shown"].append)
+    monkeypatch.setattr(opener, "show", lambda url, folder: seen["shown"].append(url))
     monkeypatch.setattr(opener.web, "signed_in", lambda port, key: "")
     monkeypatch.setattr(opener, "lent", lambda: False)             # the build machines run as administrator
     monkeypatch.setattr(opener, "find_browser", lambda: Path("C:/Program Files/browser.exe"))     # on every machine
@@ -373,7 +408,7 @@ def test_without_the_key_no_listener_can_prove_anything(monkeypatch):
     threading.Thread(target=answer, daemon=True).start()
     monkeypatch.setattr(opener, "BOARDS", {"sessions": (port, "FirewallMate Active Sessions")})
     monkeypatch.setattr(opener, "read_key", lambda: "")
-    monkeypatch.setattr(opener, "show", shown.append)
+    monkeypatch.setattr(opener, "show", lambda url, folder: shown.append(url))
     with door:
         for _ in range(2):
             assert "access key could not be read" in opener.open_board("sessions")
@@ -515,8 +550,9 @@ def test_windows_is_asked_whether_the_rights_are_this_programs_alone():
 # launch.ps1, from where it chooses the browser to its end. Only what is said to exist exists.
 LAUNCH = """
 function Test-Path($LiteralPath) {{ $LiteralPath -like '{exists}' }}
-function Start-Process($FilePath, $ArgumentList) {{ "started $FilePath" }}
+function Start-Process($FilePath, $ArgumentList) {{ "started $FilePath $ArgumentList" }}
 function Show-Message($text) {{ "told $text" }}
+$App = 'sessions'
 $env:LOCALAPPDATA = $env:ProgramFiles = ${{env:ProgramFiles(x86)}} = 'C:\\planted'
 $isAdmin = {admin}; $lent = {lent}; $url = 'http://127.0.0.1:5055/?t=x'
 """
@@ -525,7 +561,8 @@ $isAdmin = {admin}; $lent = {lent}; $url = 'http://127.0.0.1:5055/?t=x'
 @pytest.mark.skipif(os.name != "nt", reason="needs Windows PowerShell")
 @pytest.mark.parametrize("exists, admin, does", [
     ("*", "lent", "told .*double-click"),
-    (r"*\AppData\Local\*", "$false", r"started [A-Z]:\\.*\\AppData\\Local\\.*brave\.exe"),
+    (r"*\AppData\Local\*", "$false", r"started [A-Z]:\\.*\\AppData\\Local\\.*brave\.exe --user-data-dir=.*"
+                                      r"\\AppData\\Local\\FirewallMate\\browser-sessions-[0-9a-f]{8}. --app="),
     (r"*\AppData\Local\*", "$true", "told .*without administrator rights"),
     (r"C:\planted\*", "$true", "told .*without administrator rights"),
     ("nothing", "$false", r"started http://127\.0\.0\.1:5055/"),
@@ -566,23 +603,103 @@ $ErrorActionPreference = 'Stop'; $root = '{home}'; $App = 'sessions'; $lent = {l
     assert "$key" not in text[text.index("# ztmon/open.py does the rest"):text.index("# 3. sign the browser in")]
 
 
+def test_launch_knows_whether_it_has_rights_of_its_own_before_it_starts_anything():
+    text = (ROOT / "launch.ps1").read_text(encoding="ascii")
+    known = text.index("\n$lent = $isAdmin")
+    assert known < min(at.start() for at in re.finditer(r"^\s*Start-Process", text, re.MULTILINE))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="needs Windows PowerShell")
+@pytest.mark.parametrize("python, no_browser, lent, starts, does", [
+    (True, "$false", "$false", "'started'",
+     r"^started .*\.venv\\Scripts\\pythonw\.exe -E -s -m ztmon\.open sentinel in .*home$"),
+    (True, "$true", "$false", "'started'", "^told "),
+    (True, "$false", "$true", "'started'", "^told "),
+    (False, "$false", "$false", "'started'", "^told "),
+    (True, "$false", "$false", "throw 'no'", "^told "),
+])
+def test_launch_leaves_it_to_the_same_program_to_say_who_has_the_port(tmp_path, python, no_browser, lent, starts, does):
+    text, home = (ROOT / "launch.ps1").read_text(encoding="ascii"), tmp_path / "home"
+    if python:
+        (home / ".venv" / "Scripts").mkdir(parents=True)
+        (home / ".venv" / "Scripts" / "pythonw.exe").write_text("x", encoding="ascii")
+    script = tmp_path / "launch-stranger.ps1"
+    script.write_text(f"""function Start-Process($FilePath, $ArgumentList, $WorkingDirectory) {{
+    $how = {starts}; "$how $FilePath $ArgumentList in $WorkingDirectory" }}
+function Show-Message($text) {{ "told $text" }}
+$ErrorActionPreference = 'Stop'; $root = '{home}'; $App = 'sentinel'; $NoBrowser = [switch]{no_browser}
+$port = 5055; $cfg = @{{ Title = 'FirewallMate' }}; $state = 'stranger'; $lent = {lent}
+""" + text[text.index("if ($state -ne 'ours') {"):text.index("if ($NoBrowser) { exit 0 }")] + "'went on'\n",
+                      encoding="utf-8-sig")
+    done = subprocess.run([core.POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
+                           str(script)], capture_output=True, encoding="utf-8", errors="replace", timeout=120)
+    said = " ".join(done.stdout.split())
+    assert re.search(does, said) and "went on" not in said, done.stdout + done.stderr
+    # by itself it does not know who has the port, nor whether alerts still come
+    assert said.startswith("started") or "or FirewallMate itself, if it does not answer now" in said
+    assert "lerts" not in said
+
+
+def test_the_build_takes_no_settings_of_pip_from_this_pc(builder, monkeypatch):
+    ran = []
+    monkeypatch.setenv("PIP_CONFIG_FILE", "C:\\somewhere\\pip.ini")
+    monkeypatch.setattr(builder.subprocess, "run", lambda args, **more: ran.append((args, more)))
+    builder.pip("download")
+    [(args, more)] = ran
+    assert more["env"]["PIP_CONFIG_FILE"] == os.devnull and more["check"] is True and "--isolated" in args
+    assert {**more["env"], "PIP_CONFIG_FILE": ""} == {**os.environ, "PIP_CONFIG_FILE": ""}
+
+
 def test_the_browser_gets_a_profile_of_its_own(monkeypatch, tmp_path):
     from ztmon import open as opener
     started, opened = [], []
     monkeypatch.setattr(opener.subprocess, "Popen", lambda args, **k: started.append(args))
-    monkeypatch.setattr(opener.webbrowser, "open", opened.append)
+    monkeypatch.setattr(opener.webbrowser, "open", lambda url: opened.append(url) or True)
     monkeypatch.setattr(core, "_known_folder", lambda name: tmp_path / name)
     monkeypatch.setattr(opener, "elevated", lambda: False)
-    opener.show("http://127.0.0.1:5055/?t=x")
+    opener.show("http://127.0.0.1:5055/?t=x", opener.profile("sentinel"))
     assert opened == ["http://127.0.0.1:5055/?t=x"] and not started
     browser = (tmp_path / "ProgramFiles").joinpath(*opener.BROWSERS[3].split("\\"))
     browser.parent.mkdir(parents=True)
     browser.write_text("x", encoding="ascii")
     monkeypatch.setattr(opener, "BROWSERS", ("/".join(opener.BROWSERS[3].split("\\")),))
-    opener.show("http://127.0.0.1:5055/?t=x")
+    opener.show("http://127.0.0.1:5055/?t=x", opener.profile("sentinel"))
     assert started[0][0] == str(browser) and "--app=http://127.0.0.1:5055/?t=x" in started[0]
     own = (tmp_path / "LocalAppData" / "FirewallMate" / "browser").as_posix()
     assert f"--user-data-dir={own}" in [part.replace("\\", "/") for part in started[0]]           # for Linux too
+
+
+@pytest.mark.parametrize("browser", [True, False])
+def test_a_browser_that_does_not_start_is_told(monkeypatch, tmp_path, browser):
+    """A shortcut has no console: whoever double-clicked it saw nothing at all."""
+    from ztmon import open as opener
+    told = []
+
+    def refused(*args, **kwargs):
+        raise PermissionError(13, "refused by a rule")
+    for name, stand_in in {"listening": lambda port, key: opener.web.OURS, "read_key": lambda: "k" * 43,
+                           "tidy_desktop": lambda: None, "lent": lambda: False, "elevated": lambda: False,
+                           "find_browser": lambda: tmp_path / "browser.exe" if browser else None,
+                           "tell": told.append}.items():
+        monkeypatch.setattr(opener, name, stand_in)
+    monkeypatch.setattr(opener.web, "signed_in", lambda port, key: "")
+    monkeypatch.setattr(opener.subprocess, "Popen", refused)
+    monkeypatch.setattr(opener.webbrowser, "open", lambda url: False)
+    monkeypatch.setattr(sys, "argv", ["open"])
+    assert opener.main() == 1 and len(told) == 1 and "The page could not be opened: " in told[0]
+    assert ("refused by a rule" if browser else "could not start your browser") in told[0] and "?t=" not in told[0]
+
+
+def test_a_task_that_windows_does_not_start_in_time_is_told(monkeypatch, tmp_path):
+    from ztmon import open as opener
+    monkeypatch.setattr(opener.core, "_system_directory", lambda: tmp_path)
+    monkeypatch.setattr(opener, "listening", lambda port, key: opener.web.FREE)
+    monkeypatch.setattr(opener, "read_key", lambda: "k" * 43)
+    for problem in subprocess.TimeoutExpired("schtasks.exe", 60), FileNotFoundError(2, "no such file"):
+        def run(*args, problem=problem, **kwargs):
+            raise problem
+        monkeypatch.setattr(opener.subprocess, "run", run)
+        assert "could not be started" in opener.open_board("sentinel")
 
 
 def test_an_administrator_never_starts_a_browser_that_anybody_can_replace(monkeypatch, tmp_path):

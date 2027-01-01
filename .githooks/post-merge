@@ -1,3 +1,4 @@
 #!/bin/sh
 # git runs no post-commit after a merge without conflicts, and that makes a commit too.
+# On:  python tools/hooks.py
 exec "$(dirname "$0")/post-commit"

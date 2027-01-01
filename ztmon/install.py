@@ -27,21 +27,25 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 import time
 import uuid
+from collections.abc import Callable
 from ctypes import wintypes
 from datetime import datetime
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, TypeVar
 from xml.sax.saxutils import escape
 
 # Of this program only what imports nothing more of it: ztmon.core makes the state
 # folder as soon as it is loaded, and here that has to be done locked down.
-from . import plain, window
+from . import alive, plain, window
 
 NAME, OLD_NAME = "FirewallMate", "ZeroTierSentinel"
 KEY = "api.key"
 KEYS = (KEY, "helper.key", "lists.key")
+# The Python environment of an install from the zip, and the one before it if its setup was cut off
+ZIP_PYTHON = (".venv", ".venv-old")
 SYSTEM, ADMINS = "SY", "BA"
 TRUSTED_INSTALLER = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
 CODE_OWNERS = {SYSTEM, ADMINS, TRUSTED_INSTALLER}
@@ -57,6 +61,15 @@ class SetupError(Exception):
     """Why the installation stopped. The message is shown to the owner."""
 
 
+class Held(SetupError):
+    """Another program has a file open so that whoever wants to open it as well has to wait."""
+
+    def __init__(self, path: Path) -> None:
+        super().__init__(f"another program holds {path}, so it could not be opened. Close that program, or restart "
+                         "the PC, and try again")
+        self.path = path
+
+
 class Loose(SetupError):
     """Ordinary programs can change something that would run as administrator: none of it may be started."""
 
@@ -65,10 +78,11 @@ class App(NamedTuple):
     task: str
     script: str
     arguments: str
-    delay: str | None           # how long after sign-in it starts; None: on demand
+    delay: str | None           # how long after sign-in it starts; None: on demand, or `every` so often
     elevated: bool
     about: str
     limit: str = "PT0S"         # when Windows ends it: never
+    every: str = ""
 
 
 APPS = (
@@ -81,7 +95,9 @@ ADVISOR = App("FirewallMate Advisor", "advisor.py", "", "PT2M", False,
               "Optional AI second opinion on FirewallMate findings (runs without admin rights)")
 LISTS = App("FirewallMate Lists", "fetch_lists.py", "--port 5055", None, False,
             "Downloads the threat lists when FirewallMate asks for them (runs without admin rights)", "PT15M")
-WATCHED = (*APPS, LISTS)            # what every install has
+GUARD = App("FirewallMate Guard", "guard.py", "", None, True,
+            "Starts FirewallMate again if it was ended or stands still, and does nothing else", "PT4M", "PT5M")
+WATCHED = (*APPS, LISTS, GUARD)     # what every install has
 EVERY = (*WATCHED, ADVISOR)
 OLD_TASKS = ("ZeroTier Sentinel", "Active Sessions Monitor", "ZeroTier Sentinel Advisor")
 
@@ -173,7 +189,7 @@ def locked_sddl(sid: str) -> str:
 
 # ----------------------------------------------------------- asking Windows
 def _dll(name: str) -> Any:
-    return ctypes.WinDLL(name, use_last_error=True)         # type: ignore[attr-defined,unused-ignore]
+    return ctypes.WinDLL(name, use_last_error=True, winmode=0x800)     # type: ignore[attr-defined,unused-ignore]
 
 
 def _failed(what: str, code: int | None = None) -> SetupError:
@@ -186,6 +202,7 @@ _OWNER, _DACL, _UNPROTECTED = 0x1, 0x4, 0x20000000
 
 def sddl_of(path: Path) -> str:
     """The owner and permissions of `path`; empty if they cannot be read."""
+    _next(path)
     advapi, kernel = _dll("advapi32"), _dll("kernel32")
     descriptor, text = ctypes.c_void_p(), ctypes.c_void_p()
     if advapi.GetNamedSecurityInfoW(ctypes.c_wchar_p(str(path)), 1, _OWNER | _DACL, None, None, None, None,
@@ -260,6 +277,7 @@ def make_folder(path: Path, sddl: str) -> None:
 
 
 def set_locked(path: Path, sid: str) -> None:
+    _next(path)
     descriptor = _descriptor(locked_sddl(sid))
     try:
         if not _dll("advapi32").SetFileSecurityW(ctypes.c_wchar_p(str(path)), _OWNER | _DACL, descriptor):
@@ -270,6 +288,7 @@ def set_locked(path: Path, sid: str) -> None:
 
 def inherit(path: Path) -> None:
     """Drop the entry's own permissions, so that it has those of its folder."""
+    _next(path)
     advapi, kernel = _dll("advapi32"), _dll("kernel32")
     descriptor = _descriptor("O:BAD:")
     owner, acl = ctypes.c_void_p(), ctypes.c_void_p()
@@ -375,6 +394,55 @@ def _tool(*args: str) -> subprocess.CompletedProcess[str]:
 
 
 # ------------------------------------------------------------- files, safely
+HELD_SECONDS = 30.0             # so long one step with a file may take
+_WAITS = "held-file"
+_work = threading.local()
+_Got = TypeVar("_Got")
+
+
+class _Steps:
+    """The file that a piece of work is at. Once nobody waits for the work any more it takes no further step."""
+
+    def __init__(self, first: Path) -> None:
+        self.at, self.taken, self.given_up = first, 0, False
+
+
+def _next(path: Path) -> None:
+    """Said before each step that a program which holds `path` could let wait. See in_time."""
+    steps: _Steps | None = getattr(_work, "steps", None)
+    if steps:
+        if steps.given_up:
+            raise Held(steps.at)
+        steps.at, steps.taken = path, steps.taken + 1
+
+
+def in_time(work: Callable[[Path], _Got], path: Path) -> _Got:
+    """What `work` makes of `path`. Another program can hold a file so that whoever opens it, asks for its permissions,
+    copies or deletes it waits until it lets go. FirewallMate is stopped meanwhile, so it is not waited for without
+    end: Held names the file. A slow PC is no reason: only one step without an end is."""
+    if sum(thread.name == _WAITS for thread in threading.enumerate()) >= 8:
+        raise Held(path)                                  # so many wait already
+    steps, got, problem = _Steps(path), list[_Got](), list[Exception]()
+
+    def run() -> None:
+        _work.steps = steps
+        try:
+            got.append(work(path))
+        except Exception as exc:
+            problem.append(exc)
+    thread = threading.Thread(target=run, name=_WAITS, daemon=True)        # one that still waits ends with us
+    thread.start()
+    while thread.is_alive():
+        before = steps.taken
+        thread.join(HELD_SECONDS)
+        if thread.is_alive() and steps.taken == before:
+            steps.given_up = True
+            raise Held(steps.at)
+    if problem:
+        raise problem[0]
+    return got[0]
+
+
 def is_link(path: Path) -> bool:
     """A symbolic link or a junction: neither is followed or trusted."""
     try:
@@ -385,7 +453,9 @@ def is_link(path: Path) -> bool:
 
 
 def locked(path: Path) -> bool:
-    return path.is_dir() and not is_link(path) and is_locked(sddl_of(path))
+    # Here and below the link first: whoever asks whether it is a folder goes where it leads, and that can be another
+    # computer
+    return not is_link(path) and path.is_dir() and is_locked(sddl_of(path))
 
 
 def admin_only(path: Path) -> bool:
@@ -398,11 +468,14 @@ def changeable(folder: Path) -> Path | None:
     """The first thing in the program's folder that ordinary programs can change: a file can have permissions of its
     own, whatever those of its folder are. A link counts, because what it points to is not looked at."""
     safe: set[str] = set()                                # nearly all of them have the same
+    # not used where the installer's own Python runs, and deleted later
+    unused = [folder / name for name in ZIP_PYTHON] if Path(sys.prefix) != folder / ZIP_PYTHON[0] else []
     pending = [folder]
     while pending:
+        _next(pending[-1])
         for entry in pending.pop().iterdir():
-            if entry == folder / ".venv":
-                continue                                  # from an install from the zip: not used, and deleted later
+            if entry in unused:
+                continue
             rights = sddl_of(entry)
             if is_link(entry) or (rights not in safe and can_be_changed(rights)):
                 return entry
@@ -415,6 +488,7 @@ def changeable(folder: Path) -> Path | None:
 def remove_tree(path: Path) -> None:
     """Delete a folder that only administrators can write. A link inside is
     removed as a link; what it points to is left alone."""
+    _next(path)
     if is_link(path):
         os.rmdir(path) if path.is_dir() else path.unlink()
         return
@@ -424,13 +498,16 @@ def remove_tree(path: Path) -> None:
         if entry.is_dir() or is_link(entry):
             remove_tree(entry)
         else:
+            _next(entry)
             os.chmod(entry, stat.S_IWRITE)
             entry.unlink()
+    _next(path)
     path.rmdir()
 
 
 def move_aside(path: Path) -> Path:
     aside = path.with_name(f"{path.name}.set-aside-{datetime.now():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:8]}")
+    _next(path)
     path.rename(aside)
     return aside
 
@@ -450,7 +527,9 @@ def copy_old_state(old: Path, new: Path) -> int:
         if target.exists():
             continue
         half = new / (file.name + ".copying")
+        _next(file)
         shutil.copyfile(file, half)
+        _next(half)
         half.rename(target)
         copied += 1
     return copied
@@ -462,6 +541,9 @@ UNVERIFIED = ', "unverified": true}'
 _ALERT = re.compile(r'\{(?=.*"ts": ?")(?=.*"kind": ?")(?=.*"severity": ?"(critical|warning|info)").*\}')
 
 
+MOST_COPIED = 16 * 2**20
+
+
 def copy_history(old: Path, new: Path) -> bool:
     """Only the alerts, as data and marked, from a folder that others could write."""
     copied = False
@@ -470,12 +552,18 @@ def copy_history(old: Path, new: Path) -> bool:
     for name in ("events.jsonl", "alerts.jsonl"):
         source, target = old / name, new / name
         with contextlib.suppress(OSError):
-            if target.exists() or is_link(source) or source.stat().st_size > 16 * 2**20:
+            if target.exists() or is_link(source):
                 continue
-            lines = source.read_text(encoding="utf-8", errors="replace").splitlines()
+            _next(source)
+            with source.open("rb") as history:          # what is read counts: it can grow after somebody asked its size
+                read = history.read(MOST_COPIED + 1)
+            if len(read) > MOST_COPIED:
+                continue
+            lines = read.decode("utf-8", "replace").splitlines()
             marked = [line[:-1] + UNVERIFIED for line in lines if _ALERT.fullmatch(line)]
             kept = [line for line in marked if plain.row(line) is not None]
             if kept:
+                _next(target)
                 target.write_text("\n".join(kept) + "\n", encoding="utf-8", newline="\n")
                 copied = True
     return copied
@@ -485,6 +573,9 @@ def copy_history(old: Path, new: Path) -> bool:
 def task_xml(app: App, folder: Path, sid: str) -> str:
     trigger = "" if app.delay is None else (
         f"<LogonTrigger><Enabled>true</Enabled><UserId>{escape(sid)}</UserId><Delay>{app.delay}</Delay></LogonTrigger>")
+    if app.every:                   # for as long as the account is signed in
+        trigger = (f"<TimeTrigger><Repetition><Interval>{app.every}</Interval></Repetition>"
+                   "<StartBoundary>2026-01-01T00:00:00</StartBoundary><Enabled>true</Enabled></TimeTrigger>")
     # what does its work and ends says itself what went wrong: it is not to be started again
     again = "" if app.limit != "PT0S" else (
         "\n    <RestartOnFailure><Interval>PT1M</Interval><Count>3</Count></RestartOnFailure>")
@@ -518,6 +609,43 @@ def task_runs(name: str) -> str:
     return answer.stdout if answer.returncode == 0 else ""
 
 
+def our_task(name: str) -> bool:
+    """Whether there is such a task and an administrator made it. Any account can make a task with one of our names,
+    and stays in charge of it. What it starts says nothing about that: anybody can write the same into it."""
+    said = in_time(sddl_of, _folder("System") / "Tasks" / name) if task_runs(name) else ""
+    made_by = re.match(r"O:(S-[\d-]+|[A-Z]{2})", said)
+    if not made_by or made_by[1] in STATE_OWNERS:
+        return bool(made_by)
+    account = look_up(made_by[1])
+    return account is not None and account[1] == maker()
+
+
+def _maybe_ours(name: str) -> bool:
+    """The same, for what is to go on watching if something fails: a task that cannot be asked just now is no
+    stranger's for that."""
+    try:
+        return our_task(name)
+    except Held:
+        return True
+
+
+def maker() -> str:
+    """To whom belongs what this process makes, as a SID. Those are the administrators; where Windows asks nobody for
+    a yes, it can be the account itself, and then its tasks are not a stranger's."""
+    advapi, token, text = _dll("advapi32"), wintypes.HANDLE(), ctypes.c_void_p()
+    if not advapi.OpenProcessToken(ctypes.c_void_p(-1), 0x8, ctypes.byref(token)):      # to ask
+        return ""
+    try:
+        found, size = (ctypes.c_void_p * 16)(), wintypes.DWORD()        # where the SID is, and then the SID
+        if not (advapi.GetTokenInformation(token, 4, found, ctypes.sizeof(found), ctypes.byref(size))   # TokenOwner
+                and advapi.ConvertSidToStringSidW(ctypes.c_void_p(found[0]), ctypes.byref(text))):
+            return ""
+        return ctypes.wstring_at(text.value or 0)
+    finally:
+        _dll("kernel32").CloseHandle(token)
+        _dll("kernel32").LocalFree(text)
+
+
 def old_tasks() -> list[str]:
     """The old program's tasks that are really its own: "Active Sessions
     Monitor" is a name something else could have."""
@@ -529,6 +657,7 @@ def last_used(folder: Path, state: Path) -> float:
     later. A state folder that others could write says nothing."""
     info = folder.stat()
     last = float(getattr(info, "st_birthtime", info.st_ctime))
+    _next(state)
     for file in state.iterdir() if locked(state) else ():
         with contextlib.suppress(OSError):                # a dashboard that still runs may replace it just now
             if file.is_file() and not is_link(file):
@@ -552,6 +681,12 @@ def old_in_use(old: Path, old_data: Path, data: Path) -> bool:
 
 
 def register(app: App, folder: Path, sid: str) -> None:
+    if task_runs(app.task) and not our_task(app.task):
+        # Who made it could go on switching it off or deleting it. One of ours stays, for the way back after a failure.
+        if not delete_task(app.task):
+            raise SetupError(f"another account on this PC made a task named {app.task}, and it could not be deleted. "
+                             "Delete it in Windows Task Scheduler and run the installer again")
+        say(f"removed a task {app.task} that another account had made")
     definition = folder / "task.xml"
     definition.write_text(task_xml(app, folder, sid), encoding="utf-16")
     try:
@@ -561,6 +696,10 @@ def register(app: App, folder: Path, sid: str) -> None:
             raise SetupError(f"could not register the task {app.task}: {why}")
     finally:
         definition.unlink(missing_ok=True)
+    if not our_task(app.task):
+        raise SetupError(f"the task {app.task} does not belong to the administrators of this PC, so another account "
+                         "could switch FirewallMate off. Delete it in Windows Task Scheduler and run the installer "
+                         "again")
 
 
 def delete_task(name: str) -> bool:
@@ -628,7 +767,7 @@ def is_ours(program: Path, folders: tuple[Path, ...]) -> bool:
     starts a second one from elsewhere, which ends together with it.)"""
     where = str(program).lower()
     return any(where.startswith(str(folder / part).lower() + os.sep)
-               for folder in folders for part in ("python", ".venv"))
+               for folder in folders for part in ("python", *ZIP_PYTHON))
 
 
 def family(programs: list[Program], folders: tuple[Path, ...]) -> list[Program]:
@@ -640,6 +779,36 @@ def family(programs: list[Program], folders: tuple[Path, ...]) -> list[Program]:
     for parent in found:                                  # grows while it is walked
         found += [p for p in programs if p.parent == parent.pid and p.started >= parent.started and p not in found]
     return found
+
+
+def _privilege(name: str, on: bool) -> bool:
+    """Switch a right on or off that this process was given: Windows leaves most of an administrator's off."""
+    advapi, token = _dll("advapi32"), wintypes.HANDLE()
+    if not advapi.OpenProcessToken(ctypes.c_void_p(-1), 0x28, ctypes.byref(token)):     # to ask, and to switch
+        return False
+    try:
+        wanted = (wintypes.DWORD * 4)(1, 0, 0, 2 if on else 0)          # one right, its number in two halves, its state
+        return bool(advapi.LookupPrivilegeValueW(None, ctypes.c_wchar_p(name), ctypes.byref(wanted, 4))
+                    and advapi.AdjustTokenPrivileges(token, False, wanted, 0, None, None)
+                    and not ctypes.get_last_error())      # type: ignore[attr-defined,unused-ignore]
+    finally:
+        _dll("kernel32").CloseHandle(token)
+
+
+def _still_there(program: Program) -> str:
+    """What to close, for the owner: this one, and what started it if that still runs."""
+    said = f"{program.path} (process {program.pid})"
+    if 0 < alive.began(program.parent) <= program.started:
+        by = window.Desktop().program(program.parent) or "a program that Windows does not name"
+        said += f", started by {by} (process {program.parent})"
+    return "".join(letter if letter.isprintable() else "?" for letter in said[:600])
+
+
+def said_on_purpose(why: str = alive.SETUP) -> None:
+    """Else the guard would start it again in the middle of an update, and the next start would say it was ended.
+    With STARTED the update is over: what ends FirewallMate from then on is told."""
+    with contextlib.suppress(OSError):                    # no version with a guard ran since the PC started
+        alive.say_stopped(why)
 
 
 def close_windows() -> None:
@@ -657,36 +826,42 @@ def close_windows() -> None:
 def stop(folder: Path, old: Path) -> None:
     """End what runs. An update does it twice: the version before, just before its files are replaced, and then
     the new one, because older versions did not close their windows."""
+    said_on_purpose()
     close_windows()
     kernel = _dll("kernel32")
     kernel.OpenProcess.restype = wintypes.HANDLE
-    held: dict[int, Any] = {}                             # a handle keeps the number from being used again
+    held: dict[int, tuple[Program, Any]] = {}             # a handle keeps the number from being used again
 
-    def running() -> bool:
-        refused = False
+    def running() -> list[Program]:
+        refused = []
         for program in family(_programs(), (folder, old)):
             if program.pid not in held:
                 handle = kernel.OpenProcess(0x100001, False, program.pid)
                 if handle:
-                    held[program.pid] = wintypes.HANDLE(handle)
+                    held[program.pid] = program, wintypes.HANDLE(handle)
                 else:
-                    refused = True
-        return refused or any(kernel.WaitForSingleObject(handle, 0) for handle in held.values())
+                    refused.append(program)
+        return refused + [program for program, handle in held.values() if kernel.WaitForSingleObject(handle, 0)]
+    # without it whoever starts a copy can say that nobody may end it
+    _privilege("SeDebugPrivilege", True)
     try:
         running()                                         # who belongs together is known only while they all run
         for name in [app.task for app in EVERY] + old_tasks():
             _tool("schtasks.exe", "/End", "/TN", "\\" + name)
         for attempt in range(20):
-            if not running():
+            left = running()
+            if not left:
                 break
             if attempt >= 4:                              # two seconds to end by themselves
-                for handle in held.values():
+                for _, handle in held.values():
                     kernel.TerminateProcess(handle, 1)
             time.sleep(0.5)
         else:
-            raise SetupError("the running copy could not be stopped; restart the PC and try again")
+            raise SetupError("the running copy could not be stopped; restart the PC and try again. "
+                             f"Still running: {'; '.join(map(_still_there, left[:3]))}")
     finally:
-        for handle in held.values():
+        _privilege("SeDebugPrivilege", False)
+        for _, handle in held.values():
             kernel.CloseHandle(handle)
     # Windows keeps an event session after the program that opened it has ended.
     for name in (NAME, OLD_NAME):
@@ -704,7 +879,7 @@ def prepare_state(data: Path, old_data: Path, sid: str, in_use: bool) -> None:
             f"Those of FirewallMate are kept in {kept.parent} as {kept.name}")
     aside = None
     if not locked(data):
-        if data.exists() or is_link(data):
+        if is_link(data) or data.exists():
             aside = move_aside(data)
             say(f"{MOVED}others could have written to {data}, so nothing in it can be trusted. "
                 f"It is now called {aside.name}")
@@ -721,14 +896,20 @@ def prepare_state(data: Path, old_data: Path, sid: str, in_use: bool) -> None:
             if read_by_others(old_data, sid):
                 new_keys(data)
     sources = [aside] if aside else []
-    if in_use and old_data.is_dir() and not locked(old_data):
+    if in_use and not is_link(old_data) and old_data.is_dir() and not locked(old_data):
         sources.append(old_data)
     for source in sources:
         if copy_history(source, data):
             say(f"carried over the alert history from {source}, marked as unverified: others could write there")
     set_locked(data, sid)
+    _same_as_its_folder(data)
+
+
+def _same_as_its_folder(data: Path) -> None:
+    """Everything in the state folder has the permissions of the folder, and can be read."""
     pending = [data]
     while pending:
+        _next(pending[-1])
         for entry in list(pending.pop().iterdir()):
             if is_link(entry):
                 say(f"NOTE: {entry} is a link; it was left alone and is not used")
@@ -737,6 +918,7 @@ def prepare_state(data: Path, old_data: Path, sid: str, in_use: bool) -> None:
             if entry.is_dir():
                 pending.append(entry)
             else:
+                _next(entry)
                 with entry.open("rb"):                    # unreadable state would be lost state
                     pass
 
@@ -744,6 +926,7 @@ def prepare_state(data: Path, old_data: Path, sid: str, in_use: bool) -> None:
 def new_keys(data: Path) -> None:
     """Another account may have kept a copy of the keys here: they must open nothing any more."""
     for name in KEYS:
+        _next(data / name)
         (data / name).unlink(missing_ok=True)
     say("another Windows account could read the access key until now, so a new one is made at the next start")
 
@@ -754,11 +937,15 @@ def remove_old_program(old: Path) -> None:
             f"NOT removed: the task {name}. Delete it in Task Scheduler, or two copies will start.")
     # Its shortcuts are on the desktop of the account, a folder that ordinary
     # programs control: ztmon/open.py removes them, without administrator rights.
-    if old.is_dir():
-        if not admin_only(old):
-            say(f"NOT removed: ordinary programs can change {old}. Delete it yourself.")
+    if old.is_dir():                                      # FirewallMate is in place: nothing here must stop it
+        try:
+            if not in_time(admin_only, old):
+                say(f"NOT removed: ordinary programs can change {old}. Delete it yourself.")
+                return
+        except Held as exc:
+            say(f"NOT removed: {old} (another program holds {exc.path}). Delete it yourself.")
             return
-        problem = _removed_soon(old)                      # FirewallMate is in place: this must not stop it
+        problem = _removed_soon(old)
         say(f"NOT removed completely: {old} ({problem}). Delete it yourself." if problem else f"removed {old}")
 
 
@@ -767,8 +954,10 @@ def _removed_soon(path: Path) -> str:
     moment, and a folder that is somebody's current one cannot be deleted. Says what was in the way at the end."""
     for wait in (0.5,) * 20 + (0,):                       # ten seconds
         try:
-            remove_tree(path)
+            in_time(remove_tree, path)
             return ""
+        except Held as exc:                               # that took long enough
+            return f"another program holds {exc.path}"
         except OSError as exc:
             problem = f"{exc.strerror}: {exc.filename}" if exc.filename else str(exc.strerror)
         time.sleep(wait)
@@ -786,58 +975,74 @@ def must_be_ours(folder: Path) -> None:
                     "load it. Delete it and run the installer again.")
 
 
-def install(folder: Path, advisor: bool = False) -> None:
+def install(folder: Path, advisor: bool | None = None) -> None:
+    """`advisor`: whether the owner wants the AI helper. None if nobody was asked, then it stays as it is."""
     data = _folder("ProgramData")
     old = _folder("ProgramFiles") / OLD_NAME
     if folder != _folder("ProgramFiles") / NAME:
         raise SetupError(f"FirewallMate must be in {_folder('ProgramFiles') / NAME}")
-    before = [app.task for app in EVERY if task_runs(app.task)]
+    before = [app.task for app in EVERY if _maybe_ours(app.task)]
     old_alone = APPS[0].task not in before and bool(old_tasks())          # only for what is started after a failure
     in_use = False
     # The installer has stopped the version before by now, so whatever fails from here on has to start it again.
     try:
-        in_use = old_in_use(old, data / OLD_NAME, data / NAME)
-        must_be_ours(folder)
+        in_use = in_time(lambda path: old_in_use(path, data / OLD_NAME, data / NAME), old)
+        in_time(must_be_ours, folder)
         account, sid = desktop_account()
         # An update stays with whom the program belongs to, whoever is at the desktop now
-        owner = owner_of(data / OLD_NAME) if in_use else None
+        owner = in_time(owner_of, data / OLD_NAME) if in_use else None
         if not owner and APPS[0].task in before:
-            owner = owner_of(data / NAME)
+            owner = in_time(owner_of, data / NAME)
         if owner and owner[1] != sid:
             say(f"{STAYS}{owner[0]}: it watches while that account is signed in, and only that account can open it. "
                 f"To give it to {account}, uninstall it first and then install it again.")
             account, sid = owner
         say(f"for account {account}")
-        advisor = advisor or bool(task_runs(OLD_TASKS[2]) or task_runs(ADVISOR.task))
+        if advisor is None:
+            advisor = our_task(OLD_TASKS[2]) or our_task(ADVISOR.task)
         stop(folder, old)
-        prepare_state(data / NAME, data / OLD_NAME, sid, in_use)
+        in_time(lambda path: prepare_state(path, data / OLD_NAME, sid, in_use), data / NAME)
         for app in EVERY if advisor else WATCHED:
             register(app, folder, sid)
-            say(f"task {app.task}: {'on demand' if app.delay is None else 'starts at sign-in'}")
+            say(f"task {app.task}: "
+                f"{'every five minutes' if app.every else 'on demand' if app.delay is None else 'starts at sign-in'}")
     except BaseException as why:
         # What watched until now goes on watching, and only that: tasks of both
         # would start two copies at the next sign-in.
         loose = isinstance(why, Loose)
         if loose:
             switch_off(before)
+        for app in EVERY:
+            if app.task not in before and task_runs(app.task):
+                delete_task(app.task)
         if in_use or old_alone:
-            for app in EVERY:
-                if app.task not in before and task_runs(app.task):
-                    delete_task(app.task)
-            helper = bool(task_runs(OLD_TASKS[2]))
-            if start(OLD_TASKS[0]):
+            helper = _maybe_ours(OLD_TASKS[2])
+            if _maybe_ours(OLD_TASKS[0]) and start(OLD_TASKS[0]):
                 say("ZeroTier Sentinel was started again")
             if helper:
                 start(OLD_TASKS[2])
         elif not loose and APPS[0].task in before:
+            said_on_purpose(alive.STARTED)
             if start(APPS[0].task):
                 say("FirewallMate was started again")
             if ADVISOR.task in before:                    # it was stopped too, and stayed off until the next sign-in
                 start(ADVISOR.task)
         raise
     remove_old_program(old)
-    if (folder / ".venv").is_dir():                       # from an install from the zip
-        remove_tree(folder / ".venv")
+    if not advisor and task_runs(ADVISOR.task):
+        say(f"removed the task {ADVISOR.task}" if delete_task(ADVISOR.task) else
+            f"NOT removed: the task {ADVISOR.task}. Delete it in Task Scheduler if you do not want the AI helper.")
+    for unused in [folder / name for name in ZIP_PYTHON]:
+        problem = _removed_soon(unused) if unused.is_dir() else ""         # this must not stop it either
+        if problem:
+            say(f"NOT removed completely: {unused} ({problem}). Delete it yourself.")
+    # Its setup.ps1 too: an old one uninstalls this version without a word about what stays on the PC
+    earlier = folder / "setup.ps1"
+    with contextlib.suppress(OSError, Held):
+        in_time(lambda path: path.unlink(missing_ok=True), earlier)
+    if earlier.exists():
+        say(f"NOT removed: {earlier}. Delete it yourself.")
+    said_on_purpose(alive.STARTED)
     if not start(APPS[0].task):
         say("it could not be started now; it starts when you next sign in")
     elif advisor:
@@ -872,6 +1077,17 @@ def block_rules(rules: list[tuple[str, str]]) -> tuple[list[str], list[str]]:
     return sorted(name for name in names if names[name]), sorted(name for name in names if not names[name])
 
 
+def renamed_blocks(rules: list[tuple[str, str]]) -> list[str]:
+    """What block rules of this program are called now that somebody gave another name. They still block. They are
+    only named to the owner: what deletes rules here goes by the name, and by now that can be the name of any rule."""
+    names = []
+    for ident, value in rules:
+        name = next((part[5:] for part in value.split("|") if part.startswith("Name=")), "")
+        if ident.startswith(RULE_MARK) and not name.startswith(RULE_NAMES):
+            names.append(re.sub(r"[^\x20-\x7e]", "?", name)[:100] or ident)
+    return sorted(names)
+
+
 def _firewall_rules() -> list[tuple[str, str]]:
     import winreg
     path = r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules"
@@ -886,11 +1102,11 @@ def switched_off(state: Path) -> list[str]:
     names, unread = [], []
     for file, key in (("firewall-off.json", "off"), ("harden-log.json", "disabled")):
         try:
-            for row in plain.loads((state / file).read_text(encoding="utf-8-sig"))[key]:
+            for row in plain.loads(in_time(lambda path: path.read_text(encoding="utf-8-sig"), state / file))[key]:
                 names.append(re.sub(r"[^\x20-\x7e]", "?", str(row.get("displayName") or row.get("name")))[:100])
         except FileNotFoundError:
             pass
-        except (OSError, ValueError, AttributeError, TypeError, LookupError):
+        except (Held, OSError, ValueError, AttributeError, TypeError, LookupError):
             unread.append(file)
     said = [f"The record of firewall rules switched off with FirewallMate ({' and '.join(unread)}) could not be read.",
             "Some may still be off. Look for them in Windows Defender Firewall."] if unread else []
@@ -902,6 +1118,22 @@ def switched_off(state: Path) -> list[str]:
             "Switch them on in Windows Defender Firewall if you want them.", *said]
 
 
+def remove_workplaces(data: Path) -> None:
+    """Folders of the AI helper that are there because it was ended while it was answering. Any account can make such
+    a folder there, so what is in one is not ours to delete."""
+    held = False                                          # one is enough: there may be many, each with its wait
+    for work in sorted(data.glob(WORKPLACES)):
+        try:
+            if not held:
+                in_time(os.rmdir, work)                   # only if it is empty; of a link only the link
+                continue
+        except Held:
+            held = True
+        except OSError:
+            pass
+        say(f"NOT removed: {work}, a folder that the AI helper worked in. Delete it yourself.")
+
+
 def uninstall(folder: Path, purge: bool) -> None:
     """Everything except the program's own files, which the uninstaller removes.
     What it prints is shown to the owner."""
@@ -910,6 +1142,7 @@ def uninstall(folder: Path, purge: bool) -> None:
     for app in EVERY:
         if task_runs(app.task) and not delete_task(app.task):
             raise SetupError(f"could not remove the task {app.task}")
+    alive.Board().remove()
     for line in switched_off(data / NAME):
         say(line)
     say("If you used the AI helper: its settings, and the Claude API key if you stored one, stay in "
@@ -917,25 +1150,30 @@ def uninstall(folder: Path, purge: bool) -> None:
         "if you want them gone, and delete the key in the Claude Console as well.")
     say(rf"The dashboards' own browser profile, if there is one, stays in %LOCALAPPDATA%\{NAME} (before 2.0: "
         rf"%LOCALAPPDATA%\{OLD_NAME}) of your Windows account. Delete that folder if you want it gone.")
-    for work in sorted(data.glob(WORKPLACES)):            # the helper was ended while it was answering
-        # Any account can make such a folder there, so what is in one is not ours to delete.
-        try:
-            os.rmdir(work)                                # only if it is empty; of a link only the link
-        except OSError:
-            say(f"NOT removed: {work}, a folder that the AI helper worked in. Delete it yourself.")
     if not purge:
-        blocks, _ = block_rules(_firewall_rules())
+        rules = _firewall_rules()
+        blocks, _ = block_rules(rules)
+        for name in renamed_blocks(rules):
+            say(f"The firewall rule {name} stays as well. It is a block that you added, and was given this name since.")
         if blocks:
             say(f"{len(blocks)} block(s) you added stay ACTIVE in Windows Firewall. To lift them, delete the rules "
                 "called 'FirewallMate Block' or 'ZTSentinel Block' in Windows Defender Firewall.")
         say(f"The alert history and the trusted list stay in {data / NAME}.")
+        remove_workplaces(data)
         return
     for state in (data / NAME, data / OLD_NAME):
         if state.name == OLD_NAME and old.is_dir():
             continue                                      # that program is still installed
-        if locked(state):
-            remove_tree(state)
-        elif state.exists():
+        try:
+            safe = in_time(locked, state)
+        except Held as exc:                               # nothing watches any more, so the rest must still be done
+            say(f"NOT removed: {state} (another program holds {exc.path}). Delete it yourself.")
+            continue
+        if safe:
+            problem = _removed_soon(state)
+            if problem:
+                say(f"NOT removed completely: {state} ({problem}). Delete it yourself.")
+        elif is_link(state) or state.exists():
             say(f"NOT removed: {state} is not locked down, so what is in it may be links. Delete it yourself.")
     for name in block_rules(_firewall_rules())[0]:
         _tool("netsh.exe", "advfirewall", "firewall", "delete", "rule", f"name={name}")
@@ -945,9 +1183,13 @@ def uninstall(folder: Path, purge: bool) -> None:
     for name in others:
         say(f"NOT removed: the firewall rule {name}. FirewallMate did not make every rule with this name, or one was "
             "changed since. Look at it in Windows Defender Firewall.")
+    for name in renamed_blocks(_firewall_rules()):
+        say(f"NOT removed: the firewall rule {name}. It is a block that you added, and was given this name since. "
+            "Delete it in Windows Defender Firewall.")
     for aside in sorted(data.glob("*.set-aside-*")):
         if aside.name.startswith((NAME + ".", OLD_NAME + ".")):
             say(f"NOT removed: {aside}, an earlier state folder. Delete it yourself.")
+    remove_workplaces(data)
 
 
 def main() -> int:
@@ -957,16 +1199,19 @@ def main() -> int:
         what.add_argument(f"--{name}", action="store_true")
     parser.add_argument("--purge", action="store_true", help="with --uninstall: also the history, settings and blocks")
     parser.add_argument("--advisor", action="store_true", help="with --install: also the AI helper")
+    parser.add_argument("--no-advisor", action="store_true",
+                        help="with --install: not the AI helper, even if it is there")
     args = parser.parse_args()
     folder = Path(__file__).resolve().parent.parent
     try:
         if not ctypes.windll.shell32.IsUserAnAdmin():     # type: ignore[attr-defined,unused-ignore]
             raise SetupError("this needs administrator rights")
         if args.install:
-            install(folder, args.advisor)
+            install(folder, True if args.advisor else False if args.no_advisor else None)
         elif args.stop:
             stop(folder, _folder("ProgramFiles") / OLD_NAME)
         elif args.close:                                  # setup.ps1, which stops the rest by itself
+            said_on_purpose()
             close_windows()
         else:
             uninstall(folder, args.purge)

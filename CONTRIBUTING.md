@@ -39,6 +39,7 @@ You need Windows 10 or 11 and Python 3.11 or newer. From a checkout:
 
 ```powershell
 python -m venv .venv
+$env:PIP_CONFIG_FILE = 'nul'                           # no settings of this PC: any account can write them
 .venv\Scripts\python.exe -m pip install --require-hashes -r requirements.txt
 .venv\Scripts\python.exe -m pip install --require-hashes --only-binary :all: -r requirements-dev.txt
 ```
@@ -66,7 +67,7 @@ Turn on the check that looks for keys, private files and your PC's own details
 before each commit and push:
 
 ```powershell
-git config core.hooksPath .githooks
+.venv\Scripts\python.exe tools\hooks.py
 ```
 
 It looks for more if you list words of your own, one to a line, in
@@ -75,7 +76,7 @@ every commit.
 
 ## The tests run by themselves after a commit
 
-With the same setting, each commit starts the tests in the background, with
+With this switched on, each commit starts the tests in the background, with
 ruff, mypy and the coverage limit, as CI runs them but without administrator
 rights. So the answer is there when you push:
 
@@ -119,10 +120,20 @@ each by its SHA-256. It is not run as administrator, so commit from an ordinary
 terminal. You can add checks of your own, such as a scanner, in a file that is
 never committed: the head of `tools/local_ci.py` says how.
 
-The hooks and these tools are files of the repository like any other. So with
-this setting, a branch of somebody else can run its own code on your PC as soon
-as you switch to it, pull it or merge it. Read what it changes first, or switch
-the hooks off before you do: `git config --unset core.hooksPath`.
+`tools\hooks.py` copies the hooks into the git folder, so git does not run those
+that a branch brings. Run it again when `.githooks` has changed and you know the
+change; a push says when it did. If you switched them on before 2.3.1, with
+`git config core.hooksPath .githooks`, run it once too: with that setting a
+branch of somebody else runs its own hooks as soon as you switch to it.
+
+What the hooks start are files of the repository like any other. So a commit,
+a merge, a pull or a push on a branch of somebody else runs the tools and the
+tests of that branch on your PC. Read what it changes first.
+
+And look at it in a clone of its own, never in the folder you work in. git
+replaces a file that `.gitignore` names without asking, if the branch has one in
+that place: your `.venv`, for example, and with it the Python that all of this
+runs with. Our own branches have none there, a test sees to that.
 
 ## Seeing the dashboards without real data
 
@@ -142,7 +153,7 @@ rights, for Python. The checkout then runs on port 5455 with a folder and
 settings of its own, on your PC's real connections, while the installed copy
 carries on. It shows no notifications, leaves Windows Firewall's rules alone,
 sends nothing to an AI until you choose one on its page, and stops by itself
-after a week or when you sign out. A temporary block can still be made there, if you
+after a day or when you sign out; start it again to go on. A temporary block can still be made there, if you
 approve one or switch Automatic on; it ends with the trial. The threat lists are not used
 in a trial.
 

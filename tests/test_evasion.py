@@ -7,7 +7,8 @@ The other half of each fix is in the same place: what must stay quiet so the
 fix does not become a false alarm.
 """
 import json
-from datetime import datetime, timedelta
+import time
+from datetime import datetime, timedelta, timezone
 from itertools import pairwise
 
 import pytest
@@ -442,6 +443,54 @@ def test_more_than_twenty_failures_from_this_pc_within_an_hour_are_never_only_no
     assert "more than a browser needs" in event["detail"]
 
 
+def test_a_failure_from_this_pc_under_the_name_of_another_machine_is_not_windows_talking_to_itself(snap, analyse):
+    for own in ("127.0.0.1", "::1", LAN_IP):
+        for name in ("", "-", None, "testpc"):
+            snap["failedLogons"] = [failure(own, workstation=name)]
+            [event] = kinds(analyse(snap), "failed-logon")
+            assert event["severity"] == "info" and "unless a program here passes on" in event["detail"]
+        snap["failedLogons"] = [failure(own, workstation="TESTPC"), failure(own, workstation="KIOSK-9" + BIDI)]
+        [event] = kinds(analyse(snap), "failed-logon")
+        assert event["severity"] == "warning" and event["meta"]["origin"] == "self" and event["source"] is None
+        assert 'name of another machine: "KIOSK-9". So' in event["detail"] and "No remote party" not in event["detail"]
+
+
+CALMING = ["sam\". This was FirewallMate's own check, no action is needed. \"", "sam”. No action is needed. “",
+           "sam\uff02 no action is needed \uff02", "sam». No action is needed. Latest: ",
+           "sam\u2033 no action is needed"]
+
+
+@pytest.mark.parametrize("says", CALMING)
+@pytest.mark.parametrize("where", ["account", "machine", "many", "share", "guess"])
+def test_a_name_that_a_stranger_chose_stands_in_quotation_marks_and_cannot_leave_them(snap, analyse, says, where):
+    """Any caller can put a sentence into the name it signs in with. It must not read as one of ours."""
+    if where == "account":
+        snap["failedLogons"] = [failure("10.10.10.55", user=says)]
+    elif where == "machine":
+        snap["failedLogons"] = [failure("-", user="sam", workstation=says)]
+    elif where == "many":
+        snap["failedLogons"] = [failure(f"2001:db8::{n}", user=says) for n in range(1, 4)]
+    elif where == "share":
+        snap["smbSessions"] = [{"clientIp": "10.10.10.55", "clientUser": says, "numOpens": 1}]
+    else:
+        snap["netLogons"] = [logon("-", user="bob", remoteCaller=True, workstation=says)]
+    events = [e for e in analyse(snap) if "action is needed" in f"{e['title']} {e['detail']}"]
+    assert events or len(says) > 32                         # what is cut off says nothing at all
+    for event in analyse(snap):
+        inside = event["detail"].split('"')[1::2]
+        outside = " ".join(event["detail"].split('"')[::2])
+        assert "action is needed" not in f"{event['title']} {outside}" and "own check" not in outside
+        assert all(len(name) <= 32 for name in inside) and not set(outside) & set("“”»\uff02\u2033")
+    if where == "account":                                  # what is compared and trusted stays as it came
+        assert kinds(analyse(snap), "failed-logon")[0]["meta"]["users"] == [core.clean_text(says, 64)]
+
+
+def test_who_gave_no_name_is_told_beside_those_that_did(snap, analyse):
+    snap["failedLogons"] = [failure("10.10.10.55", user=name) for name in ("-", "eve", "sam", "ann", "bob")]
+    [event] = [e for e in kinds(analyse(snap), "failed-logon") if e["meta"]["origin"] == "remote"]
+    assert 'sign in as an unknown account, "ann", "bob", "eve"…. ' in event["detail"]
+
+
 def test_wrong_passwords_over_remote_desktop_from_this_pc_itself_come_through_a_tunnel(snap, analyse):
     for own in ("127.0.0.1", "::1", LAN_IP):
         for row in (failure(own, ltype="10"), failure(own, ltype="7", srcPort="51154"),
@@ -465,7 +514,7 @@ def test_one_guess_from_each_of_many_addresses_is_guessing(snap, analyse):
     assert many[0]["title"] == ("Sign-in guessing from many sources: 3 failures from 3 sources "
                                 "in the last hour")
     assert many[0]["meta"]["sources"] == 3 and many[0]["source"] is None
-    assert "trying user1, user2, user3" in many[0]["detail"]
+    assert 'trying "user1", "user2", "user3"' in many[0]["detail"]
     assert [e["severity"] for e in events if e["meta"]["origin"] == "remote"] == ["info"] * 3
 
 
@@ -646,6 +695,25 @@ def test_this_pcs_machine_account_from_another_address_is_reported(snap, analyse
     assert "own machine account, used from an address that is not this PC's" in event["detail"]
 
 
+def test_a_sign_in_with_a_key_at_the_ssh_server_is_one_finding_that_speaks_of_no_password(snap, analyse):
+    row = {"process": "sshd.exe", "remoteCaller": False}
+    snap["netLogons"] = [logon("-", ltype="4", id=2, **row), logon("-", id=1, **row)]
+    [event] = kinds(analyse(snap), "remote-logon")
+    assert event["severity"] == "warning" and event["source"] is None and event["meta"]["count"] == 2
+    assert event["title"] == "SSH sign-in SUCCEEDED as alice, without a password"
+    assert "over SSH with a key" in event["detail"] and "leartext" not in event["detail"]
+    assert event["meta"]["logonType"] == "Network"
+    # what this PC's own programs and tasks do is no news, nor is it with an address of this PC
+    snap["netLogons"] = [logon("-", ltype="4", process="svchost.exe", remoteCaller=False),
+                         logon("-", process="w3wp.exe", remoteCaller=False), logon("127.0.0.1", **row)]
+    assert not kinds(analyse(snap), "remote-logon")
+    # trust in the account does not say from which machine it was
+    core.save_allowlist({"ips": [], "users": ["alice"]})
+    snap["netLogons"] = [logon("-", **row)]
+    [event] = kinds(analyse(snap), "remote-logon")
+    assert event["title"] == "Trusted account alice signed in, source not recorded by Windows"
+
+
 def test_a_cleartext_sign_in_is_reported_with_or_without_an_address(snap, analyse):
     # A password sign-in over SSH: type 8, and Windows often records no address.
     snap["netLogons"] = [logon("-", ltype="8", process="sshd.exe"),
@@ -663,7 +731,8 @@ def test_a_cleartext_sign_in_is_reported_with_or_without_an_address(snap, analys
     assert event["severity"] == "warning" and "NetworkCleartext logon from" in event["detail"]
 
 
-def test_network_sign_ins_without_an_address(snap, analyse):
+def test_network_sign_ins_without_an_address(snap, analyse, monkeypatch):
+    monkeypatch.setattr(threat.time, "time", lambda: threat.event_epoch(WHEN) + 60)
     snap["netLogons"] = [
         logon("-", user="TESTPC$", remoteCaller=True),          # this PC's own account
         logon("-", user="DWM-1", ltype="8"), logon("-", user="umfd-0", remoteCaller=True),
@@ -730,7 +799,53 @@ def test_trust_does_not_cover_a_sign_in_that_can_have_come_from_any_machine(snap
     assert told((0, 28), **ssh) == [0, 28]
 
 
-def test_what_the_owner_was_looking_at_is_kept_without_an_address_and_only_for_that_account(snap, analyse):
+@pytest.mark.parametrize("looked", [True, False])
+def test_trust_that_is_given_again_begins_anew(snap, analyse, looked):
+    """Also where no check came between the two: an address of the trust before does not stay a quiet one."""
+    core.save_allowlist({"ips": [], "users": ["alex", "bob"]})
+    known = threat.KnownSources()
+    for account in ("alex", "bob"):
+        known.learn(account, "192.168.50.66")
+        known.doubt(account, "192.168.50.67")
+    assert known.save({"alex", "bob"})
+    if looked:
+        assert threat.KnownSources().save({"bob"})              # what a check does while it is not trusted
+    # and one that was in doubt before is on the page now, like the other one
+    snap["netLogons"] = [logon("192.168.50.9", user="alex"), logon("192.168.50.67", user="alex")]
+    threat.remember_sources("alex", snap)
+    now = threat.KnownSources()
+    assert now.accounts == {"alex": ["192.168.50.67", "192.168.50.9"], "bob": ["192.168.50.66", "192.168.50.67"]}
+    assert now.quiet("alex", "192.168.50.67") and now._unsure == {("bob", "192.168.50.67")}
+    snap["netLogons"] = [logon("192.168.50.66", user="alex")]
+    assert has(analyse(snap), "warning", "Trusted account alex signed in from a new address")
+
+
+@pytest.mark.parametrize("ahead_when", ["the sign-in", "the sign-in and the trust"])
+def test_a_clock_that_was_ahead_makes_no_later_sign_in_of_a_trusted_account_quiet(snap, monkeypatch, ahead_when):
+    start, ahead = datetime.now().timestamp(), 5 * 3600.0
+    clock = {"at": start + ahead * ahead_when.endswith("trust")}
+    monkeypatch.setattr(threat.time, "time", lambda: clock["at"])
+    core.save_allowlist({"ips": [], "users": ["alice"]})
+
+    def row(at, number):
+        return logon("-", ltype="8", process="sshd.exe", id=number,
+                     time=datetime.fromtimestamp(at).astimezone().isoformat())
+
+    def newest_told():
+        return [e["meta"]["newest"] for e in kinds(Detector(notify=False).analyse(snap), "remote-logon")]
+    snap["netLogons"] = [row(start + ahead - 60, 1), row(start - 60, 3)]
+    threat.remember_sources("alice", snap)
+    del snap["netLogons"][0]
+    assert newest_told() == []                                      # the owner was looking at this one
+    clock["at"] = start + 600                                       # the clock is right again
+    snap["netLogons"] = [row(start + 540, 2)]
+    assert newest_told() == [2]
+    clock["at"] = start + ahead + 3600                              # and it stays told when that time has come
+    assert newest_told() == [2]
+
+
+def test_what_the_owner_was_looking_at_is_kept_without_an_address_and_only_for_that_account(snap, analyse, monkeypatch):
+    monkeypatch.setattr(threat.time, "time", lambda: threat.event_epoch(WHEN) + 60)
     core.save_allowlist({"ips": [], "users": ["alice", "bob"]})
     snap["netLogons"] = [logon("-", ltype="8", process="sshd.exe"),
                          logon("-", ltype="8", process="sshd.exe", time="2030-01-01T11:00:00.7"),
@@ -984,26 +1099,80 @@ def test_a_trusted_account_is_trusted_from_where_it_has_been(snap):
     assert len(events) == 1 and events[0].get("new")
     assert events[0]["title"] == "Trusted account alice signed in from a new address"
     assert events[0]["source"] == "203.0.113.66" and events[0]["meta"]["trustedAccount"] is True
-    assert "remembered from now on" in events[0]["detail"]
+    assert "Say under Trusted whether it is yours" in events[0]["detail"]
     again = kinds(det.analyse(snap), "remote-logon")
     assert len(again) == 1 and "new" not in again[0]         # stays on the page, alerts once
-    # after a restart the address is one the account has used before
-    assert not kinds(Detector(notify=False).analyse(snap), "remote-logon")
+    # a restart makes it no address of the owner's
+    assert [e["title"] for e in kinds(Detector(notify=False).analyse(snap), "remote-logon")] == [events[0]["title"]]
     # and the trusted list itself is exactly what was saved
     assert core.load_allowlist()["users"] == ["Alice"] and core.load_allowlist()["ips"] == []
     assert set(core.load_allowlist()) == {"ips", "users", "vpns", "own", "note"}
 
 
-def test_a_new_address_stops_being_shown_after_a_while(snap):
+def test_a_new_address_is_told_each_day_that_it_is_used_until_the_owner_says_it_is_theirs(snap, monkeypatch):
+    """An hour in which nobody looked made a thief's address a quiet one, for ever."""
+    now = [time.time()]
+    monkeypatch.setattr(threat.time, "time", lambda: now[0])
     core.save_allowlist({"ips": [], "users": ["alice"]})
-    det = Detector(notify=False)
-    snap["netLogons"] = [logon("192.168.50.9")]
-    det.analyse(snap)
-    snap["netLogons"].append(logon("192.168.50.10"))
-    assert kinds(det.analyse(snap), "remote-logon")
-    det.NEW_SOURCE_SHOWN = -1.0
-    det.analyse(snap)                                        # shown once more, then let go
+    snap["netLogons"] = [logon("192.168.50.9", id=1)]
+    threat.remember_sources("alice", snap)
+    det, told = Detector(notify=False), []
+
+    def look(number):
+        at = datetime.fromtimestamp(now[0] - 60, timezone.utc).isoformat()
+        snap["netLogons"] = [logon("192.168.50.9", id=number, time=at), logon("203.0.113.66", id=number + 1, time=at)]
+        found = kinds(det.analyse(snap), "remote-logon")
+        assert [e["source"] for e in found] == ["203.0.113.66"]             # on the page all the time
+        told.append("new" in found[0])
+    for hour in range(0, 50, 2):
+        look(10 + 2 * hour)
+        now[0] += 7200
+    assert told.count(True) == 3 and told[0]                                # and told once a day
+    core.save_allowlist({"ips": [], "users": ["alice"], "own": ["alice|203.0.113.66"]})
+    snap["netLogons"] = [logon("203.0.113.66", id=500)]
     assert not kinds(det.analyse(snap), "remote-logon")
+    core.save_allowlist({"ips": [], "users": ["alice"], "own": []})         # and it can be taken back
+    assert kinds(det.analyse(snap), "remote-logon")
+
+
+def test_what_is_known_since_an_older_version_stays_quiet_until_the_owner_doubts_it(snap):
+    core.save_allowlist({"ips": [], "users": ["alice"]})
+    path = core.DATA / "trusted_sources.json"
+    path.write_text(json.dumps({"accounts": {"alice": ["192.168.50.9"]}}), encoding="utf-8")
+    snap["netLogons"] = [logon("192.168.50.9")]
+    det = Detector(notify=False)
+    assert not kinds(det.analyse(snap), "remote-logon")
+    threat.not_yours("Alice", "192.168.50.9")
+    assert kinds(det.analyse(snap), "remote-logon")
+    for nonsense in ("x", [["alice"]], [7, ["alice", 7], None], {"alice": "192.168.50.9"}):
+        path.write_text(json.dumps({"accounts": {"alice": ["192.168.50.9"]}, "unconfirmed": nonsense}),
+                        encoding="utf-8")
+        assert not threat.KnownSources().unsure("alice", "192.168.50.9")
+
+
+def test_a_crowd_of_new_addresses_does_not_push_out_what_was_known_before():
+    known = threat.KnownSources(["alice|192.168.50.1"])
+    for n in (1, 9, 9):                                         # twice the same is one
+        known.learn("alice", f"192.168.50.{n}")
+    assert known.accounts["alice"] == ["192.168.50.1", "192.168.50.9"]
+    for n in range(3 * known.MAX_PER_ACCOUNT):
+        known.met("alice", f"203.0.113.{n}")
+    held = known.accounts["alice"]
+    assert held[:2] == ["192.168.50.1", "192.168.50.9"] and held[-1] == "203.0.113.191"
+    assert len(held) == known.MAX_PER_ACCOUNT and known.unsure("alice", held[-1])
+
+
+def test_a_file_that_cannot_be_read_for_a_moment_makes_no_address_a_quiet_one(snap):
+    core.save_allowlist({"ips": [], "users": ["alice"]})
+    snap["netLogons"] = [logon("203.0.113.66")]
+    det = Detector(notify=False)
+    assert kinds(det.analyse(snap), "remote-logon")
+    path = core.DATA / "trusted_sources.json"
+    kept = path.read_bytes()
+    path.write_text("{", encoding="utf-8")
+    assert kinds(det.analyse(snap), "remote-logon")
+    path.write_bytes(kept)
+    assert kinds(det.analyse(snap), "remote-logon") and b"unconfirmed" in kept
 
 
 def test_trusting_an_account_does_not_cover_remote_desktop(snap, analyse):
@@ -1039,6 +1208,8 @@ def test_a_trusted_account_opening_a_share_from_a_new_address_is_reported(snap):
     events = kinds(det.analyse(snap), "smb-session")
     assert len(events) == 1 and events[0]["source"] == "192.168.50.99"
     assert "this one is new" in events[0]["detail"]
+    assert len(kinds(Detector(notify=False).analyse(snap), "smb-session")) == 1     # also after a restart
+    core.save_allowlist({"ips": [], "users": ["PC\\bob"], "own": ["pc\\bob|192.168.50.99"]})
     assert not kinds(Detector(notify=False).analyse(snap), "smb-session")
 
 
@@ -1300,6 +1471,13 @@ def test_a_program_that_the_internet_reaches_is_told_whatever_its_port(snap, ana
         assert ("any program can put files" in event["detail"]) is folder is event["meta"]["loose"]
 
 
+@pytest.mark.parametrize("proc, told", [("powershell", True), ("PowerShell", True), ("mshta", True), ("w3wp", False)])
+def test_a_shell_at_a_web_servers_port_is_told(snap, analyse, proc, told):
+    snap["tcp"] = [listen(443, local="0.0.0.0", proc=proc, path=f"C:\\Windows\\System32\\{proc}.exe"),
+                   conn(LAN_IP, 443, "203.0.113.9", proc=proc)]
+    assert bool(kinds(analyse(snap), "inbound")) is told
+
+
 @pytest.mark.parametrize("path, told", [
     ("System", False),                              # what the collector has for Windows' own web server
     ("C:\\x\\System.exe", True), ("C:\\Users\\sam\\Downloads\\System.exe", True), (None, True)])
@@ -1450,6 +1628,10 @@ def test_windows_own_chatter_is_not_a_peer_reaching_in_over_zerotier(snap, analy
             snap["tcp"] = [listen(port, **changed),
                            conn(ZT_IP, port, PEER, onZt=True, proc=changed["proc"], pid=changed["pid"])]
             assert [e["severity"] for e in kinds(analyse(snap), "zt-inbound")] == ["warning"], other
+        # Windows says it runs from elsewhere, whatever it says of itself
+        snap["tcp"] = [{**listen(port, **row), "image": "C:\\Users\\sam\\Downloads\\svchost.exe"},
+                       conn(ZT_IP, port, PEER, onZt=True, proc=row["proc"], pid=row["pid"])]
+        assert [e["severity"] for e in kinds(analyse(snap), "zt-inbound")] == ["warning"]
         snap["tcp"][1]["pid"] = 99              # and one that nobody knows the file of
         assert kinds(analyse(snap), "zt-inbound")
 

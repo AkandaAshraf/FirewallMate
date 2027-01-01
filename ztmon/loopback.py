@@ -12,7 +12,7 @@ import struct
 from ctypes import wintypes
 from typing import NamedTuple
 
-from ztmon import install
+from ztmon import alive, install
 
 _ALL_WITH_TIMES = 8             # TCP_TABLE_OWNER_MODULE_ALL
 _TOO_SMALL = 122
@@ -75,6 +75,30 @@ def _process(pid: int | None = None) -> tuple[bytes, int]:
     finally:
         kernel.CloseHandle(token)
         kernel.CloseHandle(process)
+
+
+def other_at(port: int, board: alive.Board | None = None) -> str | None:
+    """None if FirewallMate itself listens at this port of 127.0.0.1: the process that wrote itself down for it with
+    administrator rights. Else what listens there, or "" if Windows does not say.
+
+    That it knows the access key does not show it: every program of the account can read that.
+    """
+    try:
+        there = [row for row in rows(socket.AF_INET) if row.state == _LISTENING and row.here[1] == port]
+    except OSError:
+        return ""
+    exact = {row.pid for row in there if row.here[0] == socket.inet_aton("127.0.0.1")}
+    ours = alive.holder(port, board)
+    if ours and exact == {ours}:
+        return None
+    who = sorted((exact or {row.pid for row in there if row.here[0] == bytes(4)}) - {ours})
+    return ", ".join(f"{_name(pid)} (process {pid})" for pid in who[:3])
+
+
+def _name(pid: int) -> str:
+    from ztmon import core, remote
+    where = remote.Windows().where(pid)
+    return core.clean_text(where[0], 200) if where else "a program that Windows does not name"
 
 
 def is_ours(sock: socket.socket) -> bool:

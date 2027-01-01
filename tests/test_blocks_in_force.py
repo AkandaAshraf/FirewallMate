@@ -119,7 +119,7 @@ def test_while_the_service_is_away_the_page_lists_nothing_as_blocked_and_says_wh
     assert view["blocks"] == [{"ip": BAD, "secondsLeft": 3000, "why": finding()["title"], "shownToHold": True}]
     assert view["blockProblem"] == "" and len(service.dll.filters) == 1
     assert ("Temporary blocks made again" in history()[0][0] and BAD in history()[0][1]
-            and "not in force" in history()[0][1])
+            and "not in force" in history()[0][1] and "could not be lifted on time" in history()[0][1])
 
 
 def test_a_block_whose_time_ran_out_while_the_service_was_away_is_ended_not_made_again(service):

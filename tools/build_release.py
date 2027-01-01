@@ -24,8 +24,8 @@ ROOT = Path(__file__).resolve().parent.parent
 # Keep in step with the "copy the program" part of setup.ps1; a test compares
 # the two lists.
 PROGRAM_DIRS = ("ztmon", "static", "templates")
-PROGRAM_FILES = ("sentinel_app.py", "sessions_app.py", "fetch_lists.py", "advisor.py", "launch.ps1",
-                 "restart.ps1", "harden.ps1", "setup.ps1", "requirements.txt",
+PROGRAM_FILES = ("sentinel_app.py", "sessions_app.py", "fetch_lists.py", "advisor.py", "guard.py",
+                 "launch.ps1", "restart.ps1", "harden.ps1", "setup.ps1", "requirements.txt",
                  "README.md", "SECURITY.md", "LICENSE")
 PACKAGE_ONLY = ("Install.cmd",)
 

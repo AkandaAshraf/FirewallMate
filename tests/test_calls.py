@@ -1,7 +1,10 @@
 """How a program was called (ztmon/calls.py): what a page may show of a command line."""
+import os
+import socket
+
 import pytest
 
-from ztmon import calls
+from ztmon import calls, makers
 
 CODE = "SQBFAFgAIAAoAE4A" * 20
 
@@ -31,6 +34,10 @@ CODE = "SQBFAFgAIAAoAE4A" * 20
     ('"C:\\7-Zip\\7z.exe" a -p"hunter2 b" c.7z d', '"C:\\7-Zip\\7z.exe" a -p*** c.7z d'),
     ("rar a -hphunter2 c", "rar a -hp*** c"),
     ("curl -s -ume:hunter2 https://example.com", "curl -s -u*** https://example.com"),
+    ("curl -sSu me:hunter2 https://example.com", "curl -sSu *** https://example.com"),
+    ("curl.exe -kLume:hunter2 https://example.com", "curl.exe -kLu*** https://example.com"),
+    ("curl -sU me:hunter2 -x proxy https://example.com", "curl -sU *** -x proxy https://example.com"),
+    ("curl -o output.txt -mu a", None), ("curl --url https://example.com/a", None),
     ("x --pw hunter2 /pw:hunter2 -pw=hunter2", "x --pw *** /pw:*** -pw=***"),
     ("$a = ConvertTo-SecureString 'hunter2' -AsPlainText", "$a = ConvertTo-SecureString *** -AsPlainText"),
     ("New-Object PSCredential('me', 'hunter2') -v", "New-Object PSCredential(***) -v"),
@@ -38,6 +45,12 @@ CODE = "SQBFAFgAIAAoAE4A" * 20
     ("schtasks /create /tn a /ru me /rp hunter2", "schtasks /create /tn a /ru *** /rp ***"),
     ("net use Z: \\\\server\\share hunter2 /user:me", "net use Z: \\\\server\\share *** /user:***"),
     ("net.exe user me hunter2 /add", "net.exe user me *** /add"),
+    ("net user /add me hunter2", "net user /add me ***"),
+    ("net user me /add /y hunter2", "net user me /add /y ***"),
+    ("net use /persistent:no Z: \\\\server\\share /savecred hunter2",
+     "net use /persistent:no Z: \\\\server\\share /savecred ***"),
+    ("net use Z: /persistent:no \\\\server\\share hunter2", "net use Z: /persistent:no \\\\server\\share ***"),
+    ("net use Z: /delete", None), ("net use * /delete /y", None),
     ("x ghp_abcdefghijklmnop0123456789", "x (30 characters of code)"),
     ("powershell -w hidden -enc " + CODE, "powershell -w hidden -enc (320 characters of code)"),
     # names
@@ -51,7 +64,27 @@ def test_what_explains_a_program_is_shown_and_what_looks_like_a_secret_is_not(li
     assert "hunter2" not in calls.shown(line) and "casey" not in calls.shown(line)
 
 
+@pytest.mark.skipif(os.name != "nt", reason="asks Windows")
+def test_what_an_account_sets_for_itself_does_not_say_which_names_are_taken_out(monkeypatch):
+    """Any program of the account can set these variables."""
+    said = makers._windows_says()
+    assert set(said) == {"USERNAME", "USERDOMAIN", "COMPUTERNAME", "HOSTNAME", "USERPROFILE"} and all(said.values())
+    assert said["COMPUTERNAME"].lower() == said["HOSTNAME"][:15].lower()
+    assert said["HOSTNAME"].lower() == socket.gethostname().lower() and os.path.isdir(said["USERPROFILE"])
+    monkeypatch.setattr(makers, "_windows_says", lambda: {
+        "USERNAME": "caseyone", "USERDOMAIN": "KESTREL-7", "COMPUTERNAME": "KESTREL-7", "HOSTNAME": "kestrel-7-long",
+        "USERPROFILE": "D:\\Profiles\\marsh.z"})
+    for name in ("USERNAME", "USERDOMAIN", "COMPUTERNAME", "HOSTNAME", "USERPROFILE"):
+        monkeypatch.setenv(name, "DownloadString")
+    line = "x caseyone kestrel-7 kestrel-7-long marsh.z DownloadString("
+    assert calls.shown(line) == "x *** *** *** *** DownloadString("
+    for name in ("caseyone", "kestrel-7", "marsh.z"):
+        assert makers.ours(f"tool of {name}") is True
+    assert makers.ours("DownloadString") is False
+
+
 def test_the_names_of_this_account_and_this_pc_are_taken_out(monkeypatch):
+    monkeypatch.setattr(makers, "_windows_says", dict)                  # where it says nothing the variables count
     monkeypatch.setenv("USERNAME", "Zoë")
     monkeypatch.setenv("COMPUTERNAME", "KESTREL-7")
     monkeypatch.setenv("USERPROFILE", "D:\\Profiles\\zoe.marsh")

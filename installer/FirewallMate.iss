@@ -24,6 +24,8 @@ DisableDirPage=yes
 UsePreviousAppDir=no
 DisableProgramGroupPage=yes
 DefaultGroupName=FirewallMate
+; Not what was ticked in an earlier installer: the helper may have been removed since. See HelperThere
+UsePreviousTasks=no
 PrivilegesRequired=admin
 SetupArchitecture=x64
 ArchitecturesAllowed=x64compatible
@@ -81,7 +83,7 @@ Type: filesandordirs; Name: "{app}"
 
 [Code]
 var
-  Failed, Stopped, Placed, Whole: Boolean;
+  Failed, Stopped, Placed, Whole, HelperShown: Boolean;
   Output, Stays, Moved, VersionBefore: String;
 
 const
@@ -200,12 +202,20 @@ begin
     'You use FirewallMate at your own risk.', Notice);
 end;
 
-// It was stopped for an update that then did not come about: the version before goes on watching.
+// The task of the AI helper, from this program or from the one with the old name. Windows keeps a file for each task
+function HelperThere: Boolean;
+begin
+  Result := FileExists(ExpandConstant('{sys}\Tasks\FirewallMate Advisor')) or
+    FileExists(ExpandConstant('{sys}\Tasks\ZeroTier Sentinel Advisor'));
+end;
+
+// It was stopped for an update that then did not come about: the version that is there goes on watching. That is the
+// one before, or the new one if what failed came after its files were in their place, a shortcut for example.
 procedure StartAgain;
 var
   Code: Integer;
 begin
-  if Stopped and not Placed then begin
+  if Stopped then begin
     Exec(ExpandConstant('{sys}\schtasks.exe'), '/Run /TN "\FirewallMate"', '', SW_HIDE, ewWaitUntilTerminated, Code);
     // and the AI helper, which was stopped too; where nobody wanted it there is no such task
     Exec(ExpandConstant('{sys}\schtasks.exe'), '/Run /TN "\FirewallMate Advisor"', '', SW_HIDE, ewWaitUntilTerminated, Code);
@@ -234,7 +244,7 @@ end;
 
 procedure DeinitializeSetup;
 begin
-  // the copying itself went wrong, on a full disk for example
+  // the copying itself went wrong, on a full disk for example, or what Setup does after it
   StartAgain;
 end;
 
@@ -246,10 +256,14 @@ begin
     Problem := 'FirewallMate was copied but could not be set up:';
     WizardForm.StatusLabel.Caption := 'Registering and starting FirewallMate...';
     What := '--install';
-    if WizardIsTaskSelected('advisor') then What := What + ' --advisor';
-    if Placed then
-      Failed := not Steps(What)
-    else begin
+    if WizardIsTaskSelected('advisor') then What := What + ' --advisor'
+    // only where the owner saw the tick and took it away: else the helper stays as it is, in a silent update too
+    else if HelperShown then What := What + ' --no-advisor';
+    if Placed then begin
+      // from here on ztmon/install.py itself starts again what was stopped
+      Stopped := False;
+      Failed := not Steps(What);
+    end else begin
       Failed := True;
       Problem := 'FirewallMate was not installed:';
       Output := 'Another program has one of its files open, so the new version could not be put in its place. ';
@@ -272,6 +286,13 @@ end;
 
 procedure CurPageChanged(CurPageID: Integer);
 begin
+  // The box shows what is so. Inno Setup knows only what was ticked in an installer, not what came with the zip.
+  // Once: whoever takes the tick away and comes back to this page finds it as they left it
+  if (CurPageID = wpSelectTasks) and not WizardSilent and not HelperShown then
+    if HelperThere then begin
+      WizardSelectTasks('advisor');
+      HelperShown := True;
+    end;
   if CurPageID <> wpFinished then Exit;
   if Failed then
     WizardForm.FinishedLabel.Caption := 'FirewallMate could not be set up, and may not be running. Fix the problem that was shown and run this installer again.'
@@ -311,7 +332,11 @@ begin
       'This cannot be undone. If you choose No they are kept for a later install, and the blocks go on working in Windows Firewall without FirewallMate.', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES) then
     What := What + ' --purge';
   if not Steps(What) then begin
-    SuppressibleMsgBox('FirewallMate could not be removed:' + #13#10#13#10 + Output, mbCriticalError, MB_OK, IDOK);
+    if Output = '' then
+      Output := 'Its own Python gave no answer. Run the FirewallMate installer first, which repairs it.' + #13#10;
+    // its tasks may be gone already, and then nothing starts it again
+    SuppressibleMsgBox('FirewallMate could not be removed:' + #13#10#13#10 + Output + #13#10 +
+      'FirewallMate may not be watching this PC now. Fix the problem and uninstall it again.', mbCriticalError, MB_OK, IDOK);
     Abort;
   end;
   if (Output <> '') and not UninstallSilent then

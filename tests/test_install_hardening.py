@@ -43,8 +43,8 @@ def test_every_task_starts_python_ignoring_the_environment():
     assert python_flags() == ["-E", "-s"]
     # -I would also drop the script's own folder, and "from ztmon import ..." would fail
     actions = re.findall(r"New-ScheduledTaskAction -Execute \$pythonw `\s+-Argument \"([^\n]*)", SETUP)
-    # the dashboards (a loop), the lists, the advisor
-    assert len(actions) == SETUP.count("New-ScheduledTaskAction") == 3
+    # the dashboards (a loop), the lists, the guard, the advisor
+    assert len(actions) == SETUP.count("New-ScheduledTaskAction") == 4
     for argument in actions:
         assert argument.startswith('$pythonFlags `"$(Join-Path $dest '), argument
 
@@ -106,14 +106,14 @@ def test_installed_copy_ignores_the_environment_when_choosing_its_state_folder(m
     monkeypatch.setenv("ZTSENTINEL_DATA", str(tmp_path / "planted"))
     for name in ("ProgramFiles", "ProgramData", "SystemRoot"):
         monkeypatch.setenv(name, str(tmp_path / "planted"))
-    assert core._installed() is True
+    assert core.installed() is True
     assert core._default_data_dir() == program_data / "FirewallMate"
     # the same from the 32-bit Program Files
     monkeypatch.setattr(core, "ROOT", core._known_folder("ProgramFilesX86") / "FirewallMate")
     assert core._default_data_dir() == program_data / "FirewallMate"
     # a checkout is not an installed copy, and may be pointed elsewhere
     monkeypatch.setattr(core, "ROOT", ROOT)
-    assert core._installed() is False and core._default_data_dir() == tmp_path / "planted"
+    assert core.installed() is False and core._default_data_dir() == tmp_path / "planted"
 
 
 @windows
@@ -152,7 +152,7 @@ def test_anywhere_but_windows_there_are_no_windows_folders_and_no_installed_copy
     import ctypes
     monkeypatch.delattr(ctypes, "windll", raising=False)
     assert core._known_folder("ProgramFiles") is None and core._system_directory() is None
-    assert core._installed() is False
+    assert core.installed() is False
     monkeypatch.setenv("ZTSENTINEL_DATA", str(tmp_path / "state"))
     assert core._default_data_dir() == tmp_path / "state"
 
@@ -162,7 +162,10 @@ def test_the_program_reads_no_windows_folder_from_the_environment():
     for name in ("SystemRoot", "windir", "ProgramFiles", "ProgramData", "ProgramW6432"):
         assert f'environ.get("{name}"' not in source and f'environ["{name}"]' not in source, name
     for text in (SETUP, HARDEN):
-        assert not re.search(r"\$\{?env:(SystemRoot|windir|ProgramFiles|ProgramData|ProgramW6432|PATH\b)", text, re.I)
+        # besides the lines that set them to what Windows says, before the first command
+        start, end = text.index("$usual = $env:Path"), text.index("'Public', '')\n")
+        rest = (text[:start] + text[end:]).replace("$env:Path, $env:PATHEXT = $usual", "")
+        assert not re.search(r"\$\{?env:(SystemRoot|windir|ProgramFiles|ProgramData|ProgramW6432|PATH\b)", rest, re.I)
 
 
 # ------------------------------------------------ where PowerShell loads from
@@ -247,6 +250,59 @@ def test_commands_resolve_to_windows_own_modules_whatever_the_module_path_was(sc
             continue                                    # not on every edition of Windows
         assert base and under(base + "\\", *trusted), (command, base)
     assert r["owner"] and not marker.exists()
+
+
+SETTINGS = ("Path", "PATHEXT", "SystemDrive", "ProgramData", "ALLUSERSPROFILE", "PUBLIC")
+
+
+@windows
+@pytest.mark.parametrize("name", ["setup.ps1", "harden.ps1", "restart.ps1", "launch.ps1"])
+def test_commands_and_folders_are_windows_own_whatever_the_settings_of_the_account_say(name, tmp_path):
+    """Up to the first command of each script, and what it finds then."""
+    marker, theirs = tmp_path / "ran", tmp_path / "theirs"
+    for folder in ("ProgramData", "Desktop", "Microsoft/Windows/Start Menu/Programs"):
+        (theirs / folder).mkdir(parents=True)
+    for command in ("Join-Path", "Split-Path", "New-Object", "Write-Host", "Get-ScheduledTask"):
+        (theirs / f"{command}.ps1").write_text(f"[IO.File]::AppendAllText('{marker}', '{command} ')\n'x'\n",
+                                               encoding="utf-8-sig")
+    text = (ROOT / name).read_text(encoding="ascii")
+    text = text[text.index("$env:PSModulePath = "):]
+    first = re.search(r"^\$(psExe|root) = (Join|Split)-Path .*\n", text, re.M)
+    ask = ("[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "     # the folder can have any letter
+           "$null = Join-Path 'a' 'b'; $null = Split-Path 'a\\b'; $null = New-Object Object; "
+           "$null = Get-Command Get-ScheduledTask; ConvertTo-Json @(foreach ($one in 'CommonApplicationData', "
+           "'CommonDesktopDirectory', 'CommonPrograms', 'System') { [Environment]::GetFolderPath($one) })\n")
+    env = {key: value for key, value in os.environ.items() if key.upper() not in {each.upper() for each in SETTINGS}}
+    env.update(dict.fromkeys(SETTINGS, str(theirs)), Path=f"{theirs};{core._system_directory()}", PATHEXT=".PS1;.EXE")
+    script, found = tmp_path / name, {}
+    for case, beginning in {"without": text[:text.index("\n") + 1], "with": text[:first.end()]}.items():
+        script.write_text(beginning + ask, encoding="ascii")
+        done = subprocess.run([core.POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
+                               str(script)], capture_output=True, encoding="utf-8", errors="replace", timeout=120,
+                              env=env, stdin=subprocess.DEVNULL)
+        found[case] = done.stdout, marker.exists()
+        marker.unlink(missing_ok=True)
+    assert found["without"][1] and str(theirs).replace("\\", "\\\\") in found["without"][0], "the test shows nothing"
+    data, desktop, programs, system = json.loads(found["with"][0])
+    assert not found["with"][1], "a command was not Windows' own"
+    assert Path(data) == core._known_folder("ProgramData") and Path(desktop) == core._known_folder("CommonDesktop")
+    assert Path(programs) == Path(data) / "Microsoft/Windows/Start Menu/Programs"
+    assert Path(system) == core._system_directory()
+
+
+@windows
+@pytest.mark.parametrize("name", ["setup.ps1", "harden.ps1", "restart.ps1"])
+def test_what_makes_powershell_load_other_code_is_looked_for_by_name(name):
+    text = (ROOT / name).read_text(encoding="ascii")
+    looked = re.search(r"\$planted = @\(.*\) (-match '.*')\n", text)[1]
+    names = ("COR_PROFILER", "COMPlus_x", "APPDOMAIN_MANAGER_ASM", "SystemRoot", "windir", "SYSTEMDRIVE", "Path",
+             "TEMP", "SystemRootX", "MySystemDrive", "COREPACK_HOME")
+    listed = ", ".join(f"'{one}'" for one in names)
+    said = powershell("-Command", f"(@({listed}) {looked}) -join ' '")
+    assert said.split() == list(names[:6])
+    # and the window it was started from gets its own path back before the script ends there
+    back = text.index("$env:Path, $env:PATHEXT = $usual")
+    assert text.index(looked) < back < text.index("Nothing was started.") < text.index("-Verb RunAs")
 
 
 # ----------------------------------------------------------- what setup installs
@@ -356,14 +412,15 @@ def test_undo_only_switches_on_what_harden_itself_switches_off():
     r = json.loads(powershell("-File", str(HELPERS / "undo_decision.ps1"), "-Repo", str(ROOT)))
     survey = r.pop("survey")
     allowed = sorted(name for name, refusal in r.items() if refusal == "")
-    assert allowed == ["anyProfile", "disabledByThisScript", "noFiltersAtAll", "publicAndPrivate"]
+    assert allowed == ["anyProfile", "disabledByThisScript", "everyPortByNumber", "noFiltersAtAll", "publicAndPrivate"]
     # a log that names a rule for one port, or one program, cannot be used to open it
     for name in ("portSpecific", "severalPorts", "programSpecific", "privateOnly"):
         assert "not a rule this script switches off" in r[name], name
     assert r["alreadyOn"] == "already on" and r["unknownState"] == "cannot tell whether it is on"
     assert r["outbound"] == r["blockRule"] == "not an inbound Allow rule" and r["missing"] == "no such rule"
     # and it is the same test the survey uses to pick what to switch off
-    assert survey == {"open": True, "emptyFilter": True, "port": False, "program": False, "privateOnly": False}
+    assert survey == {"open": True, "emptyFilter": True, "port": False, "program": False, "privateOnly": False,
+                      "fromZero": True, "fromOne": True, "amongOthers": True, "fromTwo": False, "twoPorts": False}
 
 
 def test_uninstall_never_switches_a_firewall_rule_on():
@@ -378,7 +435,7 @@ def test_uninstall_never_switches_a_firewall_rule_on():
     assert "Set-NetFirewallRule" not in SETUP and "Enable-NetFirewallRule" not in SETUP
     assert "-replace '[^\\x20-\\x7E]'" in body          # the record's text is printed, plainly
     purge = SETUP[SETUP.index("    if ($Purge) {"):]
-    assert purge.index("Show-SwitchedOffRules") < purge.index("Remove-Tree $dataDir")
+    assert purge.index("Show-SwitchedOffRules") < purge.index("Remove-Soon $dataDir")
 
 
 def test_undo_checks_the_folder_and_each_rule_before_enabling_anything():

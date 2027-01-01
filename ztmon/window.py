@@ -5,7 +5,7 @@ the installer (ztmon/install.py) to close them all before the program is replace
 or removed. A window is only ever asked to close, as by its X; no browser is ended.
 
 A title is not enough to know one by, because a page in the everyday browser may have
-the same. The window has to belong to a browser that runs with the profile folder these
+the same. The window has to belong to a browser that runs with a profile folder these
 dashboards have for themselves. That keeps out mistakes, not a program that runs as the
 same user: it can start that browser too, with a page of its own.
 Windows shows a program only the windows of its own session, so those of another
@@ -20,11 +20,14 @@ import ctypes
 import re
 import time
 from collections.abc import Callable, Iterator
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, TypeVar
 
 BROWSERS = (r"BraveSoftware\Brave-Browser\Application\brave.exe", r"Google\Chrome\Application\chrome.exe",
             r"Chromium\Application\chrome.exe", r"Microsoft\Edge\Application\msedge.exe")
-PROFILE = r"FirewallMate\browser"       # in the LocalAppData of the account
+# The folder the browser keeps for each board, in the LocalAppData of the account: one each, so that one can be
+# emptied while the other board is open. Behind it may stand "-" and eight letters or digits (open.folder_for).
+PROFILES = {"sentinel": r"FirewallMate\browser", "sessions": r"FirewallMate\browser-sessions"}
+A_PROFILE = re.compile(rf"(?:{'|'.join(map(re.escape, PROFILES.values()))})(?:-[0-9a-f]{{8}})?", re.IGNORECASE)
 # What the page of each board calls itself, and the titles it can have. At the end of the title of a page that
 # is signed in stand letters without a width (static/signed-in.js). Pages of older versions have none.
 PAGES = {"sentinel": "FirewallMate", "sessions": "Active Sessions"}
@@ -34,6 +37,7 @@ OPEN_SECONDS = 30.0         # for a browser that has to start first, on a slow P
 TURN_SECONDS = 10.0         # then the other double-click is not waited for any longer
 CLOSE_SECONDS = 3.0         # an update does not wait longer for a window to go
 END_SECONDS = 8.0           # for the browser to end after its last window has been asked to close
+Where = TypeVar("Where")
 
 
 class Desktop:
@@ -129,7 +133,7 @@ class Ours(NamedTuple):
 
 # For the installer. It has administrator rights, perhaps those of another account, so neither the folder nor a
 # browser in an account's own folder is where they are for the account at the desktop. How they end is the same.
-ANYBODYS = Ours(lambda folder: folder.lower().endswith("\\" + PROFILE.lower()),
+ANYBODYS = Ours(lambda folder: bool(re.fullmatch(r".*\\" + A_PROFILE.pattern, folder, re.IGNORECASE)),
                 lambda program: program.lower().endswith(tuple("\\" + browser.lower() for browser in BROWSERS)))
 
 
@@ -150,43 +154,36 @@ def mark(number: str) -> str:
     return f"{int(number, 16):032b}".translate({ord("0"): "\u200b", ord("1"): "\u200c"}) if number else ""
 
 
-def start_afresh(desktop: Desktop, ours: Ours, number: Callable[[str], str], forget: Callable[[], bool]) -> None:
-    """Have the browser forget the pages it stored, if no window of it is of use any more.
+def start_afresh(desktop: Desktop, folder: str, ours: Ours, forget: Callable[[], bool]) -> bool:
+    """Have the browser forget the pages it stored in this profile folder. Says whether that is done.
 
-    Before the dashboard started, another program may have had its port. What a browser stored of that has the
-    same address as the dashboard. It can be removed only while the browser does not run, so the old windows
-    close first, those of the other board too. If one is signed in, or shows something else, all of it stays.
+    It can be done only while no browser has the folder, so the windows of the dashboards in it close first: none
+    of them is of use any more. If something else is open in it, all of it stays, that window too.
     """
-    its = {process for process, folder in desktop.browsers() if ours.profile(folder)}
+    its = {process for process, has in desktop.browsers() if has.lower() == folder.lower()}
     there = {handle for handle, process, title in desktop.windows() if process in its and title}
-    old = set[int]()
-    for board in PAGES:
-        pages = find(desktop, board, ours)
-        if pages and (said := mark(number(board))) and said in pages.values():
-            return
-        old |= pages.keys()
-    if there - old or any(desktop.hangs(handle) for handle in there):
-        return
+    if there - {handle for board in PAGES for handle in find(desktop, board, ours)} or any(map(desktop.hangs, there)):
+        return False
     for handle in there:
         desktop.close(handle)
     end = time.monotonic() + (END_SECONDS if there else CLOSE_SECONDS)
-    while any(ours.profile(folder) for _, folder in desktop.browsers()) or not forget():
+    while any(has.lower() == folder.lower() for _, has in desktop.browsers()) or not forget():
         if time.monotonic() >= end:
-            return
+            return False
         time.sleep(0.1)
+    return True
 
 
-def only_one(desktop: Desktop, name: str, ours: Ours, number: Callable[[str], str], open_new: Callable[[], None],
-             forget: Callable[[], bool]) -> None:
+def only_one(desktop: Desktop, name: str, ours: Ours, number: str, choose: Callable[[bool], Where],
+             open_new: Callable[[Where], None]) -> None:
     """Leave one window of this board, and a signed-in one.
 
-    `number` says of a board what the dashboard that answers now gives to a signed-in page and to nobody else
-    (web.signed_in). Such a page stays signed in until the dashboard ends. One that has none or another one is
-    signed out, or nobody can know better. `forget` removes what the browser stored of pages, and says whether
-    that is done.
+    `number` is what the dashboard that answers now gives to a signed-in page and to nobody else (web.signed_in).
+    Such a page stays signed in until the dashboard ends. One that has none or another one is signed out, or
+    nobody can know better. `choose` says where the new window goes; it is told whether it may close others for it.
     """
     with desktop.turn("window") as mine:    # a second double-click waits here, and then finds the window of the first
-        now_in = mark(number(name))
+        now_in = mark(number)
         before = find(desktop, name, ours)
         good = sorted(handle for handle, said in before.items()
                       if now_in and said == now_in and not desktop.hangs(handle))
@@ -197,10 +194,9 @@ def only_one(desktop: Desktop, name: str, ours: Ours, number: Callable[[str], st
                 for handle in before.keys() - {good[0]}:
                     desktop.close(handle)
                 return
-        if mine:
-            start_afresh(desktop, ours, number, forget)
-            before = find(desktop, name, ours)
-        open_new()
+        where = choose(mine)
+        before = find(desktop, name, ours)
+        open_new(where)
         # First the new one, then the old ones go: a browser without a window ends, just as it is asked for one.
         end, closed = time.monotonic() + OPEN_SECONDS, False
         while time.monotonic() < end:

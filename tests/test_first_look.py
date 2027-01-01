@@ -40,6 +40,7 @@ def test_the_page_says_that_the_first_look_failed(sentinel, tmp_path, monkeypatc
     browser = Browser(program, tmp_path / "profile", f"http://127.0.0.1:{port}/")
     try:
         browser.until("document.getElementById('banners').textContent.includes('timed out')")
+        browser.value("document.getElementById('about')?.remove()")     # what is new says nothing about this look
         threat, text = browser.value("document.body.dataset.threat"), browser.value("document.body.innerText")
     finally:
         browser.close()

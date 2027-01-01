@@ -69,11 +69,9 @@ class Repo:
         self.git("init", "-q", "--bare", str(folder / "there"))
         self.git("remote", "add", "origin", str(folder / "there"))
         shutil.copytree(ROOT / ".githooks", self.here / ".githooks")
-        for hook in (self.here / ".githooks").iterdir():
-            hook.chmod(0o755)
-        self.git("config", "core.hooksPath", ".githooks")
-        for name in ("local_ci.py", "check_private.py"):
+        for name in ("local_ci.py", "check_private.py", "hooks.py"):
             self.put(f"tools/{name}", (ROOT / "tools" / name).read_text(encoding="utf-8"))
+        subprocess.run([PYTHON, "tools/hooks.py"], cwd=self.here, capture_output=True, check=True)
         for name in ("ruff.py", "mypy.py"):
             self.put(name, "")
         self.put("pytest.ini", "[pytest]\ntestpaths = tests\n")

@@ -17,7 +17,7 @@ It runs code from this folder with administrator rights, again on every look at
 the PC. Any program running as you can change this folder, and would then have
 those rights too. So use it on a spare PC, or for a short while only; the
 installed program runs from a folder that only administrators can change. It
-stops by itself after a week, when you sign out, or when the PC restarts. Start
+stops by itself after a day, when you sign out, or when the PC restarts. Start
 it again to go on.
 """
 from __future__ import annotations
@@ -37,7 +37,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 PORT = 5455
 FOLDER = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "FirewallMate-trial"
-LONGEST = 7 * 86400.0
+LONGEST = 86400.0             # it runs code that other programs of the account can change: no longer than that
 _NO_WINDOW = 0x08000000
 
 
@@ -93,7 +93,7 @@ def _state(port: int) -> str:
         key = web.key_path().read_text(encoding="ascii").strip()
     except OSError:
         key = ""
-    return web.challenge(port, key)
+    return web.challenge(port, key or secrets.token_urlsafe(32))        # an answer to the empty key proves nothing
 
 
 def _elevate(folder: Path, port: int) -> bool:

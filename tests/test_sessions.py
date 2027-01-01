@@ -97,6 +97,40 @@ def test_connections_are_split_grouped_and_ordered(api, monkeypatch, snap):
     assert all(r["lport"] != 139 for r in data["established"] + data["listening"])
 
 
+@pytest.mark.parametrize("local, port, remote, said", [
+    (LAN_IP, 3389, "8.8.8.8", {"in": 1, "zerotier": 0, "warn": True}),             # from the internet
+    (LAN_IP, 8080, "8.8.8.8", {"in": 1, "zerotier": 0, "warn": True}),
+    (LAN_IP, 3389, "192.168.50.9", {"in": 1, "zerotier": 0, "warn": True}),        # a neighbour at Remote Desktop
+    (LAN_IP, 7680, "192.168.50.9", {"in": 1, "zerotier": 0, "warn": False}),       # and one's Windows with ours
+    (ZT_IP, 8080, PEER, {"in": 1, "zerotier": 1, "warn": True}),
+    ("127.0.0.1", 3389, "127.0.0.1", {"in": 0, "zerotier": 0, "warn": False}),     # this PC with itself
+    (LAN_IP, 445, LAN_IP, {"in": 0, "zerotier": 0, "warn": False})])
+def test_whoever_reaches_in_is_counted_whichever_way_they_came(api, monkeypatch, snap, local, port, remote, said):
+    snap["localIps"] = [LAN_IP, ZT_IP]
+    snap["tcp"] = [{"local": "0.0.0.0", "lport": port, "state": "Listen", "pid": 4, "proc": "svchost"},
+                   {"local": local, "lport": port, "remote": remote, "rport": 50000, "state": "Established", "pid": 4,
+                    "proc": "svchost", "onZt": local == ZT_IP},
+                   {"local": LAN_IP, "lport": 51000, "remote": "8.8.4.4", "rport": 443, "state": "Established",
+                    "pid": 7, "proc": "browser"}]                                   # what this PC opened is not
+    serve(monkeypatch, snap)
+    assert api().get_json()["counts"]["reaching"] == said
+
+
+@pytest.mark.parametrize("state, pid, shown", [
+    ("Established", 4, 1), ("CloseWait", 4, 1), ("FinWait1", 4, 1), ("FinWait2", 4, 1),
+    ("CloseWait", 0, 0), ("TimeWait", 0, 0), ("SynReceived", 4, 0)])                # no program has it, or not yet
+def test_a_visitor_who_has_closed_only_the_sending_half_is_still_shown(api, monkeypatch, snap, state, pid, shown):
+    snap["localIps"] = [LAN_IP, ZT_IP]
+    snap["tcp"] = [{"local": "0.0.0.0", "lport": 3389, "state": "Listen", "pid": 4, "proc": "svchost"},
+                   {"local": ZT_IP, "lport": 3389, "remote": PEER, "rport": 50000, "state": state, "pid": pid,
+                    "proc": "svchost", "onZt": True}]
+    serve(monkeypatch, snap)
+    data = api().get_json()
+    assert data["counts"]["reaching"] == {"in": shown, "zerotier": shown, "warn": bool(shown)}
+    assert data["counts"]["established"] == shown and data["counts"]["byScope"] == ({"zerotier": 1} if shown else {})
+    assert [(r["remote"], r["direction"]) for r in data["established"]] == [(PEER, "inbound")] * shown
+
+
 def test_a_listener_on_a_zerotier_address_is_exposed(api, monkeypatch, snap):
     snap["tcp"] = [{"local": f"::ffff:{ZT_IP}", "lport": 445, "state": "Listen", "pid": 4},
                    {"local": ZT_IP, "lport": 2222, "state": "Listen", "pid": 9, "proc": "sshd"}]
@@ -117,6 +151,17 @@ def test_repeated_logon_rows_are_collapsed_and_console_comes_first(api, monkeypa
     data = api().get_json()
     assert data["counts"]["logons"] == 3
     assert [s["typeNum"] for s in data["logonSessions"]] == [2, 10, 3]
+
+
+def test_sign_ins_from_elsewhere_are_told_from_those_at_this_pc(api, monkeypatch, snap):
+    snap["logonSessions"] = [{"account": "PC\\alice", "typeNum": n, "startTime": f"2026-01-02T10:00:{n:02}"}
+                             for n in (2, 3, 7, 8, 10, 11, 12, 13)]
+    addresses = ["LOCAL", "LOKAL", PEER, "8.8.8.8", "127.0.0.1", "::%16777216", ""]     # a word, or an address
+    snap["rdpEvents"] = [{"kind": "logon", "address": there} for there in addresses]
+    serve(monkeypatch, snap)
+    data = api().get_json()
+    assert {s["typeNum"] for s in data["logonSessions"] if s["remote"]} == {3, 8, 10, 12}
+    assert [r["address"] for r in data["rdpEvents"] if r["here"]] == ["LOCAL", "LOKAL"]
 
 
 def test_shares_and_history_pass_through_and_history_is_bounded(api, monkeypatch, snap):

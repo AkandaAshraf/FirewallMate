@@ -183,6 +183,28 @@ def test_a_busy_check_in_takes_no_new_work(asking):
     assert len(post("/api/advisor/poll", {"enabled": True, "preset": "agy"}).get_json()["questions"]) == 1
 
 
+def test_a_check_in_that_hears_of_another_ai_takes_no_work_with_it(asking, monkeypatch):
+    """The helper switches first and lets the rest of that answer lie, so it would be lost."""
+    import sentinel_app
+    post, state = asking
+    batch, case = {"id": "b", "groups": [{"n": 1}]}, {"id": "c", "key": "k"}
+    handed = []
+    monkeypatch.setattr(sentinel_app.connections, "next_batch", lambda: handed.append("batch") or batch)
+    monkeypatch.setattr(sentinel_app.responder, "next_case", lambda: handed.append("case") or (
+        case if handed.count("case") == 2 else None))
+    assert post("/api/advisor/test", {"preset": "codex"}).status_code == 200
+    assert post("/api/advisor/choose", {"preset": "codex"}).status_code == 200
+    was, now = ({"enabled": True, "preset": name, "ready": True} for name in ("agy", "codex"))
+    for _ in range(2):
+        said = post("/api/advisor/poll", was).get_json()
+        assert (said["wanted"], said["test"], said["case"], said["connections"]) == ("codex", None, None, None)
+    assert not handed and state()["advisor"]["testing"] == "codex"
+    said = post("/api/advisor/poll", now).get_json()
+    assert said["wanted"] is None and said["test"]["preset"] == "codex" and not handed
+    assert post("/api/advisor/poll", now).get_json()["connections"] == batch
+    assert post("/api/advisor/poll", now).get_json()["case"] == case and handed == ["case", "batch", "case"]
+
+
 def test_a_question_left_working_can_be_asked_again_later(asking, monkeypatch):
     import sentinel_app
     post, _ = asking

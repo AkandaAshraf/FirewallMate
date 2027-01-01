@@ -8,13 +8,15 @@ class PretendBlocks:
     def __init__(self):
         self.held, self.error, self.problem = {}, None, ""
 
-    def add(self, ip, seconds):
-        if self.error:
-            raise WfpError(self.error)
+    def add(self, ip, seconds, fresh=False):
+        if self.error or (fresh and ip in self.held):
+            raise WfpError(self.error or "blocked already")
         self.held[ip] = seconds
         return seconds
 
-    def remove(self, ip):
+    def remove(self, ip, unless_over=None):
+        if unless_over is not None and self.held.get(ip, 0) > unless_over:
+            return False
         return self.held.pop(ip, None) is not None
 
     def active(self):

@@ -203,7 +203,7 @@ def test_a_page_without_its_program_says_so_and_so_does_every_click(line):
     page.until("document.getElementById('headline').textContent === 'Something needs your attention now'")
 
 
-def test_the_router_cannot_be_blocked_by_hand(line):
+def test_the_router_is_not_blocked_with_the_first_click(line):
     page = line.page
     page.value(f"document.getElementById('block-value').value = '{ROUTER}'")
     page.click("#block-add")

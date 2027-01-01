@@ -2,8 +2,11 @@
 does what it claims on a real folder, and the real collector returns the shape
 the Python side expects. Windows only; none of this needs administrator rights.
 """
+import contextlib
+import ctypes
 import json
 import os
+import secrets
 import subprocess
 from pathlib import Path
 
@@ -288,6 +291,104 @@ def test_elevated_scripts_drop_module_folders_they_cannot_load_from(script, modu
     assert r["owner"], "Get-Acl still does not work after the repair"
 
 
+DOT_NET = "Software\\Microsoft\\.NETFramework"
+LOADS_OTHER_CODE = [
+    ("Environment", ["Path", "TEMP"], False), ("Environment", [], False),
+    ("Environment", ["DOTNET_CLI_TELEMETRY_OPTOUT", "MY_COR_X"], False),
+    ("Volatile Environment\\1", ["USERNAME"], False), ("Environment", ["Path", "COR_PROFILER"], True),
+    ("Environment", ["cor_enable_profiling", "COR_PROFILER_PATH"], True),
+    ("Environment", ["COMPlus_Version"], True), ("Environment", ["TEMP", "APPDOMAIN_MANAGER_ASM"], True),
+    # Windows makes the settings of an account out of these as well, and the last is that of the session
+    ("Volatile Environment", ["COR_PROFILER"], True), ("Volatile Environment\\1", ["USERNAME", "COR_PROFILER"], True),
+    # and .NET asks for its own settings here too, where an owner may have others
+    (DOT_NET, ["COR_ENABLE_PROFILING"], True), (DOT_NET, ["COR_PROFILER"], True),
+    (DOT_NET, ["useLegacyJit", "Cor_Profiler_Path"], True), (DOT_NET, ["useLegacyJit", "DbgManagedDebugger"], False)]
+
+
+def _allow(key, rights: str) -> None:
+    """Who may do what with a key of the registry, as Windows writes it down."""
+    from ctypes import wintypes
+    advapi, said = ctypes.WinDLL("advapi32", use_last_error=True), ctypes.c_void_p()
+    read = advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW
+    read.argtypes = wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p, ctypes.c_void_p
+    advapi.RegSetKeySecurity.argtypes = ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p
+    assert read(rights, 1, ctypes.byref(said), None), ctypes.get_last_error()
+    failed = advapi.RegSetKeySecurity(int(key), 4, said)        # 4: the list of rights
+    ctypes.windll.kernel32.LocalFree(said)
+    assert not failed, failed
+
+
+def look_before_the_prompt(script: str, place: str, names: list[str], *, locked: str = "", without: str = "") -> str:
+    """What the script says when it looks at the settings of the account, in a key of the test's own: the account's are
+    neither read nor changed. `locked`: a place that may not be read. `without`: one that is not there."""
+    import winreg
+    text = (ROOT / script).read_text(encoding="ascii")
+    start = text.index("$places = 'HKCU:")
+    part = text[start:text.index("Start-Process $psExe", start)]
+    assert "-Verb RunAs" not in text[:start] and text.count("-Verb RunAs") == 1
+    assert part.count("'HKCU:") == 4
+    mine = f"Software\\FirewallMate test {secrets.token_hex(8)}"
+    keys = [mine, f"{mine}\\Environment", f"{mine}\\Volatile Environment", f"{mine}\\Volatile Environment\\1",
+            f"{mine}\\Software", f"{mine}\\Software\\Microsoft", f"{mine}\\{DOT_NET}"]
+    try:
+        for key in keys:
+            if not without or not f"{key}\\".startswith(f"{mine}\\{without}\\"):
+                winreg.CloseKey(winreg.CreateKey(winreg.HKEY_CURRENT_USER, key))
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, f"{mine}\\{place}", 0, winreg.KEY_SET_VALUE) as key:
+            for name in names:
+                winreg.SetValueEx(key, name, 0, winreg.REG_SZ, "x")
+        # WRITE_DAC: enough to take the lock away again
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, f"{mine}\\{locked or place}", 0, 0x40000) as key:
+            _allow(key, "D:P(D;;0x9;;;WD)(A;;KA;;;WD)" if locked else "D:P(A;;KA;;;WD)")
+            try:
+                return powershell("-Command", "try { " + part.replace("'HKCU:", f"'HKCU:\\{mine}")
+                                  + " 'goes on' } catch { \"$_\" }").strip()
+            finally:
+                _allow(key, "D:P(A;;KA;;;WD)")
+    finally:
+        for key in reversed(keys):
+            with contextlib.suppress(FileNotFoundError):
+                winreg.DeleteKey(winreg.HKEY_CURRENT_USER, key)
+
+
+@pytest.mark.parametrize("script", ["setup.ps1", "harden.ps1", "restart.ps1"])
+@pytest.mark.parametrize(("place", "names", "refused"), LOADS_OTHER_CODE)
+def test_no_script_asks_for_administrator_rights_while_the_account_makes_them_load_other_code(
+        script, place, names, refused):
+    said = look_before_the_prompt(script, place, names)
+    assert (said == "goes on") is not refused and ("goes on" in said) is not refused, said
+    if refused:
+        assert said.startswith("Nothing was started.") and names[-1] in said
+
+
+@pytest.mark.parametrize("script", ["setup.ps1", "harden.ps1", "restart.ps1"])
+@pytest.mark.parametrize("place", ["Environment", "Volatile Environment", "Volatile Environment\\1", DOT_NET])
+def test_a_place_that_cannot_be_read_does_not_count_as_one_without_such_settings(script, place):
+    """One that is not there does: Windows makes some of them only when there is something to keep."""
+    said = look_before_the_prompt(script, place, ["Path", "COR_PROFILER"], locked=place)
+    assert said.startswith("Nothing was started.") and "goes on" not in said and "could not read them all" in said
+    assert said.count("HKEY_CURRENT_USER") == 1 and f"\\{place}. If" in said
+    if place != "Environment":
+        assert look_before_the_prompt(script, "Environment", ["Path"], without=place) == "goes on"
+
+
+@pytest.mark.parametrize("script", ["setup.ps1", "harden.ps1", "restart.ps1"])
+def test_scripts_that_need_admin_rights_go_on_in_windows_powershell_only(script):
+    """PowerShell 7 has no commands for tasks and for the firewall once its own modules are off the path. restart.ps1
+    went on there, ended FirewallMate and could not start it."""
+    text = (ROOT / script).read_text(encoding="ascii")
+    start = text.index("if (-not $isAdmin -or ")
+    part = text[start:text.index("\n}\n", start) + 3].replace("'HKCU:", "'HKCU:\\none")
+    assert part.count("$PSVersionTable.PSVersion.Major") == 1 and part.count("Start-Process $psExe") == 1
+    part = part.replace("$PSVersionTable.PSVersion.Major", "$version")
+    out = powershell("-Command", "function Write-Host { }; "
+                     "function Start-Process($FilePath, $Verb, $ArgumentList) { [Console]::Write('again ') }; "
+                     "foreach ($case in @($true, 5), @($true, 7), @($false, 5), @($false, 7)) { & { "
+                     "$isAdmin, $version = $case\n" + part.replace("exit 0", "return")
+                     + "\n[Console]::Write('goes-on ') } }")
+    assert out.split() == ["goes-on", "again", "again", "again"], out
+
+
 # ------------------------------------------------------- the real collector
 EXPECTED_KEYS = {
     "ok", "ts", "host", "elevated", "errors", "localIps", "ztInterfaces", "zt", "tcp", "udp",
@@ -380,7 +481,8 @@ def test_collector_lists_every_adapter_with_its_addresses_and_routing(snapshot):
     adapters = snapshot["netAdapters"]
     assert adapters, "a machine that can run this has at least one network adapter"
     for row in adapters:
-        assert set(row) == {"name", "description", "status", "ifIndex", "ips", "defaultRoute"}, row
+        assert set(row) == {"name", "description", "status", "ifIndex", "ips", "defaultRoute", "defaultMetric"}, row
+        assert row["defaultMetric"] is None or (isinstance(row["defaultMetric"], int) and row["defaultRoute"])
         assert isinstance(row["name"], str) and row["name"]
         assert isinstance(row["description"], str) and isinstance(row["status"], str) and row["status"]
         assert isinstance(row["ifIndex"], int) and not isinstance(row["ifIndex"], bool)

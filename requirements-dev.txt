@@ -1,4 +1,5 @@
 # For development. Install the program's own requirements first:
+#   $env:PIP_CONFIG_FILE = 'nul'
 #   python -m pip install --require-hashes -r requirements.txt
 #   python -m pip install --require-hashes --only-binary :all: -r requirements-dev.txt
 #   python -m pytest                  all tests (about an hour)

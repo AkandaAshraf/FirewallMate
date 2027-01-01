@@ -11,7 +11,7 @@ import time
 import pytest
 from pretend_blocks import PretendBlocks
 
-from ztmon import again, prove, respond
+from ztmon import again, core, prove, respond
 
 PHONE = "127.0.0.2"             # this PC's own address is never the device that is tested
 LAYER = (True, "Example Security is the firewall on this PC, and says it is on.")
@@ -25,10 +25,10 @@ class Phone(threading.Thread):
         self.host, self.port, self.path = re.fullmatch(r"http://(.+):([0-9]+)(/[a-z0-9]+)", url).groups()
         self.blocks, self.holds, self.sleeps, self.comes_back = blocks, holds, sleeps, comes_back
         self.said, self.was_blocked = [], False
-        self.over = threading.Event()
+        self.over, self.address = threading.Event(), PHONE
 
     def get(self, path):
-        with again.connection((self.host, int(self.port)), 30, source_address=(PHONE, 0)) as s:
+        with again.connection((self.host, int(self.port)), 30, source_address=(self.address, 0)) as s:
             s.sendall(f"GET {path} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
             data = b""
             while part := s.recv(4096):
@@ -99,6 +99,48 @@ def test_a_block_that_holds(rig):
 def test_a_block_that_does_not_hold(rig):
     rig.go(holds=False)
     assert rig.end()["state"] == "leaks" and rig.results == [False] and rig.blocks.held == {}
+
+
+def test_a_real_block_that_comes_during_the_test_stays(rig, monkeypatch):
+    """Automatic can block the very device that is being tested. The end of the test must not lift that."""
+    monkeypatch.setattr(prove, "BACK_WITHIN", 1.0)
+    phone, add = rig.go(), rig.blocks.add
+
+    def and_then_for_real(ip, seconds, fresh=False):
+        add(ip, seconds, fresh)
+        return add(ip, 3600)
+    monkeypatch.setattr(rig.blocks, "add", and_then_for_real)
+    end = rig.end()
+    assert end["state"] == "unclear" and "blocked for a finding while the test ran" in end["text"]
+    assert rig.blocks.held == {PHONE: 3600} and rig.results == []
+    phone.over.set()
+
+
+def test_a_block_lifted_during_the_test_is_no_result(rig):
+    """The owner can press Unblock now, or trust the device. Then it gets through, and the block still held."""
+    phone = rig.go()
+    limit = time.monotonic() + 60
+    while not phone.was_blocked and time.monotonic() < limit:
+        time.sleep(0.01)
+    assert rig.blocks.remove(PHONE)
+    end = rig.end()
+    assert end["state"] == "unclear" and "ended before the test was over" in end["text"] and rig.results == []
+
+
+def test_a_real_block_that_comes_just_before_the_test_stays(rig, monkeypatch):
+    """After the look at what is blocked, and before the test's own block, which would have taken its place."""
+    active = rig.blocks.active
+
+    def and_then_for_real():
+        held = active()
+        rig.blocks.held[PHONE] = 3600
+        return held
+    monkeypatch.setattr(rig.blocks, "active", and_then_for_real)
+    phone = rig.go()
+    end = rig.end()
+    assert end["state"] == "unclear" and "blocked already" in end["text"]
+    assert rig.blocks.held == {PHONE: 3600} and rig.results == []
+    phone.over.set()
 
 
 @pytest.mark.parametrize("how,why", [({"sleeps": True}, "hardly tried"), ({"comes_back": False}, "did not come back")])
@@ -216,15 +258,65 @@ def test_a_caller_that_hangs_up_at_once_does_not_end_the_test(rig, monkeypatch):
     assert rig.end()["state"] == "holds" and failed
 
 
+def test_one_device_that_says_nothing_does_not_keep_the_other_out(rig, monkeypatch):
+    monkeypatch.setattr(prove, "WAIT", 60.0)
+    rig.proof.start("127.0.0.1")
+    port = rig.proof._port
+    with contextlib.ExitStack() as held:
+        silent = [held.enter_context(again.connection(("127.0.0.1", port), 30, source_address=("127.0.0.3", 0)))
+                  for _ in range(prove.SEATS_EACH)]
+        limit = time.monotonic() + 30
+        while rig.proof._sitting.get("127.0.0.3") != prove.SEATS_EACH and time.monotonic() < limit:
+            time.sleep(0.02)
+        assert rig.proof._sitting == {"127.0.0.3": prove.SEATS_EACH}
+        for _ in range(prove.SEATS):                    # what comes on top is sent away at once
+            with (again.connection(("127.0.0.1", port), 30, source_address=("127.0.0.3", 0)) as more,
+                  contextlib.suppress(ConnectionError)):
+                assert more.recv(10) == b""
+        assert "FirewallMate block test" in Phone(rig.proof.view()["url"], rig.blocks).get("/" + rig.proof._name)
+        assert len(silent) == rig.proof._sitting["127.0.0.3"]
+    limit = time.monotonic() + 30
+    while rig.proof._sitting and time.monotonic() < limit:
+        time.sleep(0.02)
+    assert rig.proof._sitting == {}                     # and who leaves makes room
+
+
+def test_the_seats_are_counted_for_an_address_and_end_somewhere():
+    proof = prove.Proof(PretendBlocks(), lambda ip: "", lambda held: None)
+    one = [prove._who(f"2001:db8:0:1::{n:x}") for n in range(1, 9)]
+    assert len(set(one)) == 1 and [proof._sit(who) for who in one] == [True] * prove.SEATS_EACH + [False] * 4
+    assert prove._who("2001:db8:0:2::1") != one[0] and prove._who("fe80::1%12") == "fe80::/64"
+    others = [prove._who(f"198.18.{n}.9") for n in range(prove.SEATS)]
+    assert sum(proof._sit(who) for who in others) == prove.SEATS - prove.SEATS_EACH
+    said = " ".join((core.ROOT / "SECURITY.md").read_text(encoding="utf-8").split())
+    assert "no address gets more than a quarter of its places" in said and prove.SEATS_EACH * 4 == prove.SEATS
+
+
 def test_strangers_get_no_answer_and_do_not_count(rig):
     url = rig.proof.start("127.0.0.1")
     phone = Phone(url, rig.blocks)
     for path in ("/", "/aaaaaaaaaa", "/aaaaaaaaaa/k?n=1", phone.path + "/other", phone.path + "/k?n=-1",
                  phone.path + "/k?n=99999999", "/../../etc/passwd"):
         assert phone.get(path) == ""
+    assert rig.proof._device == ""
     page = phone.get(phone.path)
     assert "FirewallMate block test" in page and "192.168" not in page
-    assert rig.proof._device == "" and rig.proof._knocks == []
+    assert rig.proof._device == PHONE and rig.proof._knocks == []
+
+
+def test_the_device_is_the_one_that_opened_the_page_and_not_who_knocks_before_it(rig, monkeypatch):
+    phone = Phone(rig.proof.start("127.0.0.1"), rig.blocks)
+    phone.get(phone.path)
+    other = Phone(rig.proof._url, rig.blocks)
+    other.address = "127.0.0.9"
+    assert other.get(other.path + "/k?n=900") == "on"
+    assert rig.proof._device == PHONE and rig.proof._knocks == []
+    monkeypatch.setattr(prove, "KNOCKS_WITHIN", -1.0)       # the first never knocked, so the owner took another one
+    other.get(other.path)
+    assert rig.proof._device == other.address
+    other.get(other.path + "/k?n=0")
+    phone.get(phone.path)                                   # that one knocks, and keeps its place
+    assert rig.proof._device == other.address and len(rig.proof._knocks) == 1
 
 
 def test_this_pc_opening_its_own_page_is_not_the_device(rig):

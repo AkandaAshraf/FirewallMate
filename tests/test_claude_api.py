@@ -12,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
+from stand_in import theirs_to_close
 
 import advisor
 from ztmon import again
@@ -50,6 +51,8 @@ class Service:
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
+                if len(data) > 32768:
+                    theirs_to_close(self.connection)
 
             def log_message(self, *args):
                 pass
@@ -368,6 +371,25 @@ def test_at_the_limit_nothing_else_is_asked_unless_the_owner_chose_a_stand_in(se
     assert asked == [] and service.seen == []
     assert advisor.answer(chosen(backup="agy"), "look") == ("ok", "agy, for the Claude API")
     assert asked == ["agy"] and service.seen == []
+
+
+def test_after_another_choice_no_second_question_is_paid_for_and_no_stand_in_is_asked(service, monkeypatch):
+    said = {"ok": True, "wanted": None}
+    monkeypatch.setattr(advisor, "_api", lambda *_: said)
+    monkeypatch.setattr(advisor, "ask", lambda cfg, prompt: pytest.fail("something else was asked"))
+    first = "CHOICE: notify\nWHY: odd\nUNSURE: yes"
+    service.answers = [(200, reply(first)), (200, reply("CHOICE: block_hour\nWHY: clear")), (200, reply(first))]
+    loop = advisor.Loop(chosen(backup="agy"))
+
+    def threat():
+        with loop._busy():
+            return advisor.answer(loop.cfg, "threat", hard=True, check=advisor.unclear, trouble=loop.trouble)[1]
+    assert threat() == "Claude API (Opus 5.6)"
+    said["wanted"] = "none"
+    assert threat() == "Claude API (Sonnet 5.6)" and service.models == [api.SONNET, api.OPUS, api.SONNET]
+    reach_the_limit()
+    with pytest.raises(advisor.AdvisorError, match="changed on the page meanwhile"):
+        threat()
 
 
 @pytest.mark.parametrize("backup", ["claude", "claude-api", "calc", "AGY", None, 5])

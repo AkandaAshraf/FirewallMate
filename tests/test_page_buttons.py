@@ -4,6 +4,7 @@ Where a button changes something, the test looks at what was changed, not only
 at what the page says; where it fails, that the page does not say it was done.
 """
 import json
+import threading
 import time
 from datetime import datetime, timedelta
 
@@ -15,6 +16,7 @@ from real_mouse import Browser
 from test_page_clicks import (  # noqa: F401
     BAD,
     MIDDLE,
+    ROUTER,
     WORSE,
     browser_program,
     drawn_anew,
@@ -28,10 +30,11 @@ from test_pages_say_what_they_know import ROOT
 
 import sentinel_app
 import sessions_app
-from ztmon import block, core, makers, respond
+from ztmon import block, confirm, core, makers, respond
 
 # ruff: noqa: F811 - `line` is the fixture from test_page_clicks
 pytestmark = pytest.mark.integration
+FRIEND = "203.0.113.9"
 NOTICE = "document.getElementById('notice').hidden ? '' : document.getElementById('notice').textContent"
 
 
@@ -82,6 +85,45 @@ def test_block_from_an_alert_and_undo_it(line, walls):
     assert walls.list_blocks() == []
 
 
+def test_the_router_is_blocked_with_a_second_click_only(line, walls):
+    page = line.page
+    fill(page, "#block-value", ROUTER)
+    page.click("#block-add")
+    says(page, f"Not done: {ROUTER} is this PC's router, DNS or DHCP server")
+    assert walls.list_blocks() == []
+    page.click("#notice button")
+    says(page, f"Block rule added for {ROUTER}, until you undo it.")
+    assert [r["ip"] for r in walls.list_blocks()] == [ROUTER]
+    assert page.value("!document.querySelector('#notice button')")
+    assert [said["anyway"] for _, said in line.posts] == [False, True]
+
+
+def test_while_the_owner_is_asked_the_page_says_where_and_then_what_came_of_it(line, monkeypatch):
+    asked, go, answers = threading.Event(), threading.Event(), [confirm.NO, confirm.YES]
+
+    def window(title, text, seconds):
+        asked.set()
+        assert go.wait(30)
+        return answers.pop(0)
+    monkeypatch.setattr(confirm, "possible", lambda: True)
+    monkeypatch.setattr(sentinel_app, "asker", confirm.Asker(window))
+    monkeypatch.setattr(sentinel_app.poller, "interval", core.check_after)
+    core.change_settings(lambda data: data.update(checkAfter=5))
+    drawn_anew(line)                                            # the page knows now that there can be a window
+    page = line.page
+    fill(page, "#allow-value", FRIEND)
+    for said in ("Not done: you did not confirm it in FirewallMate's window", f"Trusted: {FRIEND}."):
+        asked.clear()
+        go.clear()
+        page.click("#allow-add")
+        assert asked.wait(30)
+        says(page, "in a window of its own")
+        assert FRIEND not in core.load_allowlist()["ips"]
+        go.set()
+        says(page, said)
+    assert FRIEND in core.load_allowlist()["ips"] and "window of its own" not in page.text("#notice")
+
+
 @pytest.mark.parametrize("typed, answer, blocked", [
     ("198.51.100.9", "Block rule added for 198.51.100.9, until you undo it.", ["198.51.100.9"]),
     ("2001:db8::9", "has others, and may come back with one of those", ["2001:db8::9"]),
@@ -121,6 +163,30 @@ def test_a_block_or_unblock_that_fails_is_not_shown_as_done(line, walls, monkeyp
     says(page, "Not done: the firewall command timed out")
     drawn_anew(line)
     page.until(f"document.querySelector('[data-unblock=\"{BAD}\"]')?.disabled === false")
+
+
+def test_a_block_that_nobody_can_tell_about_is_not_called_undone(line, walls, monkeypatch):
+    def cut_off(*args, **more):
+        raise block.BlockError("the firewall command timed out", uncertain=True)
+    monkeypatch.setattr(sentinel_app.blocker, "block", cut_off)
+    monkeypatch.setattr(sentinel_app.blocker, "list_blocks", cut_off)
+    line.page.click(f'[data-block="{BAD}"]')
+    says(line.page, "it is not known whether this was done")
+    assert "Not done" not in line.page.text("#notice")
+
+
+def test_undoing_one_of_two_kinds_of_block_says_that_the_other_stays(line, walls):
+    page, held = line.page, sentinel_app.responder.blocks
+    for first, words in ((f'[data-unblock="{BAD}"]', "a temporary block still stops it"),
+                         (f'[data-lift="{BAD}"]', "a lasting block still stops it")):
+        walls.block(BAD)
+        held.add(BAD, 600)
+        sentinel_app._blocked_cache(force=True)
+        drawn_anew(line)
+        page.until(f"!!document.querySelector({json.dumps(first)})")
+        page.click(first)
+        says(page, words)
+        assert "No longer blocked" not in page.text("#notice") and "do nothing" not in page.text("#notice")
 
 
 def test_a_block_that_may_do_nothing_and_one_that_is_off_say_so(line, walls, monkeypatch):
@@ -401,6 +467,22 @@ def pc(line, monkeypatch):
     return pretend
 
 
+def test_many_copies_of_one_program_do_not_fill_the_page_and_can_still_be_closed(line, pc):
+    page = line.page
+    page.until("document.querySelectorAll('.alert').length === 2")
+    for n in range(30):
+        pc.start(100 + n, f"C:\\Users\\someone\\Downloads\\{n}\\AnyDesk.exe", test_remote.Facts())   # by its name only
+    pc.start(10, "C:\\Users\\someone\\Downloads\\invoice.exe")
+    pc.starts(11, "C:\\Users\\someone\\Downloads\\TeamViewer.exe", test_remote.Facts())
+    page.until("document.querySelectorAll('.scam').length > 1")
+    assert page.value("document.querySelectorAll('.scam').length") == 4
+    heads = page.value("[...document.querySelectorAll('.scam h2')].map((h) => h.innerText).join('|')")
+    assert heads.count("TeamViewer") == 1
+    assert "28 more of that name are running and not shown here." in page.text("#tools")
+    assert "invoice.exe" in page.text("#tools")
+    assert page.value("document.querySelectorAll('[data-tool=\"stop\"]').length") == 1
+
+
 def test_a_remote_control_program_is_told_about_first_and_closed_on_a_click(line, pc):
     page = line.page
     page.until("document.querySelectorAll('.alert').length === 2")
@@ -423,7 +505,13 @@ def test_a_remote_control_program_is_told_about_first_and_closed_on_a_click(line
     page.until("!!document.querySelector('.scam.is-done')")
     assert 10 not in pc.programs and "AnyDesk is closed" in page.text(".scam") and page.value(CONTRAST) >= 4.5
     assert "Phone your bank" in page.text(".scam")
+    assert "To uninstall it, disconnect from the internet, press Undo here" in " ".join(page.text(".scam").split())
     page.click('[data-tool="read"]')
+    page.until("document.getElementById('tools-known').textContent.includes('Kept closed: AnyDesk')")
+    page.click('#tools-known [data-tool="steps"]')                      # opened again, and put away again
+    page.until("!!document.querySelector('.scam.is-done')")
+    assert "Phone your bank" in page.text(".scam") and "Kept closed" not in page.text("#tools-known")
+    page.click('[data-tool="fold"]')
     page.until("document.getElementById('tools-known').textContent.includes('Kept closed: AnyDesk')")
     pc.starts(11, "C:\\Users\\someone\\Downloads\\again.exe")
     assert 11 not in pc.programs
@@ -603,6 +691,29 @@ def test_a_history_that_cannot_be_read_is_not_an_empty_one(line, down):
     line.page.until("document.getElementById('past-rows').textContent.includes('Nothing was found in the last 7 days')")
 
 
+@pytest.mark.parametrize("notes", [True, False])
+def test_alerts_that_cannot_be_read_are_not_said_to_be_none(line, monkeypatch, notes):
+    now, tail = datetime.now(), core._tail
+    for row in [*events(1, "critical", "The one that matters", now), *(events(1, "info", "A small note", now) * notes)]:
+        core.append_event(row)
+
+    def held(path, limit):
+        if path == core.ALERTS_LOG:
+            raise PermissionError(13, "in use")
+        return tail(path, limit)
+    with monkeypatch.context() as today:
+        today.setattr(core, "_tail", held)
+        line.page.click("#past > summary")
+        line.page.until("document.getElementById('past-rows').textContent.includes('be read just now')")
+        said = line.page.text("#past-rows")
+        assert "Nothing was found" not in said and ("the alerts could not all be read" in said) is notes
+        assert line.page.text("#past-count").lower() == ("1+ entries" if notes else "")
+    line.page.click("#past > summary")
+    line.page.click("#past > summary")
+    line.page.until("document.getElementById('past-rows').textContent.includes('The one that matters')")
+    assert "be read just now" not in line.page.text("#past-rows")
+
+
 def test_notifications_off_and_on_and_what_goes_wrong(line, monkeypatch):
     page = line.page
     pressed = "document.getElementById('btn-notify').getAttribute('aria-pressed')"
@@ -678,7 +789,7 @@ def test_a_worrying_connection_shows_its_file_and_can_be_asked_about(line, monke
     line.post("/api/advisor/poll", ready)
     flow.add("tcp", "out", 7, "192.168.50.20", 50001, "203.0.113.80", 7500)
     flow.add("tcp", "out", 8, "192.168.50.20", 50002, "203.0.113.80", 443)
-    flow._look_at_files()
+    flow.look_at_files()
     batch = flow.next_batch()
     flow.answered(batch["id"], [{"n": g["n"], "verdict": "suspicious" if g["program"] == "VpnSvc" else "safe",
                                  "why": "an odd name"} for g in batch["groups"]], "agy")
@@ -729,7 +840,7 @@ def test_nothing_that_a_program_or_an_ai_wrote_becomes_a_part_of_the_page(line, 
         {"name": n, "state": "ready", "why": "", "test": None} for n in sentinel_app.ADVISOR_PRESETS]})
     for pid in (7, 8):
         flow.add("tcp", "out", pid, "192.168.50.20", 50000 + pid, "203.0.113.80", 7500)
-    flow._look_at_files()
+    flow.look_at_files()
     batch = flow.next_batch()
     assert line.post("/api/advisor/connections", {"id": batch["id"], "state": "answered", "provider": bad, "verdicts": [
         {"n": 1, "verdict": "suspicious", "why": bad}]}).status_code == 200
@@ -778,7 +889,7 @@ def test_the_row_says_when_the_name_may_be_that_of_another_program(line, monkeyp
             line = [(3, "C:\\Program Files\\Git\\bash.exe"), (4, "C:\\Users\\casey\\<img src=x>.exe")]
             return line if pid == 8 else []
 
-        def call(self, pid):
+        def call(self, pid, started=0):
             return {7: "curl <img src=y> --password hunter2", 3: "bash -c <b>x</b>"}.get(pid, "")
     programs = Programs()
     monkeypatch.setattr(flow, "_programs", programs)
@@ -844,6 +955,11 @@ def test_another_ai_for_when_ollama_cannot_answer_is_a_choice_of_its_own(line, m
     helper(preset="ollama", backup="claude", backupFor="ollama", standin="<b>Ollama</b> is not running.")
     page.until("document.getElementById('ai-status').textContent === 'AI helper: Claude Code, for Ollama'")
     assert page.text("#ai-help") == "<b>Ollama</b> is not running."             # as text
+    helper(preset="ollama", backup="claude", backupFor="ollama", standin="Ollama does not answer.", error="Out of time")
+    page.until("document.getElementById('ai-help').textContent.includes('Out of time')")
+    # who gets what is asked is said all the same
+    assert page.value("document.getElementById('ai-status').textContent") == "AI helper: Claude Code, for Ollama"
+    assert page.text("#ai-help") == "Something is wrong: Out of time. Ollama does not answer."
     line.down = 500
     pick("none")
     says(page, "Not done:")
@@ -936,6 +1052,37 @@ def test_the_sessions_page_tabs_filter_and_failure_states(sessions, snap, monkey
     assert page.text("#headline") == "Locked"
     state["down"] = None
     page.until("document.getElementById('headline').textContent !== 'Locked' && !document.body.dataset.locked")
+
+
+def test_the_top_of_the_sessions_page_says_who_is_in_and_what_could_not_be_read(sessions, snap, monkeypatch):
+    listening = {"state": "Listen", "local": "0.0.0.0", "lport": 3389, "proc": "svchost"}
+    guest = {"state": "Established", "local": "192.168.50.20", "lport": 3389, "remote": "198.51.100.7", "rport": 50100,
+             "proc": "svchost"}
+    snap.update(ok=True, elevated=True, tcp=[listening, guest], errors={"smbSessions": "busy"})
+    monkeypatch.setattr(sessions_app.poller, "_snapshot", snap)
+    page = sessions
+    page.until("document.getElementById('headline').textContent === '1 connection in from other machines'")
+    assert page.value("document.body.dataset.threat") == "warning"
+    assert "share sessions could not be read" in page.text("#note") and "0 share" not in page.text("#note")
+    snap.update(tcp=[listening], errors={})
+    page.until("document.getElementById('headline').textContent === '0 connections, none over ZeroTier'")
+    assert page.value("document.body.dataset.threat") == "clear" and "0 share sessions" in page.text("#note")
+
+
+def test_the_sessions_page_marks_who_came_from_elsewhere(sessions, snap, monkeypatch):
+    snap.update(ok=True, elevated=True, logonSessions=[
+        {"account": "PC\\alex", "typeNum": 2, "type": "Interactive"},
+        {"account": "PC\\sam", "typeNum": 8, "type": "Clear"}],
+        rdpEvents=[{"kind": "logon", "address": "LOCAL", "msg": "a"},
+                   {"kind": "logon", "address": "198.51.100.7", "msg": "b"}])
+    monkeypatch.setattr(sessions_app.poller, "_snapshot", snap)
+    page = sessions
+    page.until("document.querySelectorAll('#rdp-rows tr').length === 2")
+    amber = "[...document.querySelectorAll('%s .chip.c-warn')].map((c) => c.closest('tr').textContent)"
+    [signed_in], [came] = page.value(amber % "#logon-rows"), page.value(amber % "#rdp-rows")
+    assert "sam" in signed_in and "b" in came and "at this PC" not in came
+    assert page.value("document.getElementById('c-remote').textContent") == "1"
+    assert "at this PC" in page.value("document.getElementById('rdp-rows').textContent")
 
 
 def test_a_flood_of_connections_is_counted_and_not_all_drawn(sessions, snap, monkeypatch):

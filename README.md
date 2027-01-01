@@ -92,8 +92,8 @@ holes and teach with it (section 5A).
   another VPN or the internet; two to four failed sign-ins from elsewhere, or a
   single one for which Windows kept no address; a burst
   from a trusted address; five or more failed sign-ins at the keyboard or by a
-  local program, or so many from this PC's own address that something here may
-  be passing them on; a trusted account signing in from an address it has not
+  local program, or so many from this PC's own address, or one there under the name of
+  another machine, that something here may be passing them on; a trusted account signing in from an address it has not
   used before; a cleartext sign-in; a sensitive port the firewall really lets
   through over ZeroTier; a firewall
   rule that admits unsolicited traffic from anyone on public networks; the firewall off for a
@@ -126,7 +126,8 @@ time that day it is on the page only, from the next day on it is a note, and aft
 days it is told again. A program is known by the name of its file here, and all its
 temporary ports (49152 and up on most PCs) count as one, unless its name could not be
 read. A web server at port 80 or 443 is left out if it is Windows' own or runs from the
-Windows folder or Program Files. The folders inside the Windows folder that are open to
+Windows folder or Program Files, unless it is a shell or another program that runs what it is handed, such as
+PowerShell. The folders inside the Windows folder that are open to
 all do not count as that. Whether a folder inside Program Files is open to all is not checked.
 
 A program that lets somebody else see and control this PC (see
@@ -145,7 +146,15 @@ here can be reached from the internet, or one that counts many addresses, has ne
 until it happens again or gets worse, while the history, the notifications and the
 AI firewall carry on as before. If it happened again just before you clicked, nothing
 is hidden and the page says so. **What happened** lists the last seven days.
-Notifications can be switched off and on at the bottom of the page.
+Before a change that makes FirewallMate watch less or lets something in, it asks you once more, in a window of
+its own: **"FirewallMate: was that you?"** Press OK only if you pressed the button for it just now. If the window comes
+by itself, press Cancel: another program on this PC pressed the button. Without an answer nothing is changed. Everything
+you change on the page is in the history. [SECURITY.md](SECURITY.md#was-that-you) says what it asks before and where it
+does not help.
+
+Notifications can be switched off and on at the bottom of the page. What FirewallMate has to say about itself comes
+in any case: that it cannot see or check something, that it did not watch for a while, that it does not run and
+cannot be started again, or that it cannot show its page because the port or its key is not to be had.
 
 **Check again after** at the bottom of the page sets how long FirewallMate rests after
 each check: 5, 10, 20 (the default) or 60 seconds. It counts at once, two checks never
@@ -193,13 +202,21 @@ gh attestation verify FirewallMate-Setup-<version>.exe --repo AkandaAshraf/Firew
 
 Setup puts the program and its own Python in `C:\Program Files\FirewallMate`,
 where only administrators can change it, keeps the alert history in
-`C:\ProgramData\FirewallMate`, registers three scheduled tasks (one of them, for the
-threat lists, does nothing until you switch those on) and adds shortcuts
+`C:\ProgramData\FirewallMate`, registers four scheduled tasks (one
+downloads the detection patterns once a day unless you switch that off, and the threat lists
+if you switch those on; one starts FirewallMate again if it was ended) and adds shortcuts
 to the desktop and the Start menu. The program starts at sign-in and keeps
 watching in the background; open a dashboard from its shortcut. Each has one window:
 if it is open already, the shortcut brings it to the front. A window that is signed out,
 as after a restart, says so, and the shortcut puts a new one in its place. This needs
 Brave, Chrome, Chromium or Edge; with another browser each click opens a new tab.
+
+If FirewallMate is ended, or stands still as a whole, the task `FirewallMate Guard` starts it again within five
+minutes, or within twelve if it stood still. If it was ended just after you signed in, or did not start then, that can
+take until eight minutes after the sign-in. The page, the history and a notification then say from when to when
+nobody watched. A restart of the PC, a sign-out and an update are not told. To stop FirewallMate for good, uninstall
+it; to stop it for a while, disable the tasks `FirewallMate Guard` and `FirewallMate` in Windows Task Scheduler, the
+guard first, and end the second one.
 
 To update, run the newer installer. It closes the open windows of the dashboards, and no
 other window of your browser; those of version 1.6.0 and older you close yourself. The new version is copied
@@ -213,7 +230,8 @@ was installed for, whoever is signed in when you update; to give it to another
 account, uninstall it first and install it again there. To uninstall, use **Installed apps** in
 Windows Settings. It asks whether to delete the alert history, the trusted
 list, the settings of the dashboards and the blocks you added as well. If you say no, the blocks go on working in
-Windows Firewall without FirewallMate. Your settings for the AI, and the Claude API
+Windows Firewall without FirewallMate. A block whose rule you gave another name in Windows is not deleted: you are told
+what it is called. Your settings for the AI, and the Claude API
 key if you stored one, always stay: in `%APPDATA%\FirewallMate`, or in
 `%APPDATA%\ZeroTierSentinel` if you made them before version 2.0. Delete that folder
 yourself if you want them gone.
@@ -230,7 +248,7 @@ Old shortcuts on your own desktop go when you first open a dashboard from a new 
   `C:\ProgramData\FirewallMate`. If you made an exception in your antivirus
   for the old folder, it no longer applies.
 - The scheduled tasks are now called `FirewallMate`, `FirewallMate Active
-  Sessions` and `FirewallMate Advisor`, and `FirewallMate Lists` is new. A script of yours that starts or stops
+  Sessions` and `FirewallMate Advisor`; `FirewallMate Lists` and `FirewallMate Guard` are new. A script of yours that starts or stops
   the old ones needs the new names.
 - New blocks are Windows Firewall rules called `FirewallMate Block <address>`.
   Older ones keep the name `ZTSentinel Block <address>` and can still be
@@ -262,7 +280,8 @@ installed **for all users** (a *Windows installer*, not the *Python install
 manager*; tick "Install for all users" under *Customize installation*). The tests
 run on Python 3.11 to 3.14. Setup takes a newer one only if it finds none of these,
 and says so. Unpack all of it and double-click **`Install.cmd`**, or run setup from a
-checkout:
+checkout. Any program of yours can change the unpacked files until setup has copied them, so do it right
+after you compared the checksum, or take the one-file installer, which can be changed only until you start it:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File setup.ps1
@@ -283,7 +302,8 @@ If `C:\ProgramData\FirewallMate` already exists and is not locked down
 `FirewallMate.set-aside-<date>` and starts with a new folder. The alert
 history is carried over, each line marked as unverified; the access key and the trusted list are not.
 
-To uninstall, use the copy of setup that was installed. The first line keeps
+To uninstall, use the copy of setup that was installed. (If you ran the one-file installer since, that
+copy is gone: use **Installed apps** in Windows Settings.) The first line keeps
 your alert history; the second also deletes it, with the trusted list, the settings of the
 dashboards and the firewall blocks you added with **Block**:
 
@@ -299,7 +319,7 @@ one run.)
 However you installed it, three things stay even after everything else is
 deleted; delete them yourself if you want: `%APPDATA%\FirewallMate` (settings
 for the AI, and your Claude API key if you stored one),
-`%LOCALAPPDATA%\FirewallMate` (the dashboard window's browser profile), and any
+`%LOCALAPPDATA%\FirewallMate` (the browser profiles of the dashboard windows), and any
 `FirewallMate.set-aside-<date>` folder in `C:\ProgramData`. If the AI was just
 answering, a `FirewallMate-ai-<letters and digits>` folder can stay there too, if
 it is not empty. If ZeroTier Sentinel
@@ -425,10 +445,13 @@ network were (in `zerotier.json`), and tells you what is different:
 
 - **Another device behind a known address** is a warning. If you trusted that address, trust is on
   hold: it raises alerts like a stranger until you press **The new device is mine** on the
-  **Trusted** card. It is still never blocked automatically.
-- **A device that was not here before** is a warning with its number, which you can compare with the list of
-  members where you manage the network. The first day only learns: whoever is there then is named once,
-  in a note that asks whether they are all yours.
+  **Trusted** card, or the device before is back. If that one has the address on another of your networks, it is
+  enough that the other device is gone: not seen for a day on its network, or this PC left that network. If
+  two devices have an address, on two networks, when you trust it, trust is on hold in the same way, and the one
+  that was here first counts as the one before. It is still never blocked automatically.
+- **A device that was not here before,** or is on a network where it was not, is a warning with its number,
+  which you can compare with the list of members where you manage the network. The first day only learns:
+  whoever is there then is named once, in a note that asks whether they are all yours.
 - **A network this PC was not on before,** or that it had left, is a warning.
 - **Other settings of a network** are a warning with what they were and what they are: routes,
   addresses of this PC, DNS servers and domain, who may join, and what this PC lets the network do. If
@@ -441,21 +464,24 @@ counts as known, except behind a trusted address, which waits for you.
 Addresses are compared in one canonical form, so `10.0.0.5` and
 `::ffff:10.0.0.5` are the same peer. Whether a source is "on my ZeroTier
 network" is decided from the real subnet size Windows reports for the
-adapter, not an assumed /24.
+adapter, not an assumed /24, and from the routes of that network. An address on the
+internet is compared with the threat lists and the detection patterns also if such a route leads to it.
 
 A finding alerts once while it stays present, and is forgotten ten minutes
 after it goes. Sign-ins are tracked by event record: a new sign-in after ten
 quiet minutes, or more failed attempts ten minutes after the last alert,
 alerts again. Sessions without an account alert once a day for each address,
 sign-ins without an address under this PC's own name once a day for each account, those of
-a trusted account without an address once a day as well, and
-guessing that is spread over a whole day once a day, and at once when it becomes fast. **Remind me again** clears that memory at once. When several findings are new in
+a trusted account without an address, or from a new one that you have not confirmed, once a day as well, and
+guessing that is spread over a whole day once a day, and at once when it becomes fast. **Remind me again** clears that memory at once,
+three times within an hour at most. When several findings are new in
 one pass, critical ones are notified first and are never dropped in favour of
 lesser ones, and one notification is always left for the warnings. Alerts are appended to `alerts.jsonl` and notes to `events.jsonl` in
 the state folder (about 10 MB each), so a flood of notes cannot push alerts out.
 Some alerts are easy to cause by the thousand: those about connections, about something
-unusual here, about listed addresses, about failed sign-ins from other addresses and about
-sessions without an account. Of each kind 40 an hour are written one by one and the rest
+unusual here, about listed addresses, about failed sign-ins from other addresses, about
+sessions without an account and about a remote-control program that starts for more than the third time within an
+hour. Of each kind 40 an hour are written one by one and the rest
 are counted, so that a flood of those cannot push out what came before. If one check brings
 more than five new notes, they are counted in one line instead.
 Successful sign-ins with an account and file shares are always written one by one.
@@ -471,15 +497,17 @@ report as it is. A fault that goes on is written the 1st, the 10th and the 100th
 
 **Trust has limits.** It opens nothing in the firewall. A trusted address still warns if it produces a burst of
 failed sign-ins, and so do three or more that fail within the same hour, and a trusted account is quiet only from the addresses it was
-signed in from in the 24 hours before you trusted it, and those reported since: look at
-the list before you trust one. A sign-in for which Windows kept no address, over SSH for
+signed in from in the 24 hours before you trusted it, and from those that you confirmed since: look at
+the list before you trust one. A new address is told, and again each day that it is used, until you
+press **This is mine** for it. One that was there before is marked "not told" in the **Trusted** card,
+until you press **This is mine** or **Not mine**. A sign-in for which Windows kept no address, over SSH for
 example, can have come from any machine, so it is told also for a trusted account: once a day,
 and at once if the caller gives the name of another PC. Trust does not cover a
 Remote Desktop sign-in, nor going back to a session that was only disconnected,
 which Windows records as an unlock from another address. A ZeroTier address is trusted only
-while the same device has it. An address that starts with
-`fe80:` or `169.254.` is trusted on every network this PC is on, though another
-machine may have the same one elsewhere. The **Trusted** card
+while the same device has it. Any other address is trusted on every network this PC
+is on, though another machine may have the same one elsewhere, as in a cafe: one of
+your home network, such as `192.168.1.20`, and one that starts with `fe80:` or `169.254.`. The **Trusted** card
 lists where your trusted accounts signed in from. Press **This is mine** for
 the ones you know: only those are safe from a temporary block. One you do not
 know may be somebody with the password.
@@ -491,14 +519,16 @@ next one does not begin, for about six minutes, and when only the sign-ins, the
 connections, the file shares, this PC's addresses or the firewall cannot be
 read. If one of its own checks stops with an error, the others go on, and a
 finding names the one that stopped. Once an hour it asks Windows whether its
-notifications are switched off, and the page says so. Do Not Disturb hides them too, and that it cannot see.
+notifications are switched off, and the page says so. What it has to say about itself then comes in a window
+of its own. Do Not Disturb hides the notifications too, and that it cannot see.
 
 ### Other VPNs
 
 ZeroTier is not the only door. Any other VPN or overlay network on the PC is
 listed in the **VPNs on this PC** card: the product, the adapter or profile
 name, whether it is connected, its addresses, and whether it is a full tunnel
-(it holds the default route, so all traffic goes through it). It recognises
+(it holds the default route that Windows uses, so all traffic goes through it;
+a default route that Windows passes over for a better one does not count). It recognises
 WireGuard, OpenVPN, Tailscale, NordVPN, Proton VPN, Mullvad, ExpressVPN,
 Surfshark, Private Internet Access, Windscribe, CyberGhost, hide.me,
 Cloudflare WARP, Cisco AnyConnect / Secure Client, GlobalProtect, FortiClient,
@@ -525,11 +555,14 @@ wait for other machines to connect in through a tunnel?
 
 **OpenVPN.** It reads the `.ovpn` files (and the other extension the
 installer was set to use, if any) in OpenVPN's `config` and `config-auto`
-folders, your own `OpenVPN\config` folder and OpenVPN Connect's profiles.
+folders, your own `OpenVPN\config` folder and OpenVPN Connect's profiles, and
+in the folders inside those, two levels down.
 Only a fixed list of settings is taken from each file. Keys and certificates between tags
 such as `<key>`, `<cert>` and `<tls-crypt>` are skipped by the collector and passed on
 nowhere, so they do not reach the page, the history or an AI. Links inside those
-folders are not followed. Files are read the way OpenVPN itself reads them
+folders are not followed; if a config file itself is one, the page says that OpenVPN
+could not be checked. A config behind a linked folder or further down is mentioned
+only while it runs. Files are read the way OpenVPN itself reads them
 (its white space, quoting and comments, its tags, its 255-byte lines, a setting
 given twice or with too many words), so that a config does not read as a client
 here and as a server to OpenVPN. For each file the card shows whether it
@@ -547,15 +580,19 @@ name in your folder is then taken for the running one, unless the program waits 
 port that this file does not explain.
 What a running OpenVPN was given on its command line counts too: it can turn a
 client into a server. A command that is too long to read in full, or can be
-read in two ways, is said to be so.
+read in two ways, is said to be so. If Windows does not say which OpenVPN
+programs run, or with which command, or if more than 64 of them run, the finding
+says that it is not known whether a config is running, and counts it as if it were.
 It is a warning while it runs or if it starts with Windows, a note
 otherwise, and marking it as expected silences it.
 
 A config that waits for others to connect in (a server, any other tunnel
 with no address to call, or one that waits although it names an address, as
 with `proto tcp-server` or `float`) gets its own row and its own finding: a
-warning while it runs or if it starts with Windows, a note otherwise. The
-finding (one for each port, if it waits on several) says which port it waits on, whether Windows Firewall lets that
+warning while it runs or if it starts with Windows, a note otherwise. At most 128
+rows are made of OpenVPN's configs and their ports, beside at most 64 for all other VPNs. The
+finding (one for each port, if it waits on several: the last eight that its settings name) says which port
+it waits on, whether Windows Firewall lets that
 port in (UDP rules are now read as well as TCP), whether strangers get an
 answer (they do not when a `tls-crypt` or `tls-auth` key is set), how
 clients are checked, and whether clients can reach each other. Marking the
@@ -577,10 +614,12 @@ answers only peers whose key is listed, so those peers are the complete list
 of machines that can come in through it; a peer allowed to send from any
 address (as a VPN server is) can pass on traffic from anywhere. Reading the
 peers needs the elevated collector and runs only the `wg.exe` in Program
-Files, asking for one field at a time, never for the private keys.
+Files, asking for one field at a time, never for the private keys. When a
+tunnel is not up, or its peers could not be read, the card says so: that is not
+the same as having none.
 
 What is not covered: OpenVPN Connect's imported profiles are listed only when
-they are stored as `.ovpn` files; whether an OpenVPN Connect profile is
+they are stored as `.ovpn` files below your own account's folder, which is the usual place; whether an OpenVPN Connect profile is
 running is not known (its adapter still shows as connected); and OpenVPN or
 WireGuard set up by another program under its own name (a commercial VPN
 app) is shown under that product, without these details.
@@ -595,7 +634,9 @@ taken over, or it is off), the dashboard says that the block has no effect.
 These rules stay until you remove them, so making one is always an explicit
 click. (The [AI firewall](#the-ai-firewall) makes blocks of another kind, which
 end by themselves.) It refuses loopback, multicast, any address this PC owns, and
-this PC's router, DNS and DHCP servers. While FirewallMate cannot tell which those
+with the first click this PC's router, DNS and DHCP servers. If you are sure, for example
+because a machine that you do not know calls itself your router, a second button blocks it all the
+same; this PC can then lose its network, until you undo it. While FirewallMate cannot tell which those
 are, it refuses every block. Rules are inbound only: an
 outbound block would also cut sessions you opened yourself.
 
@@ -640,8 +681,11 @@ rule, and an answer that is not exactly one of the four words is ignored. It is
 asked about one threat at a time, at most 6 an hour and 30 a day. The last 3 of an
 hour and 10 of a day are kept for alerts, so that mere notes cannot use them up,
 and the last 2 of an hour and 5 of a day for critical alerts, so that warnings
-cannot either. A threat that waits for that reason says so on the page.
-Somebody with many addresses that each cause a critical alert can still use up
+cannot either. One neighbour can take many addresses that are close to each other
+(the same first three numbers, or with IPv6 the same first three groups), so the AI is asked about
+those at most 5 times an hour and 25 a day, and the rest is kept for addresses from elsewhere.
+A threat that waits for one of these reasons says so on the page.
+Somebody with many addresses in different places that each cause a critical alert can still use up
 all of them; the page then says so, and when the AI is asked again. An
 answer that does not say, in so many words, that it is sure never blocks: you are
 told instead.
@@ -655,7 +699,9 @@ told instead.
 | Automatic | the address is blocked and you are told, at most 5 an hour. Past that, for an address whose block you lifted in the last day, and for a connection that this PC may have opened itself, you are asked, as in Ask first |
 
 A suggested block waits one hour for your click. After that nothing is blocked, and as a rule
-the AI is not asked about the same finding again for a day, unless it gets worse.
+the AI is not asked about the same finding again for a day, unless it gets worse. What you stopped, and
+what the AI would have blocked in Advice only, is looked at again when you choose Ask first or Automatic,
+but not for an address whose block you lifted in the last day.
 A program can also call out from the port it listens on, as some that share files with strangers
 do. If Windows did not tell who opened such a connection, it counts as a visitor, and Automatic
 does not ask first.
@@ -711,7 +757,11 @@ in a box at the top of the page. **If somebody phoned you and asked you to open 
   FirewallMate runs: also when it is downloaded again, and after a restart from about half a
   minute after you sign in. The page then lists what to do if somebody was in your PC.
   **It does not uninstall the program.** One that starts with Windows can let somebody in
-  before you sign in and after you sign out, so uninstall it as well.
+  before you sign in and after you sign out, so uninstall it as well: disconnect from the
+  internet, press **Undo** or **Let it run again** on the page, and then uninstall it under
+  **Installed apps** in Windows. Before that, its uninstaller can be closed too.
+- The first three starts of each such program within an hour are told one by one and at once. What comes on top
+  is told together, at most every ten minutes, so that copies started by the hundred hide nothing else.
 - **It asks once more** when somebody is, or may be, connected through that program.
   If that is you, working on your PC from somewhere else, you lose the connection and
   can only undo it at the PC itself.
@@ -719,7 +769,8 @@ in a box at the top of the page. **If somebody phoned you and asked you to open 
   says nothing about itself, is warned about and not closed. The page says how to end it
   in Task Manager.
 - **I use this myself** ends the warning for that installed program, or for that one
-  downloaded file. **Warn me again**, shown while that program runs, brings it back.
+  downloaded file: another one that is saved under the same name later is warned about again.
+  **Warn me again**, shown while that program runs, brings it back.
 - Nothing is ever closed without your click, and no AI can do it.
 
 The same programs are used for honest help every day. FirewallMate cannot see which it
@@ -748,11 +799,13 @@ and who said so.
   rows say it too until the same program is seen again. An unusual or suspicious row goes on
   saying for how many connections the name is not confirmed.
 - **What started the program.** A command line shell or a download tool does what it is told, so
-  its own name says little. Each row that is not *safe* therefore names what started the program,
+  its own name says little. Each row that is not *safe*, or whose verdict is from before,
+  therefore names what started the program,
   what started that, and one step more, with folder and maker, and for `svchost` the Windows
   service. This is noted at the moment of the connection, because a second later all of them may
   have ended. A program that started itself again is named once. If a program was started in
-  different ways, the latest three are kept, and the AI is told all of them. Two limits: a
+  different ways, the latest three are kept, those that the AI has judged only if there is room, and the
+  AI is told all of them. Two limits: a
   program can name another one as what started it, and Windows believes it, so this is a hint and
   no proof. And *What started it is not known* stands where Windows did not say, for example
   because the starter had ended before FirewallMate began to listen.
@@ -770,9 +823,10 @@ and who said so.
   After two weeks the AI is asked again. Until it answers, the old verdict stays, with its
   age beside it. Until the first one it says *waiting for the AI*, or *not judged, no AI* if
   you use none.
-  If a file of another maker turns up under the same name, the AI is asked again, once for each
-  maker, and the old verdict stays on the page, marked as one from before, until the new one is
-  there. If the AI thought worse of one of the earlier makers, that counts on.
+  If a file of another maker turns up under the same name, or something else starts the program, the
+  AI is asked again, once for each maker and each way of starting it, and the old verdict stays on the
+  page, marked as one from before, until the new one is there. If the AI thought worse of one of the
+  earlier ones, that counts on.
 - **Who made a program** comes from the file itself: the signature and whether Windows
   finds it good, the product and the company, and the Windows service behind it (not for
   `svchost`, the one file that most of Windows' own services share). A good
@@ -798,10 +852,14 @@ and who said so.
   it, what started the program, and whether the program's name is certain, three at
   most for one answer of the AI. It is not among the findings at the top of the page and not in
   the history, so with notifications off you see it only in this card, where the suspicious
-  ones come first. It blocks nothing. It is an
-  opinion and can be wrong, in both directions. A known remote-control program and a file whose
-  signature is not valid are never called *safe*, whatever the AI says. Neither is a program that
-  could not be compared with its file, nor one whose name cannot be seen in full, mixes the
+  ones come first. When the list is full, the group unseen for longest makes room, one that is
+  unusual or suspicious only if there is no other, and the card says how many of those had to go
+  since the program started. A verdict blocks nothing. It is an
+  opinion and can be wrong, in both directions. A known remote-control program, a file whose
+  signature is not valid and one that has the name of a program of Windows in another place of the Windows folder
+  are never called *safe*, whatever the AI says. Neither is a program that
+  could not be compared with its file, nor one whose file without a good signature gave its place to a better
+  one, or a known remote-control program to another program, before the AI had judged it, nor one whose name cannot be seen in full, mixes the
   letters of two alphabets in one word, or reads like instructions to an AI, which goes for the
   folders it is in too. The card lists up to four files of one name. For another one the least
   worrying of them gives way.
@@ -849,7 +907,8 @@ ones. The page asks once whether you want that. Until you say yes, no list is do
 - **When something is wrong with a list,** such as an entry that cannot be right or a list
   suddenly less than a third as long, the one before stays in use and the card says why. After two
   weeks without a good one it is no longer used, because addresses get new owners, and that is a
-  warning.
+  warning. So is a list that never came, three days after the first try, and a file with the lists or
+  the settings that FirewallMate cannot read for more than a minute.
 
 A hit is a reason to look, not proof. Lists have mistakes, and many good websites share an
 address with a bad one. How the download is kept apart from the part with administrator
@@ -881,7 +940,8 @@ How it is checked, and how the keys are kept, is in [docs/patterns.md](docs/patt
 While Windows Firewall is in charge, it blocks inbound traffic by default and
 lets replies to your own connections back in. The other way in is an enabled inbound *Allow*
 rule, and a rule that names neither a program nor a port lets anything
-listening accept unsolicited traffic. (If a profile is off, or set to allow what no rule
+listening accept unsolicited traffic. One for the ports 0-65535 or 1-65535 counts as such a rule.
+(If a profile is off, or set to allow what no rule
 blocks, everything gets in there. FirewallMate warns about both, and so does the script.)
 
 FirewallMate reports those rules where they apply to the **Public** profile
@@ -912,7 +972,9 @@ powershell -ExecutionPolicy Bypass -File harden.ps1 -IncludePing   # also close 
 Nothing is deleted. Rules are disabled and their names logged so `-Undo` can
 restore that exact set. Rules for a port, a program, one Store app, one user or one
 Windows service are never touched, nor is a rule whose program, port or service could
-not be read, and outbound is untouched entirely. A rule that is only limited to certain addresses is
+not be read, and outbound is untouched entirely. A rule that Group Policy set or a Windows feature added is not
+switched either; when the script finds nothing to close, it names those that are as wide.
+A rule that is only limited to certain addresses is
 switched off like the others, so look at `-List` first: it shows from which addresses each rule
 lets traffic in.
 
@@ -985,7 +1047,9 @@ which only administrators can change. **Switch on** works only for a rule in
 that record, and only while the rule still lets in exactly what it did when it was
 switched off (what is compared, and that it is less for a rule switched off with 2.0.0, is
 in [SECURITY.md](SECURITY.md)). If it has been changed since, the card says so and leaves it to
-you in Windows Defender Firewall. Uninstalling never switches a rule on; it
+you in Windows Defender Firewall. If the record cannot be read, because it is damaged or another
+program holds the file, the card says that too: it goes on showing and checking the rules that are on,
+and switches none until the record can be read. Uninstalling never switches a rule on; it
 leaves them off and names the first 15 of them (30 if you installed from the zip), so switch
 back on what you want first.
 
@@ -1048,7 +1112,14 @@ It is **off by default**:
   it is connected, and settings like ports and the number of peers, never their
   names, servers, keys or addresses. For a remote-control program such as AnyDesk:
   the product's name, whether it is installed, whether it has connected to the
-  internet, and whether you said that you use it yourself. For a connection with an
+  internet, and whether you said that you use it yourself. Also without a connection, the
+  file name of a program that waits for connections, that a firewall rule lets in, that a
+  [detection pattern](#detection-patterns-updated-without-a-new-version) matches (with the id of the pattern), that has or
+  resembles the name of one of Windows' own, or that is a browser behind a failed sign-in.
+  For each ZeroTier network, under a label: its status, its type, whether it may route all
+  traffic or global addresses and whether it is bridged, and which of its settings changed,
+  never to what; and how many ZeroTier devices there are. How many addresses are blocked and how many entries are trusted, and which of
+  FirewallMate's own checks failed. For a connection with an
   address on a [threat list](#threat-lists-renewed-every-day): its direction and port, the
   program's file name, which kind of list, how many such addresses, and whether one is this
   PC's router or DNS server, never the address.
@@ -1126,11 +1197,11 @@ and `claude` have been tried for real; `codex`, `ollama` and `claude-api` only
 against stand-ins, so test those first.
 
 They use their own sign-in. Variables of your account that hold a key, token or
-password by their name (such as `ANTHROPIC_API_KEY`), or an address with a password in it (other than
-that of a proxy), are not passed on to these three. No list of such names is complete. They are left out because
+password by their name (such as `ANTHROPIC_API_KEY` or `MYSQL_PWD`), or an address with a password in it (other than
+that of a proxy), are not passed on to these three. They are left out because
 with one of those every question would be billed to that key and not to your
 plan. This goes by a list of words, which is not complete: a variable that holds a password
-under some other name, such as `MYSQL_PWD` or one that ends in `PASSPHRASE`, is passed on. One is passed on, to `claude` only: `CLAUDE_CODE_OAUTH_TOKEN`, if you have
+under some other name, such as `DB_LOGIN`, is passed on. One is passed on, to `claude` only: `CLAUDE_CODE_OAUTH_TOKEN`, if you have
 set it, because it is the sign-in of your plan. A key written into the tool's own
 settings is out of our reach.
 
@@ -1153,11 +1224,20 @@ found in the folder its installer uses, even when that is not on your PATH,
 and has been tested with version 1.5). `--init` writes
 `%APPDATA%\FirewallMate\advisor.json` (with settings from before version 2.0 it is
 in `%APPDATA%\ZeroTierSentinel`); edit `command` there to use any other tool that
-takes a prompt as an argument (`{prompt}`) or on standard input. To keep it running
+takes a prompt as an argument (`{prompt}`) or on standard input. An AI helper that is
+running in the background reads this file only when it starts. So after `--init`, or a
+change in the file, it goes on with the AI it uses until you sign in to Windows again. If
+nothing more may go to that AI, choose on the dashboard: that counts at once. Do it after
+you have signed in again if you changed a time in the file, or the old time is written
+over yours. If the file has a typing error or cannot be opened, no AI is used and nothing is
+sent; the page says so. Repair the file and sign in again, or choose an AI on the dashboard: a
+file made by hand is then kept beside the new one, as `advisor.json.bak`. To keep it running
 in the background, run the installer again and tick the AI helper, or, if you
 installed from the zip, run
 `powershell -ExecutionPolicy Bypass -File "C:\Program Files\FirewallMate\setup.ps1" -Advisor`;
-after that you can choose or change the AI from the dashboard.
+after that you can choose or change the AI from the dashboard. To be rid of the helper, run the installer
+again and take the tick away. If you installed from the zip, delete the task `FirewallMate Advisor` in Windows
+Task Scheduler.
 
 While an AI is switched on, it is asked without a click in three cases: a review
 of all findings when the AI helper starts, when they change (at most once per
@@ -1289,7 +1369,10 @@ assumes they will be attacked. The full threat model is in
   logs are passed to PowerShell as data and shown in the page as text.
 
 What it does not protect against: software already running under your own
-account can read the access key, as it can read anything else of yours.
+account can read the access key, as it can read anything else of yours. With it, it can read what the
+page shows. Before a change that makes FirewallMate watch less or lets something in, FirewallMate asks
+you in a window of its own, "Was that you?", which such software cannot press. It can draw something over that
+window, though: read what stands in it, and press Cancel if you did not ask for anything.
 
 Please report security problems privately: see [SECURITY.md](SECURITY.md).
 
@@ -1322,7 +1405,7 @@ Please report security problems privately: see [SECURITY.md](SECURITY.md).
   forgotten first.
 - **UDP is mostly not alerted on.** A UDP packet raises an alert only at the
   ports of known services such as Remote Desktop or, with the threat lists on, when this
-  PC sends one to a listed address. It never leads to a block by
+  PC sends one to a listed address, unless it answers one that came in. It never leads to a block by
   itself, because its sender can be forged. For the same reason the lists do not tell of one
   that comes in, and a port scan over UDP is noticed only at the ports of known services. The rest is on the All connections card only.
 - **In a flood not every address is named.** One device that reached more than six
@@ -1331,7 +1414,9 @@ Please report security problems privately: see [SECURITY.md](SECURITY.md).
 - **Very many sign-ins at once.** One check reads the newest 400 network sign-ins of the
   last 24 hours. If that many came since the check before, some may never be read, and
   a warning says so. Remote Desktop sign-ins are read separately, and so are the newest
-  400 sessions without an account.
+  400 sessions without an account, and the newest 400 without an address that a service of this PC
+  asked for, such as those with an SSH key. Where other services fill those 400, a sign-in with a key
+  beyond them is not read, and no warning says so.
 - **Sessions without an account** (`ANONYMOUS LOGON`) are not reported from your own network,
   because Windows PCs open them there all day when they look for shared folders. A neighbour in a
   network that Windows has as a public one, such as in a cafe, counts as a stranger: such a session
@@ -1368,10 +1453,11 @@ Please report security problems privately: see [SECURITY.md](SECURITY.md).
   antivirus and not the browser. File-sharing programs meet listed addresses all the time.
 - **A block is for one address.** The same device can come back by another one,
   above all with IPv6 (see [Blocking an address](#blocking-an-address)).
-- **A machine that acts as your router cannot be blocked here.** On a local network any
-  machine can announce itself as a router or a DNS server. Once this PC uses it, Block
-  refuses its address. A temporary block on it stays while a router from the time of the
-  block is still there, and is lifted when none is, as in another network; you are warned
+- **A machine that acts as your router is not blocked by itself.** On a local network any
+  machine can announce itself as a router or a DNS server. Once this PC uses it, the AI firewall
+  refuses its address, and Block asks you twice. A temporary block on it stays while this PC is in the
+  same network, and is lifted in another one. FirewallMate knows a network again by its router, or by
+  this PC's own address where it had no router. You are warned
   both times. A lasting block stays, and the Blocked card says so.
 - **Trusting an address does not lift a lasting block on it.** It ends a temporary
   one. For a lasting block the page says that both are there, and you decide.
@@ -1391,9 +1477,12 @@ Please report security problems privately: see [SECURITY.md](SECURITY.md).
   whatever the caller claimed. A program on this PC that signs in to the PC itself
   looks the same as somebody who gives this PC's own name or none. So both are a
   warning, once a day at most for each account, and five or more failed ones are critical. Those as this PC's own machine account
-  come from Windows all day and are not reported.
+  come from Windows all day and are not reported. A sign-in over SSH with a key is
+  told only for the SSH server that comes with Windows (OpenSSH), by the name of its
+  program, and was tested with made-up log entries only. With a key at another SSH
+  server you are told of the connection, and not of the account.
 - **Audit policy.** If Windows is not auditing sign-ins there is nothing to
-  read, and a warning says so. On a Windows in another language this and the
+  read, except of Remote Desktop, which has a log of its own, and a warning says so. On a Windows in another language this and the
   second look at the firewall rest on answers without words. That was tested
   with pretended answers only, never on such a Windows.
 - **Only while you are signed in.** FirewallMate starts when you sign in. A
@@ -1417,7 +1506,8 @@ Please report security problems privately: see [SECURITY.md](SECURITY.md).
   detail needs an elevated collector.
 - **The block test and Windows' own question.** During the test Windows may ask
   whether Python may accept connections. *Allow* leaves a lasting rule for that
-  program file, which FirewallMate does not remove; refusing makes the test fail.
+  program file, which FirewallMate does not remove, and which then lets in whatever that Python
+  runs, not only the test; refusing makes the test fail.
 - **Where User Account Control is switched off,** the installer may refuse to install,
   because Windows then gives the new folder to your account and not to the
   administrators. This was not tried.
@@ -1439,6 +1529,7 @@ Please report security problems privately: see [SECURITY.md](SECURITY.md).
 
 ```powershell
 python -m venv .venv
+$env:PIP_CONFIG_FILE = 'nul'                           # no settings of this PC: any account can write them
 .venv\Scripts\python.exe -m pip install --require-hashes -r requirements.txt
 .venv\Scripts\python.exe -m pip install --require-hashes --only-binary :all: -r requirements-dev.txt
 .venv\Scripts\python.exe sentinel_app.py               # prints a one-time sign-in link (valid for a minute)
@@ -1527,6 +1618,8 @@ ztmon/measure.py    what a trial run counts: alerts, false alarms, processor, me
 ztmon/claude_api.py the Claude API with your own key, and its spending limit
 ztmon/loopback.py   whose program answers at a port of this PC: asked before Ollama is told anything
 fetch_lists.py      downloads the threat lists (separate, unelevated process)
+guard.py            starts FirewallMate again if it was ended or stands still
+ztmon/alive.py      the sign of life that the guard goes by, and what it does
 ztmon/lists.py      checks the threat lists, and what this PC talks to against them
 ztmon/patterns.py   the pattern database: signature, form, version, and what matches it
 ztmon/ed25519.py    checks an Ed25519 signature
@@ -1536,6 +1629,7 @@ ztmon/redact.py     what the AI advisor is allowed to see
 ztmon/faults.py     writes its own faults down: kind and line, never what they held
 ztmon/again.py      asks Windows again when it had no port for a connection
 ztmon/mesh.py       which devices and networks there are on ZeroTier, and what changed
+ztmon/statefile.py  opens the files of the state folder, and waits for no other program that holds one
 ztmon/plain.py      reads JSON so that no odd form of it can stop a page or a check
 ztmon/install.py    what the installer does after copying the files
 ztmon/open.py       what the shortcuts start: opens a dashboard
@@ -1555,9 +1649,10 @@ tests/demo.py       demo server: both dashboards with invented data (not install
 ruff.toml, mypy.ini, .coveragerc, pytest.ini    lint, type-check and test settings
 ```
 
-The dashboard window uses Brave, Chrome, Chromium or Edge (first one found)
-with a separate profile in `%LOCALAPPDATA%\FirewallMate\browser`. If none is
-found, your default browser is used, without a separate profile. A shortcut
+The dashboard window uses Brave, Chrome, Chromium or Edge (first one found),
+with a separate profile for each dashboard in `%LOCALAPPDATA%\FirewallMate`. If none is
+found, your default browser is used, without a separate profile (what that means for
+security stands in [SECURITY.md](SECURITY.md), "Another Windows account on the same PC"). A shortcut
 started as administrator opens nothing and says so: use a double-click. (Where every
 program of your account has those rights anyway, it does open one, from Program Files.)
 
