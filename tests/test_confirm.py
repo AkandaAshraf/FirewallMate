@@ -14,7 +14,7 @@ import pytest
 
 import advisor
 import sentinel_app
-from conftest import HELPER_KEY
+from conftest import HELPER_KEY, next_moment
 from ztmon import confirm, core, redact, respond, vpn, web
 
 FAR = "203.0.113.9"
@@ -1414,6 +1414,7 @@ def test_trust_that_does_not_change_reminds_no_more_often_than_the_button(asks, 
 def test_what_firewallmate_says_of_itself_goes_off_the_page_after_a_yes_only(asks, kind):
     sentinel_app._about_itself(kind, "Something about itself", "d", {})
     [event] = sentinel_app._on_page()
+    next_moment()
     body = {"key": event["key"], "hide": True, "as": sentinel_app._hide_as(sentinel_app._mark(event))}
     asks.answers = [confirm.NO, confirm.YES]
     assert asks.post("/api/hide", **body)[0] == 409 and not core.load_settings()["hidden"]

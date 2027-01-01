@@ -67,6 +67,14 @@ def snap():
     return copy.deepcopy(BASE)
 
 
+def next_moment():
+    """Waits until the clock shows another time. Python before 3.13 on Windows reads it in steps of about 16 ms, and two
+    lines of the history that are written within one step have no order."""
+    now = time.time()
+    while time.time() == now:
+        time.sleep(0.001)
+
+
 @pytest.fixture(scope="module", autouse=True)
 def servers_end_with_their_file():
     """The web servers that the tests of a file started end after it. Those of hundreds of tests hold more open

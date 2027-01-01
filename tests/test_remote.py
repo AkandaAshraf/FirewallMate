@@ -19,7 +19,7 @@ from types import SimpleNamespace
 import pytest
 
 import sentinel_app as app
-from conftest import LAN_IP, PEER, ZT_IP
+from conftest import LAN_IP, PEER, ZT_IP, next_moment
 from ztmon import core, makers, redact, remote
 from ztmon.remote import Facts, RemoteTools, recognise
 from ztmon.threat import Detector
@@ -438,6 +438,7 @@ def test_stop_closes_it_keeps_it_closed_and_undo_ends_that(page):
     assert "To uninstall it, press Undo" in event["detail"]         # its uninstaller can be closed like the program
     assert watched(page.pc).view()["stopped"][0]["tool"] == "anydesk"       # also after a restart
     before = len(core.read_events())
+    next_moment()
     for _ in range(2):
         assert page.say("read")[0] == 200 and page.state()["remote"]["stopped"][0]["read"] is True
         assert [e["title"] for e in core.read_events()][:-before] == [

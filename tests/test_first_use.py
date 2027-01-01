@@ -16,7 +16,7 @@ from test_evasion import ago, logon
 
 import advisor
 import sentinel_app
-from conftest import PEER
+from conftest import PEER, next_moment
 from ztmon import again, claude_api, core, install, threat
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -383,6 +383,7 @@ def test_a_look_that_is_still_running_does_not_change_what_is_hidden(web, snap, 
 
 def test_a_known_sign_in_is_hidden_until_it_happens_again(web, snap, signed_in):
     [event] = [e for e in signed_in()["events"] if e["kind"] == "remote-logon"]
+    next_moment()
     assert event["hideable"] and hide(web, event["key"])[0] == 200
     state = signed_in()
     assert event["key"] not in [e["key"] for e in state["events"]]

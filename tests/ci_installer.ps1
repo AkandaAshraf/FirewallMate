@@ -135,12 +135,33 @@ $exe = Join-Path $downloads (Split-Path $Setup -Leaf)
 Copy-Item $Setup $exe
 
 # ------------------------------------------------------------------- helpers
+$shells = '^(powershell|pwsh|cmd|wscript|cscript|mshta)\.exe$'
+
+function Get-InstallerStarts($started, $number, $name) {
+    # The names of what the installer started, and what those started. It counts from the installer's own start on.
+    $tree = @{}
+    foreach ($p in ($started | Sort-Object TIME_CREATED)) {
+        if ($tree.ContainsKey([uint32]$p.ParentProcessID)) {
+            $tree[[uint32]$p.ProcessID] = $true
+            Write-Host "    | $($p.ProcessName) $($p.ProcessID), started by $($p.ParentProcessID): $($p.Line)"
+            $p.ProcessName
+        } elseif (-not $tree.Count -and $p.ProcessID -eq $number -and $p.ProcessName -eq $name) {
+            $tree[[uint32]$number] = $true
+        } elseif ($tree.ContainsKey([uint32]$p.ProcessID)) {
+            # Windows gives the number of a program that has ended to another one. That one is not the installer's.
+            $tree.Remove([uint32]$p.ProcessID)
+            Write-Host "    | number $($p.ProcessID) was the installer's and is now $($p.ProcessName), started by $($p.ParentProcessID)"
+        }
+    }
+}
+
 function Invoke-Installer([string[]]$more) {
     # Runs it, and watches its temporary folder and what it starts.
     $log = Join-Path $work 'setup.log'
     Remove-Item $marker -ErrorAction SilentlyContinue      # what an old version loaded does not count
     Register-CimIndicationEvent -Query 'SELECT * FROM Win32_ProcessStartTrace' -SourceIdentifier fm-start
     $folders = @{}
+    $lines = @{}        # the command line of a shell that was started, if it still ran when it was looked at
     try {
         $run = Start-Process $exe -PassThru -WorkingDirectory $downloads `
             -ArgumentList (@('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$log`"") + $more)
@@ -150,23 +171,26 @@ function Invoke-Installer([string[]]$more) {
             foreach ($d in @(Get-ChildItem $env:TEMP -Directory -Filter 'is-*.tmp' -ErrorAction SilentlyContinue)) {
                 if (-not $folders.ContainsKey($d.FullName)) { try { $folders[$d.FullName] = Get-Acl -LiteralPath $d.FullName } catch { } }
             }
+            foreach ($e in @(Get-Event -SourceIdentifier fm-start -ErrorAction SilentlyContinue)) {
+                $number = $e.SourceEventArgs.NewEvent.ProcessID
+                if ($lines.ContainsKey($e.EventIdentifier) -or $e.SourceEventArgs.NewEvent.ProcessName -notmatch $shells) { continue }
+                $lines[$e.EventIdentifier] = "$((Get-CimInstance Win32_Process -Filter "ProcessId=$number" -ErrorAction SilentlyContinue).CommandLine)"
+            }
             Start-Sleep -Milliseconds 100
         }
         if (-not $run.HasExited) { throw 'the installer did not finish in five minutes' }
         Start-Sleep 1
-        $started = @(Get-Event -SourceIdentifier fm-start -ErrorAction SilentlyContinue | ForEach-Object { $_.SourceEventArgs.NewEvent })
+        $started = @(Get-Event -SourceIdentifier fm-start -ErrorAction SilentlyContinue | ForEach-Object {
+            $_.SourceEventArgs.NewEvent | Add-Member -PassThru -Force NoteProperty Line $lines[$_.EventIdentifier] })
     } finally {
         Unregister-Event fm-start
         Get-Event -SourceIdentifier fm-start -ErrorAction SilentlyContinue | Remove-Event
     }
-    $tree = @{ [uint32]$run.Id = $true }
-    $children = foreach ($p in ($started | Sort-Object TIME_CREATED)) {
-        if ($tree.ContainsKey([uint32]$p.ParentProcessID)) { $tree[[uint32]$p.ProcessID] = $true; $p.ProcessName }
-    }
+    $children = Get-InstallerStarts $started $run.Id (Split-Path $exe -Leaf)
     Write-Host "    | started: $(($children | Group-Object | ForEach-Object { "$($_.Name) x$($_.Count)" }) -join ', ')"
     Get-Content $log | Select-String 'task |carried|removed|stopped|installed|NOT|for account' | ForEach-Object { Write-Host "    | $_" }
     Check 'what the installer started was seen' (@($children) -contains 'python.exe')
-    Check 'the installer started no PowerShell or command prompt' (-not @($children | Where-Object { $_ -match '^(powershell|pwsh|cmd|wscript|cscript|mshta)\.exe$' }).Count)
+    Check 'the installer started no PowerShell or command prompt' (-not @($children | Where-Object { $_ -match $shells }).Count)
     Check 'its temporary folder was seen' ($folders.Count -gt 0)
     foreach ($path in $folders.Keys) {
         $writers = @($folders[$path].Access | Where-Object {

@@ -228,6 +228,51 @@ def test_the_script_starts_only_the_installed_python():
     assert re.findall(r"Source: \"([^\"]+)\"; Flags: dontcopy", code) == ["notice.txt"]
 
 
+SETUP_EXE, SETUP_TMP = "FirewallMate-Setup-9.9.9.exe", "FirewallMate-Setup-9.9.9.tmp"
+WITHOUT_SHELL = [(1000, 7, SETUP_EXE), (1100, 1000, SETUP_TMP), (1200, 1100, "python.exe"),
+                 (1300, 1200, "schtasks.exe"), (1301, 1300, "conhost.exe")]
+NAMES = [name for _, _, name in WITHOUT_SHELL[1:]]
+
+
+@pytest.mark.skipif(not (os.name == "nt" or shutil.which("pwsh")), reason="needs PowerShell")
+@pytest.mark.parametrize("starts, counted", [
+    (WITHOUT_SHELL, NAMES),
+    # its own PowerShell is found, also below a program whose number was the installer's before
+    ([*WITHOUT_SHELL, (1400, 1200, "powershell.exe")], [*NAMES, "powershell.exe"]),
+    ([*WITHOUT_SHELL, (1300, 1200, "logman.exe"), (1400, 1300, "cmd.exe")], [*NAMES, "logman.exe", "cmd.exe"]),
+    # the task starts FirewallMate, which has a PowerShell: not the installer's, whatever number Windows gives it
+    ([*WITHOUT_SHELL, (1400, 7, "pythonw.exe"), (1500, 1400, "powershell.exe")], NAMES),
+    ([*WITHOUT_SHELL, (1300, 7, "pythonw.exe"), (1500, 1300, "powershell.exe")], NAMES),
+    ([*WITHOUT_SHELL, (1000, 7, "pythonw.exe"), (1500, 1000, "powershell.exe")], NAMES),
+    # a program that had the installer's number before it, and what that one started
+    ([(1000, 7, "notepad.exe"), (900, 1000, "cmd.exe"), *WITHOUT_SHELL], NAMES),
+    # its own start was not seen: nothing is counted, and the check that python.exe was seen fails
+    (WITHOUT_SHELL[1:], []),
+], ids=["as it is", "a shell", "a shell below a number given again", "another number", "a number given again",
+        "its own number given again", "its number was another's before", "own start not seen"])
+def test_the_installer_check_counts_what_the_installer_started(tmp_path, starts, counted):
+    """2.3.1 was held back by this check: it counted a program that Windows had given the number of an ended one."""
+    rows = ", ".join(f"@({number}, {parent}, '{name}')" for number, parent, name in starts)
+    script = tmp_path / "count.ps1"
+    here = ROOT / "tests"
+    script.write_text(f"""$ErrorActionPreference = 'Stop'
+. (& '{here / "ps" / "Import-Functions.ps1"}' -ScriptPath '{here / "ci_installer.ps1"}' -Names 'Get-InstallerStarts')
+$at = 100
+$started = foreach ($row in {rows}) {{
+    $at--       # not in the order of their time
+    [pscustomobject]@{{ TIME_CREATED = [uint64](200 - $at); ProcessID = [uint32]$row[0]
+                       ParentProcessID = [uint32]$row[1]; ProcessName = $row[2]; Line = '' }}
+}}
+[array]::Reverse($started)
+'counted: ' + (@(Get-InstallerStarts $started 1000 '{SETUP_EXE}') -join ',')
+""", encoding="utf-8-sig")
+    shell = core.POWERSHELL if os.name == "nt" else shutil.which("pwsh")
+    done = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+                          capture_output=True, encoding="utf-8", errors="replace", timeout=60, check=False)
+    said = re.findall(r"^counted: (.*?)\r?$", done.stdout, re.MULTILINE)
+    assert said == [",".join(counted)], done.stdout + done.stderr
+
+
 def test_an_update_leaves_the_version_before_whole_until_all_of_the_new_one_is_there(staged):
     """An update that was cut off left tasks that point to a program that is gone, and nobody was told.
     What the installer really does then is tried in tests/ci_installer.ps1."""
