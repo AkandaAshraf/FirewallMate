@@ -138,7 +138,9 @@ def test_the_token_goes_to_no_other_address_that_an_answer_names(tmp_path, liste
 
 
 @needs_powershell
-@pytest.mark.parametrize("status, length", [("", 24), ("Stopped", 24), ("Running", 5000)])
+@pytest.mark.parametrize("status, length", [
+    pytest.param("", 24, marks=pytest.mark.skipif(os.name != "nt", reason="asks Windows for a service that it lacks")),
+    ("Stopped", 24), ("Running", 5000)])
 def test_no_file_is_read_without_the_service_or_when_it_is_too_long(tmp_path, listener, status, length):
     port, heard = listener
     out = collect(tmp_path, port, 70, [("127.0.0.1", 70)], status, length)
