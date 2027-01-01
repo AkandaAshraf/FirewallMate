@@ -945,11 +945,11 @@ that the AI was changed.
 - FirewallMate asks Windows once an hour, and each time it has something to tell. What is switched off and on again
   between two of these moments is not noticed.
 
-## What was checked for 2.3.1, and what was not
+## What was checked for 2.3.2, and what was not
 
 Nobody outside this project has reviewed it. AI sessions read the whole program, and later its repairs. Scanners for
 code, for the packages that come along and for secrets looked at the source, and on GitHub the installer installs,
-updates and uninstalls on two Windows servers. **Two checks were not done for 2.3.1:** a deep security scan of the code
+updates and uninstalls on two Windows servers. **Two checks were not done for 2.3.2:** a deep security scan of the code
 after the last repairs, and a list of tries by hand on a Windows test machine, among them the uninstall.
 The README has more [known limits](README.md#known-limits).
 
@@ -999,9 +999,9 @@ statement is the stronger check, and strongest when it also has to name the
 workflow and the tag:
 
 ```powershell
-gh attestation verify FirewallMate-Setup-2.3.1.exe --repo AkandaAshraf/FirewallMate `
+gh attestation verify FirewallMate-Setup-2.3.2.exe --repo AkandaAshraf/FirewallMate `
   --signer-workflow AkandaAshraf/FirewallMate/.github/workflows/release.yml `
-  --source-ref refs/tags/v2.3.1
+  --source-ref refs/tags/v2.3.2
 ```
 
 Since 31 December 2026 GitHub keeps what is published here as it is: the files of a

@@ -1,4 +1,4 @@
-## FirewallMate 2.3.1: strangers in the same network, and warnings that say what they mean
+## FirewallMate 2.3.2: strangers in the same network, and warnings that say what they mean
 
 **Not a finished product: use it at your own risk, and review the code first.**
 
@@ -9,20 +9,20 @@ than you should have been. And Automatic could still block an address that your 
 your account could misuse FirewallMate to get administrator rights. Versions 2.0.0 and 2.0.1 from the one-file installer
 have another one, which 2.1.0 closed.
 
-Download `FirewallMate-Setup-2.3.1.exe` below and double-click it, also to update.
+Download `FirewallMate-Setup-2.3.2.exe` below and double-click it, also to update.
 It is **not signed**, so Windows warns about an unknown publisher, and an antivirus may
 hold it back for a closer look, because few people have downloaded it yet. Do not switch
 off either of them; check the file instead:
 
 ```powershell
-Get-FileHash FirewallMate-Setup-2.3.1.exe -Algorithm SHA256      # compare with the .sha256 file
-gh attestation verify FirewallMate-Setup-2.3.1.exe --repo AkandaAshraf/FirewallMate `
+Get-FileHash FirewallMate-Setup-2.3.2.exe -Algorithm SHA256      # compare with the .sha256 file
+gh attestation verify FirewallMate-Setup-2.3.2.exe --repo AkandaAshraf/FirewallMate `
   --signer-workflow AkandaAshraf/FirewallMate/.github/workflows/release.yml `
-  --source-ref refs/tags/v2.3.1
+  --source-ref refs/tags/v2.3.2
 ```
 
-`FirewallMate-2.3.1.zip` holds the source, for those who bring their own
-Python 3.11 or newer, installed for all users. `FirewallMate-2.3.1-clamav.txt`
+`FirewallMate-2.3.2.zip` holds the source, for those who bring their own
+Python 3.11 or newer, installed for all users. `FirewallMate-2.3.2-clamav.txt`
 says what a ClamAV scan of these files gave; one scan cannot prove that a file is safe.
 
 ## In a network with strangers
@@ -143,7 +143,12 @@ that are left for a later version. Many of these faults are in 2.3.0 too. The re
 AI sessions read them again before the release; what they found is repaired too, or small and left for later. Scanners
 for code, for the packages that come along and for secrets found nothing that called for a repair.
 
-**Two checks were not done for 2.3.1:** a deep security scan of the code after the last repairs, and a list of tries by
+**There is a tag v2.3.1, but that version was never published.** Two checks on GitHub failed for it, one of them in both
+tries. What was found points to the checks and not to the program: one could count a program of somebody else as started
+by the installer, and the other needed a finer clock than Python 3.11 and 3.12 have on Windows. Both are repaired here.
+Apart from the version number the program is the same as 2.3.1.
+
+**Two checks were not done for 2.3.2:** a deep security scan of the code after the last repairs, and a list of tries by
 hand on a Windows test machine, among them the uninstall.
 
 The installer is tried on Windows Server 2022 and 2025, also as an update of 1.5.0, 1.6.0, 2.0.0,

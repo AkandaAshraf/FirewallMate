@@ -122,7 +122,7 @@ never committed: the head of `tools/local_ci.py` says how.
 
 `tools\hooks.py` copies the hooks into the git folder, so git does not run those
 that a branch brings. Run it again when `.githooks` has changed and you know the
-change; a push says when it did. If you switched them on before 2.3.1, with
+change; a push says when it did. If you switched them on before 2.3.2, with
 `git config core.hooksPath .githooks`, run it once too: with that setting a
 branch of somebody else runs its own hooks as soon as you switch to it.
 

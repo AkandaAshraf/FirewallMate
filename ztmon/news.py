@@ -7,7 +7,7 @@ page says it in a few words; the whole notes are on GitHub with each release.
 from __future__ import annotations
 
 NEWS: dict[str, tuple[str, ...]] = {
-    "2.3.1": (
+    "2.3.2": (
         "\"Was that you?\" Before a change that makes FirewallMate watch less or lets something in, it asks you in a "
         "window of its own, which ordinary programs cannot press.",
         "FirewallMate is started again if it is ended or stands still, and tells you from when to when nobody watched.",
