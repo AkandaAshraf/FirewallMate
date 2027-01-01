@@ -1,13 +1,13 @@
 firewallmate-patterns signed 1
-key 7b8a58da2c14957c dfdf62117b24c92cf79e3fd84cc1d56a75730696adf0000e3770b80a5e6e6b7f240650d38d6b871ead96a6f0a5ed8f60758686e58b8c6b12a2b1c3a8d3c9290f
+key 7b8a58da2c14957c e135ae2b24acd7e0081636fb2ada4e8783c1292cd2b5f3eb5482a2d084344e2ff37dd46a14bcd9c32bdd627beca4cc5f27cbc37eaf7f57fcddf2b372a879f201
 
 {
  "what": "firewallmate-patterns",
  "format": 1,
  "epoch": 0,
- "version": 3,
- "made": "2026-12-30",
- "expires": "2027-01-29",
+ "version": 4,
+ "made": "2026-12-31",
+ "expires": "2027-01-30",
  "needs": "2.0.0",
  "entries": [
   {
@@ -15,7 +15,7 @@ key 7b8a58da2c14957c dfdf62117b24c92cf79e3fd84cc1d56a75730696adf0000e3770b80a5e6
    "kind": "program",
    "severity": "warning",
    "name": "ngrok",
-   "text": "A tunnel program: it makes a program on this PC reachable from the internet, past the router and the firewall. Developers use it, and so do intruders. If you did not start it yourself, find out who did, and scan this PC with your antivirus.",
+   "text": "A program with the name of ngrok runs. ngrok is a tunnel program: it makes a program on a PC reachable from the internet, past the router and the firewall. Developers use it, and so do intruders. If you did not start it yourself, find out who did, and scan this PC with your antivirus.",
    "files": [
     "ngrok"
    ]
@@ -25,7 +25,7 @@ key 7b8a58da2c14957c dfdf62117b24c92cf79e3fd84cc1d56a75730696adf0000e3770b80a5e6
    "kind": "program",
    "severity": "warning",
    "name": "cloudflared (Cloudflare Tunnel)",
-   "text": "A tunnel program: it makes services on this PC reachable from the internet, past the router and the firewall. Used for honest work and by intruders alike. If you did not start it yourself, find out who did, and scan this PC with your antivirus.",
+   "text": "A program with the name of cloudflared runs. cloudflared is a tunnel program: it makes services on a PC reachable from the internet, past router and firewall. Used for honest work and by intruders alike. If you did not start it yourself, find out who did, and scan this PC with your antivirus.",
    "files": [
     "cloudflared"
    ]
@@ -45,7 +45,7 @@ key 7b8a58da2c14957c dfdf62117b24c92cf79e3fd84cc1d56a75730696adf0000e3770b80a5e6
    "kind": "program",
    "severity": "warning",
    "name": "frp (fast reverse proxy)",
-   "text": "A reverse proxy: it makes a program on this PC reachable through a server on the internet. It is named in many reports about break-ins. If you did not start it yourself, find out who did, and scan this PC with your antivirus.",
+   "text": "A program with the name of frp runs. frp is a reverse proxy: it makes a program on a PC reachable through a server on the internet. It is named in many reports about break-ins. If you did not start it yourself, find out who did, and scan this PC with your antivirus.",
    "files": [
     "frpc",
     "frps"
@@ -56,7 +56,7 @@ key 7b8a58da2c14957c dfdf62117b24c92cf79e3fd84cc1d56a75730696adf0000e3770b80a5e6
    "kind": "program",
    "severity": "warning",
    "name": "Plink (PuTTY command line)",
-   "text": "The command line part of PuTTY. It can open an SSH tunnel through which somebody outside reaches this PC. Administrators use it too, and another program can have the same file name. If you did not start it yourself, find out who did, and scan this PC with your antivirus.",
+   "text": "A program with the name of Plink runs. Plink is the command line part of PuTTY. It can open an SSH tunnel through which somebody outside reaches a PC. Administrators use it too. If you did not start it yourself, find out who did, and scan this PC with your antivirus.",
    "files": [
     "plink"
    ]
@@ -66,7 +66,7 @@ key 7b8a58da2c14957c dfdf62117b24c92cf79e3fd84cc1d56a75730696adf0000e3770b80a5e6
    "kind": "program",
    "severity": "info",
    "name": "Microsoft dev tunnels",
-   "text": "A tunnel program for developers: it makes a program on this PC reachable from the internet. If you do not develop software, find out who started it.",
+   "text": "A program with the name of devtunnel runs. devtunnel is a tunnel program for developers: it makes a program on a PC reachable from the internet. If you do not develop software, find out who started it.",
    "files": [
     "devtunnel"
    ]
@@ -76,7 +76,7 @@ key 7b8a58da2c14957c dfdf62117b24c92cf79e3fd84cc1d56a75730696adf0000e3770b80a5e6
    "kind": "program",
    "severity": "info",
    "name": "Visual Studio Code tunnel",
-   "text": "The part of Visual Studio Code that lets its owner work on this PC from elsewhere, through a tunnel. If you did not switch that on, find out who did.",
+   "text": "A program with the name of code-tunnel runs. That is the part of Visual Studio Code that lets its owner work on a PC from elsewhere, through a tunnel. If you did not switch that on, find out who did.",
    "files": [
     "code-tunnel"
    ]
@@ -86,7 +86,7 @@ key 7b8a58da2c14957c dfdf62117b24c92cf79e3fd84cc1d56a75730696adf0000e3770b80a5e6
    "kind": "program",
    "severity": "warning",
    "name": "MeshCentral agent",
-   "text": "The agent of MeshCentral, a remote management program: whoever runs the server can see and control this PC. Honest helpers use it, and so do intruders. If you did not start it yourself, find out who did, and scan this PC with your antivirus.",
+   "text": "A program with the name of the MeshCentral agent runs. MeshCentral is a remote management program: whoever runs the server can see and control the PC. Honest helpers use it, and so do intruders. If you did not start it yourself, find out who did, and scan this PC with your antivirus.",
    "files": [
     "meshagent"
    ],
@@ -99,7 +99,7 @@ key 7b8a58da2c14957c dfdf62117b24c92cf79e3fd84cc1d56a75730696adf0000e3770b80a5e6
    "kind": "program",
    "severity": "warning",
    "name": "Tactical RMM agent",
-   "text": "The agent of a remote management program: whoever runs the server can run commands on this PC and control it. If you did not start it yourself, find out who did, and scan this PC with your antivirus.",
+   "text": "A program with the name of the Tactical RMM agent runs. Tactical RMM is a remote management program: whoever runs the server can run commands on the PC and control it. If you did not start it yourself, find out who did, and scan this PC with your antivirus.",
    "files": [
     "tacticalrmm"
    ]
@@ -122,7 +122,7 @@ key 7b8a58da2c14957c dfdf62117b24c92cf79e3fd84cc1d56a75730696adf0000e3770b80a5e6
    "kind": "program",
    "severity": "warning",
    "name": "Radmin Server",
-   "text": "A remote control program: whoever knows its password can see and control this PC. If you did not start it yourself, find out who did, and scan this PC with your antivirus.",
+   "text": "A program with the name of Radmin Server runs. Radmin is a remote control program: whoever knows its password can see and control the PC. If you did not start it yourself, find out who did, and scan this PC with your antivirus.",
    "files": [
     "rserver3"
    ],
@@ -135,7 +135,7 @@ key 7b8a58da2c14957c dfdf62117b24c92cf79e3fd84cc1d56a75730696adf0000e3770b80a5e6
    "kind": "program",
    "severity": "info",
    "name": "NinjaOne agent",
-   "text": "The agent of a remote management service that companies use for their PCs: whoever manages it can control this PC. On a private PC, find out who installed it.",
+   "text": "A program with the name of the NinjaOne agent runs. NinjaOne is a remote management service that companies use for their PCs: whoever manages it can control the PC. On a private PC, find out who installed it.",
    "files": [
     "ninjarmmagent"
    ]
@@ -145,7 +145,7 @@ key 7b8a58da2c14957c dfdf62117b24c92cf79e3fd84cc1d56a75730696adf0000e3770b80a5e6
    "kind": "program",
    "severity": "info",
    "name": "Parsec",
-   "text": "A program for playing and working on a PC from elsewhere: it can let somebody else see and control this PC. If you do not use it yourself, find out who started it.",
+   "text": "A program with the name of Parsec runs. Parsec is for playing and working on a PC from elsewhere: it can let somebody else see and control the PC. If you do not use it yourself, find out who started it.",
    "files": [
     "parsecd"
    ]
@@ -155,7 +155,7 @@ key 7b8a58da2c14957c dfdf62117b24c92cf79e3fd84cc1d56a75730696adf0000e3770b80a5e6
    "kind": "program",
    "severity": "warning",
    "name": "LiteManager server",
-   "text": "A remote control program: whoever knows its password can see and control this PC. It is named in reports about break-ins. If you did not start it yourself, find out who did, and scan this PC with your antivirus.",
+   "text": "A program with the name of LiteManager runs. LiteManager is a remote control program: whoever knows its password can see and control the PC. It is named in reports about break-ins. If you did not start it yourself, find out who did, and scan this PC with your antivirus.",
    "files": [
     "romserver"
    ],
@@ -168,7 +168,7 @@ key 7b8a58da2c14957c dfdf62117b24c92cf79e3fd84cc1d56a75730696adf0000e3770b80a5e6
    "kind": "program",
    "severity": "warning",
    "name": "PsExec service",
-   "text": "The service that PsExec starts on a PC to run commands there, from another computer or from this PC itself. Somebody is running commands on this PC with it, or did so a moment ago. If that is not you, treat it as a break-in.",
+   "text": "A program with the name of the PsExec service runs. PsExec starts that service on a PC to run commands there, from another computer or from the PC itself. Then somebody runs commands here now, or did so a moment ago. If that is not you, treat it as a break-in.",
    "files": [
     "psexesvc"
    ]
@@ -191,7 +191,7 @@ key 7b8a58da2c14957c dfdf62117b24c92cf79e3fd84cc1d56a75730696adf0000e3770b80a5e6
    "kind": "program",
    "severity": "warning",
    "name": "mimikatz",
-   "text": "A program that reads passwords out of the memory of Windows. On a PC that is not used for security tests it means a break-in: disconnect the PC from the network and change your passwords from another device.",
+   "text": "A program with the name of mimikatz runs. mimikatz reads passwords out of the memory of Windows. On a PC that is not used for security tests, treat it as a break-in: disconnect the PC from the network and change your passwords from another device.",
    "files": [
     "mimikatz"
    ],
@@ -204,7 +204,7 @@ key 7b8a58da2c14957c dfdf62117b24c92cf79e3fd84cc1d56a75730696adf0000e3770b80a5e6
    "kind": "program",
    "severity": "info",
    "name": "rclone",
-   "text": "A program that copies files to cloud storage. Good for backups; it is also what many extortion gangs use to carry data away. If you did not set it up, find out who did.",
+   "text": "A program with the name of rclone runs. rclone copies files to cloud storage. Good for backups; it is also what many extortion gangs use to carry data away. If you did not set it up, find out who did.",
    "files": [
     "rclone"
    ]
@@ -339,6 +339,172 @@ key 7b8a58da2c14957c dfdf62117b24c92cf79e3fd84cc1d56a75730696adf0000e3770b80a5e6
    "text": "A program with the name of SharpHound runs. SharpHound collects who may do what in a company network, to find a way to the most powerful account. Testers use it, and so do intruders. If you did not start it yourself, find out who did, and scan this PC with your antivirus.",
    "files": [
     "sharphound"
+   ]
+  },
+  {
+   "id": "spy-by-messenger",
+   "kind": "program",
+   "severity": "warning",
+   "name": "File name of CHOSEN BRICK or HEAVYGRAM",
+   "text": "A program with the name of a known spyware runs. The FBI and the NCSC report it: the sender often claims to be somebody you know, or the support of the messenger. Take this PC off the network, get help, and change your passwords from another device. A scan that finds nothing is no proof.",
+   "files": [
+    "smqdservice",
+    "smdqservice",
+    "whatssapp",
+    "telegram_authenticator"
+   ]
+  },
+  {
+   "id": "folder-spy-by-messenger",
+   "kind": "path",
+   "severity": "warning",
+   "name": "Folder of CHOSEN BRICK or HEAVYGRAM",
+   "contains": [
+    "\\smqdservicepackages\\",
+    "\\microsoftdistribution\\sysmain\\",
+    "\\zlibdate\\cachedfiles\\",
+    "\\programdata\\ssh-cache-default\\",
+    "\\programdata\\drivers\\micdriver\\",
+    "\\programdata\\drivers\\whatsapp\\"
+   ],
+   "text": "This program runs from a folder that the FBI names as a place of a spyware. That spyware reads messages and mail and takes pictures of the screen. Take this PC off the network and get help. A scan that finds nothing is no proof, because that spyware makes the scanner skip its folders."
+  },
+  {
+   "id": "folder-imitation",
+   "kind": "path",
+   "severity": "warning",
+   "name": "Folder that imitates a protected one",
+   "contains": [
+    ":\\windows \\"
+   ],
+   "text": "The folder of this program is called like the folder of Windows, with a space at the end. Attackers make such a folder so that Windows gives a program full rights without asking. Honest programs are not normally installed there. Take this PC off the network and scan it with your antivirus."
+  },
+  {
+   "id": "remote-syncro",
+   "kind": "program",
+   "severity": "warning",
+   "name": "Syncro agent",
+   "text": "A program with the name of the Syncro agent runs. Companies use Syncro to look after PCs and to control them from afar. The FBI also saw it with callers who pretend to be from the IT department. If you or your company did not install it, find out who did, and scan this PC with your antivirus.",
+   "files": [
+    "syncro.service.runner",
+    "syncro.app.runner",
+    "syncrolive.service.runner",
+    "syncrolive.agent.runner"
+   ]
+  },
+  {
+   "id": "remote-ehorus",
+   "kind": "program",
+   "severity": "warning",
+   "name": "eHorus (Pandora RC) agent",
+   "text": "A program with the name of eHorus runs. eHorus, now called Pandora RC, lets somebody see and control a PC from afar. Honest companies use it, and ransomware groups have used it too. If you or your company did not install it, find out who did, and scan this PC with your antivirus.",
+   "starts": [
+    "ehorus"
+   ]
+  },
+  {
+   "id": "tool-dcontrol",
+   "kind": "program",
+   "severity": "warning",
+   "name": "dControl",
+   "text": "A program with the name of dControl runs. dControl puts the virus scanner of Microsoft out of action. Some people do that on purpose, and ransomware groups do it before they strike. If you did not start it yourself, find out who did, look whether your virus scanner still works, and scan this PC.",
+   "files": [
+    "dcontrol",
+    "defendercontrol"
+   ]
+  },
+  {
+   "id": "tool-nirsoft-passwords",
+   "kind": "program",
+   "severity": "warning",
+   "name": "Password viewer of NirSoft",
+   "text": "A program with the name of a password viewer of NirSoft runs. Such a viewer shows passwords that are saved on a PC. That helps after a lost password, and thieves use it too. If you did not start it yourself, scan this PC with your antivirus, and change your passwords from another device.",
+   "files": [
+    "webbrowserpassview",
+    "mailpv",
+    "iepv",
+    "routerpassview"
+   ]
+  },
+  {
+   "id": "tool-xmrig",
+   "kind": "program",
+   "severity": "warning",
+   "name": "XMRig",
+   "text": "A program with the name of XMRig runs. XMRig makes digital money with the power of a PC. Some people do that themselves. Intruders install it too, and then the money is theirs. If you did not start it yourself, find out who did, and scan this PC with your antivirus.",
+   "files": [
+    "xmrig"
+   ]
+  },
+  {
+   "id": "tool-rootkit-hunters",
+   "kind": "program",
+   "severity": "warning",
+   "name": "GMER or PCHunter",
+   "text": "A program with the name of GMER or PCHunter runs. Both look deep into Windows and can end protected programs. Experts clean PCs with them, and ransomware groups get rid of the virus scanner. If you did not start it yourself, find out who did, and look whether your virus scanner still works.",
+   "files": [
+    "gmer",
+    "pchunter",
+    "pchunter32",
+    "pchunter64"
+   ]
+  },
+  {
+   "id": "tool-share-search",
+   "kind": "program",
+   "severity": "warning",
+   "name": "SharpShares or Snaffler",
+   "text": "A program with the name of SharpShares or Snaffler runs. Both search the shared folders of a company for files worth taking. Testers use them, and so do ransomware groups. They do not belong on a home PC. If you did not start it yourself, find out who did, and scan this PC with your antivirus.",
+   "files": [
+    "sharpshares",
+    "snaffler"
+   ]
+  },
+  {
+   "id": "tool-network-search",
+   "kind": "program",
+   "severity": "warning",
+   "name": "fscan or nbtscan",
+   "text": "A program with the name of fscan or nbtscan runs. Both look for the other computers in a network and for what is open on them. Administrators use such tools, and so do intruders who look where to go next. If you did not start it yourself, find out who did, and scan this PC with your antivirus.",
+   "files": [
+    "fscan",
+    "nbtscan"
+   ]
+  },
+  {
+   "id": "tool-network-signin",
+   "kind": "program",
+   "severity": "warning",
+   "name": "CrackMapExec or Kerbrute",
+   "text": "A program with the name of CrackMapExec or Kerbrute runs. Both try accounts and passwords all over a company network. Testers use them, and so do ransomware groups. On a home PC they have no place. If you did not start it yourself, find out who did, and scan this PC with your antivirus.",
+   "files": [
+    "crackmapexec"
+   ],
+   "starts": [
+    "kerbrute"
+   ]
+  },
+  {
+   "id": "tool-impacket",
+   "kind": "program",
+   "severity": "warning",
+   "name": "Impacket tool",
+   "text": "A program with the name of a tool from Impacket runs. Such tools take the passwords of a company network or run commands on its computers. Testers use them, and so do ransomware groups. If you did not start it yourself, find out who did, and scan this PC with your antivirus.",
+   "files": [
+    "secretsdump",
+    "wmiexec"
+   ]
+  },
+  {
+   "id": "tool-potato",
+   "kind": "program",
+   "severity": "warning",
+   "name": "Potato tool for full rights",
+   "text": "A program with the name of JuicyPotato, BadPotato or GodPotato runs. These tools have one purpose: full rights over Windows for somebody who was not given them. Testers use them, and so do intruders who are in already. If you did not start it yourself, treat it as a break-in.",
+   "starts": [
+    "juicypotato",
+    "badpotato",
+    "godpotato"
    ]
   }
  ]

@@ -127,6 +127,20 @@ def test_the_text_of_a_published_entry_can_change_and_a_new_general_name_cannot_
     assert "anybody's" in doubts({**row(), "entry": {**new, "id": "tool-other"}}, entries=[])     # of no use elsewhere
 
 
+def test_the_text_of_a_published_entry_can_change_also_for_a_program_that_people_have():
+    old = {**ENTRY, "id": "tool-old", "severity": "info", "files": ["7z"]}
+    text = "This looks like Extool. Another program can have this name too."
+    here = frozenset({"on-this-one", "7z"})
+    assert doubts({**row(), "entry": {**old, "text": text}}, here=here, entries=[old]) == ""
+    for more, said in (({"files": ["7z", "notepad"]}, "a program named notepad"),
+                       ({"starts": ["on-this"]}, "named on-this-one"),
+                       ({"severity": "warning"}, "a program named 7z"), ({"id": "tool-other"}, "a program named 7z")):
+        there = [] if "id" in more else [old]
+        assert said in doubts({**row(), "entry": {**old, "text": text, **more}}, here=here, entries=there), more
+    warned = {**old, "severity": "warning"}
+    assert doubts({**row(), "entry": {**warned, "text": text}}, here=here, entries=[warned]) == ""
+
+
 def test_general_words_are_seen_when_they_are_written_together():
     for name in ("netscan", "remote_netscan64", "portscanner", "agentmonitor", "x", "client32", "Password-List"):
         assert rounds.ordinary(name), name

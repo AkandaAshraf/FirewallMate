@@ -332,6 +332,10 @@ def on_this_pc() -> frozenset[str]:
     return frozenset(found)
 
 
+def _finds(entry: patterns.Entry, name: str) -> bool:
+    return bool(patterns.program_match(entry, f"c:\\program files\\x\\{name}.exe", remote.Facts()))
+
+
 def doubts(row: Any, database: patterns.Database, common: frozenset[str], here: frozenset[str],
            now: float | None = None) -> list[str]:
     """Why this part of a batch should not go out. None: it is good as far as a program can tell."""
@@ -397,9 +401,10 @@ def doubts(row: Any, database: patterns.Database, common: frozenset[str], here: 
             found.append(f"{name}: {there}")
     found += [f"{product}: the program knows it as {tool.name}" for product in entry.products
               if (tool := remote.recognise("c:\\x\\a.exe", remote.Facts(product=product)))]
+    # The same goes for a program that the entry finds already, unless the note about it is to become a warning.
+    told = before if before and (before.severity, entry.severity) != ("info", "warning") else None
     for names, words in ((common, "many people have a program named"), (here, "a program on this PC is named")):
-        met = sorted(n for n in names
-                     if patterns.program_match(entry, f"c:\\program files\\x\\{n}.exe", remote.Facts()))
+        met = sorted(n for n in names if _finds(entry, n) and not (told and _finds(told, n)))
         if met:
             found.append(f"{words} {met[0]}")
     taken = {(e.kind, value) for e in others for value in (*e.ports, *e.contains, *e.networks)}
