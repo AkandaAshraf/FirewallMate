@@ -9,7 +9,7 @@ param(
     [Parameter(Mandatory)][string]$Repo,
     [Parameter(Mandatory)][int]$Port,
     [Parameter(Mandatory)][string]$Key,
-    [int]$TimeoutMs = 1500,
+    [int]$TimeoutMs = 0,      # else as long as the script itself waits
     [int]$NoPort = 0          # so many times Windows has no port when a script knocks
 )
 $ErrorActionPreference = 'Stop'
@@ -33,8 +33,12 @@ foreach ($name in 'launch.ps1', 'restart.ps1') {
     $answers = [ordered]@{}
     $script:refusals = $NoPort
 
-    $answers.state = Test-Dashboard -Port $Port -Key $Key -TimeoutMs $TimeoutMs
-    $answers.withoutKey = Test-Dashboard -Port $Port -Key '' -TimeoutMs $TimeoutMs
+    $limit = @{}
+    if ($TimeoutMs) { $limit.TimeoutMs = $TimeoutMs }
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $answers.state = Test-Dashboard -Port $Port -Key $Key @limit
+    $answers.tookMs = $clock.ElapsedMilliseconds
+    $answers.withoutKey = Test-Dashboard -Port $Port -Key '' @limit
     $answers.nonces = @((New-Nonce), (New-Nonce))
     # a published test vector for HMAC-SHA256
     $answers.hmac = Get-HmacHex -Key 'key' -Message 'The quick brown fox jumps over the lazy dog'
