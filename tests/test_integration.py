@@ -553,14 +553,21 @@ def test_findings_are_written_to_the_history_file(sentinel):
 
 
 def test_acknowledge_makes_current_findings_report_again(sentinel):
-    log = sentinel.data / "events.jsonl"
-    before = log.read_text(encoding="utf-8").count("\n") if log.exists() else 0
+    # Serious findings have a file of their own, and a PC may have none but those.
+    logs = [sentinel.data / name for name in ("events.jsonl", "alerts.jsonl")]
+
+    def written() -> list[str]:
+        """The keys in the history. Not what the tests before did on the page, which is there too."""
+        rows = [json.loads(line) for log in logs if log.exists()
+                for line in log.read_text(encoding="utf-8").splitlines()]
+        return [row["key"] for row in rows if row["kind"] != "response"]
+    before = len(written())
     _, state = sentinel.json("/api/state")
     if not state["events"]:
         pytest.skip("this machine currently has no findings to re-report")
     assert sentinel.json("/api/acknowledge", method="POST", body={})[0] == 200
-    wait_for_next_pass(sentinel, passes=2)
-    assert log.read_text(encoding="utf-8").count("\n") > before
+    later = wait_for_next_pass(sentinel, passes=2)
+    assert len(written()) > before, f"{[[e['key'] for e in was['events']] for was in (state, later)]}"
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="only Windows has such locks")
