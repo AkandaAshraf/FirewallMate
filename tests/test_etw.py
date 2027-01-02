@@ -969,23 +969,29 @@ def folder_held(path):
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows' files")
 def test_a_folder_that_is_held_does_not_hold_up_the_look_at_other_programs(tmp_path, monkeypatch):
-    held, seen = tmp_path / "held", etw.Programs()
+    """Both answers are there while somebody else still waits for that folder. Windows can end the waiting by itself
+    after some seconds, so a PC that stood still for so long is tried again, with nothing known from before."""
+    held = tmp_path / "held"
     (held / "a~1").mkdir(parents=True)
     shutil.copyfile(core._system_directory() / "PING.EXE", held / "a~1" / "tool.exe")
-    monkeypatch.setattr(etw, "_long", etw._InFull())
-    child = subprocess.Popen([str(held / "a~1" / "tool.exe"), "-n", "60", "127.0.0.1"], stdout=subprocess.DEVNULL,
+    child = subprocess.Popen([str(held / "a~1" / "tool.exe"), "-n", "600", "127.0.0.1"], stdout=subprocess.DEVNULL,
                              creationflags=subprocess.CREATE_NO_WINDOW)
     try:
-        with folder_held(held):
-            waits = threading.Thread(target=etw._full, args=(str(held / "a~1" / "tool.exe"),), daemon=True)
-            waits.start()
-            waits.join(0.5)
-            began = time.perf_counter()
-            assert seen.path(child.pid).lower().endswith("\\a~1\\tool.exe")
-            assert seen.path(os.getpid()).lower() == etw._image(os.getpid()).lower() != ""
-            took, waited = time.perf_counter() - began, waits.is_alive()
-        waits.join(60)
-        assert not waited or took < 30         # without the limit: for as long as it is held
+        for _ in range(3):
+            seen = etw.Programs()
+            monkeypatch.setattr(etw, "_long", etw._InFull())
+            with folder_held(held):
+                waits = threading.Thread(target=etw._full, args=(str(held / "a~1" / "tool.exe"),), daemon=True)
+                waits.start()
+                waits.join(0.5)
+                keeps = waits.is_alive()
+                assert seen.path(child.pid).lower().endswith("\\a~1\\tool.exe")
+                assert seen.path(os.getpid()).lower() == etw._image(os.getpid()).lower() != ""
+                still = waits.is_alive()
+            waits.join(60)
+            if still or not keeps:
+                break
+        assert still or not keeps               # without the limit: not before it is let go
     finally:
         child.kill()
         child.wait()

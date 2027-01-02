@@ -252,12 +252,15 @@ def why_once_connected() -> str:
 
 @pytest.mark.parametrize("says", [b"", page(b"20.1.", announced=500), b"HTTP/1.1 200 OK\r\nX-More: "])
 def test_a_server_that_says_nothing_more_is_given_up(online, monkeypatch, says):
+    hung_up = []
+
     def silent(conn, asked):
         conn.sendall(says)
-        server.over.wait(60)
+        if not server.over.wait(60):
+            hung_up.append(1)
     monkeypatch.setattr(fetch_lists, "QUIET_SECONDS", 0.3)
     server = online("www.spamhaus.org", silent)
-    assert why_once_connected() == "stopped"
+    assert why_once_connected() == "stopped" and hung_up == []      # we gave up, and not the server
 
 
 def test_a_header_without_end_is_not_read_to_the_end(online, monkeypatch):
