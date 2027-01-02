@@ -414,9 +414,9 @@ def test_the_whole_download_has_one_time_limit():
         fetch_lists.within(0.2, never, patterns.URL, 10)
     wait.set()
     assert told.value.reason == "slow"
-    assert fetch_lists.within(5, lambda url, limit: "in time", patterns.URL, 10) == "in time"
+    assert fetch_lists.within(60, lambda url, limit: "in time", patterns.URL, 10) == "in time"
     with pytest.raises(fetch_lists.FetchError) as told:
-        fetch_lists.within(5, lambda url, limit: (_ for _ in ()).throw(fetch_lists.FetchError("proof")), "", 1)
+        fetch_lists.within(60, lambda url, limit: (_ for _ in ()).throw(fetch_lists.FetchError("proof")), "", 1)
     assert told.value.reason == "proof"
 
 

@@ -156,8 +156,8 @@ def test_a_block_ends_on_time_and_again_means_a_new_deadline(dll, clock):
 def test_a_block_ends_by_itself(dll):
     with wfp.Blocks() as blocks:
         blocks.add("192.0.2.7", 0.1)
-        end = time.time() + 5
-        while dll.filters and time.time() < end:    # nobody asks blocks for anything
+        end = time.monotonic() + 60
+        while dll.filters and time.monotonic() < end:    # nobody asks blocks for anything
             time.sleep(0.02)
         assert not dll.filters
 

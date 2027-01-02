@@ -10,6 +10,8 @@ import socket
 import threading
 import time
 
+from patience import LONG
+
 from ztmon import again, web
 
 KEY = "live-server-test-key-" + "q" * 30
@@ -46,7 +48,7 @@ class Stranger:
             except OSError:
                 return
             with conn:
-                conn.settimeout(1.5)
+                conn.settimeout(20)             # until it begins. What it says then comes in one piece, or nearly
                 data = b""
                 try:
                     while b"\r\n\r\n" not in data:
@@ -54,6 +56,7 @@ class Stranger:
                         if not chunk:
                             break
                         data += chunk
+                        conn.settimeout(1.5)
                     # give a client that would send a body the chance to
                     conn.settimeout(0.2)
                     if data:
@@ -73,8 +76,8 @@ class Stranger:
                     pass
 
     def wait_for(self, count: int) -> None:
-        deadline = time.time() + 5
-        while len(self.received) < count and time.time() < deadline:
+        deadline = time.monotonic() + LONG
+        while len(self.received) < count and time.monotonic() < deadline:
             time.sleep(0.05)
         assert len(self.received) >= count, "the stand-in was not asked"
 

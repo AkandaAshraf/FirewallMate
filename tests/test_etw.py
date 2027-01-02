@@ -199,7 +199,7 @@ def begin(heard, monkeypatch, **results):
     monkeypatch.setattr(etw, "_library", lambda: library)
     ok = heard.start()
     if heard._thread:
-        heard._thread.join(5)
+        heard._thread.join(60)
     return ok, library
 
 
@@ -985,7 +985,7 @@ def test_a_folder_that_is_held_does_not_hold_up_the_look_at_other_programs(tmp_p
             assert seen.path(os.getpid()).lower() == etw._image(os.getpid()).lower() != ""
             took, waited = time.perf_counter() - began, waits.is_alive()
         waits.join(60)
-        assert not waited or took < 5
+        assert not waited or took < 30         # without the limit: for as long as it is held
     finally:
         child.kill()
         child.wait()

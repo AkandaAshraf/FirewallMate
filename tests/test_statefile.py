@@ -11,7 +11,8 @@ import time
 import types
 
 import pytest
-from test_fwcheck_windows import hold
+from patience import REAL_SECONDS, REAL_WAIT, HeldFiles
+from test_fwcheck_windows import hold as really_hold
 
 from ztmon import core, faults, statefile, web
 from ztmon.patterns import Patterns
@@ -21,9 +22,23 @@ windows = pytest.mark.skipif(sys.platform != "win32", reason="only Windows has s
 
 
 @pytest.fixture
-def state(tmp_path, monkeypatch):
+def held(monkeypatch):
+    return HeldFiles(monkeypatch)
+
+
+@pytest.fixture
+def hold(held):
+    """As in test_fwcheck_windows.py, and the time is soon over for whoever wants that file."""
+    return lambda path, only_reads=False: held.add(path, really_hold(path, only_reads))
+
+
+def test_nobody_waits_for_longer_than_a_moment():
+    assert 1 <= REAL_SECONDS <= 5 and 1 <= REAL_WAIT <= 5
+
+
+@pytest.fixture
+def state(tmp_path, monkeypatch, held):
     """A state folder with a file for each thing that is tried here."""
-    monkeypatch.setattr(statefile, "SECONDS", 0.3)
     monkeypatch.setattr(core, "DATA", tmp_path)
     monkeypatch.setattr(core, "_waiting", {})
     monkeypatch.setattr(core, "_storage_problems", {})
@@ -68,7 +83,7 @@ WAYS = {
 
 @windows
 @pytest.mark.parametrize("way", WAYS)
-def test_nobody_waits_for_a_held_file_without_end(state, way):
+def test_nobody_waits_for_a_held_file_without_end(state, hold, way):
     name, work = WAYS[way]
     path = getattr(core, name)
     before = path.read_bytes()
@@ -85,11 +100,11 @@ def test_nobody_waits_for_a_held_file_without_end(state, way):
 
 
 @windows
-def test_only_the_first_one_waits_and_after_that_all_goes_on(state, monkeypatch):
+def test_only_the_first_one_waits_and_after_that_all_goes_on(state, held, hold):
     release = hold(core.SETTINGS)
     try:
         raises(lambda: statefile.read_text(core.SETTINGS))
-        monkeypatch.setattr(statefile, "SECONDS", 60.0)
+        held.seconds = 60.0
         begun = time.monotonic()
         for _ in range(20):
             raises(lambda: statefile.read_text(core.SETTINGS))
@@ -110,7 +125,7 @@ def test_only_the_first_one_waits_and_after_that_all_goes_on(state, monkeypatch)
 
 @windows
 @pytest.mark.parametrize("which", ["new", "settings.json"])
-def test_a_file_is_not_put_in_its_place_after_that_was_given_up(state, which):
+def test_a_file_is_not_put_in_its_place_after_that_was_given_up(state, hold, which):
     new = state / "new"
     new.write_text("new", encoding="utf-8")
     before = core.SETTINGS.read_text(encoding="utf-8")
@@ -152,20 +167,20 @@ def _key(path, text):
 
 @windows
 @pytest.mark.parametrize("write", [core._atomic_write, _signed, _key])
-def test_a_file_is_never_lost_while_it_is_put_in_its_place(state, monkeypatch, write):
+def test_a_file_is_never_lost_while_it_is_put_in_its_place(state, monkeypatch, held, hold, write):
     """Windows makes a change that was given up when the file is let go. The new file was then deleted there as the one
     that was left over: neither the old nor the new content was left, and a file that is not there is no error."""
     path, real, holds = core.SETTINGS, core.swap_in, []
 
-    def held(tmp, to):
+    def is_held(tmp, to):
         if not holds:
             holds.append(hold(tmp, only_reads=True))
         real(tmp, to)
-    monkeypatch.setattr(core, "swap_in", held)
+    monkeypatch.setattr(core, "swap_in", is_held)
     try:
         with pytest.raises(OSError, match="holds the file, and the change may still come when it lets go"):
             soon(lambda: write(path, '{"new": 1}'))
-        monkeypatch.setattr(statefile, "SECONDS", 60.0)     # nobody waits a second time
+        held.seconds = 60.0                                 # nobody waits a second time
         with pytest.raises(OSError, match="another program holds the file"):
             soon(lambda: core._atomic_write(path, '{"after": 1}'))      # it does not empty the file on its way
     finally:
@@ -179,7 +194,7 @@ def test_a_file_is_never_lost_while_it_is_put_in_its_place(state, monkeypatch, w
 
 
 @windows
-def test_deleting_a_held_file_costs_a_moment_too(state):
+def test_deleting_a_held_file_costs_a_moment_too(state, hold):
     release = hold(core.SETTINGS)
     try:
         raises(lambda: soon(lambda: statefile.unlink(core.SETTINGS)))
@@ -190,7 +205,7 @@ def test_deleting_a_held_file_costs_a_moment_too(state):
 
 @windows
 @pytest.mark.parametrize("which", ["settings.json", "settings.json.tmp"])
-def test_a_change_that_did_not_begin_leaves_nothing_behind(state, which):
+def test_a_change_that_did_not_begin_leaves_nothing_behind(state, hold, which):
     """Neither the file made for it, nor a turn that nobody gives back."""
     tmp = state / "settings.json.tmp"
     tmp.write_text("new", encoding="utf-8")
@@ -207,22 +222,23 @@ def test_a_change_that_did_not_begin_leaves_nothing_behind(state, which):
     assert core.SETTINGS.read_text(encoding="utf-8") == "{}"
 
 
-def test_who_does_not_get_one_of_two_files_gives_the_other_back(tmp_path, monkeypatch):
-    monkeypatch.setattr(statefile, "SECONDS", 0.2)
+def test_who_does_not_get_one_of_two_files_gives_the_other_back(tmp_path, held):
     a, b = tmp_path / "a", tmp_path / "b"
     for busy, other in (a, b), (b, a):
         a.write_text("a", encoding="utf-8")
         b.write_text("b", encoding="utf-8")
         with statefile._turns.setdefault(os.path.normcase(busy), threading.Lock()):     # somebody else has its turn
+            let_go = held.add(busy)
             raises(lambda: statefile.replace(a, b, finished=True))
             assert statefile.read_text(other) == other.name
+            let_go()
         statefile.replace(a, b, finished=True)
         assert statefile.read_text(b) == "a" and not a.exists()
 
 
 @windows
 @pytest.mark.parametrize("only_reads", [False, True])
-def test_a_full_history_goes_on_while_the_one_before_is_held(state, monkeypatch, only_reads):
+def test_a_full_history_goes_on_while_the_one_before_is_held(state, monkeypatch, hold, only_reads):
     """It cannot be moved aside then, and lines still find their place in it. In the middle of the change Windows lets
     nobody write to it: then they wait."""
     core.EVENTS_LOG.write_text('{"old": 1}\n' * 40, encoding="utf-8")
@@ -245,7 +261,7 @@ def test_a_full_history_goes_on_while_the_one_before_is_held(state, monkeypatch,
 
 
 @windows
-def test_a_line_that_had_to_wait_is_written_once(state):
+def test_a_line_that_had_to_wait_is_written_once(state, hold):
     release = hold(core.EVENTS_LOG)
     try:
         for title in ("first", "second"):
@@ -260,7 +276,7 @@ def test_a_line_that_had_to_wait_is_written_once(state):
 
 
 @windows
-def test_a_held_file_with_the_response_settings_costs_a_moment(state):
+def test_a_held_file_with_the_response_settings_costs_a_moment(state, hold):
     path = state / "respond.json"
     path.write_text('{"mode": "ask"}', encoding="utf-8")
     release = hold(path)

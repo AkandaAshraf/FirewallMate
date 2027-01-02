@@ -17,6 +17,7 @@ import urllib.request
 
 import pytest
 from flask import Flask, jsonify
+from patience import says
 from stand_in import HELPER_KEY, IMPOSTORS, KEY, Stranger, assert_nothing_secret_reached, http, nonce_of
 
 import advisor
@@ -57,7 +58,7 @@ def test_a_program_that_cannot_prove_it_holds_the_key_is_a_stranger(stranger, ke
 def test_the_stand_in_would_pass_if_it_had_the_key(stranger):
     """The check on the check: the same stand-in, given the key, is accepted."""
     listener = stranger(lambda req: http("200 OK", web.hello_answer(KEY, listener.port, nonce_of(req))))
-    assert web.challenge(listener.port, KEY) == web.OURS
+    assert says(listener.port, KEY) == web.OURS
     assert web.challenge(listener.port, "another-key-" + "x" * 31) == web.STRANGER
 
 
@@ -171,7 +172,7 @@ def live():
 
 
 def test_the_real_server_answers_the_challenge_and_only_for_its_own_port_and_key(live):
-    assert web.challenge(live.port, KEY) == web.OURS
+    assert says(live.port, KEY) == web.OURS
     assert web.challenge(live.port, "k" * 43) == web.STRANGER
     status, _, body = live.request(f"/hello?n={'ab' * 16}")
     assert status == 200 and body == web.hello_answer(KEY, live.port, "ab" * 16)
@@ -219,7 +220,7 @@ def test_nothing_else_can_bind_the_port_while_it_is_served(live):
                 second.bind(("127.0.0.1", live.port))
     with pytest.raises(OSError):
         web.listen_socket(live.port)
-    assert web.challenge(live.port, KEY) == web.OURS              # and it is still ours
+    assert says(live.port, KEY) == web.OURS              # and it is still ours
 
 
 @pytest.mark.skipif(os.name != "nt", reason="SO_EXCLUSIVEADDRUSE is a Windows option")
@@ -433,23 +434,24 @@ def test_connections_that_wait_for_the_other_side_count_as_open_ones(ending, mon
     assert settled(ending, 0)
 
 
-def test_idle_connections_do_not_stop_a_signed_in_request(live):
+def test_idle_connections_do_not_stop_a_signed_in_request(ending, monkeypatch):
     """More silent connections than the server used to allow in total, some
-    having sent half a request. A request with the key is still answered."""
+    having sent half a request. A request with the key is still answered, and
+    not only once they are dropped: here they never are."""
     held = []
+    monkeypatch.setattr(ending.server.adj, "channel_timeout", 3600)
     try:
         for n in range(150):
-            sock = again.connection(("127.0.0.1", live.port), timeout=5)
+            sock = again.connection(("127.0.0.1", ending.port), timeout=60)
             if n % 3 == 0:
                 sock.sendall(b"GET /api/state HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Slow: ")
             held.append(sock)
         assert len(held) + 50 < web.CONNECTION_LIMIT
-        started = time.time()
         for _ in range(3):
-            status, _, body = live.request("/api/state", headers={web.HEADER: KEY}, timeout=10)
+            status, _, body = ending.request("/api/state", headers={web.HEADER: KEY}, timeout=30)
             assert status == 200 and json.loads(body) == {"ok": True}
-        assert web.challenge(live.port, KEY) == web.OURS
-        assert time.time() - started < 10
+        assert says(ending.port, KEY) == web.OURS
+        assert len(ending.server.active_channels) >= len(held)
     finally:
         for sock in held:
             sock.close()

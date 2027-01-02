@@ -5,7 +5,6 @@ drawn out must not hold it up.
 """
 import socket
 import threading
-import time
 
 import pytest
 
@@ -13,13 +12,16 @@ import sentinel_app
 from ztmon import again, web
 
 KEY = "k" * 43
+LIMIT = 1.0                 # seconds, for the whole answer
+FAR_LESS = 25               # than what is dripping takes, and room for a PC that stands still for a while
 STARTS = {"in the headers": b"HTTP/1.1 200 OK\r\nX-Slow: ",
           "in the body": b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\n"}
 
 
 @pytest.fixture(params=sorted(STARTS))
 def dripping(request):
-    """A listener that sends one more byte every 50 ms for as long as anyone stays."""
+    """A listener that sends one more byte every 0.8 seconds for as long as anyone stays: nearly a minute, where it
+    announced how many there are. In no read for itself it is silent for as long as LIMIT."""
     door = again.ask(lambda: socket.create_server(("127.0.0.1", 0)))
     over = threading.Event()
 
@@ -28,7 +30,7 @@ def dripping(request):
             try:
                 conn.recv(4096)
                 conn.sendall(STARTS[request.param])
-                while not over.wait(0.05):
+                while not over.wait(0.8):
                     conn.sendall(b"a")
             except OSError:
                 pass
@@ -55,22 +57,21 @@ def finishes(work, within: float) -> bool:
 
 def test_an_answer_that_never_ends_is_a_stranger_in_time(dripping):
     said = []
-    began = time.monotonic()
-    assert finishes(lambda: said.append(web.challenge(dripping, KEY, timeout=0.5)), 2.5), "still waiting"
-    assert said == [web.STRANGER] and time.monotonic() - began < 2.5
+    assert finishes(lambda: said.append(web.challenge(dripping, KEY, timeout=LIMIT)), FAR_LESS), "still waiting"
+    assert said == [web.STRANGER]
 
 
 def test_the_watch_starts_whatever_is_on_the_port(dripping, monkeypatch):
     started = []
     real = web.challenge
-    monkeypatch.setattr(web, "challenge", lambda port, key: real(port, key, timeout=0.5))
+    monkeypatch.setattr(web, "challenge", lambda port, key: real(port, key, timeout=LIMIT))
     monkeypatch.setattr("sys.argv", ["sentinel_app.py", "--port", str(dripping), "--no-notify"])
     monkeypatch.setattr(web, "protect", lambda app, port, **keys: KEY)
     monkeypatch.setattr(sentinel_app.poller, "start", lambda: started.append("watching"))
     monkeypatch.setattr(sentinel_app.listener, "start", lambda: None)
     monkeypatch.setattr(sentinel_app.listener, "stop", lambda: None)
     monkeypatch.setattr(sentinel_app, "_claim_port", lambda port: None)
-    assert finishes(sentinel_app.main, 2.5), "still waiting for the port"
+    assert finishes(sentinel_app.main, FAR_LESS), "still waiting for the port"
     assert started == ["watching"]
 
 

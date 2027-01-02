@@ -31,7 +31,7 @@ from pretend_blocks import PretendBlocks  # noqa: E402
 from pretend_windows import PretendDesktop  # noqa: E402
 
 import advisor  # noqa: E402
-from ztmon import claude_api, core, firewall, remote, window  # noqa: E402
+from ztmon import claude_api, core, firewall, remote, statefile, window  # noqa: E402
 
 if _ZONE:
     os.environ["TZ"] = _ZONE            # for the programs that a test starts
@@ -159,7 +159,7 @@ def nothing_goes_on_behind_a_test(monkeypatch):     # so it ends before what the
         for one in (here := left()):
             (one.cancel if isinstance(one, threading.Timer) else one.stop)()
         for one in here:
-            one.join(5)
+            one.join(60)
     if here := left():
         pytest.fail(f"This test left something running that does not end: {', '.join(one.name for one in here)}")
 
@@ -186,6 +186,15 @@ def screen(monkeypatch):
     monkeypatch.setattr(window, "OPEN_SECONDS", 0.05)       # where nothing opens, nothing is waited for
     monkeypatch.setattr("ztmon.open.folder_for", lambda desktop, board, *rest: Path("nowhere") / board)
     return desktop
+
+
+@pytest.fixture(autouse=True)
+def no_hurry(monkeypatch):
+    """The program waits three seconds for a file that another program may hold, and then goes on without it. Nearly
+    every test opens such files, and a PC that stands still for longer must not change what comes out. The tests about
+    that wait set it themselves."""
+    monkeypatch.setattr(statefile, "SECONDS", 60.0)
+    monkeypatch.setattr(remote.Windows, "WAIT", 60.0)
 
 
 @pytest.fixture(autouse=True)

@@ -10,6 +10,7 @@ import urllib.request
 from types import SimpleNamespace
 
 import pytest
+from patience import says
 from stand_in import HELPER_KEY, KEY, Stranger, nonce_of
 from stand_in import http as reply
 from test_claude_api import folder, service  # noqa: F401 - fixtures
@@ -117,7 +118,7 @@ def test_a_name_with_two_addresses_is_asked_again_if_one_of_them_had_no_port(mon
             raise OSError(codes.pop(0), "no")
         return real(sock, address)
     monkeypatch.setattr(socket.socket, "connect", connect)
-    again.connection(("example.test", 443), timeout=5).close()
+    again.connection(("example.test", 443), timeout=60).close()
     assert codes == []
 
 
@@ -151,7 +152,7 @@ def proves(key, answer="{}", **kind):
 def test_our_dashboard_is_not_taken_for_a_port_where_nobody_listens(listener, refuse, code):
     there = listener(proves(KEY))
     asked = refuse("connect", 1, code)
-    assert web.challenge(there.port, KEY) == web.OURS
+    assert says(there.port, KEY) == web.OURS
     assert len(asked) >= 2                              # more often if this Windows had no port itself
 
 
@@ -244,7 +245,7 @@ def test_what_was_sent_is_never_sent_again(monkeypatch, listener):
         return real(sock, data, *more)
     monkeypatch.setattr(socket.socket, "sendall", sendall)
     with pytest.raises(urllib.error.URLError):
-        again.opener(urllib.request.ProxyHandler({})).open(f"http://127.0.0.1:{there.port}/", data=b"{}", timeout=5)
+        again.opener(urllib.request.ProxyHandler({})).open(f"http://127.0.0.1:{there.port}/", data=b"{}", timeout=60)
     assert len(sent) == 1
 
 

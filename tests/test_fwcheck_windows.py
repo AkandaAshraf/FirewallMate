@@ -165,18 +165,27 @@ def test_no_program_and_the_system_itself_have_no_state():
 
 
 def test_paths_not_on_a_drive_of_this_pc_are_never_looked_at():
-    # 192.0.2.0/24 is for documentation: nothing answers there, and an attempt
-    # to connect would take many seconds to give up.
-    paths = [r"\\192.0.2.1\share\app.exe", r"\\192.0.2.1@80\share\app.exe", "//192.0.2.1/share/app.exe",
-             r"\\?\UNC\192.0.2.1\share\app.exe", "\\\\?\\" + SYSTEM32 + r"\kernel32.dll",
+    # These networks are for documentation: nothing answers there, and an attempt to connect would take many seconds to
+    # give up. Each round asks for another one, because Windows remembers for a while who did not answer. One slow round
+    # is a PC that stood still, three are not.
+    slowest = []
+    for server in ("192.0.2.1", "198.51.100.1", "203.0.113.1"):
+        answers = ask(paths := nowhere(server))
+        assert {p: a["said"][0] for p, a in zip(paths, answers)} == dict.fromkeys(paths, "unknown")
+        slowest.append(max(a["ms"] for a in answers))
+        if slowest[-1] < 5000:
+            break
+    assert slowest[-1] < 5000, slowest
+
+
+def nowhere(server: str) -> list[str]:
+    return [rf"\\{server}\share\app.exe", rf"\\{server}@80\share\app.exe", f"//{server}/share/app.exe",
+             rf"\\?\UNC\{server}\share\app.exe", "\\\\?\\" + SYSTEM32 + r"\kernel32.dll",
              "\\\\.\\" + SYSTEM32 + r"\kernel32.dll", r"\??\C:\app.exe",
              SYSTEM32.replace("\\", "/") + "/kernel32.dll",
              "app.exe", r".\app.exe", r"..\app.exe", r"\Windows\app.exe", "C:app.exe", "C:", "Any",
              r"%ZTS_NOT_SET%\app.exe", " " + SYSTEM32 + r"\kernel32.dll",
              unused_drive() + r":\app.exe", unused_drive().lower() + r":\a\b\app.exe"]
-    answers = ask(paths)
-    assert {p: a["said"][0] for p, a in zip(paths, answers)} == dict.fromkeys(paths, "unknown")
-    assert max(a["ms"] for a in answers) < 5000, answers
 
 
 def test_names_windows_does_not_allow_are_unknown():

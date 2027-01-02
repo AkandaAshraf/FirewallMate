@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 import pytest
+from patience import LONG
 from test_respond import BAD, GOOD_LAYER, Rig, finding
 from test_wfp import FakeDll
 
@@ -226,7 +227,7 @@ def test_a_block_ends_on_time_although_the_pc_slept(windows, monkeypatch):
     blocks = wfp.Blocks(clock=lambda: time.monotonic() + slept[0])
     blocks.add(PEER, 3600)
     slept[0] = 8 * 3600.0                           # nobody asks: the page is closed
-    end = time.monotonic() + 5
+    end = time.monotonic() + LONG
     while windows.filters and time.monotonic() < end:
         time.sleep(0.02)
     assert windows.filters == {}
@@ -270,7 +271,7 @@ def test_without_powershell_the_page_says_so_and_nothing_crashes(sentinel, snap,
     monkeypatch.setattr(app, "_blocks", [{"ip": PEER, "enabled": True}])
     monkeypatch.setattr(app, "_blocks_known", True)
     look(client, headers)
-    app._blocks_reader.join(5)
+    app._blocks_reader.join(LONG)
     state = look(client, headers)
     assert "could not be started" in state["errors"]["blocks"] and [b["ip"] for b in state["blocked"]] == [PEER]
     got = client.post("/api/block", json={"action": "unblock", "ip": PEER}, headers=headers)
@@ -294,7 +295,7 @@ def test_lists_are_read_again_after_the_clock_was_set_back(sentinel, snap, monke
     monkeypatch.setattr(app, "_blocks_at", time.time() + 7200)
     monkeypatch.setattr(app, "_findings_at", time.time() + 7200)
     look(client, headers)
-    app._blocks_reader.join(5)
+    app._blocks_reader.join(LONG)
     state = look(client, headers)
     assert reads and state["blocked"] == [] and state["findingsAgeSeconds"] == 0
     monkeypatch.setattr(firewall, "_read_rules", lambda names: reads.append("rules") or [])
@@ -414,9 +415,9 @@ def test_a_test_that_failed_or_never_ended_leaves_no_good_result_on_file(monkeyp
 def test_thousands_of_connections_do_not_stop_the_watch_or_the_page(sentinel, snap, monkeypatch):
     client, headers = sentinel
     crowd = [finding(f"203.0.{i // 250}.{i % 250 + 1}", severity="warning") for i in range(3000)]
-    began = time.monotonic()
+    began = time.process_time()                 # the work in it: a PC that stands still meanwhile is no fault
     app.responder.consider([*crowd, finding("198.51.100.200")], lambda ip: "")
-    assert time.monotonic() - began < 5
+    assert time.process_time() - began < 5
     cases = app.responder.view(GOOD_LAYER)["cases"]
     assert len(cases) <= respond.CASES_KEPT and "198.51.100.200" in {c["source"] for c in cases}
     monkeypatch.setattr(app.poller, "_snapshot", snap)

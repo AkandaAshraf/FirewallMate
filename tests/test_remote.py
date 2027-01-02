@@ -30,24 +30,24 @@ ANYDESK = Facts("AnyDesk", "AnyDesk", "", "AnyDesk Software GmbH")
 NX = Facts("", "", "", "NoMachine S.a.r.l.")
 
 
-def test_waiting_to_tell_does_not_put_off_the_next_look():
-    looks, over = [], threading.Event()
+def rests_after(monkeypatch, looking, telling=0.0):
+    """How long the watcher rests after a look that took so many seconds, and as many for telling what it found. The
+    clock is a pretend one: nobody waits here."""
+    clock, rests = SimpleNamespace(now=1000.0), []
 
-    class Tools:
-        problem = ""
+    def takes(seconds, answer=None):
+        clock.now += seconds
+        return answer
+    watcher = remote.Watcher(SimpleNamespace(problem="", scan=lambda: takes(looking, True)), lambda: takes(telling))
+    monkeypatch.setattr(remote, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(watcher, "_over", SimpleNamespace(is_set=lambda: bool(rests), wait=rests.append))
+    watcher.run()
+    return rests
 
-        def scan(self):
-            looks.append(time.monotonic())
-            if len(looks) == 2:
-                over.set()
-            return len(looks) == 1
 
-    watcher = remote.Watcher(Tools(), lambda: time.sleep(0.6))      # the regular check has the lock that long
-    watcher.PAUSE = 0.01
-    watcher.start()
-    assert over.wait(30)
-    watcher.stop()
-    assert looks[1] - looks[0] < 5.0                                # it was more than ten times the wait
+def test_waiting_to_tell_does_not_put_off_the_next_look(monkeypatch):
+    # the regular check can have the lock that long
+    assert rests_after(monkeypatch, looking=0.01, telling=60) == [remote.Watcher.PAUSE]
 
 
 class Pretend:
@@ -955,24 +955,9 @@ def test_many_files_that_are_read_at_once_are_all_read_in_one_look(pc, monkeypat
     assert [row["tool"] for row in tools.view()["running"]] == ["anydesk"] and not tools.view()["problem"]
 
 
-def test_a_slow_look_does_not_put_off_the_next_one_for_long():
-    looks, over = [], threading.Event()
-
-    class Tools:
-        problem = ""
-
-        def scan(self):
-            looks.append(1)
-            if len(looks) == 2:
-                over.set()
-            time.sleep(1.5)
-            return False
-
-    watcher = remote.Watcher(Tools(), lambda: None)
-    watcher.LONGEST = 0.01
-    watcher.start()
-    assert over.wait(12)                                            # it was ten times as long as the look
-    watcher.stop()
+def test_a_slow_look_does_not_put_off_the_next_one_for_long(monkeypatch):
+    assert rests_after(monkeypatch, looking=0.5) == [5.0]           # ten times as long as the look
+    assert rests_after(monkeypatch, looking=300) == [remote.Watcher.LONGEST] == [10.0]
 
 
 @pytest.fixture
@@ -1306,7 +1291,7 @@ def test_the_warning_comes_within_a_few_seconds_and_a_failed_look_is_said(page):
     page.pc.fails = "no list today"
     watcher.start()
     try:
-        end = time.monotonic() + 5
+        end = time.monotonic() + 60
         while not page.tools.problem and time.monotonic() < end:
             time.sleep(0.01)
         assert "no list today" in page.state()["remote"]["problem"]
@@ -1317,7 +1302,7 @@ def test_the_warning_comes_within_a_few_seconds_and_a_failed_look_is_said(page):
         assert page.told and page.state()["remote"]["problem"] == ""
     finally:
         watcher.stop()
-        watcher.join(5)
+        watcher.join(60)
 
 
 # ------------------------------------------------------- somebody connecting to NoMachine and the like
@@ -1391,7 +1376,7 @@ def test_a_real_program_is_seen_starting_and_closed(monkeypatch, pc):
         path, started = tools._windows.where(program.pid)
         assert tools._windows.end(program.pid, path, started - 1) is True and program.poll() is None    # another one
         assert tools.stop("anydesk")[1] == 0
-        assert program.wait(10) == 1 and tools.view()["running"] == []
+        assert program.wait(60) == 1 and tools.view()["running"] == []
     finally:
         program.kill()
 

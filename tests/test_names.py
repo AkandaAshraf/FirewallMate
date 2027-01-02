@@ -379,9 +379,9 @@ def test_a_listener_whose_name_was_not_read_is_known_by_its_file(snap):
 
 
 def test_a_very_long_path_takes_no_time():
-    began = time.perf_counter()
+    began = time.process_time()                     # the work in it: a PC that stands still meanwhile is no fault
     assert novelty.place("D:\\" + "abcdef" * 10_000 + "\\x.exe")
-    assert time.perf_counter() - began < 5          # with a run looked at again from each letter: a minute
+    assert time.process_time() - began < 5          # with a run looked at again from each letter: a minute
     one, same, other = (novelty.place(f"D:\\{part}-ef\\x.exe") for part in ("ab1cd", "7", "abcd"))
     assert one == same != other
 

@@ -3,6 +3,7 @@ import threading
 import time
 
 import pytest
+from patience import LONG
 
 import sentinel_app
 
@@ -18,23 +19,24 @@ def slow(sentinel, monkeypatch):
     def listing():
         reads.append(1)
         began.set()
-        finish.wait(10)
+        finish.wait(2 * LONG)
         return NEW
     monkeypatch.setattr(sentinel_app, "_blocks", OLD)
     monkeypatch.setattr(sentinel_app.blocker, "list_blocks", listing)
     sentinel_app._blocked_cache()
-    assert began.wait(5)
+    assert began.wait(LONG)
     yield client, headers, finish, reads, sentinel_app._blocks_reader
     finish.set()
 
 
 def test_the_first_page_waits_for_no_list_and_does_not_say_nothing_is_blocked(sentinel, monkeypatch):
     client, headers = sentinel
-    finish, tries = threading.Event(), []
+    finish, tries, ended = threading.Event(), [], []
 
     def listing():
         tries.append(1)
-        finish.wait(10)
+        finish.wait(LONG)
+        ended.append(1)
         if len(tries) == 1:
             raise sentinel_app.blocker.BlockError("timed out")
         return []
@@ -42,11 +44,10 @@ def test_the_first_page_waits_for_no_list_and_does_not_say_nothing_is_blocked(se
     def state():
         return client.get("/api/state", headers=headers).get_json()
     monkeypatch.setattr(sentinel_app.blocker, "list_blocks", listing)
-    began = time.monotonic()
     first = state()
-    assert time.monotonic() - began < 3 and first["blockedKnown"] is False and first["blocked"] == []
+    assert ended == [] and first["blockedKnown"] is False and first["blocked"] == []
     finish.set()
-    sentinel_app._blocks_reader.join(5)
+    sentinel_app._blocks_reader.join(LONG)
     failed = state()
     assert failed["blockedKnown"] is False and "timed out" in failed["errors"]["blocks"]
     sentinel_app._blocked_cache(force=True)
@@ -62,7 +63,7 @@ def test_a_reading_that_cannot_start_is_tried_again(sentinel, monkeypatch):
         assert sentinel_app._blocked_cache() == []
     monkeypatch.setattr(sentinel_app, "_blocks_reader", None)
     sentinel_app._blocked_cache()
-    sentinel_app._blocks_reader.join(5)
+    sentinel_app._blocks_reader.join(LONG)
     assert sentinel_app._blocks_known
 
 
@@ -73,13 +74,13 @@ def test_the_page_is_answered_while_the_rules_are_being_listed(slow):
                              daemon=True) for _ in range(6)]
     for one in page:
         one.start()
-    limit = time.monotonic() + 3
+    limit = time.monotonic() + LONG
     for one in page:
         one.join(max(0.0, limit - time.monotonic()))
     last = [{**row, "conflict": ""} for row in OLD]                            # the last list, meanwhile
     assert len(answers) == 6 and all(a["blocked"] == last for a in answers)
     finish.set()
-    first.join(10)
+    first.join(LONG)
     assert sentinel_app._blocked_cache() == NEW and reads == [1]               # read once, for everybody
 
 

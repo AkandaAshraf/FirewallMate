@@ -150,14 +150,16 @@ def test_rules_are_read_again_on_the_next_pass_when_asked(monkeypatch):
     assert asked == [True, False, False, True, False, False]
 
 
-def blocks_after(times, value=1.0):
-    """A pause that is read from a file: after so many reads another program holds that file, and the reader waits."""
+def blocks_after(times, now, value=1.0):
+    """A pause that is read from a file: after so many reads another program holds that file, and the reader waits.
+    `now` is called just before."""
     held, reads = threading.Event(), []
 
     def pause():
         reads.append(1)
         if len(reads) > times:
-            held.wait(60)
+            now()
+            held.wait(120)
         return value
     return pause, held
 
@@ -166,10 +168,10 @@ def blocks_after(times, value=1.0):
     (0, True, "late"), (1, True, "late"),               # before the first pass, and in the pause after one
     (1, False, "has not come back")])                   # and while a pass that failed is being counted
 def test_a_settings_file_that_does_not_answer_is_told_like_a_pass_that_does_not_end(monkeypatch, reads, good, said):
-    pause, held = blocks_after(reads)
+    # stuck counts from there on only: what came before may take its time
+    pause, held = blocks_after(reads, lambda: setattr(poller, "STUCK_AFTER", 0.3))
     told = []
     monkeypatch.setattr(core, "run_collector", lambda **_kw: dict(GOOD) if good else {"ok": False, "fatal": "x"})
-    monkeypatch.setattr(core.Poller, "STUCK_AFTER", 0.3)
     monkeypatch.setattr(core.Poller, "WATCH_EVERY", 0.05)
     poller = core.Poller(interval=pause, on_health=lambda change, info: told.append((change, info)))
     poller.start()

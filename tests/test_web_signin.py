@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 from flask import Flask, jsonify
+from patience import says
 from test_pages_say_what_they_know import INDEX
 
 from ztmon import web
@@ -358,7 +359,7 @@ def test_which_start_it_is_is_believed_only_of_the_holder_of_the_key(monkeypatch
     app = make_app(port)
     threading.Thread(target=web.serve, args=(app, port, sock), daemon=True).start()
     run = get(app.test_client(), "/", port=port).headers[web.RUN_HEADER]
-    assert web.running(port, KEY) == run and web.challenge(port, KEY) == web.OURS
+    assert web.running(port, KEY) == run and says(port, KEY) == web.OURS
     assert web.running(port, "t" * 43) == "" == web.signed_in(port, "t" * 43)
     assert web.signed_in(port, KEY) == web.window_number(KEY, port, run)
     for answer in ("", "x" * 8, "0" * 9):                      # an older version says nothing

@@ -234,11 +234,20 @@ def test_one_byte_now_and_then_does_not_hold_it_for_ever(online):
 
     def drip(conn, asked):
         conn.sendall(page(b"", announced=False))
-        while go.acquire(timeout=5):
+        while go.acquire(timeout=60):
             conn.sendall(b"2")
     online("www.spamhaus.org", drip)
     assert why(fetch_lists.fetch, URL, 2**20, clock) == "slow"
     assert next(ticks) == 8                             # the minute was over with the seventh byte
+
+
+def why_once_connected() -> str:
+    """Why this server was given up. The short time counts for the connection too: a PC that stands still just then is
+    asked again."""
+    for _ in range(3):
+        if (reason := why(fetch_lists.fetch, URL, 2**20)) != "offline":
+            break
+    return reason
 
 
 @pytest.mark.parametrize("says", [b"", page(b"20.1.", announced=500), b"HTTP/1.1 200 OK\r\nX-More: "])
@@ -248,7 +257,7 @@ def test_a_server_that_says_nothing_more_is_given_up(online, monkeypatch, says):
         server.over.wait(60)
     monkeypatch.setattr(fetch_lists, "QUIET_SECONDS", 0.3)
     server = online("www.spamhaus.org", silent)
-    assert why(fetch_lists.fetch, URL, 2**20) == "stopped"
+    assert why_once_connected() == "stopped"
 
 
 def test_a_header_without_end_is_not_read_to_the_end(online, monkeypatch):
@@ -259,7 +268,7 @@ def test_a_header_without_end_is_not_read_to_the_end(online, monkeypatch):
         server.over.wait(60)
     monkeypatch.setattr(fetch_lists, "QUIET_SECONDS", 1.0)         # an antivirus may hold such an answer back
     server = online("www.spamhaus.org", endless)
-    assert why(fetch_lists.fetch, URL, 2**20) == "stopped"
+    assert why_once_connected() == "stopped"
 
 
 FILE = drop(GOOD["drop4"]).encode()

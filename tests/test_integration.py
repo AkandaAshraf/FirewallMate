@@ -26,6 +26,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
+from patience import says
 
 from ztmon import again
 
@@ -293,7 +294,7 @@ def test_the_dashboard_proves_it_holds_the_key_before_being_sent_anything(sentin
     status, headers, body = hello(sentinel, nonce)
     assert status == 200 and body == web.hello_answer(sentinel.key, sentinel.port, nonce)
     assert sentinel.key not in body and "Set-Cookie" not in headers
-    assert web.challenge(sentinel.port, sentinel.key) == web.OURS
+    assert says(sentinel.port, sentinel.key) == web.OURS
     assert web.challenge(sentinel.port, "not-the-key-" + "x" * 31) == web.STRANGER
     # nothing else opened up with it
     assert hello(sentinel, "short")[0] == 400 and hello(sentinel, "G" * 32)[0] == 400

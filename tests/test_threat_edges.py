@@ -4,6 +4,7 @@ import ipaddress
 from pathlib import Path
 
 import pytest
+from patience import LONG
 from staging import until
 
 from conftest import LAN_IP, NWID, PEER, ZT_IP
@@ -66,7 +67,7 @@ def test_toast_async_runs_in_the_background(monkeypatch):
     done = threading.Event()
     monkeypatch.setattr(threat, "toast", lambda title, body: done.set())
     threat._toast_async("t", "b")
-    assert done.wait(2)
+    assert done.wait(LONG)
 
 
 @pytest.mark.parametrize("answer", [True, False])
@@ -77,7 +78,7 @@ def test_what_became_of_a_notification_is_known_once_windows_answered(monkeypatc
     sent = threat._toast_async("t", "b")
     assert sent.shown is None
     go_on.set()
-    until(lambda: sent.shown is not None, 1)
+    until(lambda: sent.shown is not None)
     assert sent.shown is answer
 
 

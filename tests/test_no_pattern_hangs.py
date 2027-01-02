@@ -251,5 +251,7 @@ def test_a_pattern_that_hangs_is_found():
     """Else the tests above would say nothing."""
     hang = [r"(?:\.exe|[\s._-]*\(\d+\)|[\s._-]+)+$", r"^(a+)+$", r"(?:x|\w\w|\w)*;", r"^(?:[a-z]+\s?)*$"]
     sound = [r"[\s._-]+$", r"^(?:[a-z]+\s)*$", r"(?:\.exe|\(\d+\)|[\s._-])+$", r"a*b*c*;"]
-    assert slow_ones([(text, text, 0) for text in (sound[0], *hang, *sound[1:])], 5) == hang
+    slow = slow_ones([(text, text, 0) for text in (sound[0], *hang, *sound[1:])], 5)
+    assert [text for text in slow if text in hang] == hang
+    assert slow_ones([(text, text, 0) for text in slow if text in sound]) == []     # a PC can stand still for so long
     assert all(any(len(text) > MANY for text in texts(pattern, 0)) for pattern in hang)

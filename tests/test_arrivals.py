@@ -86,13 +86,13 @@ def test_the_alert_comes_without_waiting_for_a_check(running, heard):
     watcher.start()
     try:
         heard.add("tcp", "in", 500, ZT_IP, 22, PEER, 50111)
-        end = time.monotonic() + 15                             # it takes one second; a busy PC gets more
+        end = time.monotonic() + 60                             # it takes one second; a busy PC gets more
         while not running and time.monotonic() < end:
             time.sleep(0.02)
         assert running
     finally:
         watcher.stop()
-        watcher.join(5)
+        watcher.join(60)
     assert not watcher.is_alive()
 
 
@@ -678,13 +678,13 @@ def test_a_failing_look_does_not_end_the_watcher(heard, capsys):
                 works.append(1)
             count = len(looks)
             heard.add("tcp", "in", 5, ZT_IP, port, PEER, 50000)
-            end = time.monotonic() + 15
+            end = time.monotonic() + 60
             while (len(looks) == count or (port != 23 and heard.problem == before)) and time.monotonic() < end:
                 time.sleep(0.01)
             problems.append(heard.problem.split(":")[0])
     finally:
         watcher.stop()
-        watcher.join(5)
+        watcher.join(60)
     assert len(looks) == 3 and not watcher.is_alive()
     assert "ValueError" in capsys.readouterr().out
     assert problems == ["", *["ValueError at arrivals.py"] * 2, ""]         # said, until a look works again

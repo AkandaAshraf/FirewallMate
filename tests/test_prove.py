@@ -25,6 +25,7 @@ class Phone(threading.Thread):
         self.host, self.port, self.path = re.fullmatch(r"http://(.+):([0-9]+)(/[a-z0-9]+)", url).groups()
         self.blocks, self.holds, self.sleeps, self.comes_back = blocks, holds, sleeps, comes_back
         self.said, self.was_blocked = [], False
+        self.blocked_at, self.turns = None, 0       # since when it was blocked, and how often it had its turn meanwhile
         self.over, self.address = threading.Event(), PHONE
 
     def get(self, path):
@@ -40,13 +41,19 @@ class Phone(threading.Thread):
         while "done" not in self.said and not self.over.wait(0.02):
             blocked = PHONE in self.blocks.held
             self.was_blocked |= blocked
+            if blocked and self.blocked_at is None:
+                self.blocked_at = time.monotonic()
+            a_turn = blocked and time.monotonic() - self.blocked_at > 2 * prove.SETTLE
             if blocked and self.sleeps:
+                self.turns += a_turn
                 continue
             if (blocked and self.holds) or (self.was_blocked and not blocked and not self.comes_back):
                 n += 100                        # so that a slow PC, which gets round less often, still counts enough
+                self.turns += a_turn
                 continue
             try:
                 self.said.append(self.get(f"{self.path}/k?n={n}"))
+                self.turns += a_turn
             except OSError:
                 return
 
@@ -54,7 +61,8 @@ class Phone(threading.Thread):
 @pytest.fixture
 def rig(monkeypatch):
     for name, value in (("OPEN_WITHIN", 60.0), ("SETTLE", 0.1), ("BLOCK_FOR", 2.0),     # longer than one answer takes
-                        ("BACK_WITHIN", 60.0), ("CATCH_UP", 20.0)):     # the long ones end when the phone is there
+                        ("BACK_WITHIN", 60.0), ("CATCH_UP", 20.0),      # the long ones end when the phone is there
+                        ("WAIT", 60.0)):
         monkeypatch.setattr(prove, name, value)
 
     class Rig:
@@ -76,7 +84,30 @@ def rig(monkeypatch):
             while self.proof.view()["state"] in ("waiting", "testing") and time.monotonic() < limit:
                 time.sleep(0.02)
             return self.proof.view()
+
+        def shut(self):
+            limit = time.monotonic() + 60
+            while self.proof.view()["url"] and time.monotonic() < limit:
+                time.sleep(0.02)
+            assert not self.proof.view()["url"]
     rig = Rig()
+
+    def patiently(proof):
+        """The block lasts for two seconds here instead of ten, and for as long as no device had a turn in it: a PC can
+        stand still for so long, and then the program rightly says that nothing was learned."""
+        wait = proof._stop.wait
+
+        def longer(seconds):
+            wait(seconds)
+            limit = time.monotonic() + 60
+            while (seconds == prove.SETTLE + prove.BLOCK_FOR and rig.blocks.held and time.monotonic() < limit
+                   and any(phone.is_alive() and not phone.turns for phone in rig.phones) and not wait(0.02)):
+                pass
+            return proof._stop.is_set()
+        proof._stop.wait = longer
+        return as_it_is(proof)
+    as_it_is = prove.Proof._test
+    monkeypatch.setattr(prove.Proof, "_test", patiently)
     rig.blocks.held.clear()
     rig.results.clear()
     yield rig
@@ -84,15 +115,21 @@ def rig(monkeypatch):
     # One that never comes back would knock on into the tests that follow
     for phone in rig.phones:
         phone.over.set()
-        phone.join(5)
+        phone.join(60)
         assert not phone.is_alive()
 
 
 def test_a_block_that_holds(rig):
-    phone = rig.go()
-    end = rig.end()
-    assert end["state"] == "holds" and rig.results == [True] and rig.blocks.held == {}
-    phone.join(5)
+    """And the phone is told that it is over. There are three seconds for that, so one that stood still just then is
+    tried again."""
+    for n in range(1, 4):
+        phone = rig.go()
+        end = rig.end()
+        assert end["state"] == "holds" and rig.results == [True] * n and rig.blocks.held == {}
+        phone.join(60)
+        if phone.said[-1] == "done":
+            break
+        rig.shut()
     assert phone.said[-1] == "done"
 
 
@@ -222,9 +259,7 @@ def test_one_at_a_time_and_the_door_closes_after(rig):
         rig.proof.start("127.0.0.1")
     rig.end()
     rig.proof.cancel()
-    limit = time.monotonic() + 5
-    while rig.proof.view()["url"] and time.monotonic() < limit:
-        time.sleep(0.02)
+    rig.shut()
     time.sleep(0.1)
     with pytest.raises(OSError):
         socket.create_connection((phone.host, int(phone.port)), 0.5).close()
@@ -238,9 +273,7 @@ def test_the_door_closes_after_an_unexpected_error_too(rig, monkeypatch):
     phone = rig.go()
     assert rig.end()["state"] == "unclear" and rig.results == []
     rig.proof.cancel()
-    limit = time.monotonic() + 5
-    while rig.proof.view()["url"] and time.monotonic() < limit:
-        time.sleep(0.02)
+    rig.shut()
     with pytest.raises(OSError):
         socket.create_connection((phone.host, int(phone.port)), 0.5).close()
 

@@ -13,11 +13,12 @@ import time
 import uuid
 
 import pytest
+from patience import HeldFiles
 from test_fwcheck_windows import hold
 from test_install_steps import alone, windows
 from test_statefile import ended
 
-from ztmon import core, fwcheck, statefile
+from ztmon import core, fwcheck
 from ztmon import firewall as fw
 
 
@@ -958,7 +959,7 @@ def test_the_listing_asks_about_programs_once_and_only_for_rules_that_are_on(mon
     monkeypatch.setattr(fw, "_read_rules", lambda names: rows)
     monkeypatch.setitem(fw._cache, "at", 0.0)
     fw.snapshot()
-    fw._looker.join(10)
+    fw._looker.join(60)
     said = {r["name"]: r["programState"] for r in fw.snapshot()["rules"]}
     assert asked == [[A, B]]
     assert said == {"A-In": "missing", "B-In": "unknown", "Sys-In": "", "None-In": ""}
@@ -996,7 +997,7 @@ def test_neither_the_list_nor_a_switch_waits_for_the_program_check(monkeypatch):
 
     def stuck(paths):
         entered.set()
-        assert held.wait(30)
+        assert held.wait(120)
         return {A: "replaceable"}
     monkeypatch.setattr(fw, "_program_states", stuck)
     monkeypatch.setattr(fw, "_read_rules", lambda names: [rule(program=A)])
@@ -1004,13 +1005,13 @@ def test_neither_the_list_nor_a_switch_waits_for_the_program_check(monkeypatch):
     monkeypatch.setitem(fw._cache, "at", 0.0)
     try:
         view = fw.snapshot()
-        assert entered.wait(10)
+        assert entered.wait(60)
         assert view["checking"] and not view["busy"]
         assert [r["programState"] for r in view["rules"]] == ["unknown"]        # not "ok"
         fw.switch_off("Demo-In")
     finally:
         held.set()
-    fw._looker.join(10)
+    fw._looker.join(60)
     view = fw._view()
     assert not view["checking"] and [r["programState"] for r in view["rules"]] == ["replaceable"]
 
@@ -1060,11 +1061,10 @@ def test_a_record_that_cannot_be_opened_is_not_an_empty_one(two_off, monkeypatch
 @pytest.mark.parametrize("how", ["waits", "refused"])
 def test_a_program_that_holds_the_record_does_not_take_away_the_check_of_the_rules(two_off, monkeypatch, how):
     """Any program of the account can hold that file. The card then showed the last list, and checked no rule."""
-    monkeypatch.setattr(statefile, "SECONDS", 0.5)
     fw.snapshot(force=True)
     path = fw._record_path()
     before = path.read_bytes()
-    release = hold(path) if how == "waits" else alone(path)
+    release = HeldFiles(monkeypatch).add(path, hold(path) if how == "waits" else alone(path))
     try:
         two_off.add(rule("New-In", "Remote Desktop for everyone", localPorts=["3389"]))
         fw._cache["at"] = 0.0
@@ -1091,7 +1091,7 @@ def test_what_is_written_late_undoes_nothing_that_came_after_it(two_off, monkeyp
         let_go.wait(60)
         real(source, path)
     monkeypatch.setattr(os, "replace", waits)
-    monkeypatch.setattr(statefile, "SECONDS", 0.2)
+    HeldFiles(monkeypatch).moves = True
     with pytest.raises(fw.FirewallError, match=r"could not save the list.*another program holds the file"):
         fw.switch_off("C-In")
     assert two_off.rows["C-In"]["enabled"]                  # never off without a record of it

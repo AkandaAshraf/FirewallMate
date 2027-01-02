@@ -309,5 +309,5 @@ def test_two_changes_at_once_are_both_kept(trusting, monkeypatch):
     for one in clicks:
         one.start()
     for one in clicks:
-        one.join(10)
+        one.join(60)
     assert sorted(load()["ips"]) == sorted([FRIEND, OFFICE, OTHER])

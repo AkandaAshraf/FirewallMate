@@ -18,6 +18,7 @@ from pathlib import Path
 
 import demo
 import pytest
+from patience import says
 from staged_app import Stage
 from staging import ANYDESK, FOR_THE_AI, KEY, LEFT, OFF_IN_2_0_0, OLD, Staged, leave, leave_2_0_0, leave_old, until
 from stand_in import Stranger, http, nonce_of
@@ -321,7 +322,7 @@ def test_a_program_with_the_key_that_is_at_the_port_first_does_not_end_the_watch
     leave(tmp_path, "api.key", KEY)
     first = Stranger(lambda req: http("200 OK", web.hello_answer(KEY, first.port, nonce_of(req))))
     try:
-        assert web.challenge(first.port, KEY) == web.OURS
+        assert says(first.port, KEY) == web.OURS
         dash = start(port=first.port)
         until(lambda: dash.did("looked"), 60, "a check")
         [told] = until(lambda: [r for r in dash.did("toast") if "answers as FirewallMate" in r["title"]], 60, "a word")

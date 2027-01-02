@@ -19,7 +19,7 @@ def test_two_dashboards_starting_together_agree_on_one_key(own_folder, monkeypat
     make = web.secrets.token_urlsafe
 
     def token(size):
-        both_found_none.wait(5)
+        both_found_none.wait(60)
         return make(size)
     monkeypatch.setattr(web.secrets, "token_urlsafe", token)
     keys = []
@@ -27,7 +27,7 @@ def test_two_dashboards_starting_together_agree_on_one_key(own_folder, monkeypat
     for one in dashboards:
         one.start()
     for one in dashboards:
-        one.join(10)
+        one.join(120)
     assert len(keys) == 2 and keys[0] == keys[1] == web.key_path().read_text(encoding="ascii")
     assert os.listdir(own_folder) == ["api.key"]
 

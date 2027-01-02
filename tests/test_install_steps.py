@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from xml.etree import ElementTree
 
 import pytest
+from staging import until
 from test_fwcheck_windows import hold
 from test_install_hardening import HELPERS, powershell
 
@@ -1054,6 +1055,35 @@ def held_a_while(path):
     return let_go
 
 
+@pytest.fixture
+def over_for(monkeypatch):
+    """over_for(*files): whoever waits for a step with one of them finds soon that the time is over. Every other step
+    may take as long as it likes, as on a PC that stands still for a moment: with half a second for each of them, such a
+    PC made the installer name another file than the one that is held."""
+    at, files, first, real_next, real_join = {}, [], [], install._next, threading.Thread.join
+
+    class Steps(install._Steps):
+        def __init__(self, path):
+            super().__init__(path)
+            first.append(path)
+
+    def _next(path):
+        at[threading.current_thread()] = path
+        real_next(path)
+
+    def join(self, timeout=None):
+        if self.name == install._WAITS and timeout == install.HELD_SECONDS:
+            end, timeout = time.monotonic() + 120, 0.3
+            while self.is_alive() and at.get(self, first[-1]) not in files and time.monotonic() < end:
+                real_join(self, 0.01)
+        real_join(self, timeout)
+    monkeypatch.setattr(install, "HELD_SECONDS", 29.0)          # so that it is told from every other wait here
+    monkeypatch.setattr(install, "_next", _next)
+    monkeypatch.setattr(install, "_Steps", Steps)
+    monkeypatch.setattr(threading.Thread, "join", join)
+    return lambda *more: files.extend(more)
+
+
 def alone(path):
     """Open a file so that nobody else can."""
     import _winapi
@@ -1063,14 +1093,14 @@ def alone(path):
 
 @windows
 @pytest.mark.parametrize("how", ["waits", "refused"])
-def test_a_state_file_that_another_program_holds_is_named_and_the_watch_goes_on(pc, monkeypatch, how):
+def test_a_state_file_that_another_program_holds_is_named_and_the_watch_goes_on(pc, over_for, how):
     """The installer stood still for as long as the other program liked, with FirewallMate stopped."""
     install.install(pc.new)
     for name in ("allowlist.json", "events.jsonl", "settings.json"):
         (pc.state / name).write_text("{}", encoding="ascii")
     held = pc.state / "events.jsonl"
     pc.ran.clear()
-    monkeypatch.setattr(install, "HELD_SECONDS", 0.5)
+    over_for(held)
     release = held_a_while(held) if how == "waits" else alone(held)
     try:
         with pytest.raises((install.SetupError, PermissionError)) as said:
@@ -1093,20 +1123,31 @@ def nobody_waits():
 
 
 def test_many_files_have_the_time_of_one_each(pc, monkeypatch):
-    """Only one that nothing happens to is given up, not a slow PC."""
-    monkeypatch.setattr(install, "HELD_SECONDS", 0.5)
+    """Only one that nothing happens to is given up, not a slow PC. Here the time is over six times, and each time there
+    was one step more."""
+    go, came, real = threading.Semaphore(0), threading.Semaphore(0), threading.Thread.join
 
     def slow(folder):
         for n in range(6):
+            assert go.acquire(timeout=60)
             install._next(folder / str(n))
-            time.sleep(0.2)
+            came.release()
         return "done"
+
+    def over(self, timeout=None):
+        if self.name == install._WAITS:
+            go.release()
+            while not came.acquire(timeout=0.01) and self.is_alive():
+                pass
+        else:
+            real(self, timeout)
+    monkeypatch.setattr(threading.Thread, "join", over)
     assert install.in_time(slow, pc.state) == "done"
 
 
-def test_work_that_was_given_up_does_nothing_more(tmp_path, monkeypatch):
+def test_work_that_was_given_up_does_nothing_more(tmp_path, over_for):
     """The program goes on without it, and starts the version before again: nothing may change under that."""
-    monkeypatch.setattr(install, "HELD_SECONDS", 0.05)
+    over_for(tmp_path / "b")
     let_go, done = threading.Event(), []
 
     def work(path):
@@ -1130,6 +1171,7 @@ def test_not_more_than_a_few_wait_for_files_that_are_held(tmp_path, monkeypatch)
         for n in range(12):
             with pytest.raises(install.Held):
                 install.in_time(lambda path: asked.append(path) or let_go.wait(60), tmp_path / str(n))
+        until(lambda: len(asked) >= 8, what="the eighth one")          # a thread can begin after it was given up
         assert len(asked) == 8
     finally:
         let_go.set()
@@ -1142,11 +1184,11 @@ REAL = {name: getattr(install, name) for name in ("sddl_of", "locked", "admin_on
 
 @windows
 @pytest.mark.parametrize("what", ["rights", "copy", "history", "delete", "empty", "inherit", "read"])
-def test_every_step_with_a_file_that_is_held_ends(tmp_path, monkeypatch, what):
+def test_every_step_with_a_file_that_is_held_ends(tmp_path, monkeypatch, over_for, what):
     """With read access to it alone another program can let each of these wait. The first to wait is named."""
-    monkeypatch.setattr(install, "HELD_SECONDS", 0.5)
     folder, target = tmp_path / "folder", tmp_path / "target"
     held = folder / "events.jsonl"
+    over_for(held)
     folder.mkdir()
     target.mkdir()
     held.write_text('{"ts": "1", "kind": "n", "severity": "info"}\n', encoding="ascii")
@@ -1170,11 +1212,11 @@ def test_every_step_with_a_file_that_is_held_ends(tmp_path, monkeypatch, what):
 
 
 @windows
-def test_a_program_file_that_is_held_stops_an_update_and_the_version_before_goes_on(pc, monkeypatch, capsys):
+def test_a_program_file_that_is_held_stops_an_update_and_the_version_before_goes_on(pc, monkeypatch, over_for, capsys):
     """Not known is not the same as open to others: that would switch FirewallMate off."""
     install.install(pc.new)
     pc.ran.clear()
-    monkeypatch.setattr(install, "HELD_SECONDS", 0.5)
+    over_for(pc.new / "python" / "pythonw.exe")
     good, real = install.sddl_of(pc.new), REAL["sddl_of"]
     monkeypatch.setattr(install, "sddl_of", lambda path: (path.suffix == ".exe" and real(path) and good) or good)
     release = held_a_while(pc.new / "python" / "pythonw.exe")
@@ -1189,14 +1231,14 @@ def test_a_program_file_that_is_held_stops_an_update_and_the_version_before_goes
 
 
 @windows
-def test_what_is_held_after_the_new_version_is_in_place_is_only_named(pc, monkeypatch, capsys):
+def test_what_is_held_after_the_new_version_is_in_place_is_only_named(pc, monkeypatch, over_for, capsys):
     pc.with_old_program()
     (pc.new / "setup.ps1").write_text("old", encoding="ascii")
     (pc.new / ".venv").mkdir()
     (pc.new / ".venv" / "python.exe").write_text("x", encoding="ascii")
-    monkeypatch.setattr(install, "HELD_SECONDS", 0.5)
     monkeypatch.setattr(install, "changeable", lambda folder: None)
     held = [pc.old / "sentinel_app.py", pc.new / "setup.ps1", pc.new / ".venv" / "python.exe"]
+    over_for(*held)
     release = [held_a_while(path) for path in held]
     try:
         install.install(pc.new)
@@ -1211,7 +1253,7 @@ def test_what_is_held_after_the_new_version_is_in_place_is_only_named(pc, monkey
 
 
 @windows
-def test_uninstall_goes_on_beside_files_that_are_held(pc, monkeypatch, capsys):
+def test_uninstall_goes_on_beside_files_that_are_held(pc, monkeypatch, over_for, capsys):
     import advisor
     install.install(pc.new)
     for name in ("firewall-off.json", "events.jsonl"):
@@ -1219,17 +1261,18 @@ def test_uninstall_goes_on_beside_files_that_are_held(pc, monkeypatch, capsys):
     works = [pc.data / f"{advisor.WORKPLACE}{digit * 16}" for digit in "0123"]
     for work in works:
         work.mkdir()
-    monkeypatch.setattr(install, "HELD_SECONDS", 0.5)
-    tried, real = [], os.rmdir
+    over_for(pc.state / "firewall-off.json", pc.state / "events.jsonl", works[1])
+    tried, real, let_go = [], os.rmdir, threading.Event()
     monkeypatch.setattr(install.os, "rmdir", lambda path: tried.append(path) or (
-        time.sleep(1.5) if path == works[1] else real(path)))
+        let_go.wait(120) if path == works[1] else real(path)))
     pc.ran.clear()
     release = [held_a_while(pc.state / "firewall-off.json"), held_a_while(pc.state / "events.jsonl")]
     try:
         install.uninstall(pc.new, purge=True)
     finally:
-        for let_go in release:
-            let_go()
+        let_go.set()
+        for one in release:
+            one()
     nobody_waits()
     said = capsys.readouterr().out
     # not known is told as not known, never as if no rule were off
@@ -1403,7 +1446,7 @@ def test_a_running_copy_is_ended_and_one_that_stays_is_an_error(monkeypatch, tmp
         monkeypatch.setattr(install, "_programs", lambda: [] if ran else started)
         monkeypatch.setattr(install, "is_ours", lambda path, folders: path == ours)
         install.stop(tmp_path, tmp_path / "old")
-        assert child.wait(5) == 1
+        assert child.wait(60) == 1
     finally:
         child.kill()
     assert ("logman.exe", "stop", "FirewallMate-connections-5055", "-ets") in ran
@@ -1431,7 +1474,7 @@ def test_a_copy_that_allows_nobody_to_end_it_is_ended_or_named(monkeypatch, tmp_
         if install._privilege("SeDebugPrivilege", True):          # as an administrator, on the build machines
             install._privilege("SeDebugPrivilege", False)
             install.stop(tmp_path, tmp_path / "old")
-            assert child.wait(5) == 1
+            assert child.wait(60) == 1
         else:
             with pytest.raises(install.SetupError, match="could not be stopped") as said:
                 install.stop(tmp_path, tmp_path / "old")

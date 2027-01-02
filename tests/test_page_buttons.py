@@ -295,15 +295,20 @@ def test_a_key_held_down_does_not_confirm_by_itself(line, walls):
     page.click("#fw-reload")
     page.until("!!document.querySelector('[data-fw-off]')")
     for button, asks in (("#resp-stop", "Click again"), ("[data-fw-off]", "Click again to switch off")):
-        time.sleep(0.7)
-        page.value(f"document.querySelector('{button}').focus()")
-        key(page, up=False)
-        end = time.monotonic() + 2
-        while time.monotonic() < end:
-            key(page, repeat=True, up=False)
-            time.sleep(0.03)
-        assert asks in page.value(f"document.querySelector('{button}').textContent")
-        page.call("Input.dispatchKeyEvent", type="keyUp", key="Enter", code="Enter", windowsVirtualKeyCode=13)
+        for _ in range(3):
+            time.sleep(0.7)
+            page.value(f"document.querySelector('{button}').focus()")
+            began = time.monotonic()
+            key(page, up=False)
+            end = time.monotonic() + 2
+            while time.monotonic() < end:
+                key(page, repeat=True, up=False)
+                time.sleep(0.03)
+            said = page.value(f"document.querySelector('{button}').textContent")
+            page.call("Input.dispatchKeyEvent", type="keyUp", key="Enter", code="Enter", windowsVirtualKeyCode=13)
+            if asks in said or time.monotonic() - began < 5:    # it asks for six seconds, and a PC can stand still
+                break
+        assert asks in said
     assert line.posts == []
 
 

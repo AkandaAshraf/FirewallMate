@@ -150,15 +150,15 @@ def test_a_collector_that_never_returns_is_noticed(monkeypatch, snap):
     def collect(**_):
         calls.append(1)
         if len(calls) > 1:
-            release.wait(20)
+            poller.STUCK_AFTER = 0.3        # from here on: the first one may take its time
+            release.wait(120)
         return copy.deepcopy(snap)
     monkeypatch.setattr(core, "run_collector", collect)
-    monkeypatch.setattr(core.Poller, "STUCK_AFTER", 0.3, raising=False)
-    monkeypatch.setattr(core.Poller, "WATCH_EVERY", 0.05, raising=False)
+    monkeypatch.setattr(core.Poller, "WATCH_EVERY", 0.05)
     poller = core.Poller(interval=1.0, on_health=lambda change, info: told.append(change))
     poller.start()
     try:
-        end = time.monotonic() + 4
+        end = time.monotonic() + 60
         while time.monotonic() < end and not told:
             time.sleep(0.05)
         assert len(calls) == 2 and told == ["blind"]

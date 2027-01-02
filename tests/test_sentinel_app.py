@@ -300,7 +300,7 @@ def test_blocked_list_is_cached_and_survives_a_failed_refresh(sentinel, monkeypa
 
     monkeypatch.setattr(sentinel_app.blocker, "list_blocks", listing)
     sentinel_app._blocked_cache()
-    sentinel_app._blocks_reader.join(5)
+    sentinel_app._blocks_reader.join(60)
     assert sentinel_app._blocked_cache() == [{"ip": "203.0.113.9"}] and len(calls) == 1   # served from cache
     # a refresh that fails keeps the last known list rather than claiming nothing is blocked
     assert sentinel_app._blocked_cache(force=True) == [{"ip": "203.0.113.9"}] and len(calls) == 2

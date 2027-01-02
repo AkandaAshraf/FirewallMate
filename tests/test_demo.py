@@ -230,7 +230,7 @@ def test_the_pretend_ai_helper_answers_and_takes_a_choice(sentinel, monkeypatch)
     helper = threading.Thread(target=demo.demo_advisor, args=(sentinel_app, stop), daemon=True)
     helper.start()
     try:
-        for _ in range(40):
+        for _ in range(240):
             state = client.get("/api/state", headers=headers).get_json()
             # the page's data is not put together in one moment: the answer can come between two parts of it
             if state["advice"] and all(q["state"] == "answered" for q in state["questions"]):
@@ -238,7 +238,7 @@ def test_the_pretend_ai_helper_answers_and_takes_a_choice(sentinel, monkeypatch)
             stop.wait(0.25)
     finally:
         stop.set()
-        helper.join(5)
+        helper.join(60)
     assert state["advisor"]["running"] and state["advisor"]["preset"] == "codex"
     assert {q["key"]: q["provider"] for q in state["questions"]} == {key: "codex", "summary": "codex"}
     assert "invented demo text" in next(q["text"] for q in state["questions"] if q["key"] == key)
